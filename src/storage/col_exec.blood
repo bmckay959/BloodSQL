@@ -2071,8 +2071,24 @@ pub fn columnar_segment_rows(node_label: str, tables: Vec<ColumnTable>, filter_t
             let pin_s = if p.pinned { "true" } else { "false" }
             let live_r = p.row_count - p.deleted_count
             let zparts: Vec<str> = []
-            let zmax = if tbl.columns.len() < 2 { tbl.columns.len() } else { 2u64 }
-            for zi in 0..zmax {
+            let zidxs: Vec<u64> = []
+            let sort_cols = tbl.config.sort_by.split(",")
+            for sk in 0..sort_cols.len() {
+                let sname = std.text.ascii_lower_str(sort_cols[sk].trim())
+                if sname.is_empty() { continue }
+                for ci in 0..tbl.columns.len() {
+                    if std.text.ascii_lower_str(tbl.columns[ci]) == sname && !zidxs.contains(ci) {
+                        zidxs.push(ci)
+                        break
+                    }
+                }
+            }
+            for ci in 0..tbl.columns.len() {
+                if zidxs.len() >= 2 { break }
+                if !zidxs.contains(ci) { zidxs.push(ci) }
+            }
+            for zk in 0..zidxs.len() {
+                let zi = zidxs[zk]
                 if zi < p.zones.len() {
                     let z = p.zones[zi]
                     if z.col_type is .Int64 {
