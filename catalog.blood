@@ -1,0 +1,387 @@
+namespace bloodsql
+
+@derive(Eq)
+pub struct NodeInfo {
+    pub id: NodeId,
+    pub addr: str,
+    pub role: NodeRole,
+}
+
+@derive(Eq)
+pub struct ShardRoute {
+    pub id: ShardId,
+    pub start_key: Vec<u8>,
+    pub end_key: Vec<u8>, // empty means +infinity
+    pub epoch: u64,
+    pub primary: NodeId,
+    pub lease_until_ms: u64,
+    pub replicas: Vec<NodeId>,
+}
+
+/// Every topology mutation in the cluster is a deterministic CatalogOp.
+/// Runs identically in SingleNode (quorum-of-1), RaftCluster, and verify.spec.
+@derive(Eq)
+pub enum CatalogOp {
+    RegisterNode { id: NodeId, addr: str, role: NodeRole },
+    CommitSplit {
+        old_shard: ShardId,
+        left_id: ShardId,
+        right_id: ShardId,
+        mid_key: Vec<u8>,
+        expected_epoch: u64,
+    },
+    CommitHandoff {
+        shard: ShardId,
+        new_primary: NodeId,
+        expected_epoch: u64,
+        now_ms: u64,
+        graceful: bool,
+    },
+    RenewLease {
+        shard: ShardId,
+        primary: NodeId,
+        expected_epoch: u64,
+        new_until_ms: u64,
+    },
+    AddReplica {
+        shard: ShardId,
+        replica: NodeId,
+    },
+    RemoveNode {
+        id: NodeId,
+    },
+}
+
+/// Pure, side-effect-free cluster routing state.
+@derive(Eq)
+pub struct CatalogState {
+    pub version: u64,
+    pub next_shard_raw: u64,
+    pub next_node_raw: u64,
+    pub voters: Vec<NodeId>,
+    pub nodes: Vec<NodeInfo>,
+    pub shards: Vec<ShardRoute>,
+}
+
+/// Boots a single-machine cluster: 1 voter, 1 shard covering [-inf, +inf), 0 replicas.
+pub fn CatalogState.single_node(addr: str, now_ms: u64) -> CatalogState {
+    let n1 = NodeId { raw: 1 }
+    let s0 = ShardId { raw: 0 }
+    CatalogState {
+        version: 1,
+        next_shard_raw: 1,
+        next_node_raw: 2,
+        voters: [n1],
+        nodes: [NodeInfo { id: n1, addr: addr.clone(), role: NodeRole.PrimaryCapable }],
+        shards: [ShardRoute {
+            id: s0,
+            start_key: [],
+            end_key: [],
+            epoch: 1,
+            primary: n1,
+            lease_until_ms: now_ms + 30000,
+            replicas: [],
+        }],
+    }
+}
+
+pub fn CatalogState.find_shard(cat: CatalogState, id: ShardId) -> Option<ShardRoute> {
+    for i in 0..cat.shards.len() {
+        if cat.shards[i].id == id {
+            return .Some(cat.shards[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn CatalogState.find_node(cat: CatalogState, id: NodeId) -> Option<NodeInfo> {
+    for i in 0..cat.nodes.len() {
+        if cat.nodes[i].id == id {
+            return .Some(cat.nodes[i].clone())
+        }
+    }
+    .None
+}
+
+/// Locates the unique shard route covering `key`.
+pub fn CatalogState.locate(cat: CatalogState, key: [u8]) -> ShardRoute fails { DbError } {
+    for i in 0..cat.shards.len() {
+        let r = cat.shards[i]
+        if key_in_bounds(key, r.start_key.view_of(), r.end_key.view_of()) {
+            return r.clone()
+        }
+    }
+    fail .KeyOutOfBounds
+}
+
+/// Returns all shard routes (in key order) that could contain keys starting with `prefix`.
+pub fn CatalogState.shards_for_prefix(cat: CatalogState, prefix: [u8]) -> Vec<ShardRoute> {
+    let out: Vec<ShardRoute> = []
+    for i in 0..cat.shards.len() {
+        let r = cat.shards[i]
+        // Skip shards whose entire range is strictly below `prefix`
+        if prefix.len() > 0 && r.end_key.len() > 0 {
+            if !(std.bytes.cmp(prefix, r.end_key.view_of()) is .Less) {
+                continue
+            }
+        }
+        // Skip shards whose start_key is strictly above `prefix` and doesn't share `prefix`
+        if prefix.len() > 0 && r.start_key.len() > 0 {
+            let shares = std.bytes.starts_with(r.start_key.view_of(), prefix)
+            if !shares && std.bytes.cmp(r.start_key.view_of(), prefix) is .Greater {
+                continue
+            }
+        }
+        out.push(r.clone())
+    }
+    out
+}
+
+/// Pure transition function: validates epoch CAS and lease fencing before mutating topology.
+pub fn CatalogState.apply(cat: CatalogState, op: CatalogOp) -> CatalogState fails { DbError } {
+    let next = cat.clone()
+    match op {
+        .RegisterNode { id, addr, role } => {
+            let found = for i in 0..next.nodes.len() {
+                if next.nodes[i].id == id {
+                    next.nodes[i] = NodeInfo { id: id, addr: addr.clone(), role: role }
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                next.nodes.push(NodeInfo { id: id, addr: addr.clone(), role: role })
+            }
+            if id.raw >= next.next_node_raw {
+                next.next_node_raw = id.raw + 1
+            }
+            // Auto-expand Raft catalog voters up to 3 primary-capable/witness nodes
+            if !(role is .ReadOnly) && next.voters.len() < 3 && !next.voters.contains(id) {
+                next.voters.push(id)
+            }
+            next.version += 1
+            next
+        }
+        .CommitSplit { old_shard, left_id, right_id, mid_key, expected_epoch } => {
+            let found_idx: Option<u64> = .None
+            for i in 0..next.shards.len() {
+                if next.shards[i].id == old_shard {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(idx) = found_idx else {
+                fail .ShardNotFound { shard_id: old_shard.raw }
+            }
+            let old = next.shards[idx].clone()
+            if old.epoch != expected_epoch {
+                fail .StaleRoute { epoch: old.epoch }
+            }
+            if mid_key.len() == 0 || !key_in_bounds(mid_key.view_of(), old.start_key.view_of(), old.end_key.view_of()) {
+                fail .InvalidSplit { msg: "mid_key outside shard range" }
+            }
+            let new_epoch = old.epoch + 1
+            let left = ShardRoute {
+                id: left_id,
+                start_key: old.start_key.clone(),
+                end_key: mid_key.clone(),
+                epoch: new_epoch,
+                primary: old.primary,
+                lease_until_ms: old.lease_until_ms,
+                replicas: old.replicas.clone(),
+            }
+            let right = ShardRoute {
+                id: right_id,
+                start_key: mid_key.clone(),
+                end_key: old.end_key.clone(),
+                epoch: new_epoch,
+                primary: old.primary,
+                lease_until_ms: old.lease_until_ms,
+                replicas: old.replicas.clone(),
+            }
+            // Preserve ordered shard list: replace `old` in-place with `[left, right]`
+            let updated: Vec<ShardRoute> = []
+            for i in 0..next.shards.len() {
+                if i == idx {
+                    updated.push(left.clone())
+                    updated.push(right.clone())
+                } else {
+                    updated.push(next.shards[i].clone())
+                }
+            }
+            next.shards = updated
+            if left_id.raw >= next.next_shard_raw {
+                next.next_shard_raw = left_id.raw + 1
+            }
+            if right_id.raw >= next.next_shard_raw {
+                next.next_shard_raw = right_id.raw + 1
+            }
+            next.version += 1
+            next
+        }
+        .CommitHandoff { shard, new_primary, expected_epoch, now_ms, graceful } => {
+            let .Some(node_info) = next.find_node(new_primary) else {
+                fail .NodeNotFound { node_id: new_primary.raw }
+            }
+            if !(node_info.role is .PrimaryCapable) {
+                fail .NotPrimary { leader_id: new_primary.raw }
+            }
+            let found_idx: Option<u64> = .None
+            for i in 0..next.shards.len() {
+                if next.shards[i].id == shard {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(idx) = found_idx else {
+                fail .ShardNotFound { shard_id: shard.raw }
+            }
+            let route = next.shards[idx].clone()
+            if route.epoch != expected_epoch {
+                fail .StaleRoute { epoch: route.epoch }
+            }
+            // Fencing check: ungraceful failover cannot steal leadership while old lease is active
+            if !graceful && route.primary != new_primary && now_ms < route.lease_until_ms {
+                fail .LeaseStillActive { until_ms: route.lease_until_ms }
+            }
+            // Remove new_primary from read-only replicas if it was listed there
+            let filtered_replicas: Vec<NodeId> = []
+            for i in 0..route.replicas.len() {
+                if route.replicas[i] != new_primary {
+                    filtered_replicas.push(route.replicas[i])
+                }
+            }
+            next.shards[idx] = ShardRoute {
+                id: route.id,
+                start_key: route.start_key,
+                end_key: route.end_key,
+                epoch: route.epoch + 1,
+                primary: new_primary,
+                lease_until_ms: now_ms + 30000,
+                replicas: filtered_replicas,
+            }
+            next.version += 1
+            next
+        }
+        .RenewLease { shard, primary, expected_epoch, new_until_ms } => {
+            let found_idx: Option<u64> = .None
+            for i in 0..next.shards.len() {
+                if next.shards[i].id == shard {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(idx) = found_idx else {
+                fail .ShardNotFound { shard_id: shard.raw }
+            }
+            let route = next.shards[idx].clone()
+            if route.epoch != expected_epoch {
+                fail .StaleRoute { epoch: route.epoch }
+            }
+            if route.primary != primary {
+                fail .NotPrimary { leader_id: route.primary.raw }
+            }
+            next.shards[idx] = ShardRoute {
+                id: route.id,
+                start_key: route.start_key,
+                end_key: route.end_key,
+                epoch: route.epoch,
+                primary: route.primary,
+                lease_until_ms: new_until_ms,
+                replicas: route.replicas,
+            }
+            next.version += 1
+            next
+        }
+        .AddReplica { shard, replica } => {
+            let .Some(_) = next.find_node(replica) else {
+                fail .NodeNotFound { node_id: replica.raw }
+            }
+            let found_idx: Option<u64> = .None
+            for i in 0..next.shards.len() {
+                if next.shards[i].id == shard {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(idx) = found_idx else {
+                fail .ShardNotFound { shard_id: shard.raw }
+            }
+            let route = next.shards[idx].clone()
+            if !route.replicas.contains(replica) && route.primary != replica {
+                route.replicas.push(replica)
+            }
+            next.shards[idx] = route
+            next.version += 1
+            next
+        }
+        .RemoveNode { id } => {
+            if next.find_node(id).is_none() {
+                fail .NodeNotFound { node_id: id.raw }
+            }
+            for i in 0..next.shards.len() {
+                if next.shards[i].primary == id {
+                    fail .InvalidSplit { msg: "cannot REMOVE node${id.raw}: still primary for shard ${next.shards[i].id.raw}" }
+                }
+            }
+            let kept_nodes: Vec<NodeInfo> = []
+            for i in 0..next.nodes.len() {
+                if next.nodes[i].id != id { kept_nodes.push(next.nodes[i].clone()) }
+            }
+            let kept_voters: Vec<NodeId> = []
+            for i in 0..next.voters.len() {
+                if next.voters[i] != id { kept_voters.push(next.voters[i]) }
+            }
+            for i in 0..next.shards.len() {
+                let reps: Vec<NodeId> = []
+                for j in 0..next.shards[i].replicas.len() {
+                    if next.shards[i].replicas[j] != id { reps.push(next.shards[i].replicas[j]) }
+                }
+                next.shards[i].replicas = reps
+            }
+            next.nodes = kept_nodes
+            next.voters = kept_voters
+            next.version += 1
+            next
+        }
+    }
+}
+
+test "catalog epoch CAS, lease fencing, and voter expansion" {
+    let cat = CatalogState.single_node("127.0.0.1:7401", 1000)
+    assert cat.voters.len() == 1
+    assert cat.shards.len() == 1
+
+    // Adding a ReadOnly node does NOT change Raft voters
+    let n2 = NodeId { raw: 2 }
+    let cat = cat.apply(CatalogOp.RegisterNode { id: n2, addr: "127.0.0.1:7402", role: NodeRole.ReadOnly })?
+    assert cat.voters.len() == 1
+
+    // Adding a PrimaryCapable node expands Raft voters automatically
+    let n3 = NodeId { raw: 3 }
+    let cat = cat.apply(CatalogOp.RegisterNode { id: n3, addr: "127.0.0.1:7403", role: NodeRole.PrimaryCapable })?
+    assert cat.voters.len() == 2
+
+    // Ungraceful failover blocked while lease is still active (lease_until_ms = 31000)
+    let blocked = try cat.apply(CatalogOp.CommitHandoff {
+        shard: ShardId { raw: 0 },
+        new_primary: n3,
+        expected_epoch: 1,
+        now_ms: 5000,
+        graceful: false,
+    })
+    assert blocked.is_err()
+
+    // Once lease expires (now_ms >= 31000), failover succeeds and bumps epoch
+    let cat = cat.apply(CatalogOp.CommitHandoff {
+        shard: ShardId { raw: 0 },
+        new_primary: n3,
+        expected_epoch: 1,
+        now_ms: 32000,
+        graceful: false,
+    })?
+    let r = cat.locate(std.bytes.of_str("hello").view_of())?
+    assert r.primary == n3
+    assert r.epoch == 2
+}

@@ -1,0 +1,40 @@
+name: BloodSQL CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Blood toolchain
+        run: |
+          if ! command -v blood >/dev/null 2>&1; then
+            echo "Install Anomaly Blood toolchain (>= v0.0.29) in runner image or setup step."
+            exit 1
+          fi
+          blood --version
+
+      - name: Type check (all errors)
+        run: blood check --all-errors
+
+      - name: Lint (zero findings enforced)
+        run: blood lint
+
+      - name: Unit & Integration Tests
+        run: blood test
+
+      - name: AddressSanitizer & ThreadSanitizer Verification
+        run: |
+          blood test --asan
+          blood test --tsan
+
+      - name: Release Build
+        run: blood build --release -o ./bloodsql
+
+      - name: Live Multi-Process E2E & Mock-S3 Regression Suite
+        run: python3 tests/test_e2e.py

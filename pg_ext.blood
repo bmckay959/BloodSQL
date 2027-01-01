@@ -1,0 +1,576 @@
+namespace bloodsql
+
+// P2.1: PostgreSQL v3.0 Extended Query Protocol (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync`)
+// + Typed OID RowDescription + Wire NULL (`-1`) + `pg_catalog` / `information_schema` shims
+// so real Postgres drivers & ORMs (`pg`, `psycopg`, `pgx`, `sqlx`, Prisma, Drizzle, `psql \dt`) work!
+
+pub fn sql_null_sentinel() -> str { "\u{0001}NULL" }
+
+pub fn is_sql_null(s: str) -> bool {
+    s == sql_null_sentinel()
+}
+
+pub fn pg_oid_for_col_type(ct: ColType) -> u32 {
+    match ct {
+        .Int64 => 20      // INT8
+        .Text => 25       // TEXT
+        .Bool => 16       // BOOL
+        .Float64 => 701   // FLOAT8
+        .Timestamp => 1184 // TIMESTAMPTZ
+        .Uuid => 2950     // UUID
+        .Jsonb => 3802    // JSONB
+    }
+}
+
+pub fn col_type_sql_name(ct: ColType) -> str {
+    match ct {
+        .Int64 => "bigint"
+        .Text => "text"
+        .Bool => "boolean"
+        .Float64 => "double precision"
+        .Timestamp => "timestamp with time zone"
+        .Uuid => "uuid"
+        .Jsonb => "jsonb"
+    }
+}
+
+pub fn pg_ext_frame(tag: u8, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(5 + body.len())
+    b.push_byte(tag)
+    b.push_u32_be((body.len() + 4).to_u32())
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn pg_parse_complete() -> Vec<u8> {
+    let empty: [u8; 0] = []
+    pg_ext_frame(49, empty) // '1'
+}
+
+pub fn pg_bind_complete() -> Vec<u8> {
+    let empty: [u8; 0] = []
+    pg_ext_frame(50, empty) // '2'
+}
+
+pub fn pg_close_complete() -> Vec<u8> {
+    let empty: [u8; 0] = []
+    pg_ext_frame(51, empty) // '3'
+}
+
+pub fn pg_no_data() -> Vec<u8> {
+    let empty: [u8; 0] = []
+    pg_ext_frame(110, empty) // 'n'
+}
+
+pub fn pg_param_description(oids: Vec<u32>) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(2 + oids.len() * 4)
+    b.push_u16_be(oids.len().to_u16())
+    for i in 0..oids.len() {
+        b.push_u32_be(oids[i])
+    }
+    pg_ext_frame(116, b.view_of()) // 't'
+}
+
+pub fn pg_row_description_oids(columns: Vec<str>, oids: Vec<u32>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(columns.len().to_u16())
+    for i in 0..columns.len() {
+        let oid = if i < oids.len() { oids[i] } else { 25u32 }
+        let tsize: u16 = if oid == 20 { 8 } else if oid == 16 { 1 } else if oid == 701 { 8 } else { 65535 }
+        b.push_str(columns[i])
+        b.push_byte(0)
+        b.push_u32_be(0)                // table OID
+        b.push_u16_be((i + 1).to_u16()) // column attr num
+        b.push_u32_be(oid)
+        b.push_u16_be(tsize)
+        b.push_u32_be(4294967295)       // type mod = -1
+        b.push_u16_be(0)                // format = text
+    }
+    pg_ext_frame(84, b.view_of()) // 'T'
+}
+
+/// DataRow ('D') supporting SQL NULL wire encoding (length = -1 / 0xFFFFFFFF).
+pub fn pg_data_row_nullable(values: Vec<str>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(values.len().to_u16())
+    for i in 0..values.len() {
+        let v = values[i]
+        if is_sql_null(v) {
+            b.push_u32_be(4294967295) // -1 = SQL NULL
+        } else {
+            b.push_u32_be(v.len().to_u32())
+            b.push_str(v)
+        }
+    }
+    pg_ext_frame(68, b.view_of()) // 'D'
+}
+
+pub struct PgPreparedStmt {
+    pub name: str,
+    pub sql: str,
+    pub param_oids: Vec<u32>,
+}
+
+pub struct PgPortal {
+    pub name: str,
+    pub stmt_name: str,
+    pub bound_sql: str,
+    pub described_cols: Option<Vec<str>>,
+}
+
+pub struct PgExtSession {
+    pub stmts: Map<str, PgPreparedStmt>,
+    pub portals: Map<str, PgPortal>,
+    pub out_buf: std.bytes.Bytes,
+}
+
+pub fn PgExtSession.new() -> PgExtSession {
+    PgExtSession {
+        stmts: Map.new(),
+        portals: Map.new(),
+        out_buf: std.bytes.Bytes.with_capacity(1024),
+    }
+}
+
+priv fn read_cstr(mut r: std.bytes.Reader) -> str fails { DbError } {
+    let b = std.bytes.Bytes.new()
+    while r.remaining() > 0 {
+        let .Some(ch) = r.u8() else { break }
+        if ch == 0 {
+            return std.bytes.to_str(b.view_of()) catch {
+                _ => fail .MalformedSql { msg: "invalid utf8 in pg cstring" }
+            }
+        }
+        b.push_byte(ch)
+    }
+    std.bytes.to_str(b.view_of()) catch {
+        _ => fail .MalformedSql { msg: "invalid utf8 in pg cstring" }
+    }
+}
+
+pub struct PgParseReq {
+    pub stmt_name: str,
+    pub sql: str,
+    pub param_oids: Vec<u32>,
+}
+
+pub fn decode_pg_parse(payload: [u8]) -> PgParseReq fails { DbError } {
+    let r = std.bytes.Reader.new(payload)
+    let stmt_name = read_cstr(mut r)?
+    let sql = read_cstr(mut r)?
+    let .Some(nparams) = r.u16_be() else { fail .MalformedSql { msg: "truncated Parse message" } }
+    let oids: Vec<u32> = []
+    for _i in 0..nparams.to_u64() {
+        let .Some(oid) = r.u32_be() else { fail .MalformedSql { msg: "truncated Parse param OIDs" } }
+        oids.push(oid)
+    }
+    PgParseReq { stmt_name: stmt_name, sql: sql, param_oids: oids }
+}
+
+pub struct PgBindReq {
+    pub portal_name: str,
+    pub stmt_name: str,
+    pub params: Vec<Option<str>>,
+}
+
+pub fn decode_pg_bind(payload: [u8]) -> PgBindReq fails { DbError } {
+    let r = std.bytes.Reader.new(payload)
+    let portal_name = read_cstr(mut r)?
+    let stmt_name = read_cstr(mut r)?
+    let .Some(nfmt) = r.u16_be() else { fail .MalformedSql { msg: "truncated Bind formats" } }
+    for _i in 0..nfmt.to_u64() {
+        let _ = r.u16_be()
+    }
+    let .Some(nvals) = r.u16_be() else { fail .MalformedSql { msg: "truncated Bind values" } }
+    let params: Vec<Option<str>> = []
+    for _i in 0..nvals.to_u64() {
+        let .Some(vlen) = r.u32_be() else { fail .MalformedSql { msg: "truncated Bind value len" } }
+        if vlen == 4294967295 {
+            params.push(.None)
+        } else {
+            let .Some(vbytes) = r.take(vlen.to_u64()) else { fail .MalformedSql { msg: "truncated Bind value bytes" } }
+            let s = std.bytes.to_str(vbytes) catch { _ => fail .MalformedSql { msg: "invalid utf8 in Bind param" } }
+            params.push(.Some(s))
+        }
+    }
+    PgBindReq { portal_name: portal_name, stmt_name: stmt_name, params: params }
+}
+
+pub fn decode_pg_describe_or_close(payload: [u8]) -> (u8, str) fails { DbError } {
+    let r = std.bytes.Reader.new(payload)
+    let .Some(kind) = r.u8() else { fail .MalformedSql { msg: "truncated Describe/Close" } }
+    let name = read_cstr(mut r)?
+    (kind, name)
+}
+
+pub fn decode_pg_execute(payload: [u8]) -> (str, u32) fails { DbError } {
+    let r = std.bytes.Reader.new(payload)
+    let portal = read_cstr(mut r)?
+    let max_rows = r.u32_be() ?? 0
+    (portal, max_rows)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_plain_number(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    if bs.len() == 0 { return false }
+    let start: u64 = if bs[0] == 45 { 1 } else { 0 } // '-'
+    if start >= bs.len() { return false }
+    let seen_dot = false
+    for i in start..bs.len() {
+        let b = bs[i]
+        if b == 46 && !seen_dot {
+            seen_dot = true
+        } else if !is_ascii_digit(b) {
+            return false
+        }
+    }
+    true
+}
+
+/// Safely substitutes `$1`, `$2`, ..., `$N` placeholders outside string literals!
+pub fn bind_sql_params(template: str, params: Vec<Option<str>>) -> str fails { DbError } {
+    let bs = std.bytes.of_str(template)
+    let n = bs.len()
+    let out = std.bytes.Bytes.with_capacity(n + params.len() * 8)
+    let in_sq = false
+    let i: u64 = 0
+    while i < n {
+        let b = bs[i]
+        if b == 39 { // '\''
+            in_sq = !in_sq
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if !in_sq && b == 36 && i + 1 < n && is_ascii_digit(bs[i + 1]) { // '$'
+            let j = i + 1
+            while j < n && is_ascii_digit(bs[j]) { j += 1 }
+            let num_s = template[i + 1..j]
+            let idx = std.num.parse_u64(num_s) catch {
+                _ => fail .MalformedSql { msg: "invalid parameter placeholder $$num_s" }
+            }
+            if idx == 0 || idx > params.len() {
+                fail .MalformedSql { msg: "parameter $$idx out of range (bound ${params.len()})" }
+            }
+            match params[idx - 1] {
+                .None => out.push_str("NULL")
+                .Some(val) => {
+                    if is_plain_number(val) {
+                        out.push_str(val)
+                    } else {
+                        out.push_byte(39)
+                        out.push_str(val.replace("'", "''"))
+                        out.push_byte(39)
+                    }
+                }
+            }
+            i = j
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.bytes.to_str(out.view_of()) catch {
+        _ => fail .MalformedSql { msg: "invalid utf8 after param binding" }
+    }
+}
+
+/// Counts highest `$N` parameter index referenced in a SQL template (for Describe Statement).
+pub fn count_sql_params(template: str) -> u64 {
+    let bs = std.bytes.of_str(template)
+    let n = bs.len()
+    let in_sq = false
+    let max_p: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = bs[i]
+        if b == 39 { in_sq = !in_sq; i += 1; continue }
+        if !in_sq && b == 36 && i + 1 < n && is_ascii_digit(bs[i + 1]) {
+            let j = i + 1
+            while j < n && is_ascii_digit(bs[j]) { j += 1 }
+            let r: Option<u64> = try std.num.parse_u64(template[i + 1..j])
+            if r is .Some(v) && v > max_p { max_p = v }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    max_p
+}
+
+/// Handles standard PostgreSQL driver/ORM startup & catalog introspection queries (`psql \dt`,
+/// `information_schema.tables`, `information_schema.columns`, `pg_catalog.pg_tables`,
+/// `current_database()`, `SHOW server_version`, benign session `SET ...`).
+/// Returns `.Some((cols, rows, is_set_cmd))` if handled, `.None` for normal SQL execution.
+pub fn handle_pg_compat_sql(sql_clean: str, schemas: Vec<TableSchema>) -> Option<(Vec<str>, Vec<SqlRow>, bool)> {
+    let low = std.text.ascii_lower_str(sql_clean.trim())
+
+    // Driver startup session SET no-ops (psycopg, pg, pgx, Prisma, Drizzle, psql)
+    if low.starts_with("set ") {
+        if low.starts_with("set client_encoding")
+            || low.starts_with("set extra_float_digits")
+            || low.starts_with("set application_name")
+            || low.starts_with("set datestyle")
+            || low.starts_with("set timezone")
+            || low.starts_with("set time zone")
+            || low.starts_with("set search_path")
+            || low.starts_with("set standard_conforming_strings")
+            || low.starts_with("set statement_timeout")
+        {
+            return .Some(([], [], true))
+        }
+        return .None
+    }
+
+    if low == "show server_version" {
+        return .Some((["server_version"], [SqlRow { values: ["16.0 (BloodSQL 0.2.0)"] }], false))
+    }
+    if low == "show transaction_isolation" || low == "show transaction isolation level" {
+        return .Some((["transaction_isolation"], [SqlRow { values: ["repeatable read"] }], false))
+    }
+    if low == "show standard_conforming_strings" {
+        return .Some((["standard_conforming_strings"], [SqlRow { values: ["on"] }], false))
+    }
+    if low == "show server_encoding" || low == "show client_encoding" {
+        return .Some((["encoding"], [SqlRow { values: ["UTF8"] }], false))
+    }
+    if low == "show search_path" {
+        return .Some((["search_path"], [SqlRow { values: ["public"] }], false))
+    }
+    if low == "show max_identifier_length" {
+        return .Some((["max_identifier_length"], [SqlRow { values: ["63"] }], false))
+    }
+    if low == "select current_database()" {
+        return .Some((["current_database"], [SqlRow { values: ["bloodsql"] }], false))
+    }
+    if low == "select current_schema()" || low == "select current_schema" {
+        return .Some((["current_schema"], [SqlRow { values: ["public"] }], false))
+    }
+    if low == "select 1" || low == "select 1 as ok" {
+        return .Some((["?column?"], [SqlRow { values: ["1"] }], false))
+    }
+
+    // `information_schema.tables` / `pg_catalog.pg_tables` / `psql \dt` (`pg_class`)
+    if (try low.find("information_schema.tables")).is_ok()
+        || (try low.find("pg_catalog.pg_tables")).is_ok()
+        || (try low.find("pg_tables")).is_ok()
+        || (try low.find("pg_catalog.pg_class")).is_ok()
+    {
+        let rows: Vec<SqlRow> = []
+        for i in 0..schemas.len() {
+            let s = schemas[i]
+            let eng = if s.engine is .Columnar { "COLUMNAR" } else { "ROW" }
+            rows.push(SqlRow { values: ["public", s.name.clone(), "table", "postgres", eng] })
+        }
+        return .Some((["schemaname", "tablename", "table_type", "tableowner", "engine"], rows, false))
+    }
+
+    // `information_schema.columns`
+    if (try low.find("information_schema.columns")).is_ok() {
+        let rows: Vec<SqlRow> = []
+        for i in 0..schemas.len() {
+            let s = schemas[i]
+            for ci in 0..s.columns.len() {
+                let tname = if ci < s.col_types.len() { col_type_sql_name(s.col_types[ci]) } else { "text" }
+                rows.push(SqlRow {
+                    values: ["public", s.name.clone(), s.columns[ci].clone(), "${ci + 1}", tname],
+                })
+            }
+        }
+        return .Some((["table_schema", "table_name", "column_name", "ordinal_position", "data_type"], rows, false))
+    }
+
+    .None
+}
+
+/// Infers column names & OIDs for `Describe('P')` on simple `SELECT * FROM <table> ...` queries.
+priv fn infer_describe_cols(sql_raw: str, schemas: Vec<TableSchema>) -> Option<(Vec<str>, Vec<u32>)> {
+    let clean = sql_raw.trim()
+    let low = std.text.ascii_lower_str(clean)
+    if low.starts_with("select * from ") {
+        let rest = clean[14..clean.len()].trim()
+        let tname = rest.split(" ")[0].trim().replace(";", "")
+        let want = std.text.ascii_lower_str(tname)
+        for i in 0..schemas.len() {
+            if std.text.ascii_lower_str(schemas[i].name) == want {
+                let oids: Vec<u32> = []
+                for ci in 0..schemas[i].columns.len() {
+                    let oid = if ci < schemas[i].col_types.len() {
+                        pg_oid_for_col_type(schemas[i].col_types[ci])
+                    } else { 25u32 }
+                    oids.push(oid)
+                }
+                return .Some((schemas[i].columns.clone(), oids))
+            }
+        }
+    }
+    .None
+}
+
+/// Handles Extended Query control messages (`'P'` Parse, `'B'` Bind, `'D'` Describe, `'C'` Close, `'H'` Flush).
+/// Buffers frames into `ext.out_buf`; returns `.Some(bytes)` only when an immediate flush (`'H'`) is requested.
+pub fn pg_ext_handle_control(
+    mut ext: PgExtSession,
+    tag: u8,
+    payload: [u8],
+    schemas: Vec<TableSchema>
+) -> Option<Vec<u8>> fails { DbError } {
+    if tag == 80 { // 'P' Parse
+        let req = decode_pg_parse(payload)?
+        let pcnt = count_sql_params(req.sql)
+        let oids = req.param_oids.clone()
+        if oids.len() < pcnt {
+            oids.reserve(pcnt - oids.len())
+            while oids.len() < pcnt { oids.push(25) }
+        }
+        ext.stmts.insert(req.stmt_name.clone(), PgPreparedStmt {
+            name: req.stmt_name,
+            sql: req.sql,
+            param_oids: oids,
+        })
+        ext.out_buf.push_bytes(pg_parse_complete().view_of())
+        return .None
+    }
+    if tag == 66 { // 'B' Bind
+        let req = decode_pg_bind(payload)?
+        let .Some(stmt) = ext.stmts.lookup(req.stmt_name) else {
+            fail .MalformedSql { msg: "prepared statement '${req.stmt_name}' not found" }
+        }
+        let bound = bind_sql_params(stmt.sql, req.params)?
+        ext.portals.insert(req.portal_name.clone(), PgPortal {
+            name: req.portal_name,
+            stmt_name: req.stmt_name,
+            bound_sql: bound,
+            described_cols: .None,
+        })
+        ext.out_buf.push_bytes(pg_bind_complete().view_of())
+        return .None
+    }
+    if tag == 68 { // 'D' Describe
+        let (kind, name) = decode_pg_describe_or_close(payload)?
+        if kind == 83 { // 'S' Statement
+            if ext.stmts.lookup(name) is .Some(st) {
+                ext.out_buf.push_bytes(pg_param_description(st.param_oids).view_of())
+                match infer_describe_cols(st.sql, schemas) {
+                    .Some((cols, oids)) => ext.out_buf.push_bytes(pg_row_description_oids(cols, oids).view_of())
+                    .None => ext.out_buf.push_bytes(pg_no_data().view_of())
+                }
+            } else {
+                ext.out_buf.push_bytes(pg_param_description([]).view_of())
+                ext.out_buf.push_bytes(pg_no_data().view_of())
+            }
+        } else { // 'P' Portal
+            if ext.portals.lookup(name) is .Some(portal) {
+                let p_upd = portal.clone()
+                match infer_describe_cols(p_upd.bound_sql, schemas) {
+                    .Some((cols, oids)) => {
+                        ext.out_buf.push_bytes(pg_row_description_oids(cols, oids).view_of())
+                        p_upd.described_cols = .Some(cols)
+                        ext.portals.insert(name.clone(), p_upd)
+                    }
+                    .None => ext.out_buf.push_bytes(pg_no_data().view_of())
+                }
+            } else {
+                ext.out_buf.push_bytes(pg_no_data().view_of())
+            }
+        }
+        return .None
+    }
+    if tag == 67 { // 'C' Close
+        let (kind, name) = decode_pg_describe_or_close(payload)?
+        if kind == 83 {
+            let _ = ext.stmts.remove(name)
+        } else {
+            let _ = ext.portals.remove(name)
+        }
+        ext.out_buf.push_bytes(pg_close_complete().view_of())
+        return .None
+    }
+    if tag == 72 { // 'H' Flush
+        let out = ext.out_buf.view_of().to_vec()
+        ext.out_buf.clear()
+        return .Some(out)
+    }
+    .None
+}
+
+/// Appends rows + CommandComplete into `ext.out_buf` for Extended Query `Execute` ('E').
+pub fn pg_ext_push_rows(mut ext: PgExtSession, cols: Vec<str>, rows: Vec<SqlRow>, already_described: bool) {
+    if !already_described {
+        let oids: Vec<u32> = []
+        for _i in 0..cols.len() { oids.push(25) }
+        ext.out_buf.push_bytes(pg_row_description_oids(cols, oids).view_of())
+    }
+    for i in 0..rows.len() {
+        ext.out_buf.push_bytes(pg_data_row_nullable(rows[i].values).view_of())
+    }
+    let cc = std.bytes.Bytes.new()
+    cc.push_str("SELECT ${rows.len()}")
+    cc.push_byte(0)
+    ext.out_buf.push_bytes(pg_ext_frame(67, cc.view_of()).view_of())
+}
+
+pub fn pg_ext_push_cmd_complete(mut ext: PgExtSession, tag_text: str) {
+    let b = std.bytes.Bytes.new()
+    b.push_str(tag_text)
+    b.push_byte(0)
+    ext.out_buf.push_bytes(pg_ext_frame(67, b.view_of()).view_of())
+}
+
+pub fn pg_ext_push_query_result(mut ext: PgExtSession, qr: QueryResult, already_described: bool) {
+    match qr {
+        .Created { .. } => pg_ext_push_cmd_complete(mut ext, "CREATE TABLE")
+        .Altered { table, summary } => pg_ext_push_cmd_complete(mut ext, "ALTER TABLE $table ($summary)")
+        .Inserted { .. } => pg_ext_push_cmd_complete(mut ext, "INSERT 0 1")
+        .BatchInserted { count } => pg_ext_push_cmd_complete(mut ext, "INSERT 0 $count")
+        .Updated { .. } => pg_ext_push_cmd_complete(mut ext, "UPDATE 1")
+        .ColUpdated { count } => pg_ext_push_cmd_complete(mut ext, "UPDATE $count")
+        .Deleted { .. } => pg_ext_push_cmd_complete(mut ext, "DELETE 1")
+        .ColDeleted { count } => pg_ext_push_cmd_complete(mut ext, "DELETE $count")
+        .Flushed { table, parts, disk_bytes, raw_bytes } => pg_ext_push_cmd_complete(mut ext, "FLUSH $table parts=$parts disk=$disk_bytes raw=$raw_bytes")
+        .Compacted { table, live_rows, parts, disk_bytes } => pg_ext_push_cmd_complete(mut ext, "COMPACT $table live=$live_rows parts=$parts disk=$disk_bytes")
+        .Rows { columns, rows, .. } => pg_ext_push_rows(mut ext, columns, rows, already_described)
+        .TxBegun => pg_ext_push_cmd_complete(mut ext, "BEGIN")
+        .TxCommitted { .. } => pg_ext_push_cmd_complete(mut ext, "COMMIT")
+        .TxRolledBack => pg_ext_push_cmd_complete(mut ext, "ROLLBACK")
+        .Dropped { .. } => pg_ext_push_cmd_complete(mut ext, "DROP TABLE")
+        .Truncated { .. } => pg_ext_push_cmd_complete(mut ext, "TRUNCATE TABLE")
+        .IndexCreated { .. } => pg_ext_push_cmd_complete(mut ext, "CREATE INDEX")
+        .Presplit { table, shards } => pg_ext_push_cmd_complete(mut ext, "PRESPLIT $table ($shards shards)")
+    }
+}
+
+test "P2.1 Extended Query Protocol codecs, $1/$2 param binding, NULL wire encoding & pg_catalog shims" {
+    let bound = bind_sql_params(
+        "INSERT INTO users VALUES ($1, $2, $3, '$1 literal')",
+        [.Some("42"), .Some("acme"), .None],
+    )?
+    assert bound == "INSERT INTO users VALUES (42, 'acme', NULL, '$1 literal')"
+    assert count_sql_params("SELECT * FROM users WHERE id = $1 AND tenant = $2") == 2
+
+    // NULL sentinel encodes as -1 (0xFFFFFFFF) in DataRow wire frame
+    let dr = pg_data_row_nullable(["1", sql_null_sentinel(), "ok"])
+    assert dr[0] == 68 // 'D'
+    // 5-byte hdr + 2-byte ncols + 4-byte len(1) + 1-byte '1' = offset 12 -> next 4 bytes are 0xFFFFFFFF!
+    assert std.bytes.load_u32_be(dr.view_of(), 12) == 4294967295
+
+    let sc = TableSchema {
+        name: "events",
+        columns: ["id", "tenant"],
+        col_types: [ColType.Int64, ColType.Text],
+        pk_idx: 0,
+        shard_idx: 1,
+        shard_hashed: false,
+        engine: TableEngine.Columnar,
+        col_config: ColumnarConfig.default(),
+        indexes: [],
+    }
+    let cat_res = handle_pg_compat_sql("SELECT * FROM information_schema.tables", [sc.clone()])
+    assert cat_res is .Some(_)
+    let col_res = handle_pg_compat_sql("SELECT * FROM information_schema.columns", [sc])
+    assert col_res is .Some(_)
+}

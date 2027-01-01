@@ -1,0 +1,876 @@
+namespace bloodsql
+
+// P0.5: Multi-Node Raft Consensus on `CatalogState` + Schemas with Persistent Term/Vote/Log
+// (`raft_state.bin`), Quorum Commit, Leader Election, Stale-Leader Fencing, and Automatic Failover.
+
+@derive(Copy, Eq)
+pub enum RaftRole {
+    Follower,
+    Candidate,
+    Leader,
+}
+
+pub fn raft_role_name(r: RaftRole) -> str {
+    match r {
+        .Follower => "Follower"
+        .Candidate => "Candidate"
+        .Leader => "Leader"
+    }
+}
+
+@derive(Eq)
+pub struct RaftEntry {
+    pub term: u64,
+    pub index: u64,
+    pub catalog: CatalogState,
+    pub schemas: Vec<TableSchema>,
+}
+
+@derive(Copy, Eq)
+pub struct RequestVoteReq {
+    pub term: u64,
+    pub candidate_id: NodeId,
+    pub last_log_index: u64,
+    pub last_log_term: u64,
+}
+
+@derive(Copy, Eq)
+pub struct RequestVoteResp {
+    pub term: u64,
+    pub vote_granted: bool,
+}
+
+pub struct AppendEntriesReq {
+    pub term: u64,
+    pub leader_id: NodeId,
+    pub prev_log_index: u64,
+    pub prev_log_term: u64,
+    pub entries: Vec<RaftEntry>,
+    pub leader_commit: u64,
+}
+
+@derive(Copy, Eq)
+pub struct AppendEntriesResp {
+    pub term: u64,
+    pub success: bool,
+    pub match_index: u64,
+}
+
+pub struct InstallSnapshotReq {
+    pub term: u64,
+    pub leader_id: NodeId,
+    pub last_included_index: u64,
+    pub last_included_term: u64,
+    pub catalog: CatalogState,
+    pub schemas: Vec<TableSchema>,
+}
+
+pub struct RaftState {
+    pub self_id: NodeId,
+    pub current_term: u64,
+    pub voted_for: Option<NodeId>,
+    pub role: RaftRole,
+    pub leader_id: Option<NodeId>,
+    pub snapshot_index: u64,
+    pub snapshot_term: u64,
+    pub log: Vec<RaftEntry>, // entry at slot i has index == snapshot_index + i + 1
+    pub commit_index: u64,
+    pub last_applied: u64,
+    pub votes_received: Vec<NodeId>,
+    pub next_index: Map<NodeId, u64>,
+    pub match_index: Map<NodeId, u64>,
+    pub missed_ticks: Map<NodeId, u64>,
+    pub election_ticks: u64,
+}
+
+pub fn raft_quorum_size(voters: Vec<NodeId>) -> u64 {
+    (voters.len() / 2) + 1
+}
+
+pub fn RaftState.new_seed(self_id: NodeId, initial_cat: CatalogState, initial_schemas: Vec<TableSchema>) -> RaftState {
+    let e1 = RaftEntry {
+        term: 1,
+        index: 1,
+        catalog: initial_cat.clone(),
+        schemas: initial_schemas.clone(),
+    }
+    let mi: Map<NodeId, u64> = Map.new()
+    mi.insert(self_id, 1)
+    RaftState {
+        self_id: self_id,
+        current_term: 1,
+        voted_for: .Some(self_id),
+        role: RaftRole.Leader,
+        leader_id: .Some(self_id),
+        snapshot_index: 0,
+        snapshot_term: 0,
+        log: [e1],
+        commit_index: 1,
+        last_applied: 1,
+        votes_received: [self_id],
+        next_index: Map.new(),
+        match_index: mi,
+        missed_ticks: Map.new(),
+        election_ticks: 0,
+    }
+}
+
+pub fn RaftState.new_follower(self_id: NodeId, leader_id: NodeId, initial_cat: CatalogState, initial_schemas: Vec<TableSchema>) -> RaftState {
+    let e1 = RaftEntry {
+        term: 1,
+        index: 1,
+        catalog: initial_cat.clone(),
+        schemas: initial_schemas.clone(),
+    }
+    RaftState {
+        self_id: self_id,
+        current_term: 1,
+        voted_for: .None,
+        role: RaftRole.Follower,
+        leader_id: .Some(leader_id),
+        snapshot_index: 0,
+        snapshot_term: 0,
+        log: [e1],
+        commit_index: 1,
+        last_applied: 1,
+        votes_received: [],
+        next_index: Map.new(),
+        match_index: Map.new(),
+        missed_ticks: Map.new(),
+        election_ticks: 0,
+    }
+}
+
+pub fn RaftState.last_log_index(st: RaftState) -> u64 {
+    st.snapshot_index + st.log.len()
+}
+
+pub fn RaftState.last_log_term(st: RaftState) -> u64 {
+    if st.log.len() == 0 {
+        return st.snapshot_term
+    }
+    st.log[st.log.len() - 1].term
+}
+
+pub fn RaftState.term_at(st: RaftState, index: u64) -> Option<u64> {
+    if index == 0 {
+        return .Some(0)
+    }
+    if index == st.snapshot_index {
+        return .Some(st.snapshot_term)
+    }
+    if index > st.snapshot_index && index <= st.snapshot_index + st.log.len() {
+        return .Some(st.log[index - st.snapshot_index - 1].term)
+    }
+    .None
+}
+
+/// P4.1: Compacts committed Raft log prefix, keeping the trailing `keep_tail` entries
+/// and advancing `(snapshot_index, snapshot_term)` so `raft_state.bin` stays bounded forever!
+pub fn RaftState.compact_log(mut st: RaftState, keep_tail: u64) -> bool {
+    if st.commit_index <= st.snapshot_index + keep_tail {
+        return false
+    }
+    let cut_index = st.commit_index - keep_tail
+    if cut_index <= st.snapshot_index {
+        return false
+    }
+    let drop_cnt = cut_index - st.snapshot_index
+    if drop_cnt == 0 || drop_cnt > st.log.len() {
+        return false
+    }
+    let snap_term = st.log[drop_cnt - 1].term
+    let kept: Vec<RaftEntry> = Vec.with_capacity(st.log.len() - drop_cnt)
+    for i in drop_cnt..st.log.len() {
+        kept.push(st.log[i].clone())
+    }
+    st.snapshot_index = cut_index
+    st.snapshot_term = snap_term
+    st.log = kept
+    true
+}
+
+/// P4.1: Installs a Raft snapshot from the leader on a lagging follower whose `next_index <= snapshot_index`.
+pub fn RaftState.handle_install_snapshot(
+    mut st: RaftState,
+    req: InstallSnapshotReq
+) -> (AppendEntriesResp, Option<(CatalogState, Vec<TableSchema>)>) {
+    if req.term < st.current_term {
+        return (AppendEntriesResp { term: st.current_term, success: false, match_index: st.last_log_index() }, .None)
+    }
+    if req.term > st.current_term {
+        st.current_term = req.term
+        st.voted_for = .None
+    }
+    st.role = RaftRole.Follower
+    st.leader_id = .Some(req.leader_id)
+    st.election_ticks = 0
+
+    if req.last_included_index <= st.snapshot_index {
+        return (AppendEntriesResp { term: st.current_term, success: true, match_index: st.last_log_index() }, .None)
+    }
+    st.snapshot_index = req.last_included_index
+    st.snapshot_term = req.last_included_term
+    st.log = [RaftEntry {
+        term: req.last_included_term,
+        index: req.last_included_index + 1,
+        catalog: req.catalog.clone(),
+        schemas: req.schemas.clone(),
+    }]
+    // Keep log empty at exact snapshot boundary so index accounting matches leader!
+    st.log.clear()
+    if st.commit_index < req.last_included_index {
+        st.commit_index = req.last_included_index
+    }
+    if st.last_applied < req.last_included_index {
+        st.last_applied = req.last_included_index
+    }
+    (
+        AppendEntriesResp { term: st.current_term, success: true, match_index: st.last_log_index() },
+        .Some((req.catalog.clone(), req.schemas.clone())),
+    )
+}
+
+pub fn RaftState.needs_snapshot_for(st: RaftState, peer: NodeId) -> bool {
+    let ni = st.next_index.lookup(peer) ?? 1
+    st.snapshot_index > 0 && ni <= st.snapshot_index
+}
+
+priv fn RaftState.become_leader(mut st: RaftState, voters: Vec<NodeId>) {
+    st.role = RaftRole.Leader
+    st.leader_id = .Some(st.self_id)
+    st.election_ticks = 0
+    let last_idx = st.last_log_index()
+    st.next_index = Map.new()
+    st.match_index = Map.new()
+    st.missed_ticks = Map.new()
+    for i in 0..voters.len() {
+        let vid = voters[i]
+        st.next_index.insert(vid, last_idx + 1)
+        st.match_index.insert(vid, if vid == st.self_id { last_idx } else { 0 })
+        st.missed_ticks.insert(vid, 0)
+    }
+}
+
+/// Transitions a follower/candidate into Candidate for `current_term + 1` and returns its `RequestVoteReq`.
+pub fn RaftState.start_election(mut st: RaftState, voters: Vec<NodeId>) -> RequestVoteReq {
+    st.current_term += 1
+    st.role = RaftRole.Candidate
+    st.voted_for = .Some(st.self_id)
+    st.leader_id = .None
+    st.votes_received = [st.self_id]
+    st.election_ticks = 0
+    if voters.len() <= 1 {
+        st.become_leader(voters)
+    }
+    RequestVoteReq {
+        term: st.current_term,
+        candidate_id: st.self_id,
+        last_log_index: st.last_log_index(),
+        last_log_term: st.last_log_term(),
+    }
+}
+
+/// Raft §5.2 & §5.4.1 RequestVote handler.
+pub fn RaftState.handle_request_vote(mut st: RaftState, req: RequestVoteReq) -> RequestVoteResp {
+    if req.term < st.current_term {
+        return RequestVoteResp { term: st.current_term, vote_granted: false }
+    }
+    if req.term > st.current_term {
+        st.current_term = req.term
+        st.role = RaftRole.Follower
+        st.voted_for = .None
+        st.leader_id = .None
+        st.votes_received.clear()
+    }
+    let can_vote = match st.voted_for {
+        .None => true
+        .Some(v) => v == req.candidate_id
+    }
+    let my_last_term = st.last_log_term()
+    let my_last_idx = st.last_log_index()
+    let up_to_date = (req.last_log_term > my_last_term)
+        || (req.last_log_term == my_last_term && req.last_log_index >= my_last_idx)
+
+    if can_vote && up_to_date {
+        st.voted_for = .Some(req.candidate_id)
+        st.election_ticks = 0
+        return RequestVoteResp { term: st.current_term, vote_granted: true }
+    }
+    RequestVoteResp { term: st.current_term, vote_granted: false }
+}
+
+/// Processes a peer's `RequestVoteResp`. Returns `true` if this node just won leadership!
+pub fn RaftState.handle_vote_reply(
+    mut st: RaftState,
+    from: NodeId,
+    resp: RequestVoteResp,
+    voters: Vec<NodeId>
+) -> bool {
+    if resp.term > st.current_term {
+        st.current_term = resp.term
+        st.role = RaftRole.Follower
+        st.voted_for = .None
+        st.leader_id = .None
+        st.votes_received.clear()
+        return false
+    }
+    if !(st.role is .Candidate) || resp.term != st.current_term {
+        return false
+    }
+    if resp.vote_granted && !st.votes_received.contains(from) {
+        st.votes_received.push(from)
+    }
+    if st.votes_received.len() >= raft_quorum_size(voters) {
+        st.become_leader(voters)
+        return true
+    }
+    false
+}
+
+/// Appends a new committed-state proposal to the Raft Leader's log.
+/// Returns the new log entry's 1-based index.
+pub fn RaftState.append_leader_entry(
+    mut st: RaftState,
+    catalog: CatalogState,
+    schemas: Vec<TableSchema>,
+    voters: Vec<NodeId>
+) -> u64 {
+    let idx = st.last_log_index() + 1
+    st.log.push(RaftEntry {
+        term: st.current_term,
+        index: idx,
+        catalog: catalog.clone(),
+        schemas: schemas.clone(),
+    })
+    st.match_index.insert(st.self_id, idx)
+    if raft_quorum_size(voters) <= 1 {
+        st.commit_index = idx
+        st.last_applied = idx
+    }
+    if st.log.len() > 128 {
+        let _ = st.compact_log(32)
+    }
+    idx
+}
+
+/// Builds an `AppendEntriesReq` (heartbeat or log replication batch) tailored to `peer`'s `next_index`.
+pub fn RaftState.build_append_entries(st: RaftState, peer: NodeId) -> AppendEntriesReq {
+    let last_idx = st.last_log_index()
+    let min_i = st.snapshot_index + 1
+    let ni_raw = st.next_index.lookup(peer) ?? min_i
+    let next_i = if ni_raw < min_i { min_i } else if ni_raw > last_idx + 1 { last_idx + 1 } else { ni_raw }
+    let prev_idx = next_i - 1
+    let prev_term = st.term_at(prev_idx) ?? 0
+    let entries: Vec<RaftEntry> = []
+    if next_i <= last_idx {
+        for idx in next_i..(last_idx + 1) {
+            entries.push(st.log[idx - st.snapshot_index - 1].clone())
+        }
+    }
+    AppendEntriesReq {
+        term: st.current_term,
+        leader_id: st.self_id,
+        prev_log_index: prev_idx,
+        prev_log_term: prev_term,
+        entries: entries,
+        leader_commit: st.commit_index,
+    }
+}
+
+/// Raft §5.3 AppendEntries handler. Returns `(resp, newly_committed_state)`.
+pub fn RaftState.handle_append_entries(
+    mut st: RaftState,
+    req: AppendEntriesReq
+) -> (AppendEntriesResp, Option<(CatalogState, Vec<TableSchema>)>) {
+    if req.term < st.current_term {
+        return (
+            AppendEntriesResp { term: st.current_term, success: false, match_index: st.last_log_index() },
+            .None,
+        )
+    }
+    if req.term > st.current_term {
+        st.current_term = req.term
+        st.voted_for = .None
+    }
+    st.role = RaftRole.Follower
+    st.leader_id = .Some(req.leader_id)
+    st.election_ticks = 0
+
+    // Log consistency check at `prev_log_index`
+    if req.prev_log_index > 0 {
+        match st.term_at(req.prev_log_index) {
+            .Some(t) => {
+                if t != req.prev_log_term {
+                    return (
+                        AppendEntriesResp { term: st.current_term, success: false, match_index: req.prev_log_index - 1 },
+                        .None,
+                    )
+                }
+            }
+            .None => {
+                return (
+                    AppendEntriesResp { term: st.current_term, success: false, match_index: st.last_log_index() },
+                    .None,
+                )
+            }
+        }
+    }
+
+    // Truncate conflicting entries & append new ones
+    for i in 0..req.entries.len() {
+        let e = req.entries[i]
+        if e.index <= st.snapshot_index { continue }
+        let pos = e.index - st.snapshot_index - 1
+        if pos < st.log.len() {
+            if st.log[pos].term != e.term {
+                let kept: Vec<RaftEntry> = []
+                for k in 0..pos { kept.push(st.log[k].clone()) }
+                st.log = kept
+                st.log.push(e.clone())
+            } else {
+                st.log[pos] = e.clone()
+            }
+        } else {
+            st.log.push(e.clone())
+        }
+    }
+
+    let applied_out: Option<(CatalogState, Vec<TableSchema>)> = .None
+    if req.leader_commit > st.commit_index {
+        let new_commit = if req.leader_commit < st.last_log_index() {
+            req.leader_commit
+        } else {
+            st.last_log_index()
+        }
+        st.commit_index = new_commit
+        if st.commit_index > st.last_applied && st.commit_index > st.snapshot_index {
+            let committed = st.log[st.commit_index - st.snapshot_index - 1]
+            st.last_applied = st.commit_index
+            applied_out = .Some((committed.catalog.clone(), committed.schemas.clone()))
+        }
+    }
+    if st.log.len() > 128 {
+        let _ = st.compact_log(32)
+    }
+
+    (
+        AppendEntriesResp { term: st.current_term, success: true, match_index: st.last_log_index() },
+        applied_out,
+    )
+}
+
+/// Processes a peer's `AppendEntriesResp` on the Leader and advances `commit_index` on quorum!
+/// Returns `true` if `commit_index` advanced.
+pub fn RaftState.handle_append_reply(
+    mut st: RaftState,
+    from: NodeId,
+    resp: AppendEntriesResp,
+    voters: Vec<NodeId>
+) -> bool {
+    if resp.term > st.current_term {
+        st.current_term = resp.term
+        st.role = RaftRole.Follower
+        st.voted_for = .None
+        st.leader_id = .None
+        st.votes_received.clear()
+        return false
+    }
+    if !(st.role is .Leader) {
+        return false
+    }
+    st.missed_ticks.insert(from, 0)
+    if resp.success {
+        let cur_m = st.match_index.lookup(from) ?? 0
+        if resp.match_index > cur_m {
+            st.match_index.insert(from, resp.match_index)
+        }
+        st.next_index.insert(from, resp.match_index + 1)
+
+        // Advance `commit_index` to highest N > commit_index replicated on a quorum in current_term
+        let need = raft_quorum_size(voters)
+        let last_idx = st.last_log_index()
+        let advanced = false
+        let cand = st.commit_index + 1
+        while cand <= last_idx {
+            if cand > st.snapshot_index && st.log[cand - st.snapshot_index - 1].term == st.current_term {
+                let acks: u64 = 0
+                for vi in 0..voters.len() {
+                    let vid = voters[vi]
+                    let m = if vid == st.self_id { last_idx } else { st.match_index.lookup(vid) ?? 0 }
+                    if m >= cand { acks += 1 }
+                }
+                if acks >= need {
+                    st.commit_index = cand
+                    st.last_applied = cand
+                    advanced = true
+                }
+            }
+            cand += 1
+        }
+        return advanced
+    }
+    // Backtrack `next_index` on log conflict
+    let cur_ni = st.next_index.lookup(from) ?? 1
+    let next_try = if resp.match_index + 1 < cur_ni { resp.match_index + 1 } else if cur_ni > 1 { cur_ni - 1 } else { 1u64 }
+    st.next_index.insert(from, next_try)
+    false
+}
+
+// --- Persistent `raft_state.bin` (CRC32C + atomic write) ---
+
+priv fn raft_state_path(data_dir: str) -> str {
+    std.path.join(data_dir, "raft_state.bin")
+}
+
+priv fn encode_raft_entry_into(mut b: std.bytes.Bytes, e: RaftEntry) {
+    b.push_u64_be(e.term)
+    b.push_u64_be(e.index)
+    encode_catalog_into(mut b, e.catalog)
+    encode_schemas_into(mut b, e.schemas)
+}
+
+priv fn decode_raft_entry_from(mut r: std.bytes.Reader) -> RaftEntry fails { DbError } {
+    let .Some(term) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+    let .Some(index) = r.u64_be() else { fail .CorruptWal { at: 8 } }
+    let cat = decode_catalog_from(mut r)?
+    let schemas = decode_schemas_from(mut r)?
+    RaftEntry { term: term, index: index, catalog: cat, schemas: schemas }
+}
+
+pub fn save_raft_state(data_dir: str, st: RaftState)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
+    let body = std.bytes.Bytes.new()
+    body.push_u64_be(st.current_term)
+    match st.voted_for {
+        .Some(v) => {
+            body.push_byte(1)
+            body.push_u64_be(v.raw)
+        }
+        .None => {
+            body.push_byte(0)
+            body.push_u64_be(0)
+        }
+    }
+    body.push_u64_be(st.commit_index)
+    body.push_u64_be(st.snapshot_index)
+    body.push_u64_be(st.snapshot_term)
+    body.push_u32_be(st.log.len().to_u32())
+    for i in 0..st.log.len() {
+        encode_raft_entry_into(mut body, st.log[i])
+    }
+    let crc = std.hash.crc32c(body.view_of())
+    let out = std.bytes.Bytes.with_capacity(8 + body.len())
+    out.push_u32_be(crc)
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    std.sys.Fs.write_atomic(raft_state_path(data_dir), out.view_of()) catch { e => fail io_err(e) }
+}
+
+pub fn load_raft_state(data_dir: str, self_id: NodeId) -> Option<RaftState>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let path = raft_state_path(data_dir)
+    let exists = std.sys.Fs.exists(path) catch { e => fail io_err(e) }
+    if !exists {
+        return .None
+    }
+    let raw = std.sys.Fs.read(path) catch { e => fail io_err(e) }
+    if raw.len() < 8 { fail .CorruptWal { at: 0 } }
+    let want_crc = std.bytes.load_u32_be(raw.view_of(), 0)
+    let blen = std.bytes.load_u32_be(raw.view_of(), 4).to_u64()
+    if raw.len() != 8 + blen { fail .CorruptWal { at: 4 } }
+    let r_full = std.bytes.Reader.new(raw.view_of())
+    let _ = r_full.skip(8)
+    let .Some(body) = r_full.take(blen) else { fail .CorruptWal { at: 8 } }
+    if std.hash.crc32c(body) != want_crc { fail .CorruptWal { at: 0 } }
+    let r = std.bytes.Reader.new(body)
+    let .Some(term) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+    let .Some(has_v) = r.u8() else { fail .CorruptWal { at: 8 } }
+    let .Some(v_raw) = r.u64_be() else { fail .CorruptWal { at: 9 } }
+    let .Some(commit_idx) = r.u64_be() else { fail .CorruptWal { at: 17 } }
+    let .Some(snap_idx) = r.u64_be() else { fail .CorruptWal { at: 25 } }
+    let .Some(snap_term) = r.u64_be() else { fail .CorruptWal { at: 33 } }
+    let .Some(lcnt) = r.u32_be() else { fail .CorruptWal { at: 41 } }
+    let log: Vec<RaftEntry> = []
+    for _i in 0..lcnt.to_u64() {
+        log.push(decode_raft_entry_from(mut r)?)
+    }
+    .Some(RaftState {
+        self_id: self_id,
+        current_term: term,
+        voted_for: if has_v != 0 { .Some(NodeId { raw: v_raw }) } else { .None },
+        role: RaftRole.Follower,
+        leader_id: .None,
+        snapshot_index: snap_idx,
+        snapshot_term: snap_term,
+        log: log,
+        commit_index: commit_idx,
+        last_applied: commit_idx,
+        votes_received: [],
+        next_index: Map.new(),
+        match_index: Map.new(),
+        missed_ticks: Map.new(),
+        election_ticks: 0,
+    })
+}
+
+// --- Raft Peer Binary RPC Codecs & TCP Client Helpers ---
+
+pub fn rpc_tag_raft_vote() -> u8 { 20 }
+pub fn rpc_tag_raft_append() -> u8 { 21 }
+pub fn rpc_tag_raft_install_snapshot() -> u8 { 23 }
+
+pub fn decode_raft_install_snapshot(raw: [u8]) -> InstallSnapshotReq fails { DbError } {
+    let r = std.bytes.Reader.new(raw)
+    let _ = r.skip(1)
+    let .Some(term) = r.u64_be() else { fail .CorruptWal { at: 1 } }
+    let .Some(lid) = r.u64_be() else { fail .CorruptWal { at: 9 } }
+    let .Some(lii) = r.u64_be() else { fail .CorruptWal { at: 17 } }
+    let .Some(lit) = r.u64_be() else { fail .CorruptWal { at: 25 } }
+    let cat = decode_catalog_from(mut r)?
+    let schemas = decode_schemas_from(mut r)?
+    InstallSnapshotReq {
+        term: term,
+        leader_id: NodeId { raw: lid },
+        last_included_index: lii,
+        last_included_term: lit,
+        catalog: cat,
+        schemas: schemas,
+    }
+}
+
+pub fn rpc_raft_install_snapshot(peer_addr: std.sys.SocketAddr, req: InstallSnapshotReq) -> AppendEntriesResp
+    needs { std.sys.Net, PeerAuth }
+    fails { DbError }
+{
+    let b = std.bytes.Bytes.new()
+    b.push_byte(rpc_tag_raft_install_snapshot())
+    b.push_u64_be(req.term)
+    b.push_u64_be(req.leader_id.raw)
+    b.push_u64_be(req.last_included_index)
+    b.push_u64_be(req.last_included_term)
+    encode_catalog_into(mut b, req.catalog)
+    encode_schemas_into(mut b, req.schemas)
+    let resp = cluster_rpc_call(peer_addr, b.view_of())?
+    if resp.len() < 18 || resp[0] == 0 {
+        fail .Io { msg: "invalid InstallSnapshot response" }
+    }
+    let r = std.bytes.Reader.new(resp.view_of())
+    let _ = r.skip(1)
+    let .Some(term) = r.u64_be() else { fail .CorruptWal { at: 1 } }
+    let .Some(ok_b) = r.u8() else { fail .CorruptWal { at: 9 } }
+    let .Some(mi) = r.u64_be() else { fail .CorruptWal { at: 10 } }
+    AppendEntriesResp { term: term, success: ok_b != 0, match_index: mi }
+}
+
+pub fn decode_raft_vote_req(raw: [u8]) -> RequestVoteReq fails { DbError } {
+    let r = std.bytes.Reader.new(raw)
+    let _ = r.skip(1)
+    let .Some(term) = r.u64_be() else { fail .CorruptWal { at: 1 } }
+    let .Some(cid) = r.u64_be() else { fail .CorruptWal { at: 9 } }
+    let .Some(lli) = r.u64_be() else { fail .CorruptWal { at: 17 } }
+    let .Some(llt) = r.u64_be() else { fail .CorruptWal { at: 25 } }
+    RequestVoteReq { term: term, candidate_id: NodeId { raw: cid }, last_log_index: lli, last_log_term: llt }
+}
+
+pub fn encode_raft_vote_resp(resp: RequestVoteResp) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(10)
+    b.push_byte(1)
+    b.push_u64_be(resp.term)
+    b.push_byte(if resp.vote_granted { 1 } else { 0 })
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn rpc_raft_vote(peer_addr: std.sys.SocketAddr, req: RequestVoteReq) -> RequestVoteResp
+    needs { std.sys.Net, PeerAuth }
+    fails { DbError }
+{
+    let b = std.bytes.Bytes.with_capacity(33)
+    b.push_byte(rpc_tag_raft_vote())
+    b.push_u64_be(req.term)
+    b.push_u64_be(req.candidate_id.raw)
+    b.push_u64_be(req.last_log_index)
+    b.push_u64_be(req.last_log_term)
+    let resp = cluster_rpc_call(peer_addr, b.view_of())?
+    if resp.len() < 10 || resp[0] == 0 {
+        fail .Io { msg: "invalid RequestVote response" }
+    }
+    let r = std.bytes.Reader.new(resp.view_of())
+    let _ = r.skip(1)
+    let .Some(term) = r.u64_be() else { fail .CorruptWal { at: 1 } }
+    let .Some(gr) = r.u8() else { fail .CorruptWal { at: 9 } }
+    RequestVoteResp { term: term, vote_granted: gr != 0 }
+}
+
+pub fn decode_raft_append_req(raw: [u8]) -> AppendEntriesReq fails { DbError } {
+    let r = std.bytes.Reader.new(raw)
+    let _ = r.skip(1)
+    let .Some(term) = r.u64_be() else { fail .CorruptWal { at: 1 } }
+    let .Some(lid) = r.u64_be() else { fail .CorruptWal { at: 9 } }
+    let .Some(pli) = r.u64_be() else { fail .CorruptWal { at: 17 } }
+    let .Some(plt) = r.u64_be() else { fail .CorruptWal { at: 25 } }
+    let .Some(lc) = r.u64_be() else { fail .CorruptWal { at: 33 } }
+    let .Some(ecnt) = r.u32_be() else { fail .CorruptWal { at: 41 } }
+    let entries: Vec<RaftEntry> = []
+    for _i in 0..ecnt.to_u64() {
+        entries.push(decode_raft_entry_from(mut r)?)
+    }
+    AppendEntriesReq {
+        term: term,
+        leader_id: NodeId { raw: lid },
+        prev_log_index: pli,
+        prev_log_term: plt,
+        entries: entries,
+        leader_commit: lc,
+    }
+}
+
+pub fn encode_raft_append_resp(resp: AppendEntriesResp) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(18)
+    b.push_byte(1)
+    b.push_u64_be(resp.term)
+    b.push_byte(if resp.success { 1 } else { 0 })
+    b.push_u64_be(resp.match_index)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn rpc_raft_append(peer_addr: std.sys.SocketAddr, req: AppendEntriesReq) -> AppendEntriesResp
+    needs { std.sys.Net, PeerAuth }
+    fails { DbError }
+{
+    let b = std.bytes.Bytes.new()
+    b.push_byte(rpc_tag_raft_append())
+    b.push_u64_be(req.term)
+    b.push_u64_be(req.leader_id.raw)
+    b.push_u64_be(req.prev_log_index)
+    b.push_u64_be(req.prev_log_term)
+    b.push_u64_be(req.leader_commit)
+    b.push_u32_be(req.entries.len().to_u32())
+    for i in 0..req.entries.len() {
+        encode_raft_entry_into(mut b, req.entries[i])
+    }
+    let resp = cluster_rpc_call(peer_addr, b.view_of())?
+    if resp.len() < 18 || resp[0] == 0 {
+        fail .Io { msg: "invalid AppendEntries response" }
+    }
+    let r = std.bytes.Reader.new(resp.view_of())
+    let _ = r.skip(1)
+    let .Some(term) = r.u64_be() else { fail .CorruptWal { at: 1 } }
+    let .Some(ok_b) = r.u8() else { fail .CorruptWal { at: 9 } }
+    let .Some(mi) = r.u64_be() else { fail .CorruptWal { at: 10 } }
+    AppendEntriesResp { term: term, success: ok_b != 0, match_index: mi }
+}
+
+test "P0.5 Raft consensus: 3-node election, quorum replication, persistence, leader crash failover & stale leader fencing" {
+    provide { std.sys.MemFs } {
+        let n1 = NodeId { raw: 1 }
+        let n2 = NodeId { raw: 2 }
+        let n3 = NodeId { raw: 3 }
+        let cat0 = CatalogState.single_node("127.0.0.1:7401", 1000)
+        let cat1 = cat0.apply(CatalogOp.RegisterNode { id: n2, addr: "127.0.0.1:7402", role: NodeRole.PrimaryCapable })?
+        let cat2 = cat1.apply(CatalogOp.RegisterNode { id: n3, addr: "127.0.0.1:7403", role: NodeRole.PrimaryCapable })?
+        let voters = cat2.voters.clone()
+        assert voters.len() == 3
+        assert raft_quorum_size(voters) == 2
+
+        let r1 = RaftState.new_seed(n1, cat2, [])
+        let r2 = RaftState.new_follower(n2, n1, cat2, [])
+        let r3 = RaftState.new_follower(n3, n1, cat2, [])
+
+        // 1. Leader n1 proposes a new catalog version (epoch handoff or split) and replicates to quorum
+        let cat3 = cat2.apply(CatalogOp.AddReplica { shard: ShardId { raw: 0 }, replica: n2 })?
+        let idx = r1.append_leader_entry(cat3, [], voters)
+        assert idx == 2
+        assert r1.commit_index == 1 // NOT committed until majority ACKs!
+
+        let ae2 = r1.build_append_entries(n2)
+        let (resp2, _) = r2.handle_append_entries(ae2)
+        assert resp2.success
+        assert r1.handle_append_reply(n2, resp2, voters)
+        assert r1.commit_index == 2 // Quorum (n1 + n2 = 2/3) reached -> committed!
+
+        // Persist & reload r2 from disk (`raft_state.bin`)
+        save_raft_state("raft_n2", r2)?
+        let .Some(r2_loaded) = load_raft_state("raft_n2", n2)? else { assert false }
+        assert r2_loaded.current_term == 1
+        assert r2_loaded.log.len() == 2
+
+        // 2. Simulate Leader n1 crash: n2 starts election in term 2 and wins majority with n3!
+        let rv = r2.start_election(voters)
+        assert rv.term == 2
+        assert r2.role is .Candidate
+        let v3 = r3.handle_request_vote(rv)
+        assert v3.vote_granted
+        assert r2.handle_vote_reply(n3, v3, voters)
+        assert r2.role is .Leader
+        assert r2.current_term == 2
+
+        // 3. Stale old Leader n1 (term 1) tries AppendEntries -> REJECTED & fenced by n2 (term 2)!
+        let stale_ae = r1.build_append_entries(n2)
+        let (stale_resp, _) = r2.handle_append_entries(stale_ae)
+        assert !stale_resp.success
+        assert stale_resp.term == 2
+        // When n1 sees term 2 reply, n1 immediately steps down to Follower!
+        let _ = r1.handle_append_reply(n2, stale_resp, voters)
+        assert r1.role is .Follower
+        assert r1.current_term == 2
+    }
+}
+
+test "P4.1 Raft log compaction, InstallSnapshot lagging-follower catch-up & RemoveNode" {
+    provide { std.sys.MemFs } {
+        let n1 = NodeId { raw: 1 }
+        let n2 = NodeId { raw: 2 }
+        let n3 = NodeId { raw: 3 }
+        let cat = CatalogState.single_node("127.0.0.1:7401", 1000)
+        cat = cat.apply(CatalogOp.RegisterNode { id: n2, addr: "127.0.0.1:7402", role: NodeRole.PrimaryCapable })?
+        cat = cat.apply(CatalogOp.RegisterNode { id: n3, addr: "127.0.0.1:7403", role: NodeRole.ReadOnly })?
+        let r1 = RaftState.new_seed(n1, cat, [])
+        let r2 = RaftState.new_follower(n2, n1, cat, [])
+        let voters: Vec<NodeId> = [n1, n2]
+        r1.next_index.insert(n2, 1)
+
+        // Append 20 committed entries on leader r1
+        for _i in 0..20 {
+            let _ = r1.append_leader_entry(cat, [], [n1])
+        }
+        assert r1.last_log_index() == 21
+        assert r1.compact_log(4)
+        assert r1.snapshot_index == 17
+        assert r1.log.len() == 4
+        assert r1.needs_snapshot_for(n2)
+
+        // Persist & reload compacted Raft state
+        save_raft_state("raft_comp_test", r1)?
+        let .Some(reloaded) = load_raft_state("raft_comp_test", n1)? else { assert false; return }
+        assert reloaded.snapshot_index == 17
+        assert reloaded.log.len() == 4
+
+        // Lagging follower r2 catches up via InstallSnapshot in 1 step, then replicates remaining 4 entries!
+        let (sresp, app) = r2.handle_install_snapshot(InstallSnapshotReq {
+            term: r1.current_term,
+            leader_id: n1,
+            last_included_index: r1.snapshot_index,
+            last_included_term: r1.snapshot_term,
+            catalog: cat.clone(),
+            schemas: [],
+        })
+        assert sresp.success && sresp.match_index == 17 && app.is_some()
+        let _ = r1.handle_append_reply(n2, sresp, voters)
+        assert !r1.needs_snapshot_for(n2)
+        let ae = r1.build_append_entries(n2)
+        assert ae.entries.len() == 4
+        let (aresp, _) = r2.handle_append_entries(ae)
+        assert aresp.success && aresp.match_index == 21
+
+        // RemoveNode removes non-primary node3 cleanly, refuses active primary node1
+        assert (try cat.apply(CatalogOp.RemoveNode { id: n1 })).is_err()
+        let cat2 = cat.apply(CatalogOp.RemoveNode { id: n3 })?
+        assert cat2.find_node(n3).is_none()
+    }
+}

@@ -1,0 +1,55 @@
+namespace bloodsql
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct ShardId {
+    pub raw: u64,
+}
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct Lsn {
+    pub raw: u64,
+}
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct NodeId {
+    pub raw: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum NodeRole {
+    PrimaryCapable,
+    ReadOnly,
+    Witness,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReadMode {
+    Strong,
+    ReadYourWrites { min_lsn: Lsn },
+    Eventual,
+}
+
+@derive(Eq, Show)
+pub enum DbError {
+    NotPrimary { leader_id: u64 },
+    StaleRoute { epoch: u64 },
+    LeaseExpired { shard_id: u64 },
+    LeaseStillActive { until_ms: u64 },
+    FencedEpoch { seen: u64, got: u64 },
+    ReplicaLag { want: u64, have: u64 },
+    NonMonotonicLsn { expected: u64, got: u64 },
+    KeyOutOfBounds,
+    ShardNotFound { shard_id: u64 },
+    NodeNotFound { node_id: u64 },
+    CorruptWal { at: u64 },
+    Io { msg: str },
+    MalformedSql { msg: str },
+    TableExists { name: str },
+    TableNotFound { name: str },
+    InvalidSplit { msg: str },
+    WriteConflict { key: str },
+}
+
+pub fn io_err(e: std.sys.IoError) -> DbError {
+    DbError.Io { msg: std.text.show(e) }
+}

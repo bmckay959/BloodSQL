@@ -1,0 +1,107 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: bloodsql-headless
+  labels:
+    app: bloodsql
+spec:
+  clusterIP: None
+  selector:
+    app: bloodsql
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+    - name: peer-rpc
+      port: 7401
+      targetPort: 7401
+    - name: metrics
+      port: 9100
+      targetPort: 9100
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: bloodsql
+spec:
+  serviceName: bloodsql-headless
+  replicas: 3
+  selector:
+    matchLabels:
+      app: bloodsql
+  template:
+    metadata:
+      labels:
+        app: bloodsql
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9100"
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+        - name: bloodsql
+          image: ghcr.io/your-org/bloodsql:latest
+          ports:
+            - containerPort: 5432
+              name: postgres
+            - containerPort: 7401
+              name: peer-rpc
+            - containerPort: 9100
+              name: metrics
+          env:
+            - name: BLOODSQL_AUTH_USER
+              value: "admin"
+            - name: BLOODSQL_AUTH_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: bloodsql-secrets
+                  key: admin-password
+            - name: BLOODSQL_CLUSTER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: bloodsql-secrets
+                  key: cluster-secret
+            - name: BLOODSQL_R2_ACCOUNT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: bloodsql-secrets
+                  key: r2-account-id
+                  optional: true
+            - name: BLOODSQL_S3_BUCKET
+              valueFrom:
+                secretKeyRef:
+                  name: bloodsql-secrets
+                  key: s3-bucket
+                  optional: true
+          command:
+            - /bin/sh
+            - -c
+            - |
+              if [ "$HOSTNAME" = "bloodsql-0" ]; then
+                exec bloodsql start --data /var/lib/bloodsql --pg-port 5432 --peer-port 7401 --metrics-port 9100
+              else
+                exec bloodsql start --data /var/lib/bloodsql --pg-port 5432 --peer-port 7401 --metrics-port 9100 --join bloodsql-0.bloodsql-headless:7401
+              fi
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9100
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 9100
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/bloodsql
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 50Gi

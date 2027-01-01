@@ -1,0 +1,891 @@
+namespace bloodsql
+
+/// One MVCC versioned entry stored in a shard's Memtable or on-disk SSTables.
+/// Sorted by (user_key ASC, lsn DESC) so snapshot reads at any `read_lsn`
+/// simply seek to the first entry with `entry.lsn <= read_lsn`.
+@derive(Eq)
+pub struct MvccEntry {
+    pub key: Vec<u8>,
+    pub lsn: Lsn,
+    pub deleted: bool,
+    pub val: Vec<u8>,
+}
+
+/// Key-value pair returned by an ordered snapshot scan.
+@derive(Eq)
+pub struct KvPair {
+    pub key: Vec<u8>,
+    pub val: Vec<u8>,
+}
+
+/// Result of a zero-copy local shard split: two range-clamped shard engines
+/// sharing the same immutable on-disk SSTables until compaction separates them.
+pub struct SplitResult {
+    pub left: ShardEngine,
+    pub right: ShardEngine,
+    pub marker_frame: Vec<u8>,
+}
+
+/// Per-shard LSM (Memtable + immutable on-disk SSTables + SSTable cache + O(1) latest index + Manifest + WAL) MVCC engine.
+/// Works identically for Primary shards and Read-Only Replica shards.
+pub struct ShardEngine {
+    pub id: ShardId,
+    pub start_key: Vec<u8>,
+    pub end_key: Vec<u8>, // empty means +infinity
+    pub epoch: u64,
+    pub max_seen_epoch: u64,
+    pub next_lsn: Lsn,
+    pub applied_lsn: Lsn,
+    pub flushed_lsn: Lsn,
+    pub next_sst_id: u64,
+    pub flush_threshold: u64,
+    pub manifest_path: str,
+    pub memtable_dirty: bool,
+    pub entries: Vec<MvccEntry>,         // Active in-memory Memtable (lazily sorted)
+    pub sstables: Vec<SstMeta>,          // Immutable on-disk SSTables (newest first)
+    pub sst_cache: Vec<Vec<MvccEntry>>,  // In-memory decoded SSTable cache aligned with `sstables`
+    pub latest: Map<Vec<u8>, MvccEntry>, // O(1) latest-version index for current-LSN point reads
+    pub wal: WalLog,
+}
+
+/// Checks if `key` lies within `[start_key, end_key)` (empty end_key = +inf).
+pub fn key_in_bounds(key: [u8], start_key: [u8], end_key: [u8]) -> bool {
+    if start_key.len() > 0 {
+        if std.bytes.cmp(key, start_key) is .Less {
+            return false
+        }
+    }
+    if end_key.len() > 0 {
+        if !(std.bytes.cmp(key, end_key) is .Less) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cmp_mvcc(a: MvccEntry, b: MvccEntry) -> Ordering {
+    let kc = std.bytes.cmp(a.key.view_of(), b.key.view_of())
+    if !(kc is .Equal) {
+        return kc
+    }
+    if a.lsn.raw > b.lsn.raw {
+        Ordering.Less
+    } else if a.lsn.raw < b.lsn.raw {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn manifest_path_for(wal_path: str) -> str {
+    "$wal_path.manifest"
+}
+
+priv fn sst_path_for(wal_path: str, sst_id: u64) -> str {
+    "$wal_path.sst$sst_id"
+}
+
+priv fn update_latest_entry(mut latest: Map<Vec<u8>, MvccEntry>, e: MvccEntry) {
+    let replace = match latest.get_view(e.key) {
+        .Some(cur) => e.lsn.raw >= cur.lsn.raw
+        .None => true
+    }
+    if replace {
+        latest.insert(e.key.clone(), e.clone())
+    }
+}
+
+priv fn rebuild_latest_from(
+    start_key: [u8],
+    end_key: [u8],
+    entries: Vec<MvccEntry>,
+    sst_cache: Vec<Vec<MvccEntry>>
+) -> Map<Vec<u8>, MvccEntry> {
+    let latest: Map<Vec<u8>, MvccEntry> = Map.new()
+    // Walk SSTables oldest-to-newest, then Memtable, keeping highest LSN per key
+    let ns = sst_cache.len()
+    for rev in 0..ns {
+        let idx = ns - 1 - rev
+        let sst = sst_cache[idx]
+        for j in 0..sst.len() {
+            let e = sst[j]
+            if key_in_bounds(e.key.view_of(), start_key, end_key) {
+                update_latest_entry(mut latest, e)
+            }
+        }
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if key_in_bounds(e.key.view_of(), start_key, end_key) {
+            update_latest_entry(mut latest, e)
+        }
+    }
+    latest
+}
+
+/// Opens a shard from disk, performing real Manifest + WAL crash recovery and warming the SSTable cache:
+///   1. Loads atomic Manifest (if present) and reads + CRC32C-verifies immutable SSTables into cache.
+///   2. Opens WAL, truncates any torn tail frame, and replays ONLY frames with `lsn > flushed_lsn`.
+pub fn ShardEngine.open(
+    id: ShardId,
+    start_key: Vec<u8>,
+    end_key: Vec<u8>,
+    epoch: u64,
+    wal_path: str
+) -> ShardEngine
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let mpath = manifest_path_for(wal_path)
+    let man_opt = read_manifest(mpath)?
+    let (init_epoch, init_flushed, init_next_sst, init_ssts) = match man_opt {
+        .Some(m) => {
+            let eff_epoch = if m.epoch > epoch { m.epoch } else { epoch }
+            (eff_epoch, m.flushed_lsn, m.next_sst_id, m.sstables)
+        }
+        .None => (epoch, Lsn { raw: 0 }, 1u64, Vec.new<SstMeta>())
+    }
+
+    let sst_cache: Vec<Vec<MvccEntry>> = []
+    for i in 0..init_ssts.len() {
+        sst_cache.push(read_sstable(init_ssts[i].path)?)
+    }
+
+    let (wal, decoded) = WalLog.open_or_create(wal_path)?
+    let latest = rebuild_latest_from(start_key.view_of(), end_key.view_of(), [], sst_cache)
+    let engine = ShardEngine {
+        id: id,
+        start_key: start_key.clone(),
+        end_key: end_key.clone(),
+        epoch: init_epoch,
+        max_seen_epoch: init_epoch,
+        next_lsn: init_flushed,
+        applied_lsn: init_flushed,
+        flushed_lsn: init_flushed,
+        next_sst_id: init_next_sst,
+        flush_threshold: 2048,
+        manifest_path: mpath,
+        memtable_dirty: false,
+        entries: [],
+        sstables: init_ssts,
+        sst_cache: sst_cache,
+        latest: latest,
+        wal: wal,
+    }
+    for i in 0..decoded.frames.len() {
+        let f = decoded.frames[i]
+        if f.lsn.raw > engine.applied_lsn.raw {
+            engine.apply_frame_in_memory(f)
+        }
+    }
+    engine
+}
+
+/// Creates a shard initialized from an MVCC snapshot + optional shared immutable SSTables.
+pub fn ShardEngine.from_snapshot_with_ssts(
+    id: ShardId,
+    start_key: Vec<u8>,
+    end_key: Vec<u8>,
+    epoch: u64,
+    snapshot_lsn: Lsn,
+    entries: Vec<MvccEntry>,
+    sstables: Vec<SstMeta>,
+    wal_path: str
+) -> ShardEngine
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let (wal, _) = WalLog.open_or_create(wal_path)?
+    let filtered: Vec<MvccEntry> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.lsn.raw <= snapshot_lsn.raw && key_in_bounds(e.key.view_of(), start_key.view_of(), end_key.view_of()) {
+            filtered.push(e.clone())
+        }
+    }
+    filtered.sort_by { a, b => cmp_mvcc(a, b) }
+    let sst_cache: Vec<Vec<MvccEntry>> = []
+    let next_sst: u64 = 1
+    for i in 0..sstables.len() {
+        if sstables[i].id >= next_sst {
+            next_sst = sstables[i].id + 1
+        }
+        sst_cache.push(read_sstable(sstables[i].path)?)
+    }
+    let mpath = manifest_path_for(wal_path)
+    let latest = rebuild_latest_from(start_key.view_of(), end_key.view_of(), filtered, sst_cache)
+    let eng = ShardEngine {
+        id: id,
+        start_key: start_key.clone(),
+        end_key: end_key.clone(),
+        epoch: epoch,
+        max_seen_epoch: epoch,
+        next_lsn: snapshot_lsn,
+        applied_lsn: snapshot_lsn,
+        flushed_lsn: snapshot_lsn,
+        next_sst_id: next_sst,
+        flush_threshold: 2048,
+        manifest_path: mpath,
+        memtable_dirty: false,
+        entries: filtered,
+        sstables: sstables.clone(),
+        sst_cache: sst_cache,
+        latest: latest,
+        wal: wal,
+    }
+    if eng.sstables.len() > 0 {
+        write_manifest(eng.manifest_path, ShardManifest {
+            epoch: eng.epoch,
+            flushed_lsn: eng.flushed_lsn,
+            next_sst_id: eng.next_sst_id,
+            sstables: eng.sstables.clone(),
+        })?
+    }
+    eng
+}
+
+/// Creates a read-only replica initialized from a flat MVCC snapshot at `snapshot_lsn`.
+pub fn ShardEngine.from_snapshot(
+    id: ShardId,
+    start_key: Vec<u8>,
+    end_key: Vec<u8>,
+    epoch: u64,
+    snapshot_lsn: Lsn,
+    entries: Vec<MvccEntry>,
+    wal_path: str
+) -> ShardEngine
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    ShardEngine.from_snapshot_with_ssts(id, start_key, end_key, epoch, snapshot_lsn, entries, [], wal_path)?
+}
+
+priv fn ShardEngine.apply_frame_in_memory(mut eng: ShardEngine, frame: WalFrame) {
+    if frame.epoch > eng.max_seen_epoch {
+        eng.max_seen_epoch = frame.epoch
+    }
+    match frame.kind {
+        .Put { key, val } => {
+            let entry = MvccEntry {
+                key: key.clone(),
+                lsn: frame.lsn,
+                deleted: false,
+                val: val.clone(),
+            }
+            update_latest_entry(mut eng.latest, entry)
+            eng.entries.push(move entry)
+            eng.memtable_dirty = true
+        }
+        .Delete { key } => {
+            let entry = MvccEntry {
+                key: key.clone(),
+                lsn: frame.lsn,
+                deleted: true,
+                val: [],
+            }
+            update_latest_entry(mut eng.latest, entry)
+            eng.entries.push(move entry)
+            eng.memtable_dirty = true
+        }
+        .SplitMarker { new_epoch, .. } => {
+            eng.epoch = new_epoch
+            if new_epoch > eng.max_seen_epoch {
+                eng.max_seen_epoch = new_epoch
+            }
+        }
+    }
+    if frame.lsn.raw > eng.next_lsn.raw {
+        eng.next_lsn = frame.lsn
+    }
+    if frame.lsn.raw > eng.applied_lsn.raw {
+        eng.applied_lsn = frame.lsn
+    }
+}
+
+/// Flushes the active Memtable to a new immutable on-disk SSTable, updates the in-memory SSTable cache,
+/// and atomically updates the Manifest.
+pub fn ShardEngine.flush_memtable(mut eng: ShardEngine) -> Option<SstMeta>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    if eng.entries.len() == 0 {
+        return .None
+    }
+    if eng.memtable_dirty {
+        eng.entries.sort_by { a, b => cmp_mvcc(a, b) }
+        eng.memtable_dirty = false
+    }
+    let sst_id = eng.next_sst_id
+    eng.next_sst_id += 1
+    let spath = sst_path_for(eng.wal.path, sst_id)
+    let meta = write_sstable(sst_id, spath, eng.entries)?
+
+    let updated_meta: Vec<SstMeta> = [meta.clone()]
+    for i in 0..eng.sstables.len() {
+        updated_meta.push(eng.sstables[i].clone())
+    }
+    let updated_cache: Vec<Vec<MvccEntry>> = [eng.entries.clone()]
+    for i in 0..eng.sst_cache.len() {
+        updated_cache.push(eng.sst_cache[i].clone())
+    }
+
+    eng.sstables = updated_meta
+    eng.sst_cache = updated_cache
+    eng.entries.clear()
+    eng.flushed_lsn = eng.applied_lsn
+
+    write_manifest(eng.manifest_path, ShardManifest {
+        epoch: eng.epoch,
+        flushed_lsn: eng.flushed_lsn,
+        next_sst_id: eng.next_sst_id,
+        sstables: eng.sstables.clone(),
+    })?
+    if eng.sstables.len() >= 4 {
+        let gc = eng.flushed_lsn
+        let _ = eng.compact_sstables(gc)?
+    }
+    .Some(meta)
+}
+
+/// Prepares a WAL frame and applies it to the shard's in-memory state WITHOUT calling `WalSink`,
+/// returning `(lsn, wal_path, encoded_frame, sync_mode)` so callers can flush/group-commit
+/// outside the shard mutex (allowing multiple writers on the same shard to share one fsync!).
+pub fn ShardEngine.prepare_put(
+    mut eng: ShardEngine,
+    key: Vec<u8>,
+    val: Vec<u8>
+) -> (Lsn, str, Vec<u8>, u8)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    if !key_in_bounds(key.view_of(), eng.start_key.view_of(), eng.end_key.view_of()) {
+        fail .KeyOutOfBounds
+    }
+    let lsn = Lsn { raw: eng.next_lsn.raw + 1 }
+    let frame = WalFrame {
+        lsn: lsn,
+        epoch: eng.epoch,
+        kind: WalKind.Put { key: key.clone(), val: val.clone() },
+    }
+    let encoded = encode_wal_frame(frame)
+    eng.wal.raw_frames.push(encoded.clone())
+    eng.wal.lsns.push(lsn)
+    eng.apply_frame_in_memory(frame)
+    if eng.entries.len() >= eng.flush_threshold {
+        let _ = eng.flush_memtable()?
+    }
+    (lsn, eng.wal.path.clone(), encoded, eng.wal.sync_mode)
+}
+
+/// Prepares a delete tombstone WAL frame outside the `WalSink` flush path.
+pub fn ShardEngine.prepare_delete(
+    mut eng: ShardEngine,
+    key: Vec<u8>
+) -> (Lsn, str, Vec<u8>, u8)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    if !key_in_bounds(key.view_of(), eng.start_key.view_of(), eng.end_key.view_of()) {
+        fail .KeyOutOfBounds
+    }
+    let lsn = Lsn { raw: eng.next_lsn.raw + 1 }
+    let frame = WalFrame {
+        lsn: lsn,
+        epoch: eng.epoch,
+        kind: WalKind.Delete { key: key.clone() },
+    }
+    let encoded = encode_wal_frame(frame)
+    eng.wal.raw_frames.push(encoded.clone())
+    eng.wal.lsns.push(lsn)
+    eng.apply_frame_in_memory(frame)
+    if eng.entries.len() >= eng.flush_threshold {
+        let _ = eng.flush_memtable()?
+    }
+    (lsn, eng.wal.path.clone(), encoded, eng.wal.sync_mode)
+}
+
+/// Primary write path: checks bounds, appends CRC32C-framed WAL entry, updates O(1) hot index + Memtable.
+pub fn ShardEngine.put(mut eng: ShardEngine, key: Vec<u8>, val: Vec<u8>) -> Lsn
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    if !key_in_bounds(key.view_of(), eng.start_key.view_of(), eng.end_key.view_of()) {
+        fail .KeyOutOfBounds
+    }
+    let lsn = Lsn { raw: eng.next_lsn.raw + 1 }
+    let frame = WalFrame {
+        lsn: lsn,
+        epoch: eng.epoch,
+        kind: WalKind.Put { key: key.clone(), val: val.clone() },
+    }
+    let _ = eng.wal.append(frame)?
+    eng.apply_frame_in_memory(frame)
+    if eng.entries.len() >= eng.flush_threshold {
+        let _ = eng.flush_memtable()?
+    }
+    lsn
+}
+
+/// Primary delete path: appends an MVCC tombstone to the WAL.
+pub fn ShardEngine.delete(mut eng: ShardEngine, key: Vec<u8>) -> Lsn
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    if !key_in_bounds(key.view_of(), eng.start_key.view_of(), eng.end_key.view_of()) {
+        fail .KeyOutOfBounds
+    }
+    let lsn = Lsn { raw: eng.next_lsn.raw + 1 }
+    let frame = WalFrame {
+        lsn: lsn,
+        epoch: eng.epoch,
+        kind: WalKind.Delete { key: key.clone() },
+    }
+    let _ = eng.wal.append(frame)?
+    eng.apply_frame_in_memory(frame)
+    if eng.entries.len() >= eng.flush_threshold {
+        let _ = eng.flush_memtable()?
+    }
+    lsn
+}
+
+/// P3.4: Returns the LSN of the latest committed version (put or tombstone) for `key` in O(1),
+/// used for First-Committer-Wins write-write conflict detection during transaction COMMIT.
+pub fn ShardEngine.latest_lsn_for_key(eng: ShardEngine, key: [u8]) -> Option<Lsn> {
+    match eng.latest.lookup(key.to_vec()) {
+        .Some(e) => .Some(e.lsn)
+        .None => .None
+    }
+}
+
+/// Read-only replica applier: validates CRC32C, enforces epoch fencing,
+/// enforces monotonic LSN order, and persists frame to local replica WAL.
+pub fn ShardEngine.apply_replicated(mut eng: ShardEngine, raw_frame: [u8]) -> WalFrame
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    let frame = decode_wal_frame(raw_frame)?
+    if frame.epoch < eng.max_seen_epoch {
+        fail .FencedEpoch { seen: eng.max_seen_epoch, got: frame.epoch }
+    }
+    if frame.lsn.raw <= eng.applied_lsn.raw {
+        return frame
+    }
+    if frame.lsn.raw != eng.applied_lsn.raw + 1 {
+        fail .NonMonotonicLsn { expected: eng.applied_lsn.raw + 1, got: frame.lsn.raw }
+    }
+    let _ = eng.wal.append(frame)?
+    eng.apply_frame_in_memory(frame)
+    if eng.entries.len() >= eng.flush_threshold {
+        let _ = eng.flush_memtable()?
+    }
+    frame
+}
+
+/// Binary searches a sorted MVCC slice `(key ASC, lsn DESC)` for the first index with `entry.key >= target`.
+priv fn lower_bound_key(entries: Vec<MvccEntry>, target: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.bytes.cmp(entries[mid].key.view_of(), target) is .Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// O(log N) MVCC point lookup in a sorted `(key ASC, lsn DESC)` entry list.
+priv fn lookup_in_sorted(entries: Vec<MvccEntry>, key: [u8], at_lsn: Lsn) -> Option<MvccEntry> {
+    let idx = lower_bound_key(entries, key)
+    let i = idx
+    while i < entries.len() {
+        let e = entries[i]
+        let ord = std.bytes.cmp(e.key.view_of(), key)
+        if !(ord is .Equal) {
+            return .None
+        }
+        if e.lsn.raw <= at_lsn.raw {
+            return .Some(e.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// MVCC point read at snapshot `at_lsn`:
+///   - Fast path (`at_lsn >= applied_lsn`): O(1) lookup in the in-memory `latest` index!
+///   - Historical snapshot path (`at_lsn < applied_lsn`): O(log N) binary search across Memtable + cached SSTables!
+pub fn ShardEngine.get_at(eng: ShardEngine, key: [u8], at_lsn: Lsn) -> Option<Vec<u8>>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    if !key_in_bounds(key, eng.start_key.view_of(), eng.end_key.view_of()) {
+        return .None
+    }
+
+    // Fast path: latest committed snapshot uses O(1) hash lookup with zero disk/SSTable scan
+    if at_lsn.raw >= eng.applied_lsn.raw {
+        return match eng.latest.get_view(key.to_vec()) {
+            .Some(e) => if e.deleted { .None } else { .Some(e.val.clone()) }
+            .None => .None
+        }
+    }
+
+    // Historical MVCC snapshot path: O(log N) binary search over Memtable + cached SSTables
+    let mem_sorted = eng.entries.clone()
+    if eng.memtable_dirty {
+        mem_sorted.sort_by { a, b => cmp_mvcc(a, b) }
+    }
+    let best: Option<MvccEntry> = lookup_in_sorted(mem_sorted, key, at_lsn)
+
+    for i in 0..eng.sstables.len() {
+        let meta = eng.sstables[i]
+        if !sst_may_contain_key(meta, key) {
+            continue
+        }
+        if meta.min_lsn.raw > at_lsn.raw {
+            continue
+        }
+        if best is .Some(b) {
+            if b.lsn.raw >= meta.max_lsn.raw {
+                continue
+            }
+        }
+        let cand_opt = if i < eng.sst_cache.len() {
+            lookup_in_sorted(eng.sst_cache[i], key, at_lsn)
+        } else {
+            let loaded = read_sstable(meta.path)?
+            lookup_in_sorted(loaded, key, at_lsn)
+        }
+        if cand_opt is .Some(cand) {
+            let take = match best {
+                .Some(b) => cand.lsn.raw > b.lsn.raw
+                .None => true
+            }
+            if take {
+                best = .Some(cand)
+            }
+        }
+    }
+
+    match best {
+        .Some(e) => if e.deleted { .None } else { .Some(e.val) }
+        .None => .None
+    }
+}
+
+/// Materializes all MVCC entries across Memtable + cached SSTables in sorted order.
+pub fn ShardEngine.all_entries(eng: ShardEngine) -> Vec<MvccEntry>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let merged: Vec<MvccEntry> = []
+    for i in 0..eng.entries.len() {
+        merged.push(eng.entries[i].clone())
+    }
+    for i in 0..eng.sstables.len() {
+        if i < eng.sst_cache.len() {
+            let cached = eng.sst_cache[i]
+            for j in 0..cached.len() {
+                merged.push(cached[j].clone())
+            }
+        } else {
+            let loaded = read_sstable(eng.sstables[i].path)?
+            for j in 0..loaded.len() {
+                merged.push(loaded[j].clone())
+            }
+        }
+    }
+    merged.sort_by { a, b => cmp_mvcc(a, b) }
+    merged
+}
+
+priv fn collect_prefix_from_sorted(
+    entries: Vec<MvccEntry>,
+    prefix: [u8],
+    start_key: [u8],
+    end_key: [u8],
+    at_lsn: Lsn,
+    mut out: Vec<MvccEntry>
+) {
+    let idx = if prefix.len() > 0 { lower_bound_key(entries, prefix) } else { 0u64 }
+    let i = idx
+    while i < entries.len() {
+        let e = entries[i]
+        if prefix.len() > 0 && !std.bytes.starts_with(e.key.view_of(), prefix) {
+            break
+        }
+        if e.lsn.raw <= at_lsn.raw && key_in_bounds(e.key.view_of(), start_key, end_key) {
+            out.push(e.clone())
+        }
+        i += 1
+    }
+}
+
+/// Ordered MVCC prefix scan at `at_lsn` using O(log N + K) binary search over Memtable + cached SSTables.
+pub fn ShardEngine.scan_prefix_at(eng: ShardEngine, prefix: [u8], at_lsn: Lsn) -> Vec<KvPair>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let matched: Vec<MvccEntry> = []
+
+    // 1. Collect matching entries from Memtable
+    if eng.entries.len() > 0 {
+        if eng.memtable_dirty {
+            for i in 0..eng.entries.len() {
+                let e = eng.entries[i]
+                if e.lsn.raw <= at_lsn.raw
+                    && key_in_bounds(e.key.view_of(), eng.start_key.view_of(), eng.end_key.view_of())
+                    && (prefix.len() == 0 || std.bytes.starts_with(e.key.view_of(), prefix))
+                {
+                    matched.push(e.clone())
+                }
+            }
+        } else {
+            collect_prefix_from_sorted(
+                eng.entries,
+                prefix,
+                eng.start_key.view_of(),
+                eng.end_key.view_of(),
+                at_lsn,
+                mut matched,
+            )
+        }
+    }
+
+    // 2. Collect matching entries from cached SSTables (skipping non-overlapping key ranges)
+    for i in 0..eng.sstables.len() {
+        let meta = eng.sstables[i]
+        if meta.entry_count == 0 || meta.min_lsn.raw > at_lsn.raw {
+            continue
+        }
+        if prefix.len() > 0 {
+            if std.bytes.cmp(meta.max_key.view_of(), prefix) is .Less {
+                continue
+            }
+            if !std.bytes.starts_with(meta.min_key.view_of(), prefix)
+                && std.bytes.cmp(meta.min_key.view_of(), prefix) is .Greater
+            {
+                continue
+            }
+        }
+        if i < eng.sst_cache.len() {
+            collect_prefix_from_sorted(
+                eng.sst_cache[i],
+                prefix,
+                eng.start_key.view_of(),
+                eng.end_key.view_of(),
+                at_lsn,
+                mut matched,
+            )
+        } else {
+            let loaded = read_sstable(meta.path)?
+            collect_prefix_from_sorted(
+                loaded,
+                prefix,
+                eng.start_key.view_of(),
+                eng.end_key.view_of(),
+                at_lsn,
+                mut matched,
+            )
+        }
+    }
+
+    matched.sort_by { a, b => cmp_mvcc(a, b) }
+
+    let out: Vec<KvPair> = []
+    let has_prev = false
+    let prev_key: Vec<u8> = []
+    for i in 0..matched.len() {
+        let e = matched[i]
+        if has_prev && std.bytes.eq(e.key.view_of(), prev_key.view_of()) {
+            continue
+        }
+        has_prev = true
+        prev_key = e.key.clone()
+        if !e.deleted {
+            out.push(KvPair { key: e.key.clone(), val: e.val.clone() })
+        }
+    }
+    out
+}
+
+/// Compacts all immutable SSTables (plus Memtable) into a single clean SSTable:
+///   - Clamps keys to `[start_key, end_key)` (reclaiming shared keys after a split)
+///   - Drops shadowed MVCC versions and tombstones strictly `<= gc_lsn`
+///   - Atomically replaces the shard's Manifest & refreshes the SSTable cache
+pub fn ShardEngine.compact_sstables(mut eng: ShardEngine, gc_lsn: Lsn) -> Option<SstMeta>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let merged = eng.all_entries()?
+    let kept: Vec<MvccEntry> = []
+    let has_prev = false
+    let prev_key: Vec<u8> = []
+    let seen_at_or_below_gc = false
+
+    for i in 0..merged.len() {
+        let e = merged[i]
+        if !key_in_bounds(e.key.view_of(), eng.start_key.view_of(), eng.end_key.view_of()) {
+            continue
+        }
+        let same_key = has_prev && std.bytes.eq(e.key.view_of(), prev_key.view_of())
+        if !same_key {
+            has_prev = true
+            prev_key = e.key.clone()
+            seen_at_or_below_gc = e.lsn.raw <= gc_lsn.raw
+            if !(e.deleted && e.lsn.raw <= gc_lsn.raw) {
+                kept.push(e.clone())
+            }
+        } else {
+            if !seen_at_or_below_gc {
+                kept.push(e.clone())
+                if e.lsn.raw <= gc_lsn.raw {
+                    seen_at_or_below_gc = true
+                }
+            }
+        }
+    }
+
+    eng.entries.clear()
+    eng.memtable_dirty = false
+    eng.flushed_lsn = eng.applied_lsn
+
+    if kept.len() == 0 {
+        eng.sstables = []
+        eng.sst_cache = []
+        write_manifest(eng.manifest_path, ShardManifest {
+            epoch: eng.epoch,
+            flushed_lsn: eng.flushed_lsn,
+            next_sst_id: eng.next_sst_id,
+            sstables: [],
+        })?
+        return .None
+    }
+
+    let sst_id = eng.next_sst_id
+    eng.next_sst_id += 1
+    let spath = sst_path_for(eng.wal.path, sst_id)
+    let meta = write_sstable(sst_id, spath, kept)?
+    eng.sstables = [meta.clone()]
+    eng.sst_cache = [kept]
+    write_manifest(eng.manifest_path, ShardManifest {
+        epoch: eng.epoch,
+        flushed_lsn: eng.flushed_lsn,
+        next_sst_id: eng.next_sst_id,
+        sstables: eng.sstables.clone(),
+    })?
+    .Some(meta)
+}
+
+/// Performs a live zero-copy range split at `mid_key`:
+///   1. Appends `SplitMarker` to the parent WAL (so replicas split at the exact LSN)
+///   2. Both halves inherit the exact same immutable on-disk SSTables with narrowed bounds!
+pub fn ShardEngine.split_local(
+    mut eng: ShardEngine,
+    mid_key: Vec<u8>,
+    left_id: ShardId,
+    right_id: ShardId,
+    left_wal_path: str,
+    right_wal_path: str
+) -> SplitResult
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    if mid_key.len() == 0 {
+        fail .InvalidSplit { msg: "split key cannot be empty" }
+    }
+    if !key_in_bounds(mid_key.view_of(), eng.start_key.view_of(), eng.end_key.view_of()) {
+        fail .InvalidSplit { msg: "split key outside shard bounds" }
+    }
+    if eng.start_key.len() > 0 && std.bytes.eq(mid_key.view_of(), eng.start_key.view_of()) {
+        fail .InvalidSplit { msg: "split key equals shard start_key" }
+    }
+
+    let next_epoch = eng.epoch + 1
+    let split_lsn = Lsn { raw: eng.next_lsn.raw + 1 }
+    let marker = WalFrame {
+        lsn: split_lsn,
+        epoch: next_epoch,
+        kind: WalKind.SplitMarker {
+            mid_key: mid_key.clone(),
+            left: left_id,
+            right: right_id,
+            new_epoch: next_epoch,
+        },
+    }
+    let raw_marker = eng.wal.append(marker)?
+    eng.apply_frame_in_memory(marker)
+
+    let left = ShardEngine.from_snapshot_with_ssts(
+        left_id,
+        eng.start_key,
+        mid_key,
+        next_epoch,
+        split_lsn,
+        eng.entries,
+        eng.sstables,
+        left_wal_path,
+    )?
+    let right = ShardEngine.from_snapshot_with_ssts(
+        right_id,
+        mid_key,
+        eng.end_key,
+        next_epoch,
+        split_lsn,
+        eng.entries,
+        eng.sstables,
+        right_wal_path,
+    )?
+
+    SplitResult {
+        left: left,
+        right: right,
+        marker_frame: raw_marker,
+    }
+}
+
+test "mvcc snapshots, sstable flush, crash recovery, compaction, and zero-copy split" {
+    provide { std.sys.MemFs, WalSink.Direct } {
+        let shard = ShardEngine.open(ShardId { raw: 0 }, [], [], 1, "s0.wal")?
+        let l1 = shard.put(std.bytes.of_str("a"), std.bytes.of_str("v1"))?
+        let l2 = shard.put(std.bytes.of_str("a"), std.bytes.of_str("v2"))?
+        let _ = shard.put(std.bytes.of_str("m"), std.bytes.of_str("mid"))?
+
+        let flushed = shard.flush_memtable()?
+        assert flushed.is_some()
+        assert shard.entries.len() == 0
+        assert shard.sstables.len() == 1
+
+        let _ = shard.put(std.bytes.of_str("z"), std.bytes.of_str("end"))?
+
+        let reopened = ShardEngine.open(ShardId { raw: 0 }, [], [], 1, "s0.wal")?
+        assert reopened.sstables.len() == 1
+        assert reopened.entries.len() == 1
+        assert reopened.get_at(std.bytes.of_str("a").view_of(), l1)? == .Some(std.bytes.of_str("v1"))
+        assert reopened.get_at(std.bytes.of_str("a").view_of(), l2)? == .Some(std.bytes.of_str("v2"))
+        assert reopened.get_at(std.bytes.of_str("z").view_of(), reopened.applied_lsn)? == .Some(std.bytes.of_str("end"))
+
+        let split = reopened.split_local(
+            std.bytes.of_str("m"),
+            ShardId { raw: 1 },
+            ShardId { raw: 2 },
+            "s1.wal",
+            "s2.wal",
+        )?
+        assert split.left.sstables.len() == 1
+        assert split.right.sstables.len() == 1
+        assert split.left.get_at(std.bytes.of_str("a").view_of(), split.left.applied_lsn)? == .Some(std.bytes.of_str("v2"))
+        assert split.left.get_at(std.bytes.of_str("m").view_of(), split.left.applied_lsn)? == .None
+        assert split.right.get_at(std.bytes.of_str("a").view_of(), split.right.applied_lsn)? == .None
+        assert split.right.get_at(std.bytes.of_str("m").view_of(), split.right.applied_lsn)? == .Some(std.bytes.of_str("mid"))
+        assert split.right.get_at(std.bytes.of_str("z").view_of(), split.right.applied_lsn)? == .Some(std.bytes.of_str("end"))
+
+        let compacted = split.right.compact_sstables(split.right.applied_lsn)?
+        assert compacted is .Some(m) && m.entry_count == 2
+        assert split.right.get_at(std.bytes.of_str("m").view_of(), split.right.applied_lsn)? == .Some(std.bytes.of_str("mid"))
+        assert split.right.get_at(std.bytes.of_str("z").view_of(), split.right.applied_lsn)? == .Some(std.bytes.of_str("end"))
+    }
+}

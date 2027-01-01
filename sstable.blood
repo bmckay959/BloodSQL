@@ -1,0 +1,292 @@
+namespace bloodsql
+
+/// Metadata for one immutable on-disk SSTable file.
+/// Multiple shards can safely reference the same SSTable after a zero-copy split
+/// until background compaction rewrites each shard's narrowed key range.
+@derive(Eq)
+pub struct SstMeta {
+    pub id: u64,
+    pub path: str,
+    pub min_key: Vec<u8>,
+    pub max_key: Vec<u8>,
+    pub min_lsn: Lsn,
+    pub max_lsn: Lsn,
+    pub entry_count: u64,
+}
+
+/// Atomic on-disk manifest for a shard, written via `std.sys.Fs.write_atomic`.
+/// On restart, BloodSQL loads this manifest and replays ONLY WAL frames with `lsn > flushed_lsn`.
+@derive(Eq)
+pub struct ShardManifest {
+    pub epoch: u64,
+    pub flushed_lsn: Lsn,
+    pub next_sst_id: u64,
+    pub sstables: Vec<SstMeta>,
+}
+
+priv fn sst_magic_head() -> [u8; 4] { [66, 83, 83, 84] } // "BSST"
+priv fn sst_magic_tail() -> [u8; 4] { [84, 83, 83, 66] } // "TSSB"
+priv fn man_magic() -> [u8; 4] { [66, 77, 65, 78] }      // "BMAN"
+
+/// Writes a sorted list of MVCC entries into an immutable, CRC32C-verified SSTable file.
+/// File format:
+///   [magic "BSST": 4B][version: u16_be][crc32c: u32_be][body_len: u32_be][body...][magic "TSSB": 4B]
+pub fn write_sstable(
+    id: u64,
+    path: str,
+    entries: Vec<MvccEntry>
+) -> SstMeta
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(entries.len().to_u32())
+
+    let min_key: Vec<u8> = []
+    let max_key: Vec<u8> = []
+    let min_lsn_raw: u64 = std.u64.MAX
+    let max_lsn_raw: u64 = 0
+
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if i == 0 {
+            min_key = e.key.clone()
+        }
+        max_key = e.key.clone()
+        if e.lsn.raw < min_lsn_raw { min_lsn_raw = e.lsn.raw }
+        if e.lsn.raw > max_lsn_raw { max_lsn_raw = e.lsn.raw }
+
+        body.push_u32_be(e.key.len().to_u32())
+        body.push_bytes(e.key.view_of())
+        body.push_u64_be(e.lsn.raw)
+        body.push_byte(if e.deleted { 1 } else { 0 })
+        body.push_u32_be(e.val.len().to_u32())
+        body.push_bytes(e.val.view_of())
+    }
+
+    if entries.len() == 0 {
+        min_lsn_raw = 0
+    }
+
+    let crc = std.hash.crc32c(body.view_of())
+    let out = std.bytes.Bytes.with_capacity(18 + body.len())
+    let head = sst_magic_head()
+    let tail = sst_magic_tail()
+    for i in 0..4 { out.push_byte(head[i]) }
+    out.push_u16_be(1)
+    out.push_u32_be(crc)
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    for i in 0..4 { out.push_byte(tail[i]) }
+
+    std.sys.Fs.write_atomic(path, out.view_of()) catch { e => fail io_err(e) }
+
+    SstMeta {
+        id: id,
+        path: path.clone(),
+        min_key: min_key,
+        max_key: max_key,
+        min_lsn: Lsn { raw: min_lsn_raw },
+        max_lsn: Lsn { raw: max_lsn_raw },
+        entry_count: entries.len(),
+    }
+}
+
+/// Reads and verifies an immutable SSTable file from disk.
+pub fn read_sstable(path: str) -> Vec<MvccEntry>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let raw = std.sys.Fs.read(path) catch { e => fail io_err(e) }
+    if raw.len() < 18 {
+        fail .CorruptWal { at: 0 }
+    }
+    let head = sst_magic_head()
+    let tail = sst_magic_tail()
+    for i in 0..4 {
+        if raw[i] != head[i] {
+            fail .CorruptWal { at: i }
+        }
+    }
+    let r = std.bytes.Reader.new(raw.view_of())
+    let _ = r.skip(4)
+    let .Some(ver) = r.u16_be() else { fail .CorruptWal { at: 4 } }
+    if ver != 1 { fail .CorruptWal { at: 4 } }
+    let .Some(want_crc) = r.u32_be() else { fail .CorruptWal { at: 6 } }
+    let .Some(body_len) = r.u32_be() else { fail .CorruptWal { at: 10 } }
+    let .Some(body) = r.take(body_len.to_u64()) else { fail .CorruptWal { at: 14 } }
+    let .Some(footer) = r.take(4) else { fail .CorruptWal { at: 14 + body_len.to_u64() } }
+    for i in 0..4 {
+        if footer[i] != tail[i] {
+            fail .CorruptWal { at: 14 + body_len.to_u64() }
+        }
+    }
+    if std.hash.crc32c(body) != want_crc {
+        fail .CorruptWal { at: 6 }
+    }
+
+    let br = std.bytes.Reader.new(body)
+    let .Some(count) = br.u32_be() else { fail .CorruptWal { at: 14 } }
+    let out: Vec<MvccEntry> = []
+    for _i in 0..count.to_u64() {
+        let .Some(klen) = br.u32_be() else { fail .CorruptWal { at: 14 } }
+        let .Some(ks) = br.take(klen.to_u64()) else { fail .CorruptWal { at: 14 } }
+        let .Some(lsn_raw) = br.u64_be() else { fail .CorruptWal { at: 14 } }
+        let .Some(del_b) = br.u8() else { fail .CorruptWal { at: 14 } }
+        let .Some(vlen) = br.u32_be() else { fail .CorruptWal { at: 14 } }
+        let .Some(vs) = br.take(vlen.to_u64()) else { fail .CorruptWal { at: 14 } }
+        out.push(MvccEntry {
+            key: ks.to_vec(),
+            lsn: Lsn { raw: lsn_raw },
+            deleted: del_b != 0,
+            val: vs.to_vec(),
+        })
+    }
+    out
+}
+
+/// Checks if an SSTable's `[min_key, max_key]` could possibly contain `key`.
+pub fn sst_may_contain_key(meta: SstMeta, key: [u8]) -> bool {
+    if meta.entry_count == 0 {
+        return false
+    }
+    if std.bytes.cmp(key, meta.min_key.view_of()) is .Less {
+        return false
+    }
+    if std.bytes.cmp(key, meta.max_key.view_of()) is .Greater {
+        return false
+    }
+    true
+}
+
+/// Atomically persists a shard manifest with CRC32C protection.
+pub fn write_manifest(path: str, m: ShardManifest)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let body = std.bytes.Bytes.new()
+    body.push_u64_be(m.epoch)
+    body.push_u64_be(m.flushed_lsn.raw)
+    body.push_u64_be(m.next_sst_id)
+    body.push_u32_be(m.sstables.len().to_u32())
+    for i in 0..m.sstables.len() {
+        let s = m.sstables[i]
+        body.push_u64_be(s.id)
+        body.push_u32_be(s.path.len().to_u32())
+        body.push_str(s.path)
+        body.push_u32_be(s.min_key.len().to_u32())
+        body.push_bytes(s.min_key.view_of())
+        body.push_u32_be(s.max_key.len().to_u32())
+        body.push_bytes(s.max_key.view_of())
+        body.push_u64_be(s.min_lsn.raw)
+        body.push_u64_be(s.max_lsn.raw)
+        body.push_u64_be(s.entry_count)
+    }
+
+    let crc = std.hash.crc32c(body.view_of())
+    let out = std.bytes.Bytes.with_capacity(12 + body.len())
+    let magic = man_magic()
+    for i in 0..4 { out.push_byte(magic[i]) }
+    out.push_u32_be(crc)
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(body.view_of())
+
+    std.sys.Fs.write_atomic(path, out.view_of()) catch { e => fail io_err(e) }
+}
+
+/// Loads a shard manifest if present on disk, returning `.None` for a fresh shard.
+pub fn read_manifest(path: str) -> Option<ShardManifest>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let exists = std.sys.Fs.exists(path) catch { e => fail io_err(e) }
+    if !exists {
+        return .None
+    }
+    let raw = std.sys.Fs.read(path) catch { e => fail io_err(e) }
+    if raw.len() < 12 {
+        fail .CorruptWal { at: 0 }
+    }
+    let magic = man_magic()
+    for i in 0..4 {
+        if raw[i] != magic[i] {
+            fail .CorruptWal { at: i }
+        }
+    }
+    let r = std.bytes.Reader.new(raw.view_of())
+    let _ = r.skip(4)
+    let .Some(want_crc) = r.u32_be() else { fail .CorruptWal { at: 4 } }
+    let .Some(body_len) = r.u32_be() else { fail .CorruptWal { at: 8 } }
+    let .Some(body) = r.take(body_len.to_u64()) else { fail .CorruptWal { at: 12 } }
+    if std.hash.crc32c(body) != want_crc {
+        fail .CorruptWal { at: 4 }
+    }
+
+    let br = std.bytes.Reader.new(body)
+    let .Some(epoch) = br.u64_be() else { fail .CorruptWal { at: 12 } }
+    let .Some(flushed_raw) = br.u64_be() else { fail .CorruptWal { at: 12 } }
+    let .Some(next_sst_id) = br.u64_be() else { fail .CorruptWal { at: 12 } }
+    let .Some(count) = br.u32_be() else { fail .CorruptWal { at: 12 } }
+    let sstables: Vec<SstMeta> = []
+    for _i in 0..count.to_u64() {
+        let .Some(id) = br.u64_be() else { fail .CorruptWal { at: 12 } }
+        let .Some(plen) = br.u32_be() else { fail .CorruptWal { at: 12 } }
+        let .Some(ps) = br.take(plen.to_u64()) else { fail .CorruptWal { at: 12 } }
+        let path_s = std.bytes.to_str(ps) catch { _ => fail .CorruptWal { at: 12 } }
+        let .Some(min_len) = br.u32_be() else { fail .CorruptWal { at: 12 } }
+        let .Some(min_s) = br.take(min_len.to_u64()) else { fail .CorruptWal { at: 12 } }
+        let .Some(max_len) = br.u32_be() else { fail .CorruptWal { at: 12 } }
+        let .Some(max_s) = br.take(max_len.to_u64()) else { fail .CorruptWal { at: 12 } }
+        let .Some(min_lsn) = br.u64_be() else { fail .CorruptWal { at: 12 } }
+        let .Some(max_lsn) = br.u64_be() else { fail .CorruptWal { at: 12 } }
+        let .Some(ec) = br.u64_be() else { fail .CorruptWal { at: 12 } }
+        sstables.push(SstMeta {
+            id: id,
+            path: path_s,
+            min_key: min_s.to_vec(),
+            max_key: max_s.to_vec(),
+            min_lsn: Lsn { raw: min_lsn },
+            max_lsn: Lsn { raw: max_lsn },
+            entry_count: ec,
+        })
+    }
+
+    .Some(ShardManifest {
+        epoch: epoch,
+        flushed_lsn: Lsn { raw: flushed_raw },
+        next_sst_id: next_sst_id,
+        sstables: sstables,
+    })
+}
+
+test "sstable and manifest roundtrip with crc verification" {
+    provide { std.sys.MemFs } {
+        let entries: Vec<MvccEntry> = [
+            MvccEntry { key: std.bytes.of_str("alpha"), lsn: Lsn { raw: 2 }, deleted: false, val: std.bytes.of_str("v2") },
+            MvccEntry { key: std.bytes.of_str("alpha"), lsn: Lsn { raw: 1 }, deleted: false, val: std.bytes.of_str("v1") },
+            MvccEntry { key: std.bytes.of_str("zeta"), lsn: Lsn { raw: 3 }, deleted: false, val: std.bytes.of_str("vz") },
+        ]
+        let meta = write_sstable(1, "s0_sst1.sst", entries)?
+        assert meta.entry_count == 3
+        assert sst_may_contain_key(meta, std.bytes.of_str("mid").view_of())
+        assert !sst_may_contain_key(meta, std.bytes.of_str("zzz").view_of())
+
+        let loaded = read_sstable("s0_sst1.sst")?
+        assert loaded.len() == 3
+        assert loaded[0].val == std.bytes.of_str("v2")
+
+        let man = ShardManifest {
+            epoch: 2,
+            flushed_lsn: Lsn { raw: 3 },
+            next_sst_id: 2,
+            sstables: [meta],
+        }
+        write_manifest("s0.manifest", man)?
+        let .Some(loaded_man) = read_manifest("s0.manifest")? else {
+            assert false
+            return
+        }
+        assert loaded_man.flushed_lsn.raw == 3
+        assert loaded_man.sstables.len() == 1
+    }
+}

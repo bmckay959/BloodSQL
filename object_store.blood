@@ -1,0 +1,568 @@
+namespace bloodsql
+
+// Pluggable Cold-Tier Object Store (`service ObjectStore`) for BloodSQL:
+//   - `ObjectStore.S3(cfg)`: real S3-compatible HTTP/HTTPS client using Blood's `s3.sigv4`
+//     (`AWS4-HMAC-SHA256`) + `http.Client`, defaulting to Cloudflare R2 (`region = "auto"`,
+//     endpoint `https://<account_id>.r2.cloudflarestorage.com`) with HTTP `Range` column reads.
+//   - `ObjectStore.Mem`: thread-safe in-memory object store for deterministic tests & `MemFs`.
+//   - `ObjectStore.Disabled`: default no-op guard when no R2/S3 bucket is configured.
+
+@derive(Eq)
+pub struct S3Config {
+    pub endpoint: str,    // e.g. "https://<account_id>.r2.cloudflarestorage.com" or "http://127.0.0.1:9000"
+    pub bucket: str,
+    pub region_name: str, // "auto" for Cloudflare R2, "us-east-1" for AWS S3, etc.
+    pub access_key: str,
+    pub secret_key: str,
+    pub prefix: str,      // key prefix inside bucket, e.g. "bloodsql"
+    pub cache_bytes: u64, // P1.4: bounded RAM LRU cache for Range column slices (0 = disabled)
+    pub disk_cache_dir: str, // P1.4: optional local NVMe block cache directory (empty = disabled)
+}
+
+@derive(Copy, Eq)
+pub struct ObjectStoreStats {
+    pub put_count: u64,
+    pub range_get_count: u64,
+    pub range_bytes_read: u64,
+    pub delete_count: u64,
+    pub cache_hits: u64,
+    pub cache_evictions: u64,
+}
+
+pub fn ObjectStoreStats.zero() -> ObjectStoreStats {
+    ObjectStoreStats {
+        put_count: 0,
+        range_get_count: 0,
+        range_bytes_read: 0,
+        delete_count: 0,
+        cache_hits: 0,
+        cache_evictions: 0,
+    }
+}
+
+/// P1.4: Bounded RAM LRU block cache (+ optional NVMe disk cache) for R2/S3 `Range` column slices.
+pub struct RangeBlockCache {
+    pub max_bytes: u64,
+    pub total_bytes: u64,
+    pub disk_dir: str,
+    pub entries: Map<str, Vec<u8>>,
+    pub lru_order: Vec<str>, // oldest at index 0, most recently used at back
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+pub fn RangeBlockCache.new(max_bytes: u64, disk_dir: str) -> RangeBlockCache {
+    RangeBlockCache {
+        max_bytes: max_bytes,
+        total_bytes: 0,
+        disk_dir: disk_dir.clone(),
+        entries: Map.new(),
+        lru_order: [],
+        hits: 0,
+        misses: 0,
+        evictions: 0,
+    }
+}
+
+priv fn cache_block_key(key: str, offset: u64, len: u64) -> str {
+    "$key:$offset:$len"
+}
+
+priv fn cache_disk_path(disk_dir: str, key: str, offset: u64, len: u64) -> str {
+    let h = std.hash.crc32c(std.bytes.of_str(key).view_of())
+    std.path.join(disk_dir, "blk_${h}_${offset}_${len}.bin")
+}
+
+priv fn lru_touch(mut order: Vec<str>, ck: str) {
+    let kept: Vec<str> = Vec.with_capacity(order.len() + 1)
+    for i in 0..order.len() {
+        if order[i] != ck {
+            kept.push(order[i].clone())
+        }
+    }
+    kept.push(ck.clone())
+    order = kept
+}
+
+pub fn RangeBlockCache.get(mut c: RangeBlockCache, key: str, offset: u64, len: u64) -> Option<Vec<u8>>
+    needs { std.sys.Fs }
+{
+    let ck = cache_block_key(key, offset, len)
+    if c.max_bytes > 0 {
+        if c.entries.lookup(ck) is .Some(v) {
+            let out = v.clone()
+            lru_touch(mut c.lru_order, ck)
+            c.hits += 1
+            return .Some(out)
+        }
+    }
+    if !c.disk_dir.is_empty() {
+        let dpath = cache_disk_path(c.disk_dir, key, offset, len)
+        let ex_r = try std.sys.Fs.exists(dpath)
+        if ex_r is .Ok(true) {
+            let rr = try std.sys.Fs.read(dpath)
+            if rr is .Ok(bytes) && bytes.len() == len {
+                c.hits += 1
+                if c.max_bytes > 0 && len <= c.max_bytes {
+                    c.put_ram(ck, bytes.clone())
+                }
+                return .Some(bytes)
+            }
+        }
+    }
+    c.misses += 1
+    .None
+}
+
+priv fn RangeBlockCache.put_ram(mut c: RangeBlockCache, ck: str, data: Vec<u8>) {
+    let dlen = data.len()
+    if c.max_bytes == 0 || dlen > c.max_bytes {
+        return
+    }
+    if c.entries.lookup(ck) is .Some(old) {
+        if c.total_bytes >= old.len() {
+            c.total_bytes -= old.len()
+        } else {
+            c.total_bytes = 0
+        }
+    }
+    while c.total_bytes + dlen > c.max_bytes && c.lru_order.len() > 0 {
+        let victim = c.lru_order[0].clone()
+        let rest: Vec<str> = Vec.with_capacity(c.lru_order.len())
+        for i in 1..c.lru_order.len() {
+            rest.push(c.lru_order[i].clone())
+        }
+        c.lru_order = rest
+        if c.entries.remove(victim) is .Some(ev) {
+            if c.total_bytes >= ev.len() {
+                c.total_bytes -= ev.len()
+            } else {
+                c.total_bytes = 0
+            }
+            c.evictions += 1
+        }
+    }
+    c.entries.insert(ck.clone(), data.clone())
+    c.total_bytes += dlen
+    lru_touch(mut c.lru_order, ck)
+}
+
+pub fn RangeBlockCache.put(mut c: RangeBlockCache, key: str, offset: u64, len: u64, data: Vec<u8>)
+    needs { std.sys.Fs }
+{
+    if !c.disk_dir.is_empty() {
+        let mr = try std.sys.Fs.make_dir_all(c.disk_dir)
+        if mr is .Ok(_) {
+            let dpath = cache_disk_path(c.disk_dir, key, offset, len)
+            let wr = try std.sys.Fs.write_atomic(dpath, data.view_of())
+            if wr is .Err(e) { let _ = e }
+        }
+    }
+    let ck = cache_block_key(key, offset, len)
+    c.put_ram(ck, data)
+}
+
+pub fn RangeBlockCache.invalidate_key(mut c: RangeBlockCache, key: str) {
+    let prefix = "$key:"
+    let kept: Vec<str> = []
+    for i in 0..c.lru_order.len() {
+        let k = c.lru_order[i]
+        if k.starts_with(prefix) {
+            if c.entries.remove(k) is .Some(ev) {
+                if c.total_bytes >= ev.len() {
+                    c.total_bytes -= ev.len()
+                } else {
+                    c.total_bytes = 0
+                }
+            }
+        } else {
+            kept.push(k.clone())
+        }
+    }
+    c.lru_order = kept
+}
+
+pub shareable service ObjectStore {
+    fn is_configured() -> bool
+    fn stats() -> ObjectStoreStats
+    fn put_object(key: str, data: [u8]) fails { DbError }
+    fn get_object(key: str) -> Option<Vec<u8>> fails { DbError }
+    fn get_range(key: str, offset: u64, len: u64) -> Vec<u8> fails { DbError }
+    fn delete_object(key: str) fails { DbError }
+}
+
+/// Default layer when no R2/S3 bucket is configured: local-only tables work without credentials,
+/// while cold-tier operations fail with a clear configuration hint.
+pub layer ObjectStore.Disabled: ObjectStore {
+    fn is_configured() -> bool { false }
+    fn stats() -> ObjectStoreStats { ObjectStoreStats.zero() }
+    fn put_object(_key: str, _data: [u8]) fails { DbError } {
+        fail .Io { msg: "cold tier requires R2/S3 config (--r2-account-id or --s3-endpoint, --s3-bucket, credentials)" }
+    }
+    fn get_object(_key: str) -> Option<Vec<u8>> fails { DbError } {
+        .None
+    }
+    fn get_range(_key: str, _offset: u64, _len: u64) -> Vec<u8> fails { DbError } {
+        fail .Io { msg: "cold tier requires R2/S3 config (--r2-account-id or --s3-endpoint, --s3-bucket, credentials)" }
+    }
+    fn delete_object(_key: str) fails { DbError } {
+        fail .Io { msg: "cold tier requires R2/S3 config (--r2-account-id or --s3-endpoint, --s3-bucket, credentials)" }
+    }
+}
+
+priv struct MemObjectBucket {
+    objects: Map<str, Vec<u8>>,
+    stats: ObjectStoreStats,
+}
+
+priv fn drop_mem_bucket(move b: std.sync.Mutex<MemObjectBucket>) {
+    let _ = std.sync.Mutex.into_inner(move b)
+}
+
+priv fn drop_stats_lock(move s: std.sync.Mutex<ObjectStoreStats>) {
+    let _ = std.sync.Mutex.into_inner(move s)
+}
+
+priv fn drop_cache_lock(move c: std.sync.Mutex<RangeBlockCache>) {
+    let _ = std.sync.Mutex.into_inner(move c)
+}
+
+priv fn make_cache_lock(cfg: S3Config) -> std.sync.Mutex<RangeBlockCache> {
+    std.sync.Mutex.new(RangeBlockCache.new(cfg.cache_bytes, cfg.disk_cache_dir))
+}
+
+/// Thread-safe in-memory object store for deterministic tests & `MemFs`.
+pub layer ObjectStore.Mem: ObjectStore {
+    let bucket: std.sync.Mutex<MemObjectBucket> = std.sync.Mutex.new(MemObjectBucket {
+        objects: Map.new(),
+        stats: ObjectStoreStats.zero(),
+    })
+    defer drop_mem_bucket(move bucket)
+
+    fn is_configured() -> bool { true }
+    fn stats() -> ObjectStoreStats {
+        bucket.with { b => b.stats }
+    }
+    fn put_object(key: str, data: [u8]) fails { DbError } {
+        bucket.with { mut b =>
+            b.objects.insert(key.clone(), data.to_vec())
+            b.stats.put_count += 1
+        }
+    }
+    fn get_object(key: str) -> Option<Vec<u8>> fails { DbError } {
+        bucket.with { b =>
+            match b.objects.lookup(key) {
+                .Some(obj) => .Some(obj.clone())
+                .None => .None
+            }
+        }
+    }
+    fn get_range(key: str, offset: u64, len: u64) -> Vec<u8> fails { DbError } {
+        let res: Result<Vec<u8>, DbError> = bucket.with { mut b =>
+            try {
+                let .Some(obj) = b.objects.lookup(key) else {
+                    fail .Io { msg: "remote object not found: $key" }
+                }
+                if offset + len > obj.len() {
+                    fail .Io { msg: "remote object range out of bounds: $key ($offset+$len > ${obj.len()})" }
+                }
+                b.stats.range_get_count += 1
+                b.stats.range_bytes_read += len
+                obj.slice(offset, offset + len)
+            }
+        }
+        match res {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+    }
+    fn delete_object(key: str) fails { DbError } {
+        bucket.with { mut b =>
+            let _ = b.objects.remove(key)
+            b.stats.delete_count += 1
+        }
+    }
+}
+
+/// Extracts normalized `host[:port]` authority from an `http://` or `https://` endpoint URL.
+priv fn s3_host_from_endpoint(endpoint: str) -> str fails { DbError } {
+    let trimmed = endpoint.trim()
+    let no_trail = if trimmed.ends_with("/") { trimmed[0..trimmed.len() - 1].clone() } else { trimmed.clone() }
+    let after_scheme = if no_trail.starts_with("https://") {
+        no_trail[8..no_trail.len()].clone()
+    } else if no_trail.starts_with("http://") {
+        no_trail[7..no_trail.len()].clone()
+    } else {
+        fail .Io { msg: "S3 endpoint must start with http:// or https://: $endpoint" }
+    }
+    let slash_res = try after_scheme.find("/")
+    let host_part = match slash_res {
+        .Ok(pos) => after_scheme[0..pos].clone()
+        .Err(_) => after_scheme.clone()
+    }
+    if host_part.is_empty() {
+        fail .Io { msg: "empty host in S3 endpoint: $endpoint" }
+    }
+    host_part
+}
+
+priv fn s3_base_url(endpoint: str) -> str {
+    let t = endpoint.trim()
+    if t.ends_with("/") { t[0..t.len() - 1].clone() } else { t.clone() }
+}
+
+priv fn s3_object_path(cfg: S3Config, key: str) -> str {
+    let clean_key = if key.starts_with("/") { key[1..key.len()].clone() } else { key.clone() }
+    let clean_prefix = cfg.prefix.trim()
+    if clean_prefix.is_empty() {
+        "/${cfg.bucket}/$clean_key"
+    } else {
+        let p = if clean_prefix.starts_with("/") { clean_prefix[1..clean_prefix.len()].clone() } else { clean_prefix.clone() }
+        let p2 = if p.ends_with("/") { p[0..p.len() - 1].clone() } else { p.clone() }
+        "/${cfg.bucket}/$p2/$clean_key"
+    }
+}
+
+priv fn s3_now_timestamp() -> std.time.Timestamp needs { std.sys.Clock } fails { DbError } {
+    let ns = std.time.wall_ns()
+    let secs = if ns > 0 { ns / 1000000000 } else { 0i64 }
+    let epoch = std.time.parse_rfc3339("1970-01-01T00:00:00Z") catch {
+        _ => fail .Io { msg: "failed to construct UTC epoch timestamp" }
+    }
+    std.time.add(epoch, std.time.seconds(secs)) catch {
+        _ => fail .Io { msg: "timestamp overflow during SigV4 signing" }
+    }
+}
+
+priv fn s3_sign_request(
+    cfg: S3Config,
+    method: str,
+    path: str,
+    host: str,
+    extra_headers: Vec<(str, str)>,
+    body: [u8]
+) -> s3.sigv4.SignedHeaders
+    needs { std.sys.Clock, crypto.Crypto }
+    fails { DbError }
+{
+    let creds = s3.sigv4.Credentials {
+        access_key_id: cfg.access_key.clone(),
+        secret_access_key: std.Redacted.new(cfg.secret_key.clone()),
+        session_token: .None,
+    }
+    let scope = s3.sigv4.Scope {
+        region_name: cfg.region_name.clone(),
+        service_name: "s3",
+    }
+    let headers: Vec<(str, str)> = [("host", host.clone())]
+    for i in 0..extra_headers.len() {
+        headers.push(extra_headers[i].clone())
+    }
+    let ts = s3_now_timestamp()?
+    let input = s3.sigv4.SignInput {
+        method: method.clone(),
+        path: path.clone(),
+        query: [],
+        headers: headers,
+        payload: s3.sigv4.hash_payload(body),
+        timestamp: ts,
+    }
+    s3.sigv4.sign(creds, scope, input, s3.sigv4.PathEncoding.Single) catch {
+        e => fail .Io { msg: "S3 SigV4 sign failed: ${std.text.show(e)}" }
+    }
+}
+
+/// Real S3-compatible Object Store layer (Cloudflare R2 by default, plus AWS S3 / MinIO / Tigris).
+/// Uses path-style `/{bucket}/{prefix}/{key}`, `AWS4-HMAC-SHA256` SigV4 signing, and HTTP `Range`
+/// requests so columnar queries fetch ONLY the exact byte range of queried columns!
+pub layer ObjectStore.S3(cfg: S3Config): ObjectStore
+    needs { http.Client, std.sys.Clock, std.sys.Fs, crypto.Crypto }
+{
+    let stats_lock: std.sync.Mutex<ObjectStoreStats> = std.sync.Mutex.new(ObjectStoreStats.zero())
+    defer drop_stats_lock(move stats_lock)
+    let cache_lock: std.sync.Mutex<RangeBlockCache> = make_cache_lock(cfg)
+    defer drop_cache_lock(move cache_lock)
+
+    fn is_configured() -> bool { true }
+    fn stats() -> ObjectStoreStats {
+        let base = stats_lock.with { st => st }
+        let (hits, evs) = cache_lock.with { c => (c.hits, c.evictions) }
+        ObjectStoreStats {
+            put_count: base.put_count,
+            range_get_count: base.range_get_count,
+            range_bytes_read: base.range_bytes_read,
+            delete_count: base.delete_count,
+            cache_hits: hits,
+            cache_evictions: evs,
+        }
+    }
+
+    fn put_object(key: str, data: [u8]) fails { DbError } {
+        let host = s3_host_from_endpoint(cfg.endpoint)?
+        let path = s3_object_path(cfg, key)
+        let url = "${s3_base_url(cfg.endpoint)}$path"
+        let signed = s3_sign_request(cfg, "PUT", path, host, [], data)?
+        let req0 = http.ClientRequest.put(url).with_bytes_body(data.to_vec())
+        let req1 = req0.with_header("x-amz-date", signed.amz_date) catch {
+            _ => fail .Io { msg: "invalid x-amz-date header" }
+        }
+        let req2 = req1.with_header("x-amz-content-sha256", signed.content_sha256) catch {
+            _ => fail .Io { msg: "invalid x-amz-content-sha256 header" }
+        }
+        let req3 = req2.with_header("authorization", signed.authorization) catch {
+            _ => fail .Io { msg: "invalid authorization header" }
+        }
+        let resp = http.Client.execute(req3) catch {
+            e => fail .Io { msg: "S3 PUT $key failed: ${e.describe()}" }
+        }
+        if !resp.is_ok() {
+            fail .Io { msg: "S3 PUT $key rejected with HTTP status ${resp.status}" }
+        }
+        stats_lock.with { mut st => st.put_count += 1 }
+    }
+
+    fn get_object(key: str) -> Option<Vec<u8>> fails { DbError } {
+        let host = s3_host_from_endpoint(cfg.endpoint)?
+        let path = s3_object_path(cfg, key)
+        let url = "${s3_base_url(cfg.endpoint)}$path"
+        let empty: [u8; 0] = []
+        let signed = s3_sign_request(cfg, "GET", path, host, [], empty)?
+        let req0 = http.ClientRequest.get(url)
+        let req1 = req0.with_header("x-amz-date", signed.amz_date) catch {
+            _ => fail .Io { msg: "invalid x-amz-date header" }
+        }
+        let req2 = req1.with_header("x-amz-content-sha256", signed.content_sha256) catch {
+            _ => fail .Io { msg: "invalid x-amz-content-sha256 header" }
+        }
+        let req3 = req2.with_header("authorization", signed.authorization) catch {
+            _ => fail .Io { msg: "invalid authorization header" }
+        }
+        let resp = http.Client.execute(req3) catch {
+            e => fail .Io { msg: "S3 GET $key failed: ${e.describe()}" }
+        }
+        if resp.status == 404 {
+            return .None
+        }
+        if !resp.is_ok() {
+            fail .Io { msg: "S3 GET $key rejected with HTTP status ${resp.status}" }
+        }
+        .Some(resp.bytes().to_vec())
+    }
+
+    fn get_range(key: str, offset: u64, len: u64) -> Vec<u8> fails { DbError } {
+        if len == 0 {
+            return []
+        }
+        // P1.4: Check bounded RAM LRU + local NVMe disk cache before issuing HTTP Range GET!
+        let cached = cache_lock.with { mut c => c.get(key, offset, len) }
+        if cached is .Some(hit) {
+            return hit
+        }
+        let host = s3_host_from_endpoint(cfg.endpoint)?
+        let path = s3_object_path(cfg, key)
+        let url = "${s3_base_url(cfg.endpoint)}$path"
+        let end_byte = offset + len - 1
+        let range_val = "bytes=$offset-$end_byte"
+        let empty: [u8; 0] = []
+        let signed = s3_sign_request(cfg, "GET", path, host, [("range", range_val.clone())], empty)?
+        let req0 = http.ClientRequest.get(url)
+        let req1 = req0.with_header("range", range_val) catch {
+            _ => fail .Io { msg: "invalid range header" }
+        }
+        let req2 = req1.with_header("x-amz-date", signed.amz_date) catch {
+            _ => fail .Io { msg: "invalid x-amz-date header" }
+        }
+        let req3 = req2.with_header("x-amz-content-sha256", signed.content_sha256) catch {
+            _ => fail .Io { msg: "invalid x-amz-content-sha256 header" }
+        }
+        let req4 = req3.with_header("authorization", signed.authorization) catch {
+            _ => fail .Io { msg: "invalid authorization header" }
+        }
+        let resp = http.Client.execute(req4) catch {
+            e => fail .Io { msg: "S3 GET Range $key failed: ${e.describe()}" }
+        }
+        if resp.status == 206 {
+            let out = resp.bytes().to_vec()
+            if out.len() != len {
+                fail .Io { msg: "S3 GET Range $key length mismatch: got ${out.len()}, want $len" }
+            }
+            stats_lock.with { mut st =>
+                st.range_get_count += 1
+                st.range_bytes_read += len
+            }
+            cache_lock.with { mut c => c.put(key, offset, len, out.clone()) }
+            return out
+        }
+        if resp.status == 200 {
+            let full = resp.bytes().to_vec()
+            if offset + len > full.len() {
+                fail .Io { msg: "S3 GET $key shorter than requested range" }
+            }
+            stats_lock.with { mut st =>
+                st.range_get_count += 1
+                st.range_bytes_read += len
+            }
+            let sliced = full.slice(offset, offset + len)
+            cache_lock.with { mut c => c.put(key, offset, len, sliced.clone()) }
+            return sliced
+        }
+        fail .Io { msg: "S3 GET Range $key rejected with HTTP status ${resp.status}" }
+    }
+
+    fn delete_object(key: str) fails { DbError } {
+        cache_lock.with { mut c => c.invalidate_key(key) }
+        let host = s3_host_from_endpoint(cfg.endpoint)?
+        let path = s3_object_path(cfg, key)
+        let url = "${s3_base_url(cfg.endpoint)}$path"
+        let empty: [u8; 0] = []
+        let signed = s3_sign_request(cfg, "DELETE", path, host, [], empty)?
+        let req0 = http.ClientRequest.delete(url)
+        let req1 = req0.with_header("x-amz-date", signed.amz_date) catch {
+            _ => fail .Io { msg: "invalid x-amz-date header" }
+        }
+        let req2 = req1.with_header("x-amz-content-sha256", signed.content_sha256) catch {
+            _ => fail .Io { msg: "invalid x-amz-content-sha256 header" }
+        }
+        let req3 = req2.with_header("authorization", signed.authorization) catch {
+            _ => fail .Io { msg: "invalid authorization header" }
+        }
+        let resp = http.Client.execute(req3) catch {
+            e => fail .Io { msg: "S3 DELETE $key failed: ${e.describe()}" }
+        }
+        if !resp.is_ok() && resp.status != 404 {
+            fail .Io { msg: "S3 DELETE $key rejected with HTTP status ${resp.status}" }
+        }
+        stats_lock.with { mut st => st.delete_count += 1 }
+    }
+}
+
+test "P1.4 RangeBlockCache: bounded RAM LRU eviction, NVMe disk fallback & key invalidation" {
+    provide { std.sys.MemFs } {
+        let c = RangeBlockCache.new(10, "nvme_cache")
+        // Insert 2 blocks of 4B each -> fits in 10B budget
+        c.put("p1.bcol", 0, 4, [1u8, 2u8, 3u8, 4u8])
+        c.put("p2.bcol", 0, 4, [5u8, 6u8, 7u8, 8u8])
+        assert c.total_bytes == 8
+        assert c.evictions == 0
+
+        // Touch p1 so p2 becomes LRU
+        let h1 = c.get("p1.bcol", 0, 4)
+        assert h1 is .Some(_)
+        assert c.hits == 1
+
+        // Insert p3 (4B): total would be 12 > 10 -> evicts LRU victim p2 from RAM!
+        c.put("p3.bcol", 0, 4, [9u8, 10u8, 11u8, 12u8])
+        assert c.total_bytes <= 10
+        assert c.evictions == 1
+
+        // p2 is evicted from RAM, but STILL hits the local NVMe disk cache!
+        let h2 = c.get("p2.bcol", 0, 4)
+        assert h2 is .Some(_)
+        assert c.hits == 2
+
+        // Invalidate p1 removes it from RAM
+        c.invalidate_key("p1.bcol")
+        assert c.total_bytes <= 8
+    }
+}

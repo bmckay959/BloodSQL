@@ -1,0 +1,652 @@
+namespace bloodsql
+
+// Multi-node cluster RPC codecs & TCP client helpers for:
+//   - JoinCluster (register PrimaryCapable or ReadOnly node, receive CatalogState + schemas)
+//   - GetClusterState / SyncClusterState (propagate catalog epochs, splits, and table schemas)
+//   - InstallShard (live shard handoff: transfer MVCC snapshot + bounds + epoch to target node)
+//   - PullWal / GetSnapshot / ExecSql (delegated over the same length-prefixed TCP framing)
+
+pub fn rpc_tag_join_cluster() -> u8 { 10 }
+pub fn rpc_tag_get_cluster_state() -> u8 { 11 }
+pub fn rpc_tag_sync_cluster_state() -> u8 { 12 }
+pub fn rpc_tag_install_shard() -> u8 { 13 }
+
+pub struct ClusterMetaPacket {
+    pub catalog: CatalogState,
+    pub schemas: Vec<TableSchema>,
+}
+
+pub struct JoinClusterReply {
+    pub assigned_id: NodeId,
+    pub catalog: CatalogState,
+    pub schemas: Vec<TableSchema>,
+}
+
+pub struct InstallShardPacket {
+    pub route: ShardRoute,
+    pub lsn: Lsn,
+    pub entries: Vec<MvccEntry>,
+    pub schemas: Vec<TableSchema>,
+}
+
+priv fn role_to_u8(r: NodeRole) -> u8 {
+    match r {
+        .PrimaryCapable => 0
+        .ReadOnly => 1
+        .Witness => 2
+    }
+}
+
+priv fn u8_to_role(b: u8) -> NodeRole {
+    if b == 1 { NodeRole.ReadOnly } else if b == 2 { NodeRole.Witness } else { NodeRole.PrimaryCapable }
+}
+
+priv fn push_str_lp(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_be(s.len().to_u32())
+    b.push_str(s)
+}
+
+priv fn read_str_lp(mut r: std.bytes.Reader) -> str fails { DbError } {
+    let .Some(n) = r.u32_be() else { fail .CorruptWal { at: 0 } }
+    let .Some(s) = r.take(n.to_u64()) else { fail .CorruptWal { at: 0 } }
+    std.bytes.to_str(s) catch { _ => fail .CorruptWal { at: 0 } }
+}
+
+priv fn push_bytes_lp(mut b: std.bytes.Bytes, data: [u8]) {
+    b.push_u32_be(data.len().to_u32())
+    b.push_bytes(data)
+}
+
+priv fn read_bytes_lp(mut r: std.bytes.Reader) -> Vec<u8> fails { DbError } {
+    let .Some(n) = r.u32_be() else { fail .CorruptWal { at: 0 } }
+    let .Some(s) = r.take(n.to_u64()) else { fail .CorruptWal { at: 0 } }
+    s.to_vec()
+}
+
+pub fn encode_shard_route(mut b: std.bytes.Bytes, r: ShardRoute) {
+    b.push_u64_be(r.id.raw)
+    push_bytes_lp(mut b, r.start_key.view_of())
+    push_bytes_lp(mut b, r.end_key.view_of())
+    b.push_u64_be(r.epoch)
+    b.push_u64_be(r.primary.raw)
+    b.push_u64_be(r.lease_until_ms)
+    b.push_u32_be(r.replicas.len().to_u32())
+    for i in 0..r.replicas.len() {
+        b.push_u64_be(r.replicas[i].raw)
+    }
+}
+
+pub fn decode_shard_route(mut r: std.bytes.Reader) -> ShardRoute fails { DbError } {
+    let .Some(id_raw) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+    let start_key = read_bytes_lp(mut r)?
+    let end_key = read_bytes_lp(mut r)?
+    let .Some(epoch) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+    let .Some(primary_raw) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+    let .Some(lease_ms) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+    let .Some(rcount) = r.u32_be() else { fail .CorruptWal { at: 0 } }
+    let replicas: Vec<NodeId> = []
+    for _i in 0..rcount.to_u64() {
+        let .Some(rid) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+        replicas.push(NodeId { raw: rid })
+    }
+    ShardRoute {
+        id: ShardId { raw: id_raw },
+        start_key: start_key,
+        end_key: end_key,
+        epoch: epoch,
+        primary: NodeId { raw: primary_raw },
+        lease_until_ms: lease_ms,
+        replicas: replicas,
+    }
+}
+
+pub fn encode_catalog_into(mut b: std.bytes.Bytes, cat: CatalogState) {
+    b.push_u64_be(cat.version)
+    b.push_u64_be(cat.next_shard_raw)
+    b.push_u64_be(cat.next_node_raw)
+    b.push_u32_be(cat.voters.len().to_u32())
+    for i in 0..cat.voters.len() {
+        b.push_u64_be(cat.voters[i].raw)
+    }
+    b.push_u32_be(cat.nodes.len().to_u32())
+    for i in 0..cat.nodes.len() {
+        let n = cat.nodes[i]
+        b.push_u64_be(n.id.raw)
+        push_str_lp(mut b, n.addr)
+        b.push_byte(role_to_u8(n.role))
+    }
+    b.push_u32_be(cat.shards.len().to_u32())
+    for i in 0..cat.shards.len() {
+        encode_shard_route(mut b, cat.shards[i])
+    }
+}
+
+pub fn decode_catalog_from(mut r: std.bytes.Reader) -> CatalogState fails { DbError } {
+    let .Some(version) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+    let .Some(next_shard_raw) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+    let .Some(next_node_raw) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+    let .Some(vcount) = r.u32_be() else { fail .CorruptWal { at: 0 } }
+    let voters: Vec<NodeId> = []
+    for _i in 0..vcount.to_u64() {
+        let .Some(vid) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+        voters.push(NodeId { raw: vid })
+    }
+    let .Some(ncount) = r.u32_be() else { fail .CorruptWal { at: 0 } }
+    let nodes: Vec<NodeInfo> = []
+    for _i in 0..ncount.to_u64() {
+        let .Some(nid) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+        let addr = read_str_lp(mut r)?
+        let .Some(rb) = r.u8() else { fail .CorruptWal { at: 0 } }
+        nodes.push(NodeInfo { id: NodeId { raw: nid }, addr: addr, role: u8_to_role(rb) })
+    }
+    let .Some(scount) = r.u32_be() else { fail .CorruptWal { at: 0 } }
+    let shards: Vec<ShardRoute> = []
+    for _i in 0..scount.to_u64() {
+        shards.push(decode_shard_route(mut r)?)
+    }
+    CatalogState {
+        version: version,
+        next_shard_raw: next_shard_raw,
+        next_node_raw: next_node_raw,
+        voters: voters,
+        nodes: nodes,
+        shards: shards,
+    }
+}
+
+pub fn encode_schemas_into(mut b: std.bytes.Bytes, schemas: Vec<TableSchema>) {
+    b.push_u32_be(schemas.len().to_u32())
+    for i in 0..schemas.len() {
+        let s = schemas[i]
+        push_str_lp(mut b, s.name)
+        b.push_u64_be(s.pk_idx)
+        b.push_u64_be(s.shard_idx)
+        b.push_byte((if s.engine is .Columnar { 1u8 } else { 0u8 }) | (if s.shard_hashed { 2u8 } else { 0u8 }))
+        b.push_u64_be(s.col_config.part_rows)
+        b.push_u64_be(s.col_config.auto_compact_dead_pct)
+        b.push_byte(if s.col_config.compression is .Zstd { 0 } else { 1 })
+        b.push_byte(if s.col_config.cache_columns { 1 } else { 0 })
+        b.push_u64_be(s.col_config.hot_local_bytes)
+        let tier_b: u8 = match s.col_config.cold_tier {
+            .None => 0
+            .R2 => 1
+            .S3 => 2
+        }
+        b.push_byte(tier_b)
+        b.push_byte(if s.col_config.cold_only { 1 } else { 0 })
+        b.push_byte(if s.col_config.consistency is .Eventual { 1 } else { 0 })
+        b.push_u64_be(s.col_config.publish_interval_s)
+        let iw_b: u8 = match s.col_config.ingest_wal {
+            .Sync => 0
+            .Batched => 1
+            .Off => 2
+        }
+        b.push_byte(iw_b)
+        push_str_lp(mut b, s.col_config.sort_by)
+        b.push_u32_be(s.columns.len().to_u32())
+        for j in 0..s.columns.len() {
+            push_str_lp(mut b, s.columns[j])
+            let ct: u8 = if j < s.col_types.len() {
+                match s.col_types[j] {
+                    .Text => 0
+                    .Int64 => 1
+                    .Bool => 2
+                    .Float64 => 3
+                    .Timestamp => 4
+                    .Uuid => 5
+                    .Jsonb => 6
+                }
+            } else { 0u8 }
+            b.push_byte(ct)
+        }
+        b.push_u32_be(s.indexes.len().to_u32())
+        for j in 0..s.indexes.len() {
+            push_str_lp(mut b, s.indexes[j].name)
+            b.push_u32_be(s.indexes[j].col_idxs.len().to_u32())
+            for k in 0..s.indexes[j].col_idxs.len() {
+                b.push_u64_be(s.indexes[j].col_idxs[k])
+            }
+        }
+    }
+}
+
+pub fn decode_schemas_from(mut r: std.bytes.Reader) -> Vec<TableSchema> fails { DbError } {
+    let .Some(count) = r.u32_be() else { fail .CorruptWal { at: 0 } }
+    let out: Vec<TableSchema> = []
+    for _i in 0..count.to_u64() {
+        let name = read_str_lp(mut r)?
+        let .Some(pk_idx) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+        let .Some(shard_idx) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+        let .Some(eng_b) = r.u8() else { fail .CorruptWal { at: 0 } }
+        let engine = if (eng_b & 1) != 0 { TableEngine.Columnar } else { TableEngine.Row }
+        let shard_hashed = (eng_b & 2) != 0
+        let .Some(part_rows) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+        let .Some(compact_pct) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+        let .Some(codec_b) = r.u8() else { fail .CorruptWal { at: 0 } }
+        let .Some(cache_b) = r.u8() else { fail .CorruptWal { at: 0 } }
+        let .Some(hot_bytes) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+        let .Some(tier_b) = r.u8() else { fail .CorruptWal { at: 0 } }
+        let .Some(cold_only_b) = r.u8() else { fail .CorruptWal { at: 0 } }
+        let .Some(cons_b) = r.u8() else { fail .CorruptWal { at: 0 } }
+        let .Some(pub_s) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+        let .Some(iw_b) = r.u8() else { fail .CorruptWal { at: 0 } }
+        let sort_by = read_str_lp(mut r)?
+        let col_config = ColumnarConfig {
+            part_rows: part_rows,
+            auto_compact_dead_pct: compact_pct,
+            compression: if codec_b == 1 { CompressionCodec.None } else { CompressionCodec.Zstd },
+            cache_columns: cache_b != 0,
+            hot_local_bytes: hot_bytes,
+            cold_tier: if tier_b == 1 { ColdTierMode.R2 } else if tier_b == 2 { ColdTierMode.S3 } else { ColdTierMode.None },
+            cold_only: cold_only_b != 0,
+            consistency: if cons_b == 1 { ColumnConsistency.Eventual } else { ColumnConsistency.Strong },
+            publish_interval_s: pub_s,
+            ingest_wal: if iw_b == 1 { IngestWalMode.Batched } else if iw_b == 2 { IngestWalMode.Off } else { IngestWalMode.Sync },
+            sort_by: sort_by,
+        }
+        let .Some(ccount) = r.u32_be() else { fail .CorruptWal { at: 0 } }
+        let cols: Vec<str> = []
+        let col_types: Vec<ColType> = []
+        for _j in 0..ccount.to_u64() {
+            cols.push(read_str_lp(mut r)?)
+            let .Some(ct_b) = r.u8() else { fail .CorruptWal { at: 0 } }
+            let ct = if ct_b == 1 { ColType.Int64 }
+                else if ct_b == 2 { ColType.Bool }
+                else if ct_b == 3 { ColType.Float64 }
+                else if ct_b == 4 { ColType.Timestamp }
+                else if ct_b == 5 { ColType.Uuid }
+                else if ct_b == 6 { ColType.Jsonb }
+                else { ColType.Text }
+            col_types.push(ct)
+        }
+        let indexes: Vec<TableIndex> = []
+        if r.remaining() >= 4 {
+            let .Some(icount) = r.u32_be() else { fail .CorruptWal { at: 0 } }
+            for _j in 0..icount.to_u64() {
+                let iname = read_str_lp(mut r)?
+                let .Some(kcnt) = r.u32_be() else { fail .CorruptWal { at: 0 } }
+                let cidxs: Vec<u64> = []
+                for _k in 0..kcnt.to_u64() {
+                    let .Some(ci) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+                    cidxs.push(ci)
+                }
+                indexes.push(TableIndex { name: iname, col_idxs: cidxs })
+            }
+        }
+        out.push(TableSchema {
+            name: name,
+            columns: cols,
+            col_types: col_types,
+            pk_idx: pk_idx,
+            shard_idx: shard_idx,
+            shard_hashed: shard_hashed,
+            engine: engine,
+            col_config: col_config,
+            indexes: indexes,
+        })
+    }
+    out
+}
+
+pub fn encode_entries_into(mut b: std.bytes.Bytes, entries: Vec<MvccEntry>) {
+    b.push_u32_be(entries.len().to_u32())
+    for i in 0..entries.len() {
+        let e = entries[i]
+        push_bytes_lp(mut b, e.key.view_of())
+        b.push_u64_be(e.lsn.raw)
+        b.push_byte(if e.deleted { 1 } else { 0 })
+        push_bytes_lp(mut b, e.val.view_of())
+    }
+}
+
+pub fn decode_entries_from(mut r: std.bytes.Reader) -> Vec<MvccEntry> fails { DbError } {
+    let .Some(count) = r.u32_be() else { fail .CorruptWal { at: 0 } }
+    let out: Vec<MvccEntry> = []
+    for _i in 0..count.to_u64() {
+        let key = read_bytes_lp(mut r)?
+        let .Some(lsn_raw) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+        let .Some(del) = r.u8() else { fail .CorruptWal { at: 0 } }
+        let val = read_bytes_lp(mut r)?
+        out.push(MvccEntry { key: key, lsn: Lsn { raw: lsn_raw }, deleted: del != 0, val: val })
+    }
+    out
+}
+
+pub fn encode_join_reply(rep: JoinClusterReply) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(1)
+    b.push_u64_be(rep.assigned_id.raw)
+    encode_catalog_into(mut b, rep.catalog)
+    encode_schemas_into(mut b, rep.schemas)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_join_reply(raw: [u8]) -> JoinClusterReply fails { DbError } {
+    let r = std.bytes.Reader.new(raw)
+    let .Some(ok) = r.u8() else { fail .CorruptWal { at: 0 } }
+    if ok == 0 { fail .Io { msg: "JoinCluster rejected by seed" } }
+    let .Some(nid) = r.u64_be() else { fail .CorruptWal { at: 1 } }
+    let catalog = decode_catalog_from(mut r)?
+    let schemas = decode_schemas_from(mut r)?
+    JoinClusterReply { assigned_id: NodeId { raw: nid }, catalog: catalog, schemas: schemas }
+}
+
+pub fn encode_cluster_meta(meta: ClusterMetaPacket) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(1)
+    encode_catalog_into(mut b, meta.catalog)
+    encode_schemas_into(mut b, meta.schemas)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_cluster_meta(raw: [u8]) -> ClusterMetaPacket fails { DbError } {
+    let r = std.bytes.Reader.new(raw)
+    let .Some(ok) = r.u8() else { fail .CorruptWal { at: 0 } }
+    if ok == 0 { fail .Io { msg: "GetClusterState rejected" } }
+    let catalog = decode_catalog_from(mut r)?
+    let schemas = decode_schemas_from(mut r)?
+    ClusterMetaPacket { catalog: catalog, schemas: schemas }
+}
+
+pub fn encode_install_shard_req(pkt: InstallShardPacket) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(rpc_tag_install_shard())
+    encode_shard_route(mut b, pkt.route)
+    b.push_u64_be(pkt.lsn.raw)
+    encode_entries_into(mut b, pkt.entries)
+    encode_schemas_into(mut b, pkt.schemas)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_install_shard_req(raw: [u8]) -> InstallShardPacket fails { DbError } {
+    let r = std.bytes.Reader.new(raw)
+    let _ = r.skip(1) // skip tag
+    let route = decode_shard_route(mut r)?
+    let .Some(lsn_raw) = r.u64_be() else { fail .CorruptWal { at: 1 } }
+    let entries = decode_entries_from(mut r)?
+    let schemas = decode_schemas_from(mut r)?
+    InstallShardPacket { route: route, lsn: Lsn { raw: lsn_raw }, entries: entries, schemas: schemas }
+}
+
+priv fn cluster_rpc_call(addr: std.sys.SocketAddr, payload: [u8]) -> Vec<u8>
+    needs { std.sys.Net, PeerAuth }
+    fails { DbError }
+{
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { e => fail io_err(e) }
+    let wire = peer_wrap_auth(PeerAuth.secret(), payload)
+    let w_res = try tcp_write_frame(fd, wire.view_of())
+    if w_res is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    let r_res = try tcp_read_frame(fd)
+    std.sys.Net.close_quiet(move fd)
+    match r_res {
+        .Ok(resp) => resp
+        .Err(e) => fail e
+    }
+}
+
+/// Client RPC: joins a running BloodSQL seed node as `PrimaryCapable` or `ReadOnly`.
+pub fn rpc_join_cluster(
+    seed_addr: std.sys.SocketAddr,
+    self_peer_addr: str,
+    role: NodeRole
+) -> JoinClusterReply
+    needs { std.sys.Net, PeerAuth }
+    fails { DbError }
+{
+    let b = std.bytes.Bytes.new()
+    b.push_byte(rpc_tag_join_cluster())
+    push_str_lp(mut b, self_peer_addr)
+    b.push_byte(role_to_u8(role))
+    let req = std.bytes.Bytes.into_vec(move b)
+    let resp = cluster_rpc_call(seed_addr, req.view_of())?
+    decode_join_reply(resp.view_of())?
+}
+
+/// Client RPC: fetches the latest `CatalogState` + `TableSchema`s from a peer node.
+pub fn rpc_get_cluster_state(peer_addr: std.sys.SocketAddr) -> ClusterMetaPacket
+    needs { std.sys.Net, PeerAuth }
+    fails { DbError }
+{
+    let req: [u8; 1] = [rpc_tag_get_cluster_state()]
+    let resp = cluster_rpc_call(peer_addr, req)?
+    decode_cluster_meta(resp.view_of())?
+}
+
+/// Client RPC: pushes updated `CatalogState` + `TableSchema`s to a peer node.
+pub fn rpc_sync_cluster_state(peer_addr: std.sys.SocketAddr, meta: ClusterMetaPacket)
+    needs { std.sys.Net, PeerAuth }
+    fails { DbError }
+{
+    let b = std.bytes.Bytes.new()
+    b.push_byte(rpc_tag_sync_cluster_state())
+    encode_catalog_into(mut b, meta.catalog)
+    encode_schemas_into(mut b, meta.schemas)
+    let req = std.bytes.Bytes.into_vec(move b)
+    let resp = cluster_rpc_call(peer_addr, req.view_of())?
+    if resp.len() == 0 || resp[0] == 0 {
+        fail .Io { msg: "SyncClusterState rejected by peer" }
+    }
+}
+
+/// Atomically persists table schemas (`schemas.bin`) locally AND mirrors to R2/S3 if configured
+/// so a brand-new stateless node can cold-boot straight from an existing bucket!
+pub fn save_schemas_file(data_dir: str, schemas: Vec<TableSchema>)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let body = std.bytes.Bytes.new()
+    encode_schemas_into(mut body, schemas)
+    let crc = std.hash.crc32c(body.view_of())
+    let out = std.bytes.Bytes.with_capacity(8 + body.len())
+    out.push_u32_be(crc)
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    let path = std.path.join(data_dir, "schemas.bin")
+    std.sys.Fs.write_atomic(path, out.view_of()) catch { e => fail io_err(e) }
+    if ObjectStore.is_configured() {
+        ObjectStore.put_object("_meta/schemas.bin", out.view_of())?
+    }
+}
+
+/// Loads persisted table schemas (`schemas.bin`) locally or from R2/S3 mirror on stateless boot.
+pub fn load_schemas_file(data_dir: str) -> Vec<TableSchema>
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let path = std.path.join(data_dir, "schemas.bin")
+    let exists = std.sys.Fs.exists(path) catch { e => fail io_err(e) }
+    let raw: Vec<u8> = if exists {
+        std.sys.Fs.read(path) catch { e => fail io_err(e) }
+    } else if ObjectStore.is_configured() {
+        match ObjectStore.get_object("_meta/schemas.bin")? {
+            .Some(bytes) => bytes
+            .None => return []
+        }
+    } else {
+        return []
+    }
+    if raw.len() < 8 {
+        fail .CorruptWal { at: 0 }
+    }
+    let want_crc = std.bytes.load_u32_be(raw.view_of(), 0)
+    let blen = std.bytes.load_u32_be(raw.view_of(), 4).to_u64()
+    if raw.len() != 8 + blen {
+        fail .CorruptWal { at: 4 }
+    }
+    let r = std.bytes.Reader.new(raw.view_of())
+    let _ = r.skip(8)
+    let .Some(body) = r.take(blen) else { fail .CorruptWal { at: 8 } }
+    if std.hash.crc32c(body) != want_crc {
+        fail .CorruptWal { at: 0 }
+    }
+    let br = std.bytes.Reader.new(body)
+    decode_schemas_from(mut br)?
+}
+
+/// Client RPC: installs a live-rebalanced shard snapshot on a target primary node over TCP.
+pub fn rpc_install_shard(target_addr: std.sys.SocketAddr, pkt: InstallShardPacket)
+    needs { std.sys.Net, PeerAuth }
+    fails { DbError }
+{
+    let req = encode_install_shard_req(pkt)
+    let resp = cluster_rpc_call(target_addr, req.view_of())?
+    if resp.len() == 0 || resp[0] == 0 {
+        fail .Io { msg: "InstallShard rejected by target node" }
+    }
+}
+
+pub fn rpc_tag_apply_kv() -> u8 { 13 }
+
+pub struct ApplyKvReq {
+    pub shard_id: ShardId,
+    pub key: Vec<u8>,
+    pub val: Vec<u8>,
+    pub is_delete: bool,
+}
+
+pub fn decode_apply_kv_req(raw: [u8]) -> ApplyKvReq fails { DbError } {
+    let r = std.bytes.Reader.new(raw)
+    let _ = r.skip(1)
+    let .Some(sid) = r.u64_be() else { fail .CorruptWal { at: 1 } }
+    let .Some(del_b) = r.u8() else { fail .CorruptWal { at: 9 } }
+    let .Some(klen) = r.u32_be() else { fail .CorruptWal { at: 10 } }
+    let .Some(kb) = r.take(klen.to_u64()) else { fail .CorruptWal { at: 14 } }
+    let .Some(vlen) = r.u32_be() else { fail .CorruptWal { at: 14 } }
+    let .Some(vb) = r.take(vlen.to_u64()) else { fail .CorruptWal { at: 18 } }
+    ApplyKvReq {
+        shard_id: ShardId { raw: sid },
+        key: kb.to_vec(),
+        val: vb.to_vec(),
+        is_delete: del_b != 0,
+    }
+}
+
+/// Client RPC: applies a single committed 2PC KV put or delete to a remote shard primary.
+pub fn rpc_apply_kv(target_addr: std.sys.SocketAddr, req: ApplyKvReq)
+    needs { std.sys.Net, PeerAuth }
+    fails { DbError }
+{
+    let b = std.bytes.Bytes.new()
+    b.push_byte(rpc_tag_apply_kv())
+    b.push_u64_be(req.shard_id.raw)
+    b.push_byte(if req.is_delete { 1 } else { 0 })
+    b.push_u32_be(req.key.len().to_u32())
+    b.push_bytes(req.key.view_of())
+    b.push_u32_be(req.val.len().to_u32())
+    b.push_bytes(req.val.view_of())
+    let resp = cluster_rpc_call(target_addr, b.view_of())?
+    if resp.len() == 0 || resp[0] == 0 {
+        fail .Io { msg: "ApplyKv rejected by remote shard primary" }
+    }
+}
+
+pub fn rpc_tag_col_partial_agg() -> u8 { 14 }
+pub fn rpc_tag_col_sync() -> u8 { 15 }
+
+/// Client RPC: runs a columnar partial aggregate (`COUNT`/`SUM`/`MIN`/`MAX`/`AVG`/`GROUP BY`)
+/// on a remote shard Primary and returns raw mergeable `PartialAggResult`.
+pub fn rpc_col_partial_agg(target_addr: std.sys.SocketAddr, sql_clean: str) -> PartialAggResult
+    needs { std.sys.Net, PeerAuth }
+    fails { DbError }
+{
+    let b = std.bytes.Bytes.new()
+    b.push_byte(rpc_tag_col_partial_agg())
+    b.push_u32_be(sql_clean.len().to_u32())
+    b.push_str(sql_clean)
+    let resp = cluster_rpc_call(target_addr, b.view_of())?
+    decode_partial_agg_result(resp.view_of())?
+}
+
+pub struct ColSyncReply {
+    pub changed: bool,
+    pub rev: u64,
+    pub rows: Vec<SqlRow>,
+}
+
+pub fn encode_col_sync_unchanged() -> Vec<u8> {
+    [1u8]
+}
+
+pub fn encode_col_sync_rows(rev: u64, rows: Vec<SqlRow>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(2) // changed
+    b.push_u64_be(rev)
+    b.push_u32_be(rows.len().to_u32())
+    for i in 0..rows.len() {
+        let enc = encode_row_values(rows[i].values)
+        b.push_u32_be(enc.len().to_u32())
+        b.push_bytes(enc.view_of())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Client RPC: checks if a primary's columnar table revision changed; if so, streams its live rows.
+pub fn rpc_col_sync(target_addr: std.sys.SocketAddr, table_name: str, known_rev: u64) -> ColSyncReply
+    needs { std.sys.Net, PeerAuth }
+    fails { DbError }
+{
+    let b = std.bytes.Bytes.new()
+    b.push_byte(rpc_tag_col_sync())
+    b.push_u32_be(table_name.len().to_u32())
+    b.push_str(table_name)
+    b.push_u64_be(known_rev)
+    let resp = cluster_rpc_call(target_addr, b.view_of())?
+    if resp.len() == 0 || resp[0] == 0 {
+        fail .Io { msg: "ColSync failed on remote primary" }
+    }
+    if resp[0] == 1 {
+        return ColSyncReply { changed: false, rev: known_rev, rows: [] }
+    }
+    let r = std.bytes.Reader.new(resp.view_of())
+    let _ = r.skip(1)
+    let .Some(rev) = r.u64_be() else { fail .CorruptWal { at: 1 } }
+    let .Some(rcnt) = r.u32_be() else { fail .CorruptWal { at: 9 } }
+    let rows: Vec<SqlRow> = []
+    for _i in 0..rcnt.to_u64() {
+        let .Some(rlen) = r.u32_be() else { fail .CorruptWal { at: 0 } }
+        let .Some(rb) = r.take(rlen.to_u64()) else { fail .CorruptWal { at: 0 } }
+        rows.push(SqlRow { values: decode_row_values(rb)? })
+    }
+    ColSyncReply { changed: true, rev: rev, rows: rows }
+}
+
+test "schemas.bin atomic persistence survives restart" {
+    provide { std.sys.MemFs, ObjectStore.Disabled } {
+        std.sys.Fs.make_dir_all("sdata")?
+        let custom_cfg = ColumnarConfig {
+            part_rows: 4096,
+            auto_compact_dead_pct: 15,
+            compression: CompressionCodec.None,
+            cache_columns: false,
+            hot_local_bytes: 256 * 1048576,
+            cold_tier: ColdTierMode.R2,
+            cold_only: true,
+            consistency: ColumnConsistency.Eventual,
+            publish_interval_s: 45,
+            ingest_wal: IngestWalMode.Batched,
+            sort_by: "tenant,id",
+        }
+        let schemas: Vec<TableSchema> = [
+            TableSchema {
+                name: "users",
+                columns: ["id", "tenant", "name"],
+                col_types: [ColType.Int64, ColType.Text, ColType.Text],
+                pk_idx: 0,
+                shard_idx: 1,
+                shard_hashed: false,
+                engine: TableEngine.Columnar,
+                col_config: custom_cfg.clone(),
+                indexes: [],
+            },
+        ]
+        save_schemas_file("sdata", schemas)?
+        let loaded = load_schemas_file("sdata")?
+        assert loaded.len() == 1
+        assert loaded[0].name == "users"
+        assert loaded[0].shard_idx == 1
+        assert loaded[0].col_config == custom_cfg
+    }
+}

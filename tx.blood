@@ -1,0 +1,320 @@
+namespace bloodsql
+
+// P0.3: ACID Multi-Statement Transactions (`BEGIN` / `COMMIT` / `ROLLBACK`)
+// with MVCC Snapshot Isolation, Read-Your-Own-Writes, and Crash-Safe Two-Phase Commit (`tx_2pc.wal`):
+//   - Phase 1 (PREPARE): durably logs full write-set with CRC32C before any shard is mutated.
+//   - Phase 2 (COMMIT):  durably logs commit decision (point of no return), then applies across shards.
+//   - Crash Recovery:    replays `Prepare + Commit` (without `Done`) idempotently; aborts `Prepare`-only!
+
+@derive(Eq)
+pub struct TxWrite {
+    pub table: str,
+    pub key: Vec<u8>,
+    pub val: Vec<u8>,
+    pub is_delete: bool,
+}
+
+/// Active multi-statement transaction state held per SQL client connection / session.
+pub struct TxSession {
+    pub active: bool,
+    pub tx_id: u64,
+    pub snapshot_lsns: Map<ShardId, Lsn>,
+    pub writes: Vec<TxWrite>,
+    pub col_sqls: Vec<str>,
+}
+
+pub fn TxSession.idle() -> TxSession {
+    TxSession {
+        active: false,
+        tx_id: 0,
+        snapshot_lsns: Map.new(),
+        writes: [],
+        col_sqls: [],
+    }
+}
+
+pub fn TxSession.begin(mut tx: TxSession, tx_id: u64, snapshots: Map<ShardId, Lsn>) fails { DbError } {
+    if tx.active {
+        fail .MalformedSql { msg: "transaction already active (nested BEGIN not supported)" }
+    }
+    tx.active = true
+    tx.tx_id = tx_id
+    tx.snapshot_lsns = snapshots.clone()
+    tx.writes.clear()
+    tx.col_sqls.clear()
+}
+
+pub fn TxSession.reset(mut tx: TxSession) {
+    tx.active = false
+    tx.tx_id = 0
+    tx.snapshot_lsns = Map.new()
+    tx.writes.clear()
+    tx.col_sqls.clear()
+}
+
+/// Buffers a Put or Delete into the transaction's private write-set (overwriting any prior op on same key).
+pub fn TxSession.stage_write(mut tx: TxSession, w: TxWrite) {
+    for i in 0..tx.writes.len() {
+        if tx.writes[i].key == w.key {
+            tx.writes[i] = w.clone()
+            return
+        }
+    }
+    tx.writes.push(w.clone())
+}
+
+/// Checks the transaction's private write-set for Read-Your-Own-Writes before falling back to snapshot.
+/// Returns `.Some(.Some(val))` for staged Put, `.Some(.None)` for staged Delete, `.None` if untouched.
+pub fn TxSession.lookup_staged(tx: TxSession, key: [u8]) -> Option<Option<Vec<u8>>> {
+    for i in 0..tx.writes.len() {
+        if tx.writes[i].key.view_of() == key {
+            if tx.writes[i].is_delete {
+                return .Some(.None)
+            }
+            return .Some(.Some(tx.writes[i].val.clone()))
+        }
+    }
+    .None
+}
+
+priv fn bytes_starts_with(haystack: [u8], prefix: [u8]) -> bool {
+    if haystack.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if haystack[i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Extracts `shard_val` from an encoded row key `t/<table>/<shard_val>/<pk>`.
+pub fn extract_shard_val_from_key(key: [u8]) -> Option<str> {
+    let s_res = try std.bytes.to_str(key)
+    let .Ok(s) = s_res else { return .None }
+    let parts = s.split("/")
+    if parts.len() >= 4 && parts[0] == "t" {
+        return .Some(parts[2].clone())
+    }
+    .None
+}
+
+/// Overlays staged transaction writes onto a snapshot prefix scan result (Read-Your-Own-Writes).
+pub fn TxSession.overlay_scan(tx: TxSession, prefix: [u8], base: Vec<KvPair>) -> Vec<KvPair> {
+    let out: Vec<KvPair> = []
+    for i in 0..base.len() {
+        let k = base[i].key
+        match tx.lookup_staged(k.view_of()) {
+            .Some(.None) => () // deleted in this transaction
+            .Some(.Some(new_v)) => out.push(KvPair { key: k.clone(), val: new_v })
+            .None => out.push(base[i].clone())
+        }
+    }
+    // Append newly inserted keys matching `prefix` that were not in `base`
+    for wi in 0..tx.writes.len() {
+        let w = tx.writes[wi]
+        if w.is_delete || !bytes_starts_with(w.key.view_of(), prefix) {
+            continue
+        }
+        let seen = for i in 0..out.len() {
+            if out[i].key == w.key { break true }
+        } else { false }
+        if !seen {
+            out.push(KvPair { key: w.key.clone(), val: w.val.clone() })
+        }
+    }
+    out
+}
+
+priv fn tx_tag_prepare() -> u8 { 1 }
+priv fn tx_tag_commit() -> u8 { 2 }
+priv fn tx_tag_abort() -> u8 { 3 }
+priv fn tx_tag_done() -> u8 { 4 }
+
+pub fn tx_2pc_log_path(data_dir: str) -> str {
+    std.path.join(data_dir, "tx_2pc.wal")
+}
+
+priv fn append_2pc_frame(data_dir: str, payload: [u8], sync_mode: u8)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
+    let crc = std.hash.crc32c(payload)
+    let out = std.bytes.Bytes.with_capacity(8 + payload.len())
+    out.push_u32_be(crc)
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(payload)
+    let fd = std.sys.Fs.open(tx_2pc_log_path(data_dir), std.sys.OpenHow.Append) catch { e => fail io_err(e) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.write_all(fd, out.view_of()) catch { e => fail io_err(e) }
+    if sync_mode == 1 {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered) catch { e => fail io_err(e) }
+    } else if sync_mode == 2 {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable) catch { e => fail io_err(e) }
+    }
+}
+
+/// Phase 1: durably records `PREPARE(tx_id, writes)` in `tx_2pc.wal`.
+pub fn log_2pc_prepare(data_dir: str, tx_id: u64, writes: Vec<TxWrite>, sync_mode: u8)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let b = std.bytes.Bytes.new()
+    b.push_byte(tx_tag_prepare())
+    b.push_u64_be(tx_id)
+    b.push_u32_be(writes.len().to_u32())
+    for i in 0..writes.len() {
+        let w = writes[i]
+        b.push_u32_be(w.table.len().to_u32())
+        b.push_str(w.table)
+        b.push_u32_be(w.key.len().to_u32())
+        b.push_bytes(w.key.view_of())
+        b.push_byte(if w.is_delete { 1 } else { 0 })
+        b.push_u32_be(w.val.len().to_u32())
+        b.push_bytes(w.val.view_of())
+    }
+    append_2pc_frame(data_dir, b.view_of(), sync_mode)?
+}
+
+/// Phase 2: durably records `COMMIT(tx_id)` decision (point of no return).
+pub fn log_2pc_commit(data_dir: str, tx_id: u64, sync_mode: u8)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let b = std.bytes.Bytes.with_capacity(9)
+    b.push_byte(tx_tag_commit())
+    b.push_u64_be(tx_id)
+    append_2pc_frame(data_dir, b.view_of(), sync_mode)?
+}
+
+/// Records `ABORT(tx_id)` if Phase 1 fails before commit decision.
+pub fn log_2pc_abort(data_dir: str, tx_id: u64, sync_mode: u8)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let b = std.bytes.Bytes.with_capacity(9)
+    b.push_byte(tx_tag_abort())
+    b.push_u64_be(tx_id)
+    append_2pc_frame(data_dir, b.view_of(), sync_mode)?
+}
+
+/// Records `DONE(tx_id)` once all shards have applied the committed transaction.
+pub fn log_2pc_done(data_dir: str, tx_id: u64)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let b = std.bytes.Bytes.with_capacity(9)
+    b.push_byte(tx_tag_done())
+    b.push_u64_be(tx_id)
+    append_2pc_frame(data_dir, b.view_of(), 0)?
+}
+
+pub struct Pending2pcTx {
+    pub tx_id: u64,
+    pub writes: Vec<TxWrite>,
+}
+
+/// Crash Recovery for `tx_2pc.wal`:
+///   - Any transaction with `PREPARE` + `COMMIT` (and no `DONE`) is returned for idempotent replay.
+///   - Any transaction with only `PREPARE` (crashed before commit decision) or `ABORT` is discarded!
+pub fn recover_committed_2pc_txs(data_dir: str) -> Vec<Pending2pcTx>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let path = tx_2pc_log_path(data_dir)
+    let exists = std.sys.Fs.exists(path) catch { e => fail io_err(e) }
+    if !exists {
+        return []
+    }
+    let raw = std.sys.Fs.read(path) catch { e => fail io_err(e) }
+    let r = std.bytes.Reader.new(raw.view_of())
+
+    let prepared: Map<u64, Vec<TxWrite>> = Map.new()
+    let committed_ids: Vec<u64> = []
+    let done_or_aborted: Map<u64, bool> = Map.new()
+
+    while r.remaining() >= 8 {
+        let .Some(want_crc) = r.u32_be() else { break }
+        let .Some(plen_u32) = r.u32_be() else { break }
+        let plen = plen_u32.to_u64()
+        if r.remaining() < plen { break }
+        let .Some(payload) = r.take(plen) else { break }
+        if std.hash.crc32c(payload) != want_crc { break }
+
+        let pr = std.bytes.Reader.new(payload)
+        let .Some(tag) = pr.u8() else { break }
+        let .Some(tx_id) = pr.u64_be() else { break }
+        if tag == tx_tag_prepare() {
+            let .Some(wcount) = pr.u32_be() else { break }
+            let ws: Vec<TxWrite> = []
+            let ok = for _i in 0..wcount.to_u64() {
+                let .Some(tlen) = pr.u32_be() else { break false }
+                let .Some(tbytes) = pr.take(tlen.to_u64()) else { break false }
+                let t_res = try std.bytes.to_str(tbytes)
+                let .Ok(tname) = t_res else { break false }
+                let .Some(klen) = pr.u32_be() else { break false }
+                let .Some(kbytes) = pr.take(klen.to_u64()) else { break false }
+                let .Some(del_b) = pr.u8() else { break false }
+                let .Some(vlen) = pr.u32_be() else { break false }
+                let .Some(vbytes) = pr.take(vlen.to_u64()) else { break false }
+                ws.push(TxWrite {
+                    table: tname,
+                    key: kbytes.to_vec(),
+                    val: vbytes.to_vec(),
+                    is_delete: del_b != 0,
+                })
+            } else {
+                true
+            }
+            if ok {
+                prepared.insert(tx_id, ws)
+            }
+        } else if tag == tx_tag_commit() {
+            committed_ids.push(tx_id)
+        } else if tag == tx_tag_abort() || tag == tx_tag_done() {
+            done_or_aborted.insert(tx_id, true)
+        }
+    }
+
+    let out: Vec<Pending2pcTx> = []
+    for i in 0..committed_ids.len() {
+        let tid = committed_ids[i]
+        if done_or_aborted.lookup(tid).is_some() {
+            continue
+        }
+        if prepared.lookup(tid) is .Some(ws) {
+            out.push(Pending2pcTx { tx_id: tid, writes: ws.clone() })
+        }
+    }
+    out
+}
+
+test "2PC crash recovery: uncommitted PREPARE aborts, committed PREPARE+COMMIT replays, DONE skipped" {
+    provide { std.sys.MemFs } {
+        let w1: Vec<TxWrite> = [TxWrite { table: "acct", key: std.bytes.of_str("t/acct/a/1"), val: std.bytes.of_str("100"), is_delete: false }]
+        let w2: Vec<TxWrite> = [
+            TxWrite { table: "acct", key: std.bytes.of_str("t/acct/a/1"), val: std.bytes.of_str("50"), is_delete: false },
+            TxWrite { table: "acct", key: std.bytes.of_str("t/acct/z/2"), val: std.bytes.of_str("150"), is_delete: false },
+        ]
+        let w3: Vec<TxWrite> = [TxWrite { table: "acct", key: std.bytes.of_str("t/acct/a/3"), val: std.bytes.of_str("999"), is_delete: false }]
+
+        // Tx 1: Prepare + Commit + Done (already finished)
+        log_2pc_prepare("tx_data", 1, w1, 0)?
+        log_2pc_commit("tx_data", 1, 0)?
+        log_2pc_done("tx_data", 1)?
+
+        // Tx 2: Prepare + Commit, CRASH before Done -> MUST replay!
+        log_2pc_prepare("tx_data", 2, w2, 0)?
+        log_2pc_commit("tx_data", 2, 0)?
+
+        // Tx 3: Prepare only, CRASH before Commit -> MUST abort (not returned)!
+        log_2pc_prepare("tx_data", 3, w3, 0)?
+
+        let pending = recover_committed_2pc_txs("tx_data")?
+        assert pending.len() == 1
+        assert pending[0].tx_id == 2
+        assert pending[0].writes.len() == 2
+    }
+}

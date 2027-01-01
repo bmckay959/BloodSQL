@@ -1,0 +1,533 @@
+namespace bloodsql
+
+// Binary peer-to-peer RPC protocol over TCP (`std.sys.Net`).
+// Framing: `[len: u32_be][tag: u8][payload...]`
+// Supports:
+//   - `Ping` (liveness + node info)
+//   - `PullWal` (Primary -> Read-Only Replica raw WAL frame streaming)
+//   - `GetSnapshot` (bootstrap a new Read-Only Replica over TCP)
+//   - `ExecSql` (remote SQL execution / write forwarding from RO replica -> Primary)
+//   - `Shutdown` (clean server stop)
+
+priv fn rpc_ping() -> u8 { 1 }
+priv fn rpc_pull_wal() -> u8 { 2 }
+priv fn rpc_get_snapshot() -> u8 { 3 }
+priv fn rpc_exec_sql() -> u8 { 4 }
+priv fn rpc_shutdown() -> u8 { 99 }
+
+pub struct SnapshotPacket {
+    pub epoch: u64,
+    pub lsn: Lsn,
+    pub entries: Vec<MvccEntry>,
+}
+
+pub struct RemoteSqlReply {
+    pub ok: bool,
+    pub message: str,
+    pub columns: Vec<str>,
+    pub rows: Vec<SqlRow>,
+}
+
+/// Reads exactly `need` bytes from a blocking TCP socket into a `Vec<u8>`.
+pub fn tcp_read_exact(fd: std.os.Fd, need: u64) -> Vec<u8>
+    needs { std.sys.Net }
+    fails { DbError }
+{
+    let buf = std.bytes.Bytes.with_capacity(need)
+    while buf.len() < need {
+        let rem = need - buf.len()
+        let got = std.sys.Net.recv_upto(fd, mut buf, rem) catch { e => fail io_err(e) }
+        if got == 0 {
+            fail .Io { msg: "unexpected EOF on TCP socket" }
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Writes one length-prefixed RPC frame (`[len: u32_be][payload...]`).
+pub fn tcp_write_frame(fd: std.os.Fd, payload: [u8])
+    needs { std.sys.Net }
+    fails { DbError }
+{
+    let hdr = std.bytes.Bytes.with_capacity(4 + payload.len())
+    hdr.push_u32_be(payload.len().to_u32())
+    hdr.push_bytes(payload)
+    std.sys.Net.send(fd, hdr.view_of()) catch { e => fail io_err(e) }
+}
+
+/// Reads one length-prefixed RPC frame (`[len: u32_be][payload...]`).
+pub fn tcp_read_frame(fd: std.os.Fd) -> Vec<u8>
+    needs { std.sys.Net }
+    fails { DbError }
+{
+    let hdr = tcp_read_exact(fd, 4)?
+    let body_len = std.bytes.load_u32_be(hdr.view_of(), 0).to_u64()
+    if body_len == 0 {
+        return []
+    }
+    tcp_read_exact(fd, body_len)?
+}
+
+priv fn encode_pull_wal_req(shard: ShardId, after_lsn: Lsn) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(rpc_pull_wal())
+    b.push_u64_be(shard.raw)
+    b.push_u64_be(after_lsn.raw)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_wal_batch_resp(frames: Vec<Vec<u8>>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(1) // ok
+    b.push_u32_be(frames.len().to_u32())
+    for i in 0..frames.len() {
+        b.push_u32_be(frames[i].len().to_u32())
+        b.push_bytes(frames[i].view_of())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_wal_batch_resp(raw: [u8]) -> Vec<Vec<u8>> fails { DbError } {
+    let r = std.bytes.Reader.new(raw)
+    let .Some(ok) = r.u8() else { fail .CorruptWal { at: 0 } }
+    if ok == 0 {
+        fail .Io { msg: "remote PullWal error" }
+    }
+    let .Some(count) = r.u32_be() else { fail .CorruptWal { at: 1 } }
+    let out: Vec<Vec<u8>> = []
+    for _i in 0..count.to_u64() {
+        let .Some(flen) = r.u32_be() else { fail .CorruptWal { at: 1 } }
+        let .Some(fs) = r.take(flen.to_u64()) else { fail .CorruptWal { at: 1 } }
+        out.push(fs.to_vec())
+    }
+    out
+}
+
+pub fn encode_snapshot_resp(snap: SnapshotPacket) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(1)
+    b.push_u64_be(snap.epoch)
+    b.push_u64_be(snap.lsn.raw)
+    b.push_u32_be(snap.entries.len().to_u32())
+    for i in 0..snap.entries.len() {
+        let e = snap.entries[i]
+        b.push_u32_be(e.key.len().to_u32())
+        b.push_bytes(e.key.view_of())
+        b.push_u64_be(e.lsn.raw)
+        b.push_byte(if e.deleted { 1 } else { 0 })
+        b.push_u32_be(e.val.len().to_u32())
+        b.push_bytes(e.val.view_of())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_snapshot_resp(raw: [u8]) -> SnapshotPacket fails { DbError } {
+    let r = std.bytes.Reader.new(raw)
+    let .Some(ok) = r.u8() else { fail .CorruptWal { at: 0 } }
+    if ok == 0 { fail .Io { msg: "remote GetSnapshot error" } }
+    let .Some(epoch) = r.u64_be() else { fail .CorruptWal { at: 1 } }
+    let .Some(lsn_raw) = r.u64_be() else { fail .CorruptWal { at: 1 } }
+    let .Some(count) = r.u32_be() else { fail .CorruptWal { at: 1 } }
+    let entries: Vec<MvccEntry> = []
+    for _i in 0..count.to_u64() {
+        let .Some(klen) = r.u32_be() else { fail .CorruptWal { at: 1 } }
+        let .Some(ks) = r.take(klen.to_u64()) else { fail .CorruptWal { at: 1 } }
+        let .Some(el) = r.u64_be() else { fail .CorruptWal { at: 1 } }
+        let .Some(del) = r.u8() else { fail .CorruptWal { at: 1 } }
+        let .Some(vlen) = r.u32_be() else { fail .CorruptWal { at: 1 } }
+        let .Some(vs) = r.take(vlen.to_u64()) else { fail .CorruptWal { at: 1 } }
+        entries.push(MvccEntry {
+            key: ks.to_vec(),
+            lsn: Lsn { raw: el },
+            deleted: del != 0,
+            val: vs.to_vec(),
+        })
+    }
+    SnapshotPacket { epoch: epoch, lsn: Lsn { raw: lsn_raw }, entries: entries }
+}
+
+pub fn encode_sql_reply(rep: RemoteSqlReply) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(if rep.ok { 1 } else { 0 })
+    b.push_u32_be(rep.message.len().to_u32())
+    b.push_str(rep.message)
+    b.push_u32_be(rep.columns.len().to_u32())
+    for i in 0..rep.columns.len() {
+        b.push_u32_be(rep.columns[i].len().to_u32())
+        b.push_str(rep.columns[i])
+    }
+    b.push_u32_be(rep.rows.len().to_u32())
+    for i in 0..rep.rows.len() {
+        let enc = encode_row_values(rep.rows[i].values)
+        b.push_u32_be(enc.len().to_u32())
+        b.push_bytes(enc.view_of())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_sql_reply(raw: [u8]) -> RemoteSqlReply fails { DbError } {
+    let r = std.bytes.Reader.new(raw)
+    let .Some(ok_b) = r.u8() else { fail .CorruptWal { at: 0 } }
+    let .Some(mlen) = r.u32_be() else { fail .CorruptWal { at: 1 } }
+    let .Some(ms) = r.take(mlen.to_u64()) else { fail .CorruptWal { at: 1 } }
+    let msg = std.bytes.to_str(ms) catch { _ => fail .MalformedSql { msg: "invalid utf8 in reply message" } }
+    let .Some(ccount) = r.u32_be() else { fail .CorruptWal { at: 1 } }
+    let cols: Vec<str> = []
+    for _i in 0..ccount.to_u64() {
+        let .Some(clen) = r.u32_be() else { fail .CorruptWal { at: 1 } }
+        let .Some(cs) = r.take(clen.to_u64()) else { fail .CorruptWal { at: 1 } }
+        let col = std.bytes.to_str(cs) catch { _ => fail .MalformedSql { msg: "invalid utf8 in column name" } }
+        cols.push(col)
+    }
+    let .Some(rcount) = r.u32_be() else { fail .CorruptWal { at: 1 } }
+    let rows: Vec<SqlRow> = []
+    for _i in 0..rcount.to_u64() {
+        let .Some(rlen) = r.u32_be() else { fail .CorruptWal { at: 1 } }
+        let .Some(rs) = r.take(rlen.to_u64()) else { fail .CorruptWal { at: 1 } }
+        let vals = decode_row_values(rs)?
+        rows.push(SqlRow { values: vals })
+    }
+    RemoteSqlReply { ok: ok_b != 0, message: msg, columns: cols, rows: rows }
+}
+
+/// Handles one peer RPC request against a `BloodSql` instance.
+/// Returns `(response_bytes, should_shutdown)`.
+priv fn handle_peer_request(mut db: BloodSql, req: [u8], now_ms: u64) -> (Vec<u8>, bool)
+    needs { std.sys.Fs, WalSink, ObjectStore }
+{
+    if req.len() == 0 {
+        return ([0u8], false)
+    }
+    let tag = req[0]
+    if tag == rpc_shutdown() {
+        return ([1u8], true)
+    }
+    if tag == rpc_ping() {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(1)
+        b.push_u64_be(db.cluster.catalog.shards.len())
+        return (std.bytes.Bytes.into_vec(move b), false)
+    }
+    if tag == rpc_pull_wal() {
+        let r = std.bytes.Reader.new(req)
+        let _ = r.skip(1)
+        let .Some(sid_raw) = r.u64_be() else { return ([0u8], false) }
+        let .Some(after_raw) = r.u64_be() else { return ([0u8], false) }
+        let sid = ShardId { raw: sid_raw }
+        let after = Lsn { raw: after_raw }
+        for ni in 0..db.cluster.nodes.len() {
+            if db.cluster.nodes[ni].find_shard_idx(sid) is .Some(si) {
+                let frames = db.cluster.nodes[ni].shards[si].wal.frames_after(after)
+                return (encode_wal_batch_resp(frames), false)
+            }
+        }
+        return ([0u8], false)
+    }
+    if tag == rpc_get_snapshot() {
+        let r = std.bytes.Reader.new(req)
+        let _ = r.skip(1)
+        let .Some(sid_raw) = r.u64_be() else { return ([0u8], false) }
+        let sid = ShardId { raw: sid_raw }
+        for ni in 0..db.cluster.nodes.len() {
+            if db.cluster.nodes[ni].find_shard_idx(sid) is .Some(si) {
+                let eng = db.cluster.nodes[ni].shards[si]
+                let all_res = try eng.all_entries()
+                if all_res is .Ok(entries) {
+                    let snap = SnapshotPacket {
+                        epoch: eng.epoch,
+                        lsn: eng.applied_lsn,
+                        entries: entries,
+                    }
+                    return (encode_snapshot_resp(snap), false)
+                }
+            }
+        }
+        return ([0u8], false)
+    }
+    if tag == rpc_exec_sql() {
+        let r = std.bytes.Reader.new(req)
+        let _ = r.skip(1)
+        let .Some(slen) = r.u32_be() else { return ([0u8], false) }
+        let .Some(sbytes) = r.take(slen.to_u64()) else { return ([0u8], false) }
+        let sql_res = try std.bytes.to_str(sbytes)
+        let .Ok(sql_text) = sql_res else {
+            return (encode_sql_reply(RemoteSqlReply {
+                ok: false,
+                message: "invalid utf8 in SQL request",
+                columns: [],
+                rows: [],
+            }), false)
+        }
+        let res = try db.exec(sql_text, now_ms)
+        let reply = match res {
+            .Ok(qr) => match qr {
+                .Created { table, shard_col } => RemoteSqlReply {
+                    ok: true,
+                    message: "CREATED $table SHARD BY $shard_col",
+                    columns: [],
+                    rows: [],
+                }
+                .Altered { table, summary } => RemoteSqlReply {
+                    ok: true,
+                    message: "ALTER TABLE $table ($summary)",
+                    columns: [],
+                    rows: [],
+                }
+                .Inserted { shard, primary, lsn } => RemoteSqlReply {
+                    ok: true,
+                    message: "INSERT 1 (shard=${shard.raw} primary=${primary.raw} lsn=${lsn.raw})",
+                    columns: [],
+                    rows: [],
+                }
+                .BatchInserted { count } => RemoteSqlReply {
+                    ok: true,
+                    message: "INSERT 0 $count",
+                    columns: [],
+                    rows: [],
+                }
+                .Updated { shard, primary, lsn } => RemoteSqlReply {
+                    ok: true,
+                    message: "UPDATE 1 (shard=${shard.raw} primary=${primary.raw} lsn=${lsn.raw})",
+                    columns: [],
+                    rows: [],
+                }
+                .ColUpdated { count } => RemoteSqlReply {
+                    ok: true,
+                    message: "UPDATE $count",
+                    columns: [],
+                    rows: [],
+                }
+                .Deleted { shard, primary, lsn } => RemoteSqlReply {
+                    ok: true,
+                    message: "DELETE 1 (shard=${shard.raw} primary=${primary.raw} lsn=${lsn.raw})",
+                    columns: [],
+                    rows: [],
+                }
+                .ColDeleted { count } => RemoteSqlReply {
+                    ok: true,
+                    message: "DELETE $count",
+                    columns: [],
+                    rows: [],
+                }
+                .Flushed { table, parts, disk_bytes, raw_bytes } => RemoteSqlReply {
+                    ok: true,
+                    message: "FLUSH $table parts=$parts disk=$disk_bytes raw=$raw_bytes",
+                    columns: [],
+                    rows: [],
+                }
+                .Compacted { table, live_rows, parts, disk_bytes } => RemoteSqlReply {
+                    ok: true,
+                    message: "COMPACT $table live=$live_rows parts=$parts disk=$disk_bytes",
+                    columns: [],
+                    rows: [],
+                }
+                .Rows { columns, rows, .. } => RemoteSqlReply {
+                    ok: true,
+                    message: "SELECT ${rows.len()}",
+                    columns: columns,
+                    rows: rows,
+                }
+                .TxBegun => RemoteSqlReply {
+                    ok: true,
+                    message: "BEGIN",
+                    columns: [],
+                    rows: [],
+                }
+                .TxCommitted { writes } => RemoteSqlReply {
+                    ok: true,
+                    message: "COMMIT ($writes)",
+                    columns: [],
+                    rows: [],
+                }
+                .TxRolledBack => RemoteSqlReply {
+                    ok: true,
+                    message: "ROLLBACK",
+                    columns: [],
+                    rows: [],
+                }
+                .Dropped { table } => RemoteSqlReply { ok: true, message: "DROP TABLE $table", columns: [], rows: [] }
+                .Truncated { table } => RemoteSqlReply { ok: true, message: "TRUNCATE TABLE $table", columns: [], rows: [] }
+                .IndexCreated { name, table, col } => RemoteSqlReply { ok: true, message: "CREATE INDEX $name ON $table ($col)", columns: [], rows: [] }
+                .Presplit { table, shards } => RemoteSqlReply { ok: true, message: "PRESPLIT $table ($shards shards)", columns: [], rows: [] }
+            }
+            .Err(e) => RemoteSqlReply {
+                ok: false,
+                message: std.text.show(e),
+                columns: [],
+                rows: [],
+            }
+        }
+        return (encode_sql_reply(reply), false)
+    }
+    ([0u8], false)
+}
+
+/// Runs a TCP peer RPC accept loop on an already-bound listener until `Shutdown` is received.
+priv fn serve_peer_listener(
+    listener: std.os.Fd,
+    state: std.sync.Mutex<BloodSql>
+)
+    needs { std.sys.Net, std.sys.Fs, WalSink, ObjectStore }
+    fails { DbError }
+{
+    let running = true
+    while running {
+        let conn = std.sys.Net.accept(listener) catch { e => fail io_err(e) }
+        let req_res = try tcp_read_frame(conn)
+        if req_res is .Ok(req) {
+            let (resp, stop) = state.with { mut db =>
+                handle_peer_request(mut db, req.view_of(), 1000)
+            }
+            let write_res = try tcp_write_frame(conn, resp.view_of())
+            if write_res is .Err(_) {
+                // Client disconnected before reading reply; continue serving other peers
+                running = !stop
+            } else if stop {
+                running = false
+            }
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+priv fn peer_roundtrip(addr: std.sys.SocketAddr, payload: [u8]) -> Vec<u8>
+    needs { std.sys.Net, PeerAuth }
+    fails { DbError }
+{
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { e => fail io_err(e) }
+    let wire = peer_wrap_auth(PeerAuth.secret(), payload)
+    let write_res = try tcp_write_frame(fd, wire.view_of())
+    if write_res is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    let read_res = try tcp_read_frame(fd)
+    std.sys.Net.close_quiet(move fd)
+    match read_res {
+        .Ok(resp) => resp
+        .Err(e) => fail e
+    }
+}
+
+/// Client helper: pulls pending raw WAL frames for `shard` strictly after `after_lsn` over TCP.
+pub fn peer_pull_wal(addr: std.sys.SocketAddr, shard: ShardId, after_lsn: Lsn) -> Vec<Vec<u8>>
+    needs { std.sys.Net, PeerAuth }
+    fails { DbError }
+{
+    let req = encode_pull_wal_req(shard, after_lsn)
+    let resp = peer_roundtrip(addr, req.view_of())?
+    decode_wal_batch_resp(resp.view_of())?
+}
+
+/// Client helper: fetches a full MVCC snapshot for `shard` over TCP to bootstrap a new replica.
+pub fn peer_get_snapshot(addr: std.sys.SocketAddr, shard: ShardId) -> SnapshotPacket
+    needs { std.sys.Net, PeerAuth }
+    fails { DbError }
+{
+    let b = std.bytes.Bytes.new()
+    b.push_byte(rpc_get_snapshot())
+    b.push_u64_be(shard.raw)
+    let req = std.bytes.Bytes.into_vec(move b)
+    let resp = peer_roundtrip(addr, req.view_of())?
+    decode_snapshot_resp(resp.view_of())?
+}
+
+/// Client helper: executes a SQL statement on a remote BloodSQL node over TCP.
+pub fn peer_exec_sql(addr: std.sys.SocketAddr, sql: str) -> RemoteSqlReply
+    needs { std.sys.Net, PeerAuth }
+    fails { DbError }
+{
+    let b = std.bytes.Bytes.new()
+    b.push_byte(rpc_exec_sql())
+    b.push_u32_be(sql.len().to_u32())
+    b.push_str(sql)
+    let req = std.bytes.Bytes.into_vec(move b)
+    let resp = peer_roundtrip(addr, req.view_of())?
+    decode_sql_reply(resp.view_of())?
+}
+
+/// Client helper: cleanly shuts down a running peer listener.
+pub fn peer_shutdown(addr: std.sys.SocketAddr)
+    needs { std.sys.Net, PeerAuth }
+    fails { DbError }
+{
+    let req: Vec<u8> = [rpc_shutdown()]
+    let _ = peer_roundtrip(addr, req.view_of())?
+}
+
+/// Pulls new WAL frames from a remote Primary over TCP and applies them to a local Read-Only shard.
+priv fn sync_replica_from_primary_tcp(
+    primary_addr: std.sys.SocketAddr,
+    mut replica_shard: ShardEngine
+) -> u64
+    needs { std.sys.Net, std.sys.Fs, WalSink, PeerAuth }
+    fails { DbError }
+{
+    let frames = peer_pull_wal(primary_addr, replica_shard.id, replica_shard.applied_lsn)?
+    let applied: u64 = 0
+    for i in 0..frames.len() {
+        let _ = replica_shard.apply_replicated(frames[i].view_of())?
+        applied += 1
+    }
+    applied
+}
+
+test "tcp peer transport: real socket SQL writes + WAL replication to read-only replica" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Pooled, ObjectStore.Disabled, PeerAuth.Open } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodsql_tcp_")?
+        defer { let _ = try tmp.close() }
+        let primary_dir = std.path.join(tmp.path(), "primary")
+        let replica_dir = std.path.join(tmp.path(), "replica")
+        std.sys.Fs.make_dir_all(replica_dir)?
+
+        let db = BloodSql.single_node(primary_dir, "127.0.0.1:0", 1000)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        let addr = std.sys.SocketAddr.localhost(port)
+        let state = std.sync.Mutex.new(move db)
+        defer { let _ = std.sync.Mutex.into_inner(move state) }
+
+        scope {
+            let srv = fork {
+                let _ = try serve_peer_listener(listener, state)
+            }
+            defer {
+                let _ = try peer_shutdown(addr)
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            // Execute SQL over real TCP against Primary
+            let r1 = peer_exec_sql(addr, "CREATE TABLE users (id INT, tenant TEXT, name TEXT) SHARD BY tenant")?
+            assert r1.ok
+            let r2 = peer_exec_sql(addr, "INSERT INTO users VALUES (1, 'acme', 'Alice')")?
+            assert r2.ok
+
+            // Bootstrap a brand-new Read-Only Replica via GetSnapshot over TCP
+            let snap = peer_get_snapshot(addr, ShardId { raw: 0 })?
+            assert snap.lsn.raw == 1
+            let ro_wal = std.path.join(replica_dir, "s0.wal")
+            let ro_shard = ShardEngine.from_snapshot(
+                ShardId { raw: 0 },
+                [],
+                [],
+                snap.epoch,
+                snap.lsn,
+                snap.entries,
+                ro_wal,
+            )?
+
+            // Write another row to Primary, then stream WAL over TCP to the Read-Only Replica!
+            let r3 = peer_exec_sql(addr, "INSERT INTO users VALUES (2, 'zeta', 'Zara')")?
+            assert r3.ok
+            let pulled = sync_replica_from_primary_tcp(addr, mut ro_shard)?
+            assert pulled == 1
+            assert ro_shard.applied_lsn.raw == 2
+
+            // Verify Read-Only Replica holds both rows locally!
+            let k2 = encode_row_key("users", "zeta", "2")
+            let raw_row = ro_shard.get_at(k2.view_of(), ro_shard.applied_lsn)?
+            assert raw_row is .Some(bytes) && decode_row_values(bytes.view_of())?[2] == "Zara"
+        }
+    }
+}

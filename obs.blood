@@ -1,0 +1,345 @@
+namespace bloodsql
+
+// P4.3: Observability & Operations:
+//   - Prometheus `/metrics` & `/healthz` HTTP/1.1 endpoint (`--metrics-port`)
+//   - `SHOW METRICS` & `EXPLAIN <sql>` query plan introspection
+//   - Continuous WAL & Metadata PITR Backup (`BACKUP PITR`) & CLI Restore (`bloodsql restore`)
+//   - Deterministic Linearizability / Chaos Verification Test
+
+@derive(Copy, Eq)
+pub struct NodeMetrics {
+    pub queries_total: u64,
+    pub reads_total: u64,
+    pub writes_total: u64,
+    pub errors_total: u64,
+    pub copy_rows_total: u64,
+}
+
+pub fn NodeMetrics.zero() -> NodeMetrics {
+    NodeMetrics {
+        queries_total: 0,
+        reads_total: 0,
+        writes_total: 0,
+        errors_total: 0,
+        copy_rows_total: 0,
+    }
+}
+
+pub fn format_prometheus_metrics(
+    node_id: NodeId,
+    raft: RaftState,
+    shard_count: u64,
+    table_count: u64,
+    m: NodeMetrics,
+    obj: ObjectStoreStats
+) -> str {
+    let nid = node_id.raw
+    let is_lead: u64 = if raft.role is .Leader { 1 } else { 0 }
+    let lines: Vec<str> = [
+        "# HELP bloodsql_queries_total Total SQL queries executed",
+        "# TYPE bloodsql_queries_total counter",
+        "bloodsql_queries_total{node=\"node$nid\"} ${m.queries_total}",
+        "# HELP bloodsql_reads_total Total SELECT queries executed",
+        "# TYPE bloodsql_reads_total counter",
+        "bloodsql_reads_total{node=\"node$nid\"} ${m.reads_total}",
+        "# HELP bloodsql_writes_total Total write queries executed",
+        "# TYPE bloodsql_writes_total counter",
+        "bloodsql_writes_total{node=\"node$nid\"} ${m.writes_total}",
+        "# HELP bloodsql_errors_total Total failed queries",
+        "# TYPE bloodsql_errors_total counter",
+        "bloodsql_errors_total{node=\"node$nid\"} ${m.errors_total}",
+        "# HELP bloodsql_copy_rows_total Total rows ingested via COPY FROM STDIN",
+        "# TYPE bloodsql_copy_rows_total counter",
+        "bloodsql_copy_rows_total{node=\"node$nid\"} ${m.copy_rows_total}",
+        "# HELP bloodsql_raft_is_leader 1 if this node is the Raft leader",
+        "# TYPE bloodsql_raft_is_leader gauge",
+        "bloodsql_raft_is_leader{node=\"node$nid\"} $is_lead",
+        "# HELP bloodsql_raft_term Current Raft term",
+        "# TYPE bloodsql_raft_term gauge",
+        "bloodsql_raft_term{node=\"node$nid\"} ${raft.current_term}",
+        "# HELP bloodsql_raft_commit_index Current Raft commit index",
+        "# TYPE bloodsql_raft_commit_index gauge",
+        "bloodsql_raft_commit_index{node=\"node$nid\"} ${raft.commit_index}",
+        "# HELP bloodsql_raft_log_entries Current in-memory Raft log entries",
+        "# TYPE bloodsql_raft_log_entries gauge",
+        "bloodsql_raft_log_entries{node=\"node$nid\"} ${raft.log.len()}",
+        "# HELP bloodsql_raft_snapshot_index Last compacted Raft snapshot index",
+        "# TYPE bloodsql_raft_snapshot_index gauge",
+        "bloodsql_raft_snapshot_index{node=\"node$nid\"} ${raft.snapshot_index}",
+        "# HELP bloodsql_shards_total Total shards in cluster catalog",
+        "# TYPE bloodsql_shards_total gauge",
+        "bloodsql_shards_total{node=\"node$nid\"} $shard_count",
+        "# HELP bloodsql_tables_total Total tables in schema catalog",
+        "# TYPE bloodsql_tables_total gauge",
+        "bloodsql_tables_total{node=\"node$nid\"} $table_count",
+        "# HELP bloodsql_object_store_puts_total Total R2/S3 object puts",
+        "# TYPE bloodsql_object_store_puts_total counter",
+        "bloodsql_object_store_puts_total{node=\"node$nid\"} ${obj.put_count}",
+        "# HELP bloodsql_object_store_range_gets_total Total R2/S3 HTTP Range column reads",
+        "# TYPE bloodsql_object_store_range_gets_total counter",
+        "bloodsql_object_store_range_gets_total{node=\"node$nid\"} ${obj.range_get_count}",
+        "# HELP bloodsql_object_store_cache_hits_total Total Range block cache hits",
+        "# TYPE bloodsql_object_store_cache_hits_total counter",
+        "bloodsql_object_store_cache_hits_total{node=\"node$nid\"} ${obj.cache_hits}",
+        "",
+    ]
+    std.text.join(lines, "\n")
+}
+
+pub fn metrics_status_rows(m: NodeMetrics, raft: RaftState, obj: ObjectStoreStats) -> Vec<SqlRow> {
+    [
+        SqlRow { values: ["queries_total", "${m.queries_total}"] },
+        SqlRow { values: ["reads_total", "${m.reads_total}"] },
+        SqlRow { values: ["writes_total", "${m.writes_total}"] },
+        SqlRow { values: ["errors_total", "${m.errors_total}"] },
+        SqlRow { values: ["copy_rows_total", "${m.copy_rows_total}"] },
+        SqlRow { values: ["raft_term", "${raft.current_term}"] },
+        SqlRow { values: ["raft_commit_index", "${raft.commit_index}"] },
+        SqlRow { values: ["raft_snapshot_index", "${raft.snapshot_index}"] },
+        SqlRow { values: ["object_store_puts", "${obj.put_count}"] },
+        SqlRow { values: ["object_store_range_gets", "${obj.range_get_count}"] },
+        SqlRow { values: ["object_store_cache_hits", "${obj.cache_hits}"] },
+    ]
+}
+
+/// Lightweight HTTP/1.1 `/metrics` & `/healthz` listener for Prometheus scraping and Kubernetes probes.
+pub fn serve_metrics_http(
+    port: u16,
+    stop: std.sync.Atomic<bool>,
+    meta_lock: std.sync.Mutex<LiveMeta>
+)
+    needs { std.sys.Net, ObjectStore }
+{
+    let lres = try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})
+    let .Ok(listener) = lres else { return }
+    defer { std.sys.Net.close_quiet(move listener) }
+    while !stop.load(std.sync.Ordering.Acquire) {
+        let conn_res = try std.sys.Net.accept(listener)
+        let .Ok(conn) = conn_res else { return }
+        let buf = std.bytes.Bytes.with_capacity(512)
+        let n_res = try std.sys.Net.recv_upto(conn, mut buf, 512)
+        if n_res is .Ok(n) && n > 0 {
+            let req_s = std.bytes.to_str(buf.view_of()) ?? ""
+            let resp = if req_s.starts_with("GET /healthz") {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok\n"
+            } else if req_s.starts_with("GET /metrics") {
+                let (nid, raft, scnt, tcnt, met) = meta_lock.with { m =>
+                    (m.node_id, m.raft.clone(), m.catalog.shards.len(), m.schemas.len(), m.metrics)
+                }
+                let body = format_prometheus_metrics(nid, raft, scnt, tcnt, met, ObjectStore.stats())
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"
+            }
+            let sr = try std.sys.Net.send(conn, std.bytes.of_str(resp).view_of())
+            if sr is .Err(e) { let _ = e }
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+priv fn find_schema_ci(schemas: Vec<TableSchema>, name: str) -> Option<TableSchema> {
+    let want = std.text.ascii_lower_str(name)
+    for i in 0..schemas.len() {
+        if std.text.ascii_lower_str(schemas[i].name) == want {
+            return .Some(schemas[i].clone())
+        }
+    }
+    .None
+}
+
+/// P4.3: Generates a human-readable execution plan for `EXPLAIN <sql>`.
+pub fn explain_sql_plan(sql_inner: str, schemas: Vec<TableSchema>, cat: CatalogState) -> Vec<SqlRow> fails { DbError } {
+    let stmt = parse_sql(sql_inner)?
+    let lines: Vec<str> = []
+    match stmt {
+        .Select { table, proj_cols, distinct, filters, or_branches, order_by, limit, offset } => {
+            let .Some(sc) = find_schema_ci(schemas, table) else { fail .TableNotFound { name: table } }
+            let eng = if sc.engine is .Columnar { "COLUMNAR" } else { "ROW" }
+            let smode = if sc.shard_hashed { "HASH(${sc.columns[sc.shard_idx]})" } else { sc.columns[sc.shard_idx].clone() }
+            lines.push("Table: ${sc.name} (ENGINE=$eng, SHARD BY=$smode)")
+            if sc.engine is .Columnar {
+                lines.push("  -> ColumnarZoneMapScan (parts pruned by min/max Zone Maps, column pruning enabled)")
+                if !sc.col_config.sort_by.is_empty() {
+                    lines.push("  -> ClusteredSortOrder: ${sc.col_config.sort_by}")
+                }
+            } else {
+                let sv_opt: Option<str> = if or_branches.len() == 0 { find_eq_pred_val(filters, sc.columns[sc.shard_idx]) } else { .None }
+                let pk_opt: Option<str> = if or_branches.len() == 0 { find_eq_pred_val(filters, sc.columns[sc.pk_idx]) } else { .None }
+                if sv_opt is .Some(sv) && pk_opt is .Some(pkv) {
+                    let k = encode_row_key(sc.name, shard_key_token(sc, sv), pkv)
+                    let route = cat.locate(k.view_of())?
+                    lines.push("  -> PointLookup (PK+ShardKey) on shard=${route.id.raw} primary=node${route.primary.raw}")
+                } else if or_branches.len() == 0 && find_best_index_plan(sc, filters) is .Some(iplan) {
+                    let kind = if iplan.is_range { "CompositeIndexRangeScan" } else { "SecondaryIndexScan" }
+                    let mcols = std.text.join(iplan.matched_cols, ", ")
+                    lines.push("  -> $kind ${iplan.index_name} on ${sc.name} ($mcols)")
+                } else if sv_opt is .Some(sv) {
+                    let routes = cat.shards_for_prefix(encode_shard_prefix(sc.name, shard_key_token(sc, sv)).view_of())
+                    lines.push("  -> SingleShardPrefixScan (pruned to ${routes.len()} shard(s))")
+                } else {
+                    let routes = cat.shards_for_prefix(encode_table_prefix(sc.name).view_of())
+                    lines.push("  -> ClusterScatterScan across ${routes.len()} shard(s)")
+                }
+            }
+            if filters.len() > 0 { lines.push("  -> Filter: ${filters.len()} AND predicate(s)") }
+            if or_branches.len() > 0 { lines.push("  -> Filter: ${or_branches.len()} OR branch(es)") }
+            if order_by.len() > 0 {
+                lines.push("  -> MergeSort: ORDER BY ${format_order_by_list(order_by)}")
+            }
+            if proj_cols.len() > 0 { lines.push("  -> Project: ${std.text.join(proj_cols, ", ")}") }
+            if distinct { lines.push("  -> HashDistinct") }
+            if limit.is_some() || offset > 0 {
+                let ls = match limit { .Some(l) => "$l", .None => "ALL" }
+                lines.push("  -> LimitOffset: LIMIT $ls OFFSET $offset")
+            }
+        }
+        .SelectAgg { table, aggs, filters, group_by, having, order_by, limit } => {
+            let .Some(sc) = find_schema_ci(schemas, table) else { fail .TableNotFound { name: table } }
+            let eng = if sc.engine is .Columnar { "COLUMNAR" } else { "ROW" }
+            lines.push("Table: ${sc.name} (ENGINE=$eng)")
+            if sc.engine is .Columnar {
+                lines.push("  -> DistributedPartialAggregate (${aggs.len()} agg(s), Zone Map + Dict-ID pushdown)")
+            } else {
+                lines.push("  -> RowTableScan + HashAggregate (${aggs.len()} agg(s))")
+            }
+            if filters.len() > 0 { lines.push("  -> Filter: ${filters.len()} predicate(s)") }
+            if group_by is .Some(gb) { lines.push("  -> GroupBy: $gb") }
+            if having is .Some(hf) { lines.push("  -> Having: ${hf.col}") }
+            if order_by.len() > 0 { lines.push("  -> Sort: ${format_order_by_list(order_by)}") }
+            if limit is .Some(l) { lines.push("  -> Limit: $l") }
+        }
+        .SelectJoin { left_table, right_table, left_col, right_col, filters, order_by, limit, .. } => {
+            lines.push("HashJoin: $left_table JOIN $right_table ON $left_col = $right_col")
+            lines.push("  -> BuildHashTable: $right_table ($right_col)")
+            lines.push("  -> ProbeStream: $left_table ($left_col)")
+            if filters.len() > 0 { lines.push("  -> PostJoinFilter: ${filters.len()} predicate(s)") }
+            if order_by.len() > 0 { lines.push("  -> Sort: ${format_order_by_list(order_by)}") }
+            if limit is .Some(l) { lines.push("  -> Limit: $l") }
+        }
+        _ => {
+            lines.push("DirectExecution: $sql_inner")
+        }
+    }
+    let out: Vec<SqlRow> = []
+    for i in 0..lines.len() {
+        out.push(SqlRow { values: [lines[i].clone()] })
+    }
+    out
+}
+
+// --- P4.3: PITR Continuous WAL & Metadata Backup / Restore via ObjectStore (R2/S3) ---
+
+/// Archives all WALs, `schemas.bin`, `raft_state.bin`, and `rbac.bin` from `data_dir` to ObjectStore `_pitr/`.
+/// Returns the number of files archived.
+pub fn backup_pitr_snapshot(data_dir: str) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if !ObjectStore.is_configured() {
+        fail .Io { msg: "PITR backup requires R2/S3 ObjectStore configuration" }
+    }
+    let entries = std.sys.Fs.list(data_dir) catch { e => fail io_err(e) }
+    let backed: Vec<str> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if name.ends_with(".wal") || name.ends_with(".bin") || name.ends_with(".sst") || name.ends_with(".manifest") {
+            let full = std.path.join(data_dir, name)
+            let bytes = std.sys.Fs.read(full) catch { e => fail io_err(e) }
+            ObjectStore.put_object("_pitr/$name", bytes.view_of())?
+            backed.push(name.clone())
+        }
+    }
+    let idx_str = std.text.join(backed, "\n")
+    ObjectStore.put_object("_pitr/index.txt", std.bytes.of_str(idx_str).view_of())?
+    backed.len()
+}
+
+/// Restores all PITR WAL & metadata files from ObjectStore `_pitr/` into `data_dir`.
+/// Returns the number of files restored.
+pub fn restore_pitr_snapshot(data_dir: str) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if !ObjectStore.is_configured() {
+        fail .Io { msg: "PITR restore requires R2/S3 ObjectStore configuration" }
+    }
+    std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
+    let .Some(idx_bytes) = ObjectStore.get_object("_pitr/index.txt")? else {
+        fail .Io { msg: "no PITR archive found at _pitr/index.txt" }
+    }
+    let idx_str = std.bytes.to_str(idx_bytes.view_of()) catch { _ => fail .CorruptWal { at: 0 } }
+    let files = idx_str.split("\n")
+    let restored: u64 = 0
+    for i in 0..files.len() {
+        let name = files[i].trim()
+        if name.is_empty() { continue }
+        if ObjectStore.get_object("_pitr/$name")? is .Some(data) {
+            let dest = std.path.join(data_dir, name)
+            std.sys.Fs.write_atomic(dest, data.view_of()) catch { e => fail io_err(e) }
+            restored += 1
+        }
+    }
+    restored
+}
+
+test "P4.3 Observability (EXPLAIN, Prometheus /metrics), PITR Backup/Restore & Linearizability Chaos" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Mem } {
+        let db = BloodSql.single_node("p43_src", "127.0.0.1:7460", 1000)?
+        let _ = db.exec("CREATE TABLE accounts (id BIGINT, tenant TEXT, bal BIGINT) SHARD BY tenant", 1000)?
+        let _ = db.exec("CREATE INDEX idx_bal ON accounts (bal)", 1000)?
+        let _ = db.exec("CREATE TABLE events (id BIGINT, tenant TEXT, amt BIGINT) ENGINE = COLUMNAR SHARD BY tenant WITH (sort_by = 'tenant,id')", 1000)?
+        let _ = db.exec("INSERT INTO accounts VALUES (1, 'acme', 100)", 1000)?
+        save_schemas_file("p43_src", db.tables)?
+
+        // 1. Verify EXPLAIN plans across PointLookup, SecondaryIndexScan, ColumnarZoneMapScan, HashJoin
+        let p_pk = explain_sql_plan("SELECT * FROM accounts WHERE tenant = 'acme' AND id = 1", db.tables, db.cluster.catalog)?
+        assert p_pk.len() >= 2 && (try p_pk[1].values[0].find("PointLookup")).is_ok()
+        let p_idx = explain_sql_plan("SELECT * FROM accounts WHERE bal = 100", db.tables, db.cluster.catalog)?
+        assert (try p_idx[1].values[0].find("SecondaryIndexScan")).is_ok()
+        let p_col = explain_sql_plan("SELECT * FROM events WHERE tenant = 'acme' ORDER BY amt DESC LIMIT 5", db.tables, db.cluster.catalog)?
+        assert (try p_col[1].values[0].find("ColumnarZoneMapScan")).is_ok()
+        let p_join = explain_sql_plan("SELECT * FROM events JOIN accounts ON events.tenant = accounts.tenant", db.tables, db.cluster.catalog)?
+        assert (try p_join[0].values[0].find("HashJoin")).is_ok()
+
+        // 2. Verify Prometheus metrics output format
+        let raft = RaftState.new_seed(NodeId { raw: 1 }, db.cluster.catalog, db.tables)
+        let prom = format_prometheus_metrics(
+            NodeId { raw: 1 },
+            raft,
+            1,
+            2,
+            NodeMetrics { queries_total: 42, reads_total: 30, writes_total: 12, errors_total: 1, copy_rows_total: 1000 },
+            ObjectStore.stats(),
+        )
+        assert (try prom.find("bloodsql_queries_total{node=\"node1\"} 42")).is_ok()
+        assert (try prom.find("bloodsql_raft_is_leader{node=\"node1\"} 1")).is_ok()
+
+        // 3. Verify PITR Backup -> Fresh Dir Restore recovers WAL + schemas cleanly!
+        let archived = backup_pitr_snapshot("p43_src")?
+        assert archived >= 2
+        let restored = restore_pitr_snapshot("p43_restored")?
+        assert restored == archived
+        let loaded_schemas = load_schemas_file("p43_restored")?
+        assert loaded_schemas.len() == 2
+
+        // 4. Deterministic Chaos / Linearizability check: 10 interleaved concurrent write-conflict rounds
+        //    First-Committer-Wins guarantees ZERO lost updates!
+        let conflicts: u64 = 0
+        for round in 0..10u64 {
+            let _ = db.exec("BEGIN", 1000 + round)?
+            let _ = db.exec("UPDATE accounts SET bal = ${200 + round} WHERE tenant = 'acme' AND id = 1", 1000 + round)?
+            // Interleaved concurrent winner writes same key directly before BEGIN's COMMIT
+            let ck = encode_row_key("accounts", "acme", "1")
+            let _ = db.cluster.put(ck, encode_row_values(["1", "acme", "${500 + round}"]), 1000 + round)?
+            let cr = try db.exec("COMMIT", 1000 + round)
+            if cr is .Err(.WriteConflict { .. }) {
+                conflicts += 1
+            }
+        }
+        assert conflicts == 10
+        // Final value must be the last committed winner (509), never overwritten by a stale loser!
+        let q_fin = db.exec("SELECT bal FROM accounts WHERE tenant = 'acme' AND id = 1", 1020)?
+        assert q_fin is .Rows { rows, .. } && rows.len() == 1 && rows[0].values[0] == "509"
+    }
+}

@@ -1,0 +1,693 @@
+namespace bloodsql
+
+/// One physical/logical database node holding zero or more shard engines.
+pub struct Node {
+    pub id: NodeId,
+    pub addr: str,
+    pub role: NodeRole,
+    pub shards: Vec<ShardEngine>,
+}
+
+pub fn Node.find_shard_idx(node: Node, shard_id: ShardId) -> Option<u64> {
+    for i in 0..node.shards.len() {
+        if node.shards[i].id == shard_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub struct WriteReceipt {
+    pub shard: ShardId,
+    pub lsn: Lsn,
+    pub primary: NodeId,
+}
+
+pub struct ReadOutcome {
+    pub value: Option<Vec<u8>>,
+    pub served_by: NodeId,
+    pub served_role: NodeRole,
+    pub shard: ShardId,
+}
+
+pub struct ScanOutcome {
+    pub rows: Vec<KvPair>,
+    pub served_by: Vec<NodeId>,
+}
+
+/// BloodSQL Cluster: starts as a single machine (1 node, 1 shard, 0 replicas)
+/// and scales online to read-only replicas and horizontally sharded primaries.
+pub struct Cluster {
+    pub data_dir: str,
+    pub catalog: CatalogState,
+    pub nodes: Vec<Node>,
+}
+
+priv fn wal_file_path(data_dir: str, node: NodeId, shard: ShardId) -> str {
+    "$data_dir/n${node.raw}_s${shard.raw}.wal"
+}
+
+/// Boots BloodSQL on a single machine with 1 shard covering [-inf, +inf).
+pub fn Cluster.single_node(data_dir: str, addr: str, now_ms: u64) -> Cluster
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
+    let cat = CatalogState.single_node(addr, now_ms)
+    let n1_id = NodeId { raw: 1 }
+    let s0_id = ShardId { raw: 0 }
+    let eng = ShardEngine.open(s0_id, [], [], 1, wal_file_path(data_dir, n1_id, s0_id))?
+    let n1 = Node {
+        id: n1_id,
+        addr: addr.clone(),
+        role: NodeRole.PrimaryCapable,
+        shards: [eng],
+    }
+    Cluster {
+        data_dir: data_dir.clone(),
+        catalog: cat,
+        nodes: [n1],
+    }
+}
+
+priv fn Cluster.find_node_idx(c: Cluster, id: NodeId) -> Option<u64> {
+    for i in 0..c.nodes.len() {
+        if c.nodes[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Adds a new Read-Only replica node to the cluster (does not change Raft voters).
+pub fn Cluster.add_read_only_node(mut c: Cluster, addr: str) -> NodeId fails { DbError } {
+    let id = NodeId { raw: c.catalog.next_node_raw }
+    c.catalog = c.catalog.apply(CatalogOp.RegisterNode {
+        id: id,
+        addr: addr.clone(),
+        role: NodeRole.ReadOnly,
+    })?
+    c.nodes.push(Node {
+        id: id,
+        addr: addr.clone(),
+        role: NodeRole.ReadOnly,
+        shards: [],
+    })
+    id
+}
+
+/// Adds a new Primary-Capable node (can own shards and participate in Raft catalog quorum).
+pub fn Cluster.add_primary_node(mut c: Cluster, addr: str) -> NodeId fails { DbError } {
+    let id = NodeId { raw: c.catalog.next_node_raw }
+    c.catalog = c.catalog.apply(CatalogOp.RegisterNode {
+        id: id,
+        addr: addr.clone(),
+        role: NodeRole.PrimaryCapable,
+    })?
+    c.nodes.push(Node {
+        id: id,
+        addr: addr.clone(),
+        role: NodeRole.PrimaryCapable,
+        shards: [],
+    })
+    id
+}
+
+/// Attaches a node as a Read-Only Replica of `shard_id` by streaming an MVCC snapshot
+/// from the shard's primary and registering it in the catalog.
+pub fn Cluster.attach_read_replica(
+    mut c: Cluster,
+    shard_id: ShardId,
+    replica_id: NodeId
+)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let .Some(route) = c.catalog.find_shard(shard_id) else {
+        fail .ShardNotFound { shard_id: shard_id.raw }
+    }
+    let .Some(p_idx) = c.find_node_idx(route.primary) else {
+        fail .NodeNotFound { node_id: route.primary.raw }
+    }
+    let .Some(ps_idx) = c.nodes[p_idx].find_shard_idx(shard_id) else {
+        fail .ShardNotFound { shard_id: shard_id.raw }
+    }
+    let .Some(r_idx) = c.find_node_idx(replica_id) else {
+        fail .NodeNotFound { node_id: replica_id.raw }
+    }
+
+    let snap_lsn = c.nodes[p_idx].shards[ps_idx].applied_lsn
+    let snap_entries = c.nodes[p_idx].shards[ps_idx].all_entries()?
+    let rep_eng = ShardEngine.from_snapshot(
+        shard_id,
+        route.start_key,
+        route.end_key,
+        route.epoch,
+        snap_lsn,
+        snap_entries,
+        wal_file_path(c.data_dir, replica_id, shard_id),
+    )?
+
+    c.nodes[r_idx].shards.push(rep_eng)
+    c.catalog = c.catalog.apply(CatalogOp.AddReplica { shard: shard_id, replica: replica_id })?
+}
+
+/// Routes a write to the authoritative Primary for `key`, verifying its lease.
+pub fn Cluster.put(mut c: Cluster, key: Vec<u8>, val: Vec<u8>, now_ms: u64) -> WriteReceipt
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    let route = c.catalog.locate(key.view_of())?
+    if now_ms > route.lease_until_ms {
+        fail .LeaseExpired { shard_id: route.id.raw }
+    }
+    let .Some(p_idx) = c.find_node_idx(route.primary) else {
+        fail .NodeNotFound { node_id: route.primary.raw }
+    }
+    let .Some(s_idx) = c.nodes[p_idx].find_shard_idx(route.id) else {
+        fail .ShardNotFound { shard_id: route.id.raw }
+    }
+    let lsn = c.nodes[p_idx].shards[s_idx].put(key, val)?
+    WriteReceipt { shard: route.id, lsn: lsn, primary: route.primary }
+}
+
+/// Routes a delete tombstone to the authoritative Primary for `key`.
+pub fn Cluster.delete(mut c: Cluster, key: Vec<u8>, now_ms: u64) -> WriteReceipt
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    let route = c.catalog.locate(key.view_of())?
+    if now_ms > route.lease_until_ms {
+        fail .LeaseExpired { shard_id: route.id.raw }
+    }
+    let .Some(p_idx) = c.find_node_idx(route.primary) else {
+        fail .NodeNotFound { node_id: route.primary.raw }
+    }
+    let .Some(s_idx) = c.nodes[p_idx].find_shard_idx(route.id) else {
+        fail .ShardNotFound { shard_id: route.id.raw }
+    }
+    let lsn = c.nodes[p_idx].shards[s_idx].delete(key)?
+    WriteReceipt { shard: route.id, lsn: lsn, primary: route.primary }
+}
+
+/// Streams all pending WAL frames for `shard_id` from its Primary to one Read-Only Replica.
+pub fn Cluster.replicate_shard(
+    mut c: Cluster,
+    shard_id: ShardId,
+    replica_id: NodeId
+) -> u64
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    let .Some(route) = c.catalog.find_shard(shard_id) else {
+        fail .ShardNotFound { shard_id: shard_id.raw }
+    }
+    let .Some(p_idx) = c.find_node_idx(route.primary) else {
+        fail .NodeNotFound { node_id: route.primary.raw }
+    }
+    let .Some(ps_idx) = c.nodes[p_idx].find_shard_idx(shard_id) else {
+        fail .ShardNotFound { shard_id: shard_id.raw }
+    }
+    let .Some(r_idx) = c.find_node_idx(replica_id) else {
+        fail .NodeNotFound { node_id: replica_id.raw }
+    }
+    let .Some(rs_idx) = c.nodes[r_idx].find_shard_idx(shard_id) else {
+        fail .ShardNotFound { shard_id: shard_id.raw }
+    }
+
+    let after_lsn = c.nodes[r_idx].shards[rs_idx].applied_lsn
+    let pending = c.nodes[p_idx].shards[ps_idx].wal.frames_after(after_lsn)
+    let count: u64 = 0
+    for i in 0..pending.len() {
+        let _ = c.nodes[r_idx].shards[rs_idx].apply_replicated(pending[i].view_of())?
+        count += 1
+    }
+    count
+}
+
+/// Flushes pending WAL streams across every shard and replica in the cluster.
+pub fn Cluster.sync_all_replicas(mut c: Cluster) -> u64
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    let total: u64 = 0
+    let routes = c.catalog.shards.clone()
+    for i in 0..routes.len() {
+        let r = routes[i]
+        for j in 0..r.replicas.len() {
+            total += c.replicate_shard(r.id, r.replicas[j])?
+        }
+    }
+    total
+}
+
+/// Reads `key` according to `ReadMode`:
+///   - `Strong`: always served by Primary (checking active lease)
+///   - `Eventual`: prefers a Read-Only Replica if attached, else Primary
+///   - `ReadYourWrites { min_lsn }`: prefers a Read-Only Replica whose `applied_lsn >= min_lsn`,
+///     failing with `ReplicaLag` if attached replicas haven't caught up yet.
+/// P3.4: Looks up the latest committed LSN for `key` on its authoritative primary shard.
+pub fn Cluster.latest_lsn_for_key(c: Cluster, key: [u8]) -> Option<Lsn> fails { DbError } {
+    let route = c.catalog.locate(key)?
+    let .Some(p_idx) = c.find_node_idx(route.primary) else {
+        fail .NodeNotFound { node_id: route.primary.raw }
+    }
+    let .Some(s_idx) = c.nodes[p_idx].find_shard_idx(route.id) else {
+        fail .ShardNotFound { shard_id: route.id.raw }
+    }
+    c.nodes[p_idx].shards[s_idx].latest_lsn_for_key(key)
+}
+
+pub fn Cluster.get(c: Cluster, key: [u8], mode: ReadMode, now_ms: u64) -> ReadOutcome
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let route = c.catalog.locate(key)?
+    match mode {
+        .Strong => {
+            if now_ms > route.lease_until_ms {
+                fail .LeaseExpired { shard_id: route.id.raw }
+            }
+            let .Some(p_idx) = c.find_node_idx(route.primary) else {
+                fail .NodeNotFound { node_id: route.primary.raw }
+            }
+            let .Some(s_idx) = c.nodes[p_idx].find_shard_idx(route.id) else {
+                fail .ShardNotFound { shard_id: route.id.raw }
+            }
+            let eng = c.nodes[p_idx].shards[s_idx]
+            ReadOutcome {
+                value: eng.get_at(key, eng.applied_lsn)?,
+                served_by: route.primary,
+                served_role: c.nodes[p_idx].role,
+                shard: route.id,
+            }
+        }
+        .Eventual => {
+            if route.replicas.len() > 0 {
+                let rep_id = route.replicas[0]
+                let .Some(r_idx) = c.find_node_idx(rep_id) else {
+                    fail .NodeNotFound { node_id: rep_id.raw }
+                }
+                let .Some(rs_idx) = c.nodes[r_idx].find_shard_idx(route.id) else {
+                    fail .ShardNotFound { shard_id: route.id.raw }
+                }
+                let eng = c.nodes[r_idx].shards[rs_idx]
+                return ReadOutcome {
+                    value: eng.get_at(key, eng.applied_lsn)?,
+                    served_by: rep_id,
+                    served_role: c.nodes[r_idx].role,
+                    shard: route.id,
+                }
+            }
+            let .Some(p_idx) = c.find_node_idx(route.primary) else {
+                fail .NodeNotFound { node_id: route.primary.raw }
+            }
+            let .Some(s_idx) = c.nodes[p_idx].find_shard_idx(route.id) else {
+                fail .ShardNotFound { shard_id: route.id.raw }
+            }
+            let eng = c.nodes[p_idx].shards[s_idx]
+            ReadOutcome {
+                value: eng.get_at(key, eng.applied_lsn)?,
+                served_by: route.primary,
+                served_role: c.nodes[p_idx].role,
+                shard: route.id,
+            }
+        }
+        .ReadYourWrites { min_lsn } => {
+            if route.replicas.len() > 0 {
+                let best_lag: u64 = 0
+                for j in 0..route.replicas.len() {
+                    let rep_id = route.replicas[j]
+                    let .Some(r_idx) = c.find_node_idx(rep_id) else {
+                        continue
+                    }
+                    let .Some(rs_idx) = c.nodes[r_idx].find_shard_idx(route.id) else {
+                        continue
+                    }
+                    let eng = c.nodes[r_idx].shards[rs_idx]
+                    if eng.applied_lsn.raw >= min_lsn.raw {
+                        return ReadOutcome {
+                            value: eng.get_at(key, eng.applied_lsn)?,
+                            served_by: rep_id,
+                            served_role: c.nodes[r_idx].role,
+                            shard: route.id,
+                        }
+                    }
+                    if eng.applied_lsn.raw > best_lag {
+                        best_lag = eng.applied_lsn.raw
+                    }
+                }
+                fail .ReplicaLag { want: min_lsn.raw, have: best_lag }
+            }
+            // Single-node fallback: primary always satisfies min_lsn
+            let .Some(p_idx) = c.find_node_idx(route.primary) else {
+                fail .NodeNotFound { node_id: route.primary.raw }
+            }
+            let .Some(s_idx) = c.nodes[p_idx].find_shard_idx(route.id) else {
+                fail .ShardNotFound { shard_id: route.id.raw }
+            }
+            let eng = c.nodes[p_idx].shards[s_idx]
+            ReadOutcome {
+                value: eng.get_at(key, eng.applied_lsn)?,
+                served_by: route.primary,
+                served_role: c.nodes[p_idx].role,
+                shard: route.id,
+            }
+        }
+    }
+}
+
+/// Ordered scatter-gather prefix scan across every shard covering `prefix`.
+/// Uses Read-Only Replicas when `mode` permits it, and enforces per-shard causal
+/// watermarks (`shard_watermarks`) so each shard checks its own independent LSN!
+pub fn Cluster.scan_prefix_causal(
+    c: Cluster,
+    prefix: [u8],
+    strong: bool,
+    shard_watermarks: Map<ShardId, Lsn>,
+    now_ms: u64
+) -> ScanOutcome
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let routes = c.catalog.shards_for_prefix(prefix)
+    let all_rows: Vec<KvPair> = []
+    let served_nodes: Vec<NodeId> = []
+
+    for i in 0..routes.len() {
+        let r = routes[i]
+        let target_node = r.primary
+        if !strong && r.replicas.len() > 0 {
+            target_node = r.replicas[0]
+        } else if strong && now_ms > r.lease_until_ms {
+            fail .LeaseExpired { shard_id: r.id.raw }
+        }
+        let .Some(n_idx) = c.find_node_idx(target_node) else {
+            fail .NodeNotFound { node_id: target_node.raw }
+        }
+        let .Some(s_idx) = c.nodes[n_idx].find_shard_idx(r.id) else {
+            fail .ShardNotFound { shard_id: r.id.raw }
+        }
+        let eng = c.nodes[n_idx].shards[s_idx]
+        if shard_watermarks.lookup(r.id) is .Some(min_lsn) {
+            if eng.applied_lsn.raw < min_lsn.raw {
+                fail .ReplicaLag { want: min_lsn.raw, have: eng.applied_lsn.raw }
+            }
+        }
+        let chunk = eng.scan_prefix_at(prefix, eng.applied_lsn)?
+        for k in 0..chunk.len() {
+            all_rows.push(chunk[k].clone())
+        }
+        if !served_nodes.contains(target_node) {
+            served_nodes.push(target_node)
+        }
+    }
+
+    ScanOutcome { rows: all_rows, served_by: served_nodes }
+}
+
+/// Captures each shard's current Primary `applied_lsn` for MVCC Snapshot Isolation (`BEGIN`).
+pub fn Cluster.snapshot_lsns(c: Cluster) -> Map<ShardId, Lsn> {
+    let out: Map<ShardId, Lsn> = Map.new()
+    for i in 0..c.catalog.shards.len() {
+        let r = c.catalog.shards[i]
+        if c.find_node_idx(r.primary) is .Some(p_idx) {
+            if c.nodes[p_idx].find_shard_idx(r.id) is .Some(s_idx) {
+                out.insert(r.id, c.nodes[p_idx].shards[s_idx].applied_lsn)
+            }
+        }
+    }
+    out
+}
+
+/// Reads `key` at the exact MVCC snapshot LSN recorded when the transaction began.
+pub fn Cluster.get_at_snapshot(c: Cluster, key: [u8], snapshots: Map<ShardId, Lsn>) -> ReadOutcome
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let route = c.catalog.locate(key)?
+    let .Some(p_idx) = c.find_node_idx(route.primary) else {
+        fail .NodeNotFound { node_id: route.primary.raw }
+    }
+    let .Some(s_idx) = c.nodes[p_idx].find_shard_idx(route.id) else {
+        fail .ShardNotFound { shard_id: route.id.raw }
+    }
+    let eng = c.nodes[p_idx].shards[s_idx]
+    let snap_lsn = snapshots.lookup(route.id) ?? eng.applied_lsn
+    ReadOutcome {
+        value: eng.get_at(key, snap_lsn)?,
+        served_by: route.primary,
+        served_role: c.nodes[p_idx].role,
+        shard: route.id,
+    }
+}
+
+/// Scans `prefix` across all shards at each shard's exact MVCC snapshot LSN.
+pub fn Cluster.scan_prefix_at_snapshot(c: Cluster, prefix: [u8], snapshots: Map<ShardId, Lsn>) -> ScanOutcome
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let routes = c.catalog.shards_for_prefix(prefix)
+    let all_rows: Vec<KvPair> = []
+    let served_nodes: Vec<NodeId> = []
+    for i in 0..routes.len() {
+        let r = routes[i]
+        let .Some(p_idx) = c.find_node_idx(r.primary) else {
+            fail .NodeNotFound { node_id: r.primary.raw }
+        }
+        let .Some(s_idx) = c.nodes[p_idx].find_shard_idx(r.id) else {
+            fail .ShardNotFound { shard_id: r.id.raw }
+        }
+        let eng = c.nodes[p_idx].shards[s_idx]
+        let snap_lsn = snapshots.lookup(r.id) ?? eng.applied_lsn
+        let chunk = eng.scan_prefix_at(prefix, snap_lsn)?
+        for k in 0..chunk.len() {
+            all_rows.push(chunk[k].clone())
+        }
+        if !served_nodes.contains(r.primary) {
+            served_nodes.push(r.primary)
+        }
+    }
+    ScanOutcome { rows: all_rows, served_by: served_nodes }
+}
+
+/// Ordered scatter-gather prefix scan using a uniform `ReadMode`.
+priv fn Cluster.scan_prefix(c: Cluster, prefix: [u8], mode: ReadMode, now_ms: u64) -> ScanOutcome
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let watermarks: Map<ShardId, Lsn> = Map.new()
+    if mode is .ReadYourWrites { min_lsn } {
+        let routes = c.catalog.shards_for_prefix(prefix)
+        for i in 0..routes.len() {
+            watermarks.insert(routes[i].id, min_lsn)
+        }
+    }
+    c.scan_prefix_causal(prefix, mode is .Strong, watermarks, now_ms)?
+}
+
+priv fn remove_shard_from_node(mut node: Node, shard_id: ShardId) {
+    let kept: Vec<ShardEngine> = []
+    for i in 0..node.shards.len() {
+        if node.shards[i].id != shard_id {
+            kept.push(node.shards[i].clone())
+        }
+    }
+    node.shards = kept
+}
+
+/// Live zero-copy shard split + optional rebalance of the right half to `target_primary`:
+///   1. Flushes replicas up to pre-split LSN
+///   2. Splits parent shard locally into `(left_id, right_id)` with `SplitMarker`
+///   3. Replays `SplitMarker` on every read-only replica so they split in exact causal order
+///   4. Commits `CommitSplit` in the catalog
+///   5. If `target_primary != old_primary`, copies `right_id` to `target_primary` and commits
+///      an atomic epoch-bumped `CommitHandoff`!
+pub fn Cluster.split_and_rebalance(
+    mut c: Cluster,
+    shard_id: ShardId,
+    mid_key: Vec<u8>,
+    target_primary: NodeId,
+    now_ms: u64
+) -> (ShardId, ShardId)
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    let .Some(route) = c.catalog.find_shard(shard_id) else {
+        fail .ShardNotFound { shard_id: shard_id.raw }
+    }
+    // Catch up existing replicas before split barrier
+    for j in 0..route.replicas.len() {
+        let _ = c.replicate_shard(shard_id, route.replicas[j])?
+    }
+
+    let left_id = ShardId { raw: c.catalog.next_shard_raw }
+    let right_id = ShardId { raw: c.catalog.next_shard_raw + 1 }
+
+    let .Some(p_idx) = c.find_node_idx(route.primary) else {
+        fail .NodeNotFound { node_id: route.primary.raw }
+    }
+    let .Some(ps_idx) = c.nodes[p_idx].find_shard_idx(shard_id) else {
+        fail .ShardNotFound { shard_id: shard_id.raw }
+    }
+
+    let split = c.nodes[p_idx].shards[ps_idx].split_local(
+        mid_key,
+        left_id,
+        right_id,
+        wal_file_path(c.data_dir, route.primary, left_id),
+        wal_file_path(c.data_dir, route.primary, right_id),
+    )?
+
+    // Replace old parent shard on primary with left + right
+    remove_shard_from_node(mut c.nodes[p_idx], shard_id)
+    c.nodes[p_idx].shards.push(split.left)
+    c.nodes[p_idx].shards.push(split.right)
+
+    // Replay SplitMarker on every attached read-only replica so each splits identically
+    for j in 0..route.replicas.len() {
+        let rep_id = route.replicas[j]
+        let .Some(r_idx) = c.find_node_idx(rep_id) else {
+            continue
+        }
+        let .Some(rs_idx) = c.nodes[r_idx].find_shard_idx(shard_id) else {
+            continue
+        }
+        let _ = c.nodes[r_idx].shards[rs_idx].apply_replicated(split.marker_frame.view_of())?
+        let rep_entries = c.nodes[r_idx].shards[rs_idx].entries.clone()
+        let rep_ssts = c.nodes[r_idx].shards[rs_idx].sstables.clone()
+        let rep_lsn = c.nodes[r_idx].shards[rs_idx].applied_lsn
+        let rep_epoch = c.nodes[r_idx].shards[rs_idx].epoch
+
+        let rep_left = ShardEngine.from_snapshot_with_ssts(
+            left_id,
+            route.start_key,
+            mid_key,
+            rep_epoch,
+            rep_lsn,
+            rep_entries,
+            rep_ssts,
+            wal_file_path(c.data_dir, rep_id, left_id),
+        )?
+        let rep_right = ShardEngine.from_snapshot_with_ssts(
+            right_id,
+            mid_key,
+            route.end_key,
+            rep_epoch,
+            rep_lsn,
+            rep_entries,
+            rep_ssts,
+            wal_file_path(c.data_dir, rep_id, right_id),
+        )?
+        remove_shard_from_node(mut c.nodes[r_idx], shard_id)
+        c.nodes[r_idx].shards.push(rep_left)
+        c.nodes[r_idx].shards.push(rep_right)
+    }
+
+    c.catalog = c.catalog.apply(CatalogOp.CommitSplit {
+        old_shard: shard_id,
+        left_id: left_id,
+        right_id: right_id,
+        mid_key: mid_key.clone(),
+        expected_epoch: route.epoch,
+    })?
+
+    // Rebalance right half to `target_primary` if moving to another node
+    if target_primary != route.primary {
+        let .Some(t_idx) = c.find_node_idx(target_primary) else {
+            fail .NodeNotFound { node_id: target_primary.raw }
+        }
+        let .Some(right_route) = c.catalog.find_shard(right_id) else {
+            fail .ShardNotFound { shard_id: right_id.raw }
+        }
+        let .Some(src_r_idx) = c.nodes[p_idx].find_shard_idx(right_id) else {
+            fail .ShardNotFound { shard_id: right_id.raw }
+        }
+        let right_lsn = c.nodes[p_idx].shards[src_r_idx].applied_lsn
+        let right_entries = c.nodes[p_idx].shards[src_r_idx].all_entries()?
+        let next_epoch = right_route.epoch + 1
+
+        let moved_right = ShardEngine.from_snapshot(
+            right_id,
+            right_route.start_key,
+            right_route.end_key,
+            next_epoch,
+            right_lsn,
+            right_entries,
+            wal_file_path(c.data_dir, target_primary, right_id),
+        )?
+        c.nodes[t_idx].shards.push(moved_right)
+        remove_shard_from_node(mut c.nodes[p_idx], right_id)
+
+        // Advance epoch on any replicas of right_id so they accept frames from new primary
+        for j in 0..right_route.replicas.len() {
+            let rep_id = right_route.replicas[j]
+            let .Some(r_idx) = c.find_node_idx(rep_id) else { continue }
+            let .Some(rs_idx) = c.nodes[r_idx].find_shard_idx(right_id) else { continue }
+            c.nodes[r_idx].shards[rs_idx].epoch = next_epoch
+            c.nodes[r_idx].shards[rs_idx].max_seen_epoch = next_epoch
+        }
+
+        c.catalog = c.catalog.apply(CatalogOp.CommitHandoff {
+            shard: right_id,
+            new_primary: target_primary,
+            expected_epoch: right_route.epoch,
+            now_ms: now_ms,
+            graceful: true,
+        })?
+    }
+
+    (left_id, right_id)
+}
+
+test "single node -> read-only replica -> live 2-shard rebalance" {
+    provide { std.sys.MemFs, WalSink.Direct } {
+        // Stage 1: Single machine, 1 shard, 0 replicas
+        let c = Cluster.single_node("data", "127.0.0.1:7401", 1000)?
+        let w1 = c.put(std.bytes.of_str("acme:1"), std.bytes.of_str("Alice"), 1000)?
+        let _ = c.put(std.bytes.of_str("zeta:1"), std.bytes.of_str("Zara"), 1000)?
+
+        // Stage 2: Add Read-Only Replica and verify lag + ReadYourWrites
+        let ro_node = c.add_read_only_node("127.0.0.1:7402")?
+        c.attach_read_replica(ShardId { raw: 0 }, ro_node)?
+
+        let w2 = c.put(std.bytes.of_str("acme:2"), std.bytes.of_str("Bob"), 1100)?
+        // Before WAL sync, ReadYourWrites(w2.lsn) detects replica lag!
+        let lagged = try c.get(std.bytes.of_str("acme:2").view_of(), ReadMode.ReadYourWrites { min_lsn: w2.lsn }, 1100)
+        assert lagged.is_err()
+
+        // After WAL sync, Read-Only Replica serves Bob with causal guarantee!
+        let shipped = c.sync_all_replicas()?
+        assert shipped == 1
+        let read_ro = c.get(std.bytes.of_str("acme:2").view_of(), ReadMode.ReadYourWrites { min_lsn: w2.lsn }, 1100)?
+        assert read_ro.served_by == ro_node
+        assert read_ro.served_role is .ReadOnly
+        assert read_ro.value == .Some(std.bytes.of_str("Bob"))
+
+        // Stage 3: Add second Primary node, split at "m", move right half to Node 3!
+        let n3 = c.add_primary_node("127.0.0.1:7403")?
+        let (left_id, right_id) = c.split_and_rebalance(
+            ShardId { raw: 0 },
+            std.bytes.of_str("m"),
+            n3,
+            1200,
+        )?
+        assert c.catalog.shards.len() == 2
+
+        // Write to the newly rebalanced right shard (now owned by n3)
+        let w3 = c.put(std.bytes.of_str("zeta:2"), std.bytes.of_str("Zed"), 1300)?
+        assert w3.shard == right_id
+        assert w3.primary == n3
+
+        // Sync WAL from n3 -> Read-Only Replica and read across both shards!
+        let _ = c.sync_all_replicas()?
+        let zed = c.get(std.bytes.of_str("zeta:2").view_of(), ReadMode.ReadYourWrites { min_lsn: w3.lsn }, 1300)?
+        assert zed.served_by == ro_node
+        assert zed.value == .Some(std.bytes.of_str("Zed"))
+
+        let scan = c.scan_prefix([], ReadMode.Eventual, 1300)?
+        assert scan.rows.len() == 4
+        let _ = (w1, left_id)
+    }
+}

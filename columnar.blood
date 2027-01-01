@@ -1,0 +1,4340 @@
+namespace bloodsql
+
+// First-principles Columnar Storage Engine (`ENGINE = COLUMNAR`) for BloodSQL:
+//   - Immutable `.bcol` columnar parts (row groups) with CRC32C header + per-column byte offsets
+//   - Int64 columns: Delta + ZigZag + LEB128 varint + Zstd compression + (min, max, sum) Zone Maps
+//   - Text columns: Dictionary + RLE-varint + Zstd compression + (min, max, distinct) Zone Maps
+//   - True column pruning (`Fs.read_at` reads only requested columns) + in-memory column cache
+//   - Dictionary-ID pushdown for `WHERE col = 'x'` and `GROUP BY col` (zero per-row string hashing!)
+
+@derive(Copy, Eq, Show)
+pub enum TableEngine {
+    Row,
+    Columnar,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ColType {
+    Int64,
+    Text,
+    Bool,
+    Float64,
+    Timestamp,
+    Uuid,
+    Jsonb,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+    Like,
+    IsNull,
+    IsNotNull,
+    In,
+}
+
+pub fn col_i64_null_sentinel() -> i64 { -9223372036854775807 }
+
+/// SQL `LIKE` matcher (`%` = 0+ chars, `_` = 1 char), iterative O(n*m) with zero recursion.
+pub fn sql_like_match(text: str, pattern: str) -> bool {
+    let tb = std.bytes.of_str(text)
+    let pb = std.bytes.of_str(pattern)
+    let ti: u64 = 0
+    let pi: u64 = 0
+    let star_p: Option<u64> = .None
+    let star_t: u64 = 0
+    while ti < tb.len() {
+        if pi < pb.len() && (pb[pi] == 95 || pb[pi] == tb[ti]) { // '_' or exact byte
+            ti += 1
+            pi += 1
+        } else if pi < pb.len() && pb[pi] == 37 { // '%'
+            star_p = .Some(pi)
+            star_t = ti
+            pi += 1
+        } else if star_p is .Some(sp) {
+            pi = sp + 1
+            star_t += 1
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < pb.len() && pb[pi] == 37 {
+        pi += 1
+    }
+    pi == pb.len()
+}
+
+pub fn in_list_contains(val: str, list_encoded: str) -> bool {
+    let items = list_encoded.split("\u{001f}")
+    for i in 0..items.len() {
+        if items[i] == val {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Eq)
+pub struct PredFilter {
+    pub col: str,
+    pub op: CmpOp,
+    pub val: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AggKind {
+    CountAll,
+    Sum,
+    Min,
+    Max,
+    Avg,
+}
+
+@derive(Eq)
+pub struct AggExpr {
+    pub kind: AggKind,
+    pub col: str, // empty for CountAll
+    pub label: str,
+}
+
+/// Decoded dictionary-encoded string column: keeps unique strings in `dict`
+/// and compact `u32` IDs per row for fast integer-compare filtering & array-indexed GROUP BY.
+pub struct DictColumn {
+    pub dict: Vec<str>,
+    pub ids: Vec<u32>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CompressionCodec {
+    Zstd,
+    None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ColdTierMode {
+    None,
+    R2,
+    S3,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PartTier {
+    Local,
+    Remote,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ColumnConsistency {
+    Strong,
+    Eventual,
+}
+
+@derive(Copy, Eq, Show)
+pub enum IngestWalMode {
+    Sync,
+    Batched,
+    Off,
+}
+
+/// Per-table configuration for `ENGINE = COLUMNAR` tables (set via `WITH (...)` / `ALTER TABLE ... SET (...)`).
+@derive(Eq)
+pub struct ColumnarConfig {
+    pub part_rows: u64,
+    pub auto_compact_dead_pct: u64,
+    pub compression: CompressionCodec,
+    pub cache_columns: bool,
+    pub hot_local_bytes: u64,
+    pub cold_tier: ColdTierMode,
+    pub cold_only: bool,
+    pub consistency: ColumnConsistency,
+    pub publish_interval_s: u64,
+    pub ingest_wal: IngestWalMode,
+    pub sort_by: str,
+}
+
+pub fn ColumnarConfig.default() -> ColumnarConfig {
+    ColumnarConfig {
+        part_rows: 16384,
+        auto_compact_dead_pct: 25,
+        compression: CompressionCodec.Zstd,
+        cache_columns: true,
+        hot_local_bytes: 0,
+        cold_tier: ColdTierMode.None,
+        cold_only: false,
+        consistency: ColumnConsistency.Strong,
+        publish_interval_s: 30,
+        ingest_wal: IngestWalMode.Sync,
+        sort_by: "",
+    }
+}
+
+pub fn ColumnarConfig.summary(cfg: ColumnarConfig) -> str {
+    let codec_s = match cfg.compression {
+        .Zstd => "zstd"
+        .None => "none"
+    }
+    let cache_s = if cfg.cache_columns { "on" } else { "off" }
+    let tier_s = match cfg.cold_tier {
+        .None => "none"
+        .R2 => if cfg.cold_only { "r2(cold_only)" } else { "r2" }
+        .S3 => if cfg.cold_only { "s3(cold_only)" } else { "s3" }
+    }
+    let hot_s = if cfg.cold_only {
+        "0"
+    } else if cfg.hot_local_bytes == 0 {
+        "unlim"
+    } else if cfg.hot_local_bytes >= 1048576 {
+        "${cfg.hot_local_bytes / 1048576}MB"
+    } else if cfg.hot_local_bytes >= 1024 {
+        "${cfg.hot_local_bytes / 1024}KB"
+    } else {
+        "${cfg.hot_local_bytes}B"
+    }
+    let cons_s = match cfg.consistency {
+        .Strong => "strong"
+        .Eventual => {
+            let wal_s = match cfg.ingest_wal {
+                .Sync => "sync"
+                .Batched => "batched"
+                .Off => "off"
+            }
+            "eventual(${cfg.publish_interval_s}s,wal=$wal_s)"
+        }
+    }
+    let sort_s = if cfg.sort_by.is_empty() { "" } else { ",sort=${cfg.sort_by}" }
+    "part_rows=${cfg.part_rows},compact=${cfg.auto_compact_dead_pct}%,codec=$codec_s,cache=$cache_s,hot=$hot_s,tier=$tier_s,cons=$cons_s$sort_s"
+}
+
+/// Applies key=value options from `WITH (...)` or `ALTER TABLE ... SET (...)` with strict validation.
+pub fn apply_columnar_options(base: ColumnarConfig, opts: Vec<WhereFilter>) -> ColumnarConfig fails { DbError } {
+    let cfg = base.clone()
+    let wal_explicit = false
+    for i in 0..opts.len() {
+        let k = std.text.ascii_lower_str(opts[i].col.trim())
+        let v_raw = opts[i].val.trim()
+        let v_low = std.text.ascii_lower_str(v_raw)
+        if k == "part_rows" || k == "segment_rows" || k == "segment_size" {
+            let n = std.num.parse_u64(v_raw) catch {
+                _ => fail .MalformedSql { msg: "invalid part_rows value '$v_raw'" }
+            }
+            if n < 1 {
+                fail .MalformedSql { msg: "part_rows must be >= 1" }
+            }
+            cfg.part_rows = n
+        } else if k == "auto_compact_dead_pct" || k == "auto_compact_pct" {
+            let n = std.num.parse_u64(v_raw) catch {
+                _ => fail .MalformedSql { msg: "invalid auto_compact_dead_pct value '$v_raw'" }
+            }
+            if n > 100 {
+                fail .MalformedSql { msg: "auto_compact_dead_pct must be between 0 and 100" }
+            }
+            cfg.auto_compact_dead_pct = n
+        } else if k == "compression" || k == "codec" {
+            if v_low == "zstd" {
+                cfg.compression = CompressionCodec.Zstd
+            } else if v_low == "none" || v_low == "off" {
+                cfg.compression = CompressionCodec.None
+            } else {
+                fail .MalformedSql { msg: "unsupported compression '$v_raw' (expected 'zstd' or 'none')" }
+            }
+        } else if k == "cache_columns" {
+            if v_low == "true" || v_low == "on" || v_low == "1" {
+                cfg.cache_columns = true
+            } else if v_low == "false" || v_low == "off" || v_low == "0" {
+                cfg.cache_columns = false
+            } else {
+                fail .MalformedSql { msg: "invalid cache_columns value '$v_raw' (expected true/false)" }
+            }
+        } else if k == "hot_local_mb" {
+            let n = std.num.parse_u64(v_raw) catch {
+                _ => fail .MalformedSql { msg: "invalid hot_local_mb value '$v_raw'" }
+            }
+            cfg.hot_local_bytes = n * 1048576
+        } else if k == "hot_local_kb" {
+            let n = std.num.parse_u64(v_raw) catch {
+                _ => fail .MalformedSql { msg: "invalid hot_local_kb value '$v_raw'" }
+            }
+            cfg.hot_local_bytes = n * 1024
+        } else if k == "hot_local_bytes" {
+            let n = std.num.parse_u64(v_raw) catch {
+                _ => fail .MalformedSql { msg: "invalid hot_local_bytes value '$v_raw'" }
+            }
+            cfg.hot_local_bytes = n
+        } else if k == "cold_only" {
+            if v_low == "true" || v_low == "on" || v_low == "1" {
+                cfg.cold_only = true
+                if cfg.cold_tier is .None {
+                    cfg.cold_tier = ColdTierMode.R2
+                }
+            } else if v_low == "false" || v_low == "off" || v_low == "0" {
+                cfg.cold_only = false
+            } else {
+                fail .MalformedSql { msg: "invalid cold_only value '$v_raw' (expected true/false)" }
+            }
+        } else if k == "cold_tier" {
+            if v_low == "none" || v_low == "local" || v_low == "off" {
+                cfg.cold_tier = ColdTierMode.None
+                cfg.cold_only = false
+            } else if v_low == "r2" {
+                cfg.cold_tier = ColdTierMode.R2
+            } else if v_low == "s3" {
+                cfg.cold_tier = ColdTierMode.S3
+            } else {
+                fail .MalformedSql { msg: "unsupported cold_tier '$v_raw' (expected 'none', 'r2', or 's3')" }
+            }
+        } else if k == "consistency" {
+            if v_low == "strong" {
+                cfg.consistency = ColumnConsistency.Strong
+                if !wal_explicit { cfg.ingest_wal = IngestWalMode.Sync }
+            } else if v_low == "eventual" {
+                cfg.consistency = ColumnConsistency.Eventual
+                if !wal_explicit { cfg.ingest_wal = IngestWalMode.Batched }
+            } else {
+                fail .MalformedSql { msg: "unsupported consistency '$v_raw' (expected 'strong' or 'eventual')" }
+            }
+        } else if k == "publish_interval_s" || k == "flush_interval_s" {
+            let n = std.num.parse_u64(v_raw) catch {
+                _ => fail .MalformedSql { msg: "invalid publish_interval_s value '$v_raw'" }
+            }
+            if n < 1 {
+                fail .MalformedSql { msg: "publish_interval_s must be >= 1" }
+            }
+            cfg.publish_interval_s = n
+        } else if k == "ingest_wal" {
+            wal_explicit = true
+            if v_low == "sync" || v_low == "on" {
+                cfg.ingest_wal = IngestWalMode.Sync
+            } else if v_low == "batched" || v_low == "async" {
+                cfg.ingest_wal = IngestWalMode.Batched
+            } else if v_low == "off" || v_low == "none" {
+                cfg.ingest_wal = IngestWalMode.Off
+            } else {
+                fail .MalformedSql { msg: "unsupported ingest_wal '$v_raw' (expected 'sync', 'batched', or 'off')" }
+            }
+        } else if k == "sort_by" {
+            cfg.sort_by = v_raw.clone()
+        } else {
+            fail .MalformedSql { msg: "unknown columnar option '$k'" }
+        }
+    }
+    cfg
+}
+
+/// Per-column zone map + file offset inside one `.bcol` part.
+@derive(Eq)
+pub struct ColZoneMeta {
+    pub col_type: ColType,
+    pub codec: CompressionCodec,
+    pub offset: u64,
+    pub comp_len: u64,
+    pub raw_len: u64,
+    pub min_i64: i64,
+    pub max_i64: i64,
+    pub sum_i64: i64,
+    pub min_str: str,
+    pub max_str: str,
+    pub distinct_count: u64,
+}
+
+/// One immutable columnar part (local NVMe or remote R2/S3) + cached decoded columns + positional delete mask.
+pub struct ColumnPart {
+    pub id: u64,
+    pub path: str,
+    pub del_path: str,
+    pub remote_key: str,
+    pub tier: PartTier,
+    pub row_count: u64,
+    pub file_bytes: u64,
+    pub raw_bytes: u64,
+    pub zones: Vec<ColZoneMeta>,
+    pub int_cols: Vec<Vec<i64>>,      // aligned with table columns; empty for Text columns
+    pub dict_cols: Vec<DictColumn>,   // aligned with table columns; empty for Int64 columns
+    pub deleted: Vec<bool>,           // empty when deleted_count == 0 (zero overhead for clean parts)
+    pub deleted_count: u64,
+}
+
+/// Mutable write buffer + immutable compressed `.bcol` parts for one `ENGINE = COLUMNAR` table.
+pub struct ColumnTable {
+    pub name: str,
+    pub data_dir: str,
+    pub remote_scope: str, // "" for single-node/unscoped, "n<node_id>" for collision-free multi-primary R2 paths
+    pub columns: Vec<str>,
+    pub col_types: Vec<ColType>,
+    pub shard_idx: u64,
+    pub config: ColumnarConfig,
+    pub buf_sync_mode: u8, // 0 = off, 1 = Ordered (F_BARRIERFSYNC), 2 = Stable (F_FULLFSYNC)
+    pub rev: u64,          // monotonic mutation revision for replica columnar sync (P0.4)
+    pub ticks_since_publish: u64, // seconds elapsed with unpublished rows in Eventual mode (P1.1)
+    pub next_part_id: u64,
+    pub buf_rows: u64,
+    pub buf_ints: Vec<Vec<i64>>,
+    pub buf_strs: Vec<Vec<str>>,
+    pub buf_deleted: Vec<bool>,
+    pub buf_deleted_count: u64,
+    pub parts: Vec<ColumnPart>,
+}
+
+priv fn bcol_magic() -> [u8; 4] { [66, 67, 79, 76] } // "BCOL"
+priv fn bdel_magic() -> [u8; 4] { [66, 68, 69, 76] } // "BDEL"
+priv fn bcmn_magic() -> [u8; 4] { [66, 67, 77, 78] } // "BCMN" (bucket / v1 manifest)
+priv fn bcml_magic() -> [u8; 4] { [66, 67, 77, 76] } // "BCML" (v2 two-level manifest list)
+
+priv fn manifest_bucket_size() -> u64 { 1024 }
+
+priv fn part_manifest_bucket(part_id: u64) -> u64 {
+    if part_id == 0 { 0 } else { (part_id - 1) / manifest_bucket_size() }
+}
+
+priv fn col_manifest_path(data_dir: str) -> str {
+    std.path.join(data_dir, "col_manifest.bin")
+}
+
+priv fn col_bucket_manifest_dir(data_dir: str) -> str {
+    std.path.join(data_dir, "manifests")
+}
+
+priv fn col_bucket_manifest_path(data_dir: str, bucket_id: u64) -> str {
+    std.path.join(col_bucket_manifest_dir(data_dir), "b_$bucket_id.bin")
+}
+
+priv fn col_remote_prefix(table_name: str, remote_scope: str) -> str {
+    if remote_scope.is_empty() { table_name.clone() } else { "$table_name/$remote_scope" }
+}
+
+priv fn col_bucket_manifest_remote_key(table_name: str, remote_scope: str, bucket_id: u64) -> str {
+    "${col_remote_prefix(table_name, remote_scope)}/manifests/b_$bucket_id.bin"
+}
+
+priv fn col_buf_wal_path(data_dir: str) -> str {
+    std.path.join(data_dir, "buf.wal")
+}
+
+priv fn col_manifest_remote_key(table_name: str, remote_scope: str) -> str {
+    "${col_remote_prefix(table_name, remote_scope)}/col_manifest.bin"
+}
+
+priv fn col_part_remote_key(table_name: str, remote_scope: str, part_id: u64) -> str {
+    "${col_remote_prefix(table_name, remote_scope)}/${table_name}_p$part_id.bcol"
+}
+
+priv fn col_del_remote_key(table_name: str, remote_scope: str, part_id: u64) -> str {
+    "${col_remote_prefix(table_name, remote_scope)}/${table_name}_p$part_id.del"
+}
+
+/// Atomically persists a packed positional delete bitmap (`.del`) locally and mirrors it to R2/S3
+/// when cold tiering is enabled, enabling stateless recovery on an empty local disk!
+priv fn save_delete_mask(
+    path: str,
+    remote_del_key: str,
+    mirror_remote: bool,
+    deleted: Vec<bool>,
+    deleted_count: u64
+)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let n = deleted.len()
+    let packed_len = (n + 7) / 8
+    let body = std.bytes.Bytes.with_capacity(16 + packed_len)
+    body.push_u64_be(n)
+    body.push_u64_be(deleted_count)
+    let byte_idx: u64 = 0
+    while byte_idx < packed_len {
+        let b: u8 = 0
+        for bit in 0..8u64 {
+            let r = byte_idx * 8 + bit
+            if r < n && deleted[r] {
+                b = b | (1u8 << bit.to_u8())
+            }
+        }
+        body.push_byte(b)
+        byte_idx += 1
+    }
+    let crc = std.hash.crc32c(body.view_of())
+    let out = std.bytes.Bytes.with_capacity(8 + body.len())
+    let magic = bdel_magic()
+    for i in 0..4 { out.push_byte(magic[i]) }
+    out.push_u32_be(crc)
+    out.push_bytes(body.view_of())
+    std.sys.Fs.write_atomic(path, out.view_of()) catch { e => fail io_err(e) }
+    if mirror_remote && ObjectStore.is_configured() {
+        ObjectStore.put_object(remote_del_key, out.view_of())?
+    }
+}
+
+/// Loads & CRC32C-verifies a persisted positional delete bitmap (`.del`) from local disk,
+/// falling back to R2/S3 mirror for stateless cold-node recovery!
+priv fn load_delete_mask(
+    path: str,
+    remote_del_key: str,
+    try_remote: bool,
+    remote_only: bool,
+    expected_rows: u64
+) -> (Vec<bool>, u64)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let exists = if remote_only { false } else { std.sys.Fs.exists(path) catch { e => fail io_err(e) } }
+    let raw: Vec<u8> = if exists {
+        std.sys.Fs.read(path) catch { e => fail io_err(e) }
+    } else if try_remote && ObjectStore.is_configured() {
+        match ObjectStore.get_object(remote_del_key)? {
+            .Some(bytes) => bytes
+            .None => return ([], 0)
+        }
+    } else {
+        return ([], 0)
+    }
+    if raw.len() < 24 {
+        fail .CorruptWal { at: 0 }
+    }
+    let magic = bdel_magic()
+    for i in 0..4 {
+        if raw[i] != magic[i] {
+            fail .CorruptWal { at: i }
+        }
+    }
+    let want_crc = std.bytes.load_u32_be(raw.view_of(), 4)
+    let r_full = std.bytes.Reader.new(raw.view_of())
+    let _ = r_full.skip(8)
+    let .Some(body) = r_full.take(raw.len() - 8) else { fail .CorruptWal { at: 8 } }
+    if std.hash.crc32c(body) != want_crc {
+        fail .CorruptWal { at: 4 }
+    }
+    let r = std.bytes.Reader.new(body)
+    let .Some(n) = r.u64_be() else { fail .CorruptWal { at: 8 } }
+    let .Some(del_cnt) = r.u64_be() else { fail .CorruptWal { at: 16 } }
+    if n != expected_rows {
+        fail .CorruptWal { at: 8 }
+    }
+    if del_cnt == 0 {
+        return ([], 0)
+    }
+    let packed_len = (n + 7) / 8
+    let .Some(packed) = r.take(packed_len) else { fail .CorruptWal { at: 24 } }
+    let mask: Vec<bool> = Vec.filled(n, false)
+    let actual_cnt: u64 = 0
+    for row in 0..n {
+        let bi = row / 8
+        let bit = (row % 8).to_u8()
+        if (packed[bi] & (1u8 << bit)) != 0 {
+            mask[row] = true
+            actual_cnt += 1
+        }
+    }
+    (mask, actual_cnt)
+}
+
+priv fn push_col_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_be(s.len().to_u32())
+    b.push_str(s)
+}
+
+priv fn read_col_str(mut r: std.bytes.Reader) -> str fails { DbError } {
+    let .Some(n) = r.u32_be() else { fail .CorruptWal { at: 0 } }
+    let .Some(slice) = r.take(n.to_u64()) else { fail .CorruptWal { at: 0 } }
+    std.bytes.to_str(slice) catch { _ => fail .CorruptWal { at: 0 } }
+}
+
+priv fn encode_parts_bcmn(next_part_id: u64, parts: Vec<ColumnPart>) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u64_be(next_part_id)
+    body.push_u32_be(parts.len().to_u32())
+    for i in 0..parts.len() {
+        let p = parts[i]
+        body.push_u64_be(p.id)
+        push_col_str(mut body, p.path)
+        push_col_str(mut body, p.del_path)
+        push_col_str(mut body, p.remote_key)
+        body.push_byte(if p.tier is .Remote { 1 } else { 0 })
+        body.push_u64_be(p.row_count)
+        body.push_u64_be(p.file_bytes)
+        body.push_u64_be(p.raw_bytes)
+        body.push_u32_be(p.zones.len().to_u32())
+        for z_idx in 0..p.zones.len() {
+            let z = p.zones[z_idx]
+            body.push_byte(if z.col_type is .Int64 { 0 } else { 1 })
+            body.push_byte(if z.codec is .Zstd { 0 } else { 1 })
+            body.push_u64_be(z.offset)
+            body.push_u64_be(z.comp_len)
+            body.push_u64_be(z.raw_len)
+            body.push_u64_be(z.min_i64.to_u64())
+            body.push_u64_be(z.max_i64.to_u64())
+            body.push_u64_be(z.sum_i64.to_u64())
+            push_col_str(mut body, z.min_str)
+            push_col_str(mut body, z.max_str)
+            body.push_u64_be(z.distinct_count)
+        }
+    }
+    let crc = std.hash.crc32c(body.view_of())
+    let out = std.bytes.Bytes.with_capacity(14 + body.len())
+    let magic = bcmn_magic()
+    for i in 0..4 { out.push_byte(magic[i]) }
+    out.push_u16_be(1)
+    out.push_u32_be(crc)
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// P1.3: Two-Level Iceberg-Style Partitioned Manifest Persistence (`"BCML"` root + `manifests/b_<k>.bin`).
+/// When `only_bucket` is `.Some(bid)`, writes ONLY that single 1024-part bucket + tiny root list
+/// for strict `O(1)` publish cost even at 300,000+ parts!
+priv fn save_col_manifest_buckets(tbl: ColumnTable, only_bucket: Option<u64>)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    std.sys.Fs.make_dir_all(tbl.data_dir) catch { e => fail io_err(e) }
+    std.sys.Fs.make_dir_all(col_bucket_manifest_dir(tbl.data_dir)) catch { e => fail io_err(e) }
+    let mirror_remote = !(tbl.config.cold_tier is .None) && ObjectStore.is_configured()
+
+    // Collect distinct active bucket IDs in ascending order
+    let bucket_ids: Vec<u64> = []
+    for i in 0..tbl.parts.len() {
+        let bid = part_manifest_bucket(tbl.parts[i].id)
+        if !bucket_ids.contains(bid) {
+            bucket_ids.push(bid)
+        }
+    }
+
+    // Write only the dirty bucket(s)
+    for bi in 0..bucket_ids.len() {
+        let bid = bucket_ids[bi]
+        if only_bucket is .Some(target_bid) && target_bid != bid {
+            continue
+        }
+        let bparts: Vec<ColumnPart> = []
+        for pi in 0..tbl.parts.len() {
+            if part_manifest_bucket(tbl.parts[pi].id) == bid {
+                bparts.push(tbl.parts[pi].clone())
+            }
+        }
+        let bbytes = encode_parts_bcmn(tbl.next_part_id, bparts)
+        std.sys.Fs.write_atomic(col_bucket_manifest_path(tbl.data_dir, bid), bbytes.view_of()) catch {
+            e => fail io_err(e)
+        }
+        if mirror_remote {
+            ObjectStore.put_object(col_bucket_manifest_remote_key(tbl.name, tbl.remote_scope, bid), bbytes.view_of())?
+        }
+    }
+
+    // Write tiny atomic root manifest list (`"BCML"` v2: rev + next_part_id + bucket_ids[])
+    let root_body = std.bytes.Bytes.with_capacity(20 + bucket_ids.len() * 8)
+    root_body.push_u64_be(tbl.rev)
+    root_body.push_u64_be(tbl.next_part_id)
+    root_body.push_u32_be(bucket_ids.len().to_u32())
+    for bi in 0..bucket_ids.len() {
+        root_body.push_u64_be(bucket_ids[bi])
+    }
+    let crc = std.hash.crc32c(root_body.view_of())
+    let out = std.bytes.Bytes.with_capacity(14 + root_body.len())
+    let magic = bcml_magic()
+    for i in 0..4 { out.push_byte(magic[i]) }
+    out.push_u16_be(2)
+    out.push_u32_be(crc)
+    out.push_u32_be(root_body.len().to_u32())
+    out.push_bytes(root_body.view_of())
+    std.sys.Fs.write_atomic(col_manifest_path(tbl.data_dir), out.view_of()) catch { e => fail io_err(e) }
+    if mirror_remote {
+        ObjectStore.put_object(col_manifest_remote_key(tbl.name, tbl.remote_scope), out.view_of())?
+    }
+}
+
+/// Atomically persists all active partitioned manifests & root `col_manifest.bin`.
+priv fn save_col_manifest(tbl: ColumnTable)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    save_col_manifest_buckets(tbl, .None)?
+}
+
+/// Appends CRC32C-framed row records to `buf.wal` with configurable fsync durability (`sync_mode`).
+priv fn append_buf_wal_rows(data_dir: str, rows: Vec<Vec<str>>, sync_mode: u8)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    if rows.len() == 0 {
+        return
+    }
+    std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
+    let out = std.bytes.Bytes.new()
+    for i in 0..rows.len() {
+        let payload = encode_row_values(rows[i])
+        let crc = std.hash.crc32c(payload.view_of())
+        out.push_u32_be(crc)
+        out.push_u32_be(payload.len().to_u32())
+        out.push_bytes(payload.view_of())
+    }
+    let fd = std.sys.Fs.open(col_buf_wal_path(data_dir), std.sys.OpenHow.Append) catch { e => fail io_err(e) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.write_all(fd, out.view_of()) catch { e => fail io_err(e) }
+    if sync_mode == 1 {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered) catch { e => fail io_err(e) }
+    } else if sync_mode == 2 {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable) catch { e => fail io_err(e) }
+    }
+}
+
+/// Rewrites `buf.wal` atomically with only surviving live rows from the write buffer (after buffer DELETE/UPDATE).
+priv fn sync_buf_wal(tbl: ColumnTable)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let wpath = col_buf_wal_path(tbl.data_dir)
+    let live_count = tbl.buf_rows - tbl.buf_deleted_count
+    if live_count == 0 {
+        let exists = std.sys.Fs.exists(wpath) catch { e => fail io_err(e) }
+        if exists {
+            std.sys.Fs.remove(wpath) catch { e => fail io_err(e) }
+        }
+        return
+    }
+    std.sys.Fs.make_dir_all(tbl.data_dir) catch { e => fail io_err(e) }
+    let out = std.bytes.Bytes.new()
+    let has_del = tbl.buf_deleted_count > 0
+    for row in 0..tbl.buf_rows {
+        if has_del && tbl.buf_deleted[row] { continue }
+        let vals: Vec<str> = []
+        for c in 0..tbl.columns.len() {
+            if tbl.col_types[c] is .Int64 {
+                vals.push("${tbl.buf_ints[c][row]}")
+            } else {
+                vals.push(tbl.buf_strs[c][row].clone())
+            }
+        }
+        let payload = encode_row_values(vals)
+        let crc = std.hash.crc32c(payload.view_of())
+        out.push_u32_be(crc)
+        out.push_u32_be(payload.len().to_u32())
+        out.push_bytes(payload.view_of())
+    }
+    std.sys.Fs.write_atomic(wpath, out.view_of()) catch { e => fail io_err(e) }
+}
+
+priv fn clear_buf_wal(data_dir: str) needs { std.sys.Fs } fails { DbError } {
+    let wpath = col_buf_wal_path(data_dir)
+    let exists = std.sys.Fs.exists(wpath) catch { e => fail io_err(e) }
+    if exists {
+        std.sys.Fs.remove(wpath) catch { e => fail io_err(e) }
+    }
+}
+
+/// Replays valid CRC32C frames from `buf.wal` on startup, stopping cleanly at any torn power-loss tail.
+priv fn load_buf_wal_rows(data_dir: str) -> Vec<Vec<str>>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let wpath = col_buf_wal_path(data_dir)
+    let exists = std.sys.Fs.exists(wpath) catch { e => fail io_err(e) }
+    if !exists {
+        return []
+    }
+    let raw = std.sys.Fs.read(wpath) catch { e => fail io_err(e) }
+    let r = std.bytes.Reader.new(raw.view_of())
+    let rows: Vec<Vec<str>> = []
+    while r.remaining() >= 8 {
+        let .Some(want_crc) = r.u32_be() else { break }
+        let .Some(plen_u32) = r.u32_be() else { break }
+        let plen = plen_u32.to_u64()
+        if r.remaining() < plen {
+            break // torn tail at power loss
+        }
+        let .Some(payload) = r.take(plen) else { break }
+        if std.hash.crc32c(payload) != want_crc {
+            break // torn/corrupt tail frame
+        }
+        let dec = try decode_row_values(payload)
+        let .Ok(vals) = dec else { break }
+        rows.push(vals)
+    }
+    rows
+}
+
+priv fn zigzag_encode(v: i64) -> u64 {
+    let shifted = (v << 1).to_u64()
+    let sign = (v >> 63).to_u64()
+    shifted ^ sign
+}
+
+priv fn zigzag_decode(z: u64) -> i64 {
+    let half = (z >> 1).to_i64()
+    let mask = -((z & 1).to_i64())
+    half ^ mask
+}
+
+priv fn push_varint_u64(mut b: std.bytes.Bytes, val: u64) {
+    let v = val
+    while v >= 128 {
+        b.push_byte(((v & 127) | 128).to_u8())
+        v = v >> 7
+    }
+    b.push_byte(v.to_u8())
+}
+
+priv fn read_varint_u64(mut r: std.bytes.Reader) -> u64 fails { DbError } {
+    let result: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 {
+        let .Some(byte) = r.u8() else { fail .CorruptWal { at: 0 } }
+        result = result | ((byte & 127).to_u64() << shift)
+        if (byte & 128) == 0 {
+            return result
+        }
+        shift += 7
+    }
+    fail .CorruptWal { at: 0 }
+}
+
+/// Encodes an `Int64` column using Delta + ZigZag + LEB128 varint, optionally Zstd-compressed.
+/// Returns `(encoded_bytes, raw_uncompressed_bytes, min, max, sum)`.
+pub fn encode_int64_column(vals: Vec<i64>, codec: CompressionCodec) -> (Vec<u8>, u64, i64, i64, i64) {
+    let n = vals.len()
+    let raw_bytes = n * 8
+    if n == 0 {
+        let empty = match codec {
+            .Zstd => std.compress.zstd.compress([])
+            .None => []
+        }
+        return (empty, 0, 0, 0, 0)
+    }
+    let min_v = vals[0]
+    let max_v = vals[0]
+    let sum_v: i64 = 0
+    let buf = std.bytes.Bytes.with_capacity(n * 2 + 16)
+    push_varint_u64(mut buf, n)
+    buf.push_u64_le(vals[0].to_u64())
+    sum_v += vals[0]
+    let prev = vals[0]
+
+    for i in 1..n {
+        let cur = vals[i]
+        if cur < min_v { min_v = cur }
+        if cur > max_v { max_v = cur }
+        sum_v += cur
+        let delta = cur.wrapping_sub(prev)
+        push_varint_u64(mut buf, zigzag_encode(delta))
+        prev = cur
+    }
+
+    let comp = match codec {
+        .Zstd => std.compress.zstd.compress(buf.view_of())
+        .None => std.bytes.Bytes.into_vec(move buf)
+    }
+    (comp, raw_bytes, min_v, max_v, sum_v)
+}
+
+/// Decompresses and decodes a Delta + ZigZag (+ optional Zstd) `Int64` column.
+pub fn decode_int64_column(comp: [u8], max_out: u64, codec: CompressionCodec) -> Vec<i64> fails { DbError } {
+    let plain: Vec<u8> = match codec {
+        .Zstd => std.compress.zstd.decompress(comp, max_out) catch {
+            _ => fail .CorruptWal { at: 0 }
+        }
+        .None => comp.to_vec()
+    }
+    if plain.len() == 0 {
+        return []
+    }
+    let r = std.bytes.Reader.new(plain.view_of())
+    let n = read_varint_u64(mut r)?
+    if n == 0 {
+        return []
+    }
+    let .Some(first_u) = r.u64_le() else { fail .CorruptWal { at: 0 } }
+    let first = first_u.to_i64()
+    let out: Vec<i64> = Vec.with_capacity(n)
+    out.push(first)
+    let prev = first
+    for _i in 1..n {
+        let zz = read_varint_u64(mut r)?
+        let delta = zigzag_decode(zz)
+        let cur = prev.wrapping_add(delta)
+        out.push(cur)
+        prev = cur
+    }
+    out
+}
+
+/// Encodes a `Text` column using Dictionary + RLE-varint, optionally Zstd-compressed.
+/// Returns `(encoded_bytes, raw_bytes, dict_col, min_str, max_str)`.
+pub fn encode_text_column(vals: Vec<str>, codec: CompressionCodec) -> (Vec<u8>, u64, DictColumn, str, str) {
+    let n = vals.len()
+    let dict: Vec<str> = []
+    let lookup: Map<str, u32> = Map.new()
+    let ids: Vec<u32> = Vec.with_capacity(n)
+    let raw_bytes: u64 = 0
+    let min_s = ""
+    let max_s = ""
+
+    for i in 0..n {
+        let s = vals[i]
+        raw_bytes += 4 + s.len()
+        if i == 0 {
+            min_s = s.clone()
+            max_s = s.clone()
+        } else {
+            if std.bytes.cmp(std.bytes.of_str(s).view_of(), std.bytes.of_str(min_s).view_of()) is .Less {
+                min_s = s.clone()
+            }
+            if std.bytes.cmp(std.bytes.of_str(s).view_of(), std.bytes.of_str(max_s).view_of()) is .Greater {
+                max_s = s.clone()
+            }
+        }
+        let id = match lookup.lookup(s) {
+            .Some(existing) => existing
+            .None => {
+                let next_id = dict.len().to_u32()
+                dict.push(s.clone())
+                lookup.insert(s.clone(), next_id)
+                next_id
+            }
+        }
+        ids.push(id)
+    }
+
+    let buf = std.bytes.Bytes.new()
+    push_varint_u64(mut buf, dict.len())
+    for i in 0..dict.len() {
+        let d = dict[i]
+        push_varint_u64(mut buf, d.len())
+        buf.push_str(d)
+    }
+    push_varint_u64(mut buf, n)
+    // RLE-encode dictionary IDs: (run_len, dict_id)
+    let idx: u64 = 0
+    while idx < n {
+        let cur_id = ids[idx]
+        let run: u64 = 1
+        while idx + run < n && ids[idx + run] == cur_id {
+            run += 1
+        }
+        push_varint_u64(mut buf, run)
+        push_varint_u64(mut buf, cur_id.to_u64())
+        idx += run
+    }
+
+    let comp = match codec {
+        .Zstd => std.compress.zstd.compress(buf.view_of())
+        .None => std.bytes.Bytes.into_vec(move buf)
+    }
+    (comp, raw_bytes, DictColumn { dict: dict, ids: ids }, min_s, max_s)
+}
+
+/// Decompresses and decodes a Dictionary + RLE (+ optional Zstd) `Text` column.
+pub fn decode_text_column(comp: [u8], max_out: u64, codec: CompressionCodec) -> DictColumn fails { DbError } {
+    let plain: Vec<u8> = match codec {
+        .Zstd => std.compress.zstd.decompress(comp, max_out) catch {
+            _ => fail .CorruptWal { at: 0 }
+        }
+        .None => comp.to_vec()
+    }
+    let r = std.bytes.Reader.new(plain.view_of())
+    let dlen = read_varint_u64(mut r)?
+    let dict: Vec<str> = Vec.with_capacity(dlen)
+    for _i in 0..dlen {
+        let slen = read_varint_u64(mut r)?
+        let .Some(sbytes) = r.take(slen) else { fail .CorruptWal { at: 0 } }
+        let s = std.bytes.to_str(sbytes) catch { _ => fail .CorruptWal { at: 0 } }
+        dict.push(s)
+    }
+    let n = read_varint_u64(mut r)?
+    let ids: Vec<u32> = Vec.with_capacity(n)
+    while ids.len() < n {
+        let run = read_varint_u64(mut r)?
+        let did = read_varint_u64(mut r)?.to_u32()
+        for _k in 0..run {
+            ids.push(did)
+        }
+    }
+    DictColumn { dict: dict, ids: ids }
+}
+
+/// Reads ONLY a single column slice from a `.bcol` file on disk (true column pruning via `Fs.read_at`).
+pub fn read_pruned_int64_column(part_path: str, meta: ColZoneMeta) -> Vec<i64>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let fd = std.sys.Fs.open(part_path, std.sys.OpenHow.Read) catch { e => fail io_err(e) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let comp = std.bytes.Bytes.with_capacity(meta.comp_len)
+    let got = std.sys.Fs.read_at(fd, meta.offset, meta.comp_len, mut comp) catch { e => fail io_err(e) }
+    if got != meta.comp_len {
+        fail .CorruptWal { at: meta.offset }
+    }
+    let max_out = if meta.raw_len * 2 + 4096 > 65536 { meta.raw_len * 2 + 4096 } else { 65536u64 }
+    decode_int64_column(comp.view_of(), max_out, meta.codec)?
+}
+
+/// Reads ONLY a single dictionary-encoded `Text` column slice from a `.bcol` file on disk.
+pub fn read_pruned_text_column(part_path: str, meta: ColZoneMeta) -> DictColumn
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let fd = std.sys.Fs.open(part_path, std.sys.OpenHow.Read) catch { e => fail io_err(e) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let comp = std.bytes.Bytes.with_capacity(meta.comp_len)
+    let got = std.sys.Fs.read_at(fd, meta.offset, meta.comp_len, mut comp) catch { e => fail io_err(e) }
+    if got != meta.comp_len {
+        fail .CorruptWal { at: meta.offset }
+    }
+    let max_out = if meta.raw_len * 2 + 4096 > 65536 { meta.raw_len * 2 + 4096 } else { 65536u64 }
+    decode_text_column(comp.view_of(), max_out, meta.codec)?
+}
+
+pub fn ColumnTable.new(
+    name: str,
+    data_dir: str,
+    columns: Vec<str>,
+    col_types: Vec<ColType>,
+    shard_idx: u64,
+    config: ColumnarConfig
+) -> ColumnTable {
+    let buf_ints: Vec<Vec<i64>> = []
+    let buf_strs: Vec<Vec<str>> = []
+    for _i in 0..columns.len() {
+        buf_ints.push([])
+        buf_strs.push([])
+    }
+    ColumnTable {
+        name: name.clone(),
+        data_dir: data_dir.clone(),
+        remote_scope: "",
+        columns: columns.clone(),
+        col_types: col_types.clone(),
+        shard_idx: shard_idx,
+        config: config.clone(),
+        buf_sync_mode: 1,
+        rev: 0,
+        ticks_since_publish: 0,
+        next_part_id: 1,
+        buf_rows: 0,
+        buf_ints: buf_ints,
+        buf_strs: buf_strs,
+        buf_deleted: [],
+        buf_deleted_count: 0,
+        parts: [],
+    }
+}
+
+priv fn decode_parts_bcmn(
+    raw: [u8],
+    name: str,
+    remote_scope: str,
+    data_dir: str,
+    num_cols: u64,
+    try_remote: bool,
+    remote_only: bool
+) -> (u64, Vec<ColumnPart>)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if raw.len() < 14 { fail .CorruptWal { at: 0 } }
+    let magic = bcmn_magic()
+    for i in 0..4 {
+        if raw[i] != magic[i] { fail .CorruptWal { at: i } }
+    }
+    let want_crc = std.bytes.load_u32_be(raw, 6)
+    let blen = std.bytes.load_u32_be(raw, 10).to_u64()
+    if raw.len() != 14 + blen { fail .CorruptWal { at: 10 } }
+    let r_full = std.bytes.Reader.new(raw)
+    let _ = r_full.skip(14)
+    let .Some(body) = r_full.take(blen) else { fail .CorruptWal { at: 14 } }
+    if std.hash.crc32c(body) != want_crc { fail .CorruptWal { at: 6 } }
+    let r = std.bytes.Reader.new(body)
+    let .Some(next_pid) = r.u64_be() else { fail .CorruptWal { at: 14 } }
+    let .Some(pcount) = r.u32_be() else { fail .CorruptWal { at: 22 } }
+    let out_parts: Vec<ColumnPart> = []
+    for _pi in 0..pcount.to_u64() {
+        let .Some(pid) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+        let path = read_col_str(mut r)?
+        let del_path = read_col_str(mut r)?
+        let remote_key = read_col_str(mut r)?
+        let .Some(tier_b) = r.u8() else { fail .CorruptWal { at: 0 } }
+        let tier = if tier_b == 1 { PartTier.Remote } else { PartTier.Local }
+        let .Some(row_count) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+        let .Some(file_bytes) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+        let .Some(raw_bytes) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+        let .Some(zcount) = r.u32_be() else { fail .CorruptWal { at: 0 } }
+        let zones: Vec<ColZoneMeta> = []
+        for _zi in 0..zcount.to_u64() {
+            let .Some(ct_b) = r.u8() else { fail .CorruptWal { at: 0 } }
+            let .Some(cd_b) = r.u8() else { fail .CorruptWal { at: 0 } }
+            let .Some(offset) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+            let .Some(comp_len) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+            let .Some(raw_len) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+            let .Some(min_u) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+            let .Some(max_u) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+            let .Some(sum_u) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+            let min_s = read_col_str(mut r)?
+            let max_s = read_col_str(mut r)?
+            let .Some(distinct_c) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+            zones.push(ColZoneMeta {
+                col_type: if ct_b == 0 { ColType.Int64 } else { ColType.Text },
+                codec: if cd_b == 0 { CompressionCodec.Zstd } else { CompressionCodec.None },
+                offset: offset,
+                comp_len: comp_len,
+                raw_len: raw_len,
+                min_i64: min_u.to_i64(),
+                max_i64: max_u.to_i64(),
+                sum_i64: sum_u.to_i64(),
+                min_str: min_s,
+                max_str: max_s,
+                distinct_count: distinct_c,
+            })
+        }
+        let local_del_path = std.path.join(data_dir, "${name}_p$pid.del")
+        let (del_mask, del_cnt) = load_delete_mask(
+            local_del_path,
+            col_del_remote_key(name, remote_scope, pid),
+            try_remote,
+            remote_only,
+            row_count,
+        )?
+        let _ = del_path
+        let empty_ints: Vec<Vec<i64>> = []
+        let empty_dicts: Vec<DictColumn> = []
+        for _ci in 0..num_cols {
+            empty_ints.push([])
+            empty_dicts.push(DictColumn { dict: [], ids: [] })
+        }
+        out_parts.push(ColumnPart {
+            id: pid,
+            path: path,
+            del_path: local_del_path,
+            remote_key: remote_key,
+            tier: tier,
+            row_count: row_count,
+            file_bytes: file_bytes,
+            raw_bytes: raw_bytes,
+            zones: zones,
+            int_cols: empty_ints,
+            dict_cols: empty_dicts,
+            deleted: del_mask,
+            deleted_count: del_cnt,
+        })
+    }
+    (next_pid, out_parts)
+}
+
+priv fn load_parts_from_manifest_raw(
+    name: str,
+    remote_scope: str,
+    data_dir: str,
+    num_cols: u64,
+    raw: [u8],
+    try_remote: bool,
+    remote_only: bool
+) -> (u64, u64, Vec<ColumnPart>)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if raw.len() < 14 { fail .CorruptWal { at: 0 } }
+    let ml = bcml_magic()
+    let is_v2 = raw[0] == ml[0] && raw[1] == ml[1] && raw[2] == ml[2] && raw[3] == ml[3]
+    if !is_v2 {
+        let (next_pid, parts) = decode_parts_bcmn(raw, name, remote_scope, data_dir, num_cols, try_remote, remote_only)?
+        return (0, next_pid, parts)
+    }
+    // v2 Two-Level Manifest List ("BCML")
+    let want_crc = std.bytes.load_u32_be(raw, 6)
+    let blen = std.bytes.load_u32_be(raw, 10).to_u64()
+    if raw.len() != 14 + blen { fail .CorruptWal { at: 10 } }
+    let r_full = std.bytes.Reader.new(raw)
+    let _ = r_full.skip(14)
+    let .Some(body) = r_full.take(blen) else { fail .CorruptWal { at: 14 } }
+    if std.hash.crc32c(body) != want_crc { fail .CorruptWal { at: 6 } }
+    let r = std.bytes.Reader.new(body)
+    let .Some(mrev) = r.u64_be() else { fail .CorruptWal { at: 14 } }
+    let .Some(next_pid) = r.u64_be() else { fail .CorruptWal { at: 22 } }
+    let .Some(bcnt) = r.u32_be() else { fail .CorruptWal { at: 30 } }
+    let all_parts: Vec<ColumnPart> = []
+    for _bi in 0..bcnt.to_u64() {
+        let .Some(bid) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+        let bpath = col_bucket_manifest_path(data_dir, bid)
+        let has_local = if remote_only { false } else { std.sys.Fs.exists(bpath) catch { e => fail io_err(e) } }
+        let braw_opt: Option<Vec<u8>> = if has_local {
+            .Some(std.sys.Fs.read(bpath) catch { e => fail io_err(e) })
+        } else if try_remote && ObjectStore.is_configured() {
+            ObjectStore.get_object(col_bucket_manifest_remote_key(name, remote_scope, bid))?
+        } else {
+            .None
+        }
+        if braw_opt is .Some(braw) {
+            let (_, bparts) = decode_parts_bcmn(braw.view_of(), name, remote_scope, data_dir, num_cols, try_remote, remote_only)?
+            for pi in 0..bparts.len() {
+                all_parts.push(bparts[pi].clone())
+            }
+        }
+    }
+    (mrev, next_pid, all_parts)
+}
+
+priv fn load_manifest_into_table(
+    mut tbl: ColumnTable,
+    raw: [u8],
+    try_remote: bool,
+    remote_only: bool
+)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let (mrev, next_pid, parts) = load_parts_from_manifest_raw(
+        tbl.name,
+        tbl.remote_scope,
+        tbl.data_dir,
+        tbl.columns.len(),
+        raw,
+        try_remote,
+        remote_only,
+    )?
+    if mrev > 0 { tbl.rev = mrev }
+    tbl.next_part_id = next_pid
+    tbl.parts = parts
+}
+
+/// P1.4 + Multi-Primary R2 Refresh: refreshes a stateless Read-Only Replica's columnar table
+/// directly from one or more Primary node scopes (`n1`, `n2`, ...) in R2/S3 with ZERO load on Primaries!
+pub fn ColumnTable.refresh_from_remote_scopes(mut tbl: ColumnTable, scopes: Vec<str>) -> bool
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if (tbl.config.cold_tier is .None) || !ObjectStore.is_configured() {
+        return false
+    }
+    let eff_scopes: Vec<str> = if scopes.len() > 0 { scopes.clone() } else { [tbl.remote_scope.clone()] }
+    let ml = bcml_magic()
+    let found_scopes: Vec<str> = []
+    let found_raws: Vec<Vec<u8>> = []
+    let total_rev: u64 = 0
+    for si in 0..eff_scopes.len() {
+        let sc = eff_scopes[si]
+        if ObjectStore.get_object(col_manifest_remote_key(tbl.name, sc))? is .Some(raw) {
+            if raw.len() < 14 { continue }
+            let sc_rev: u64 = if raw.len() >= 22 && raw[0] == ml[0] && raw[1] == ml[1] && raw[2] == ml[2] && raw[3] == ml[3] {
+                std.bytes.load_u64_be(raw.view_of(), 14) + 1
+            } else {
+                1
+            }
+            total_rev += sc_rev
+            found_scopes.push(sc.clone())
+            found_raws.push(raw)
+        }
+    }
+    if found_scopes.len() == 0 {
+        return false
+    }
+    if total_rev == tbl.rev && tbl.parts.len() > 0 {
+        return false
+    }
+    let merged_parts: Vec<ColumnPart> = []
+    let max_next_pid = tbl.next_part_id
+    for fi in 0..found_scopes.len() {
+        let (_, npid, sparts) = load_parts_from_manifest_raw(
+            tbl.name,
+            found_scopes[fi],
+            tbl.data_dir,
+            tbl.columns.len(),
+            found_raws[fi].view_of(),
+            true,
+            true,
+        )?
+        if npid > max_next_pid { max_next_pid = npid }
+        for pi in 0..sparts.len() {
+            merged_parts.push(sparts[pi].clone())
+        }
+    }
+    tbl.rev = total_rev
+    tbl.next_part_id = max_next_pid
+    tbl.parts = merged_parts
+    true
+}
+
+/// P1.4 helper: refreshes a stateless Read-Only Replica's columnar table directly from R2/S3
+/// (`col_manifest.bin` + changed buckets + `.del` bitmaps) with ZERO load on ingest Primaries!
+pub fn ColumnTable.refresh_from_remote_manifest(mut tbl: ColumnTable) -> bool
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    tbl.refresh_from_remote_scopes([tbl.remote_scope.clone()])?
+}
+
+/// Opens an existing columnar table with an explicit R2/S3 node scope (`""` or `"n<node_id>"`).
+pub fn ColumnTable.open_scoped(
+    name: str,
+    data_dir: str,
+    columns: Vec<str>,
+    col_types: Vec<ColType>,
+    shard_idx: u64,
+    config: ColumnarConfig,
+    remote_scope: str
+) -> ColumnTable
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let tbl = ColumnTable.new(name, data_dir, columns, col_types, shard_idx, config)
+    tbl.remote_scope = remote_scope.clone()
+    let mpath = col_manifest_path(data_dir)
+    let has_local_manifest = std.sys.Fs.exists(mpath) catch { e => fail io_err(e) }
+    let try_remote = !(config.cold_tier is .None)
+    let manifest_raw_opt: Option<Vec<u8>> = if has_local_manifest {
+        .Some(std.sys.Fs.read(mpath) catch { e => fail io_err(e) })
+    } else if try_remote && ObjectStore.is_configured() {
+        ObjectStore.get_object(col_manifest_remote_key(name, remote_scope))?
+    } else {
+        .None
+    }
+    if manifest_raw_opt is .Some(raw) {
+        load_manifest_into_table(mut tbl, raw.view_of(), try_remote, false)?
+    }
+
+    // Replay any unflushed buffered rows from `buf.wal` (torn-tail safe)
+    let wal_rows = load_buf_wal_rows(data_dir)?
+    for i in 0..wal_rows.len() {
+        let vals = wal_rows[i]
+        if vals.len() != tbl.columns.len() { continue }
+        let parsed_ints: Vec<i64> = []
+        let ok_row = for c in 0..tbl.columns.len() {
+            match tbl.col_types[c] {
+                .Int64 => {
+                    if is_sql_null(vals[c]) {
+                        parsed_ints.push(col_i64_null_sentinel())
+                    } else {
+                        let p: Option<i64> = try std.num.parse_i64(vals[c])
+                        match p {
+                            .Some(n) => parsed_ints.push(n)
+                            .None => break false
+                        }
+                    }
+                }
+                _ => parsed_ints.push(0)
+            }
+        } else {
+            true
+        }
+        if !ok_row { continue }
+        for c in 0..tbl.columns.len() {
+            match tbl.col_types[c] {
+                .Int64 => tbl.buf_ints[c].push(parsed_ints[c])
+                _ => tbl.buf_strs[c].push(vals[c].clone())
+            }
+        }
+        tbl.buf_rows += 1
+    }
+    tbl
+}
+
+/// Opens an existing columnar table on restart (reloading two-level `col_manifest.bin` locally OR
+/// directly from R2/S3 on a stateless empty disk, plus `.del` bitmaps and `buf.wal`), or initializes empty.
+pub fn ColumnTable.open(
+    name: str,
+    data_dir: str,
+    columns: Vec<str>,
+    col_types: Vec<ColType>,
+    shard_idx: u64,
+    config: ColumnarConfig
+) -> ColumnTable
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    ColumnTable.open_scoped(name, data_dir, columns, col_types, shard_idx, config, "")?
+}
+
+/// Drops cached decoded column arrays from one part (keeps compact Zone Maps & `.bcol` offsets in RAM).
+priv fn evict_part_columns(mut part: ColumnPart) {
+    for c in 0..part.int_cols.len() {
+        part.int_cols[c].clear()
+    }
+    for c in 0..part.dict_cols.len() {
+        part.dict_cols[c].dict.clear()
+        part.dict_cols[c].ids.clear()
+    }
+}
+
+/// Enforces the table's cold-tier policy:
+///   - `cold_only = true`: offloads all local `.bcol` parts immediately to R2/S3 & removes local files.
+///   - `hot_local_bytes > 0`: spills oldest local `.bcol` parts to R2/S3 until local bytes fit budget.
+priv fn enforce_tier_policy(mut tbl: ColumnTable)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if tbl.config.cold_tier is .None {
+        return
+    }
+    let changed = false
+    if tbl.config.cold_only {
+        for pi in 0..tbl.parts.len() {
+            if tbl.parts[pi].tier is .Local {
+                let raw = std.sys.Fs.read(tbl.parts[pi].path) catch { e => fail io_err(e) }
+                ObjectStore.put_object(tbl.parts[pi].remote_key, raw.view_of())?
+                tbl.parts[pi].tier = PartTier.Remote
+                changed = true
+                let exists = std.sys.Fs.exists(tbl.parts[pi].path) catch { e => fail io_err(e) }
+                if exists {
+                    std.sys.Fs.remove(tbl.parts[pi].path) catch { e => fail io_err(e) }
+                }
+            }
+        }
+        if changed {
+            save_col_manifest(tbl)?
+        }
+        return
+    }
+    if tbl.config.hot_local_bytes == 0 {
+        return
+    }
+    let local_bytes: u64 = 0
+    for pi in 0..tbl.parts.len() {
+        if tbl.parts[pi].tier is .Local {
+            local_bytes += tbl.parts[pi].file_bytes
+        }
+    }
+    for pi in 0..tbl.parts.len() {
+        if local_bytes <= tbl.config.hot_local_bytes {
+            break
+        }
+        if tbl.parts[pi].tier is .Local {
+            let raw = std.sys.Fs.read(tbl.parts[pi].path) catch { e => fail io_err(e) }
+            ObjectStore.put_object(tbl.parts[pi].remote_key, raw.view_of())?
+            tbl.parts[pi].tier = PartTier.Remote
+            changed = true
+            let exists = std.sys.Fs.exists(tbl.parts[pi].path) catch { e => fail io_err(e) }
+            if exists {
+                std.sys.Fs.remove(tbl.parts[pi].path) catch { e => fail io_err(e) }
+            }
+            if local_bytes >= tbl.parts[pi].file_bytes {
+                local_bytes -= tbl.parts[pi].file_bytes
+            } else {
+                local_bytes = 0
+            }
+        }
+    }
+    if changed {
+        save_col_manifest(tbl)?
+    }
+}
+
+/// Returns a lightweight published-only snapshot of a columnar table (clones ONLY immutable
+/// published `.bcol` parts metadata—ZERO bytes of hot unpublished ingest buffers!).
+pub fn ColumnTable.published_snapshot(tbl: ColumnTable) -> ColumnTable {
+    let empty_ints: Vec<Vec<i64>> = []
+    let empty_strs: Vec<Vec<str>> = []
+    for _i in 0..tbl.columns.len() {
+        empty_ints.push([])
+        empty_strs.push([])
+    }
+    ColumnTable {
+        name: tbl.name.clone(),
+        data_dir: tbl.data_dir.clone(),
+        remote_scope: tbl.remote_scope.clone(),
+        columns: tbl.columns.clone(),
+        col_types: tbl.col_types.clone(),
+        shard_idx: tbl.shard_idx,
+        config: tbl.config.clone(),
+        buf_sync_mode: tbl.buf_sync_mode,
+        rev: tbl.rev,
+        ticks_since_publish: 0,
+        next_part_id: tbl.next_part_id,
+        buf_rows: 0,
+        buf_ints: empty_ints,
+        buf_strs: empty_strs,
+        buf_deleted: [],
+        buf_deleted_count: 0,
+        parts: tbl.parts.clone(),
+    }
+}
+
+/// Updates per-table columnar config live (`ALTER TABLE <tbl> SET (...)`).
+pub fn ColumnTable.set_config(mut tbl: ColumnTable, new_cfg: ColumnarConfig)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    tbl.config = new_cfg.clone()
+    if !tbl.config.cache_columns {
+        for pi in 0..tbl.parts.len() {
+            evict_part_columns(mut tbl.parts[pi])
+        }
+    }
+    if tbl.buf_rows >= tbl.config.part_rows {
+        let _ = tbl.flush_part()?
+    }
+    enforce_tier_policy(mut tbl)?
+}
+
+priv fn insert_row_into_buf(mut tbl: ColumnTable, values: Vec<str>) fails { DbError } {
+    if values.len() != tbl.columns.len() {
+        fail .MalformedSql { msg: "column count mismatch in columnar INSERT" }
+    }
+    for i in 0..tbl.columns.len() {
+        match tbl.col_types[i] {
+            .Int64 => {
+                if is_sql_null(values[i]) {
+                    tbl.buf_ints[i].push(col_i64_null_sentinel())
+                } else {
+                    let n = std.num.parse_i64(values[i]) catch {
+                        _ => fail .MalformedSql { msg: "expected integer for column '${tbl.columns[i]}', got '${values[i]}'" }
+                    }
+                    tbl.buf_ints[i].push(n)
+                }
+            }
+            _ => {
+                tbl.buf_strs[i].push(values[i].clone())
+            }
+        }
+    }
+    if tbl.buf_deleted_count > 0 {
+        tbl.buf_deleted.push(false)
+    }
+    tbl.buf_rows += 1
+}
+
+/// Appends one row to the columnar table's typed write buffer, auto-flushing a `.bcol` part when full.
+/// In `consistency = 'eventual'` mode:
+///   - `ingest_wal = 'off'`: zero WAL I/O on insert (max RAM speed)
+///   - `ingest_wal = 'batched'`: OS-coalesced `buf.wal` append with zero per-insert fsync
+///   - Readers only see newly published `.bcol` parts (never contend with hot ingest buffers!).
+pub fn ColumnTable.insert_row(mut tbl: ColumnTable, values: Vec<str>)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    insert_row_into_buf(mut tbl, values)?
+    tbl.rev += 1
+    if tbl.buf_rows >= tbl.config.part_rows {
+        let _ = tbl.flush_part()?
+        tbl.ticks_since_publish = 0
+    } else if !(tbl.config.ingest_wal is .Off) {
+        let sm: u8 = if tbl.config.ingest_wal is .Batched { 0 } else { tbl.buf_sync_mode }
+        append_buf_wal_rows(tbl.data_dir, [values.clone()], sm)?
+    }
+}
+
+/// Appends a batch of rows in one call (ideal for bulk analytical ingest):
+/// auto-flushes full `.bcol` parts and writes at most ONE `buf.wal` append for remaining tail rows!
+pub fn ColumnTable.insert_batch(mut tbl: ColumnTable, batch: Vec<Vec<str>>) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let count: u64 = 0
+    let pending_wal: Vec<Vec<str>> = []
+    let track_wal = !(tbl.config.ingest_wal is .Off)
+    for i in 0..batch.len() {
+        insert_row_into_buf(mut tbl, batch[i])?
+        if track_wal {
+            pending_wal.push(batch[i].clone())
+        }
+        count += 1
+        if tbl.buf_rows >= tbl.config.part_rows {
+            let _ = tbl.flush_part()?
+            tbl.ticks_since_publish = 0
+            pending_wal.clear()
+        }
+    }
+    if track_wal && pending_wal.len() > 0 {
+        let sm: u8 = if tbl.config.ingest_wal is .Batched { 0 } else { tbl.buf_sync_mode }
+        append_buf_wal_rows(tbl.data_dir, pending_wal, sm)?
+    }
+    if count > 0 {
+        tbl.rev += 1
+    }
+    count
+}
+
+priv fn buf_row_le(tbl: ColumnTable, sort_cols: Vec<(u64, bool)>, a: u64, b: u64) -> bool {
+    for si in 0..sort_cols.len() {
+        let (ci, desc) = sort_cols[si]
+        match tbl.col_types[ci] {
+            .Int64 => {
+                let va = tbl.buf_ints[ci][a]
+                let vb = tbl.buf_ints[ci][b]
+                if va < vb { return !desc }
+                if va > vb { return desc }
+            }
+            _ => {
+                let ord = std.bytes.cmp(
+                    std.bytes.of_str(tbl.buf_strs[ci][a]).view_of(),
+                    std.bytes.of_str(tbl.buf_strs[ci][b]).view_of(),
+                )
+                if ord is .Less { return !desc }
+                if ord is .Greater { return desc }
+            }
+        }
+    }
+    true
+}
+
+/// P1.3: Iterative bottom-up `O(n log n)` merge sort clustering of the write buffer by `sort_by`
+/// columns (`col1 [ASC|DESC], col2 [ASC|DESC]`) before encoding a `.bcol` part (tightens Zone Maps + boosts RLE/Delta!).
+priv fn sort_buf_by_config(mut tbl: ColumnTable) fails { DbError } {
+    let raw_spec = tbl.config.sort_by.trim()
+    if raw_spec.is_empty() || tbl.buf_rows <= 1 {
+        return
+    }
+    let parts = raw_spec.split(",")
+    let sort_cols: Vec<(u64, bool)> = []
+    for i in 0..parts.len() {
+        let item = parts[i].trim()
+        if item.is_empty() { continue }
+        let toks = item.split(" ")
+        let cname = toks[0].trim()
+        let desc = toks.len() >= 2 && std.text.ascii_lower_str(toks[toks.len() - 1].trim()) == "desc"
+        let .Some(cidx) = col_idx_by_name(tbl.columns, cname) else {
+            fail .MalformedSql { msg: "unknown sort_by column '$cname'" }
+        }
+        sort_cols.push((cidx, desc))
+    }
+    if sort_cols.len() == 0 {
+        return
+    }
+    let n = tbl.buf_rows
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let tmp: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        order.push(i)
+        tmp.push(i)
+    }
+    let width: u64 = 1
+    while width < n {
+        let left: u64 = 0
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if left + width * 2 < n { left + width * 2 } else { n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if buf_row_le(tbl, sort_cols, order[i], order[j]) {
+                    tmp[k] = order[i]
+                    i += 1
+                } else {
+                    tmp[k] = order[j]
+                    j += 1
+                }
+                k += 1
+            }
+            while i < mid { tmp[k] = order[i]; i += 1; k += 1 }
+            while j < right { tmp[k] = order[j]; j += 1; k += 1 }
+            for p in left..right { order[p] = tmp[p] }
+            left += width * 2
+        }
+        width *= 2
+    }
+    for c in 0..tbl.columns.len() {
+        match tbl.col_types[c] {
+            .Int64 => {
+                let sorted_i: Vec<i64> = Vec.with_capacity(n)
+                for r in 0..n { sorted_i.push(tbl.buf_ints[c][order[r]]) }
+                tbl.buf_ints[c] = sorted_i
+            }
+            _ => {
+                let sorted_s: Vec<str> = Vec.with_capacity(n)
+                for r in 0..n { sorted_s.push(tbl.buf_strs[c][order[r]].clone()) }
+                tbl.buf_strs[c] = sorted_s
+            }
+        }
+    }
+}
+
+/// Flushes the typed write buffer into one immutable, compressed `.bcol` part (local NVMe or direct
+/// R2/S3 in `cold_only` mode) with per-column Zone Maps and exact byte offsets for column pruning.
+pub fn ColumnTable.flush_part(mut tbl: ColumnTable) -> Option<u64>
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if tbl.buf_rows == 0 {
+        return .None
+    }
+    // Strip any deleted rows from the write buffer so newly flushed `.bcol` parts start 100% clean
+    if tbl.buf_deleted_count > 0 {
+        let live_count = tbl.buf_rows - tbl.buf_deleted_count
+        if live_count == 0 {
+            for c in 0..tbl.columns.len() {
+                tbl.buf_ints[c].clear()
+                tbl.buf_strs[c].clear()
+            }
+            tbl.buf_rows = 0
+            tbl.buf_deleted.clear()
+            tbl.buf_deleted_count = 0
+            return .None
+        }
+        for c in 0..tbl.columns.len() {
+            match tbl.col_types[c] {
+                .Int64 => {
+                    let kept: Vec<i64> = Vec.with_capacity(live_count)
+                    for r in 0..tbl.buf_rows {
+                        if !tbl.buf_deleted[r] { kept.push(tbl.buf_ints[c][r]) }
+                    }
+                    tbl.buf_ints[c] = kept
+                }
+                _ => {
+                    let kept: Vec<str> = Vec.with_capacity(live_count)
+                    for r in 0..tbl.buf_rows {
+                        if !tbl.buf_deleted[r] { kept.push(tbl.buf_strs[c][r].clone()) }
+                    }
+                    tbl.buf_strs[c] = kept
+                }
+            }
+        }
+        tbl.buf_rows = live_count
+        tbl.buf_deleted.clear()
+        tbl.buf_deleted_count = 0
+    }
+    std.sys.Fs.make_dir_all(tbl.data_dir) catch { e => fail io_err(e) }
+    sort_buf_by_config(mut tbl)?
+    let part_id = tbl.next_part_id
+    tbl.next_part_id += 1
+    let path = std.path.join(tbl.data_dir, "${tbl.name}_p$part_id.bcol")
+    let del_path = std.path.join(tbl.data_dir, "${tbl.name}_p$part_id.del")
+
+    let col_blobs: Vec<Vec<u8>> = []
+    let zones: Vec<ColZoneMeta> = []
+    let cached_ints: Vec<Vec<i64>> = []
+    let cached_dicts: Vec<DictColumn> = []
+    let total_raw: u64 = 0
+
+    let codec = tbl.config.compression
+    for c in 0..tbl.columns.len() {
+        match tbl.col_types[c] {
+            .Int64 => {
+                let (comp, raw_b, min_v, max_v, sum_v) = encode_int64_column(tbl.buf_ints[c], codec)
+                total_raw += raw_b
+                zones.push(ColZoneMeta {
+                    col_type: ColType.Int64,
+                    codec: codec,
+                    offset: 0,
+                    comp_len: comp.len(),
+                    raw_len: raw_b,
+                    min_i64: min_v,
+                    max_i64: max_v,
+                    sum_i64: sum_v,
+                    min_str: "",
+                    max_str: "",
+                    distinct_count: 0,
+                })
+                col_blobs.push(comp)
+                if tbl.config.cache_columns {
+                    cached_ints.push(tbl.buf_ints[c].clone())
+                } else {
+                    cached_ints.push([])
+                }
+                cached_dicts.push(DictColumn { dict: [], ids: [] })
+                tbl.buf_ints[c].clear()
+            }
+            _ => {
+                let (comp, raw_b, dcol, min_s, max_s) = encode_text_column(tbl.buf_strs[c], codec)
+                total_raw += raw_b
+                zones.push(ColZoneMeta {
+                    col_type: ColType.Text,
+                    codec: codec,
+                    offset: 0,
+                    comp_len: comp.len(),
+                    raw_len: raw_b,
+                    min_i64: 0,
+                    max_i64: 0,
+                    sum_i64: 0,
+                    min_str: min_s,
+                    max_str: max_s,
+                    distinct_count: dcol.dict.len(),
+                })
+                col_blobs.push(comp)
+                cached_ints.push([])
+                if tbl.config.cache_columns {
+                    cached_dicts.push(dcol)
+                } else {
+                    cached_dicts.push(DictColumn { dict: [], ids: [] })
+                }
+                tbl.buf_strs[c].clear()
+            }
+        }
+    }
+
+    // Serialize header once to compute exact blob offsets, then write final `.bcol` atomically
+    let hdr = std.bytes.Bytes.new()
+    let magic = bcol_magic()
+    for i in 0..4 { hdr.push_byte(magic[i]) }
+    hdr.push_u16_be(1)
+    hdr.push_u64_be(tbl.buf_rows)
+    hdr.push_u32_be(tbl.columns.len().to_u32())
+    // Fixed-size directory stub: 40B per column metadata entry + variable strings in footer
+    let meta_body = std.bytes.Bytes.new()
+    for c in 0..zones.len() {
+        let z = zones[c]
+        meta_body.push_byte(if z.col_type is .Int64 { 0 } else { 1 })
+        meta_body.push_byte(if z.codec is .Zstd { 0 } else { 1 })
+        meta_body.push_u64_be(z.comp_len)
+        meta_body.push_u64_be(z.raw_len)
+        meta_body.push_u64_be(z.min_i64.to_u64())
+        meta_body.push_u64_be(z.max_i64.to_u64())
+        meta_body.push_u64_be(z.sum_i64.to_u64())
+        meta_body.push_u64_be(z.distinct_count)
+    }
+    let header_len = 18 + 8 + meta_body.len()
+    let cur_off = header_len
+    for c in 0..zones.len() {
+        zones[c].offset = cur_off
+        cur_off += zones[c].comp_len
+    }
+
+    let file = std.bytes.Bytes.with_capacity(cur_off)
+    file.push_bytes(hdr.view_of())
+    file.push_u32_be(std.hash.crc32c(meta_body.view_of()))
+    file.push_u32_be(meta_body.len().to_u32())
+    file.push_bytes(meta_body.view_of())
+    for c in 0..col_blobs.len() {
+        file.push_bytes(col_blobs[c].view_of())
+    }
+
+    let file_size = file.len()
+    let remote_key = col_part_remote_key(tbl.name, tbl.remote_scope, part_id)
+    let use_cold_only = !(tbl.config.cold_tier is .None) && tbl.config.cold_only
+    let tier = if use_cold_only {
+        ObjectStore.put_object(remote_key, file.view_of())?
+        PartTier.Remote
+    } else {
+        std.sys.Fs.write_atomic(path, file.view_of()) catch { e => fail io_err(e) }
+        PartTier.Local
+    }
+
+    let flushed_rows = tbl.buf_rows
+    tbl.buf_rows = 0
+    tbl.rev += 1
+    tbl.parts.push(ColumnPart {
+        id: part_id,
+        path: path,
+        del_path: del_path,
+        remote_key: remote_key,
+        tier: tier,
+        row_count: flushed_rows,
+        file_bytes: file_size,
+        raw_bytes: total_raw,
+        zones: zones,
+        int_cols: cached_ints,
+        dict_cols: cached_dicts,
+        deleted: [],
+        deleted_count: 0,
+    })
+    if !use_cold_only {
+        enforce_tier_policy(mut tbl)?
+    }
+    save_col_manifest_buckets(tbl, .Some(part_manifest_bucket(part_id)))?
+    clear_buf_wal(tbl.data_dir)?
+    .Some(file_size)
+}
+
+pub struct ColumnStorageStats {
+    pub total_rows: u64,
+    pub dead_rows: u64,
+    pub part_count: u64,
+    pub local_parts: u64,
+    pub remote_parts: u64,
+    pub raw_bytes: u64,
+    pub disk_bytes: u64,
+    pub local_bytes: u64,
+    pub remote_bytes: u64,
+}
+
+pub fn ColumnTable.stats(tbl: ColumnTable) -> ColumnStorageStats {
+    let rows = tbl.buf_rows - tbl.buf_deleted_count
+    let dead = tbl.buf_deleted_count
+    let raw_b: u64 = 0
+    let local_b: u64 = 0
+    let remote_b: u64 = 0
+    let local_p: u64 = 0
+    let remote_p: u64 = 0
+    for i in 0..tbl.parts.len() {
+        rows += tbl.parts[i].row_count - tbl.parts[i].deleted_count
+        dead += tbl.parts[i].deleted_count
+        raw_b += tbl.parts[i].raw_bytes
+        if tbl.parts[i].tier is .Remote {
+            remote_p += 1
+            remote_b += tbl.parts[i].file_bytes
+        } else {
+            local_p += 1
+            local_b += tbl.parts[i].file_bytes
+        }
+    }
+    ColumnStorageStats {
+        total_rows: rows,
+        dead_rows: dead,
+        part_count: tbl.parts.len(),
+        local_parts: local_p,
+        remote_parts: remote_p,
+        raw_bytes: raw_b,
+        disk_bytes: local_b + remote_b,
+        local_bytes: local_b,
+        remote_bytes: remote_b,
+    }
+}
+
+priv fn col_idx_by_name(columns: Vec<str>, name: str) -> Option<u64> {
+    let want = std.text.ascii_lower_str(name)
+    for i in 0..columns.len() {
+        if std.text.ascii_lower_str(columns[i]) == want {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cmp_i64_op(v: i64, op: CmpOp, target: i64, raw_str: str) -> bool {
+    let is_null = v == col_i64_null_sentinel()
+    match op {
+        .IsNull => is_null
+        .IsNotNull => !is_null
+        .Eq => !is_null && v == target
+        .Ne => !is_null && v != target
+        .Gt => !is_null && v > target
+        .Ge => !is_null && v >= target
+        .Lt => !is_null && v < target
+        .Le => !is_null && v <= target
+        .Like => !is_null && sql_like_match("$v", raw_str)
+        .In => !is_null && in_list_contains("$v", raw_str)
+    }
+}
+
+priv fn cmp_str_op(v: str, op: CmpOp, target: str) -> bool {
+    let is_null = is_sql_null(v)
+    match op {
+        .IsNull => is_null
+        .IsNotNull => !is_null
+        .Like => !is_null && sql_like_match(v, target)
+        .In => !is_null && in_list_contains(v, target)
+        _ => {
+            if is_null { return false }
+            let ord = std.bytes.cmp(std.bytes.of_str(v).view_of(), std.bytes.of_str(target).view_of())
+            match op {
+                .Eq => ord is .Equal
+                .Ne => !(ord is .Equal)
+                .Gt => ord is .Greater
+                .Ge => !(ord is .Less)
+                .Lt => ord is .Less
+                .Le => !(ord is .Greater)
+                _ => false
+            }
+        }
+    }
+}
+
+/// Zone-map pruning check: returns `false` if a `.bcol` part can be skipped completely!
+priv fn part_may_match_filters(tbl: ColumnTable, part: ColumnPart, filters: Vec<PredFilter>) -> bool fails { DbError } {
+    for fi in 0..filters.len() {
+        let f = filters[fi]
+        let .Some(cidx) = col_idx_by_name(tbl.columns, f.col) else {
+            fail .MalformedSql { msg: "unknown column '${f.col}' in WHERE" }
+        }
+        if (f.op is .Ne) || (f.op is .Like) || (f.op is .IsNull) || (f.op is .IsNotNull) || (f.op is .In) {
+            continue
+        }
+        let z = part.zones[cidx]
+        match z.col_type {
+            .Int64 => {
+                let target = std.num.parse_i64(f.val) catch {
+                    _ => fail .MalformedSql { msg: "invalid integer predicate '${f.val}'" }
+                }
+                match f.op {
+                    .Eq => if target < z.min_i64 || target > z.max_i64 { return false }
+                    .Gt => if z.max_i64 <= target { return false }
+                    .Ge => if z.max_i64 < target { return false }
+                    .Lt => if z.min_i64 >= target { return false }
+                    .Le => if z.min_i64 > target { return false }
+                    _ => ()
+                }
+            }
+            _ => {
+                match f.op {
+                    .Eq => {
+                        let cmp_min = std.bytes.cmp(std.bytes.of_str(f.val).view_of(), std.bytes.of_str(z.min_str).view_of())
+                        let cmp_max = std.bytes.cmp(std.bytes.of_str(f.val).view_of(), std.bytes.of_str(z.max_str).view_of())
+                        if (cmp_min is .Less) || (cmp_max is .Greater) { return false }
+                    }
+                    .Gt => {
+                        if !(std.bytes.cmp(std.bytes.of_str(z.max_str).view_of(), std.bytes.of_str(f.val).view_of()) is .Greater) {
+                            return false
+                        }
+                    }
+                    .Ge => {
+                        if std.bytes.cmp(std.bytes.of_str(z.max_str).view_of(), std.bytes.of_str(f.val).view_of()) is .Less {
+                            return false
+                        }
+                    }
+                    .Lt => {
+                        if !(std.bytes.cmp(std.bytes.of_str(z.min_str).view_of(), std.bytes.of_str(f.val).view_of()) is .Less) {
+                            return false
+                        }
+                    }
+                    .Le => {
+                        if std.bytes.cmp(std.bytes.of_str(z.min_str).view_of(), std.bytes.of_str(f.val).view_of()) is .Greater {
+                            return false
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    true
+}
+
+priv struct CompiledFilter {
+    col_idx: u64,
+    is_int: bool,
+    op: CmpOp,
+    i64_val: i64,
+    str_val: str,
+}
+
+priv fn compile_filters(tbl: ColumnTable, filters: Vec<PredFilter>) -> Vec<CompiledFilter> fails { DbError } {
+    let out: Vec<CompiledFilter> = []
+    for i in 0..filters.len() {
+        let f = filters[i]
+        let .Some(cidx) = col_idx_by_name(tbl.columns, f.col) else {
+            fail .MalformedSql { msg: "unknown column '${f.col}' in WHERE" }
+        }
+        match tbl.col_types[cidx] {
+            .Int64 => {
+                if (f.op is .IsNull) || (f.op is .IsNotNull) || (f.op is .Like) || (f.op is .In) {
+                    out.push(CompiledFilter { col_idx: cidx, is_int: true, op: f.op, i64_val: 0, str_val: f.val.clone() })
+                } else {
+                    let v = std.num.parse_i64(f.val) catch {
+                        _ => fail .MalformedSql { msg: "invalid integer '${f.val}' for column '${f.col}'" }
+                    }
+                    out.push(CompiledFilter { col_idx: cidx, is_int: true, op: f.op, i64_val: v, str_val: f.val.clone() })
+                }
+            }
+            _ => {
+                out.push(CompiledFilter { col_idx: cidx, is_int: false, op: f.op, i64_val: 0, str_val: f.val.clone() })
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy)
+pub struct AggAccum {
+    pub count: u64,
+    pub sum: i64,
+    pub min_v: i64,
+    pub max_v: i64,
+}
+
+pub fn AggAccum.empty() -> AggAccum {
+    AggAccum { count: 0, sum: 0, min_v: 9223372036854775807, max_v: -9223372036854775807 }
+}
+
+pub fn AggAccum.add(mut a: AggAccum, v: i64) {
+    a.count += 1
+    a.sum += v
+    if v < a.min_v { a.min_v = v }
+    if v > a.max_v { a.max_v = v }
+}
+
+pub fn AggAccum.merge(mut a: AggAccum, b: AggAccum) {
+    if b.count == 0 {
+        return
+    }
+    a.count += b.count
+    a.sum += b.sum
+    if b.min_v < a.min_v { a.min_v = b.min_v }
+    if b.max_v > a.max_v { a.max_v = b.max_v }
+}
+
+pub struct PartialAggGroup {
+    pub key: str,
+    pub accs: Vec<AggAccum>,
+}
+
+pub struct PartialAggResult {
+    pub headers: Vec<str>,
+    pub has_group_by: bool,
+    pub groups: Vec<PartialAggGroup>,
+}
+
+/// Merges partial aggregate states from 1..N sharded nodes into exact global SQL rows
+/// (`COUNT`/`SUM`/`MIN`/`MAX`/`AVG` + `GROUP BY`).
+pub fn merge_partial_aggregates(partials: Vec<PartialAggResult>, aggs: Vec<AggExpr>) -> (Vec<str>, Vec<SqlRow>) {
+    if partials.len() == 0 {
+        let headers: Vec<str> = []
+        for ai in 0..aggs.len() { headers.push(aggs[ai].label.clone()) }
+        return (headers, [])
+    }
+    let headers = partials[0].headers.clone()
+    let has_gb = partials[0].has_group_by
+    if !has_gb {
+        let merged: Vec<AggAccum> = []
+        for _ai in 0..aggs.len() { merged.push(AggAccum.empty()) }
+        for pi in 0..partials.len() {
+            if partials[pi].groups.len() > 0 {
+                let accs = partials[pi].groups[0].accs
+                for ai in 0..aggs.len() {
+                    if ai < accs.len() {
+                        merged[ai].merge(accs[ai])
+                    }
+                }
+            }
+        }
+        let vals: Vec<str> = []
+        for ai in 0..aggs.len() {
+            vals.push(format_agg_value(aggs[ai].kind, merged[ai]))
+        }
+        return (headers, [SqlRow { values: vals }])
+    }
+
+    let gkeys: Vec<str> = []
+    let gmap: Map<str, u64> = Map.new()
+    let gaccs: Vec<Vec<AggAccum>> = []
+    for pi in 0..partials.len() {
+        let gs = partials[pi].groups
+        for gi in 0..gs.len() {
+            let g = gs[gi]
+            let slot = match gmap.lookup(g.key) {
+                .Some(s) => s
+                .None => {
+                    let s = gkeys.len()
+                    gkeys.push(g.key.clone())
+                    gmap.insert(g.key.clone(), s)
+                    let fresh: Vec<AggAccum> = []
+                    for _ai in 0..aggs.len() { fresh.push(AggAccum.empty()) }
+                    gaccs.push(fresh)
+                    s
+                }
+            }
+            for ai in 0..aggs.len() {
+                if ai < g.accs.len() {
+                    gaccs[slot][ai].merge(g.accs[ai])
+                }
+            }
+        }
+    }
+    let out_rows: Vec<SqlRow> = []
+    for g in 0..gkeys.len() {
+        let vals: Vec<str> = [gkeys[g].clone()]
+        for ai in 0..aggs.len() {
+            vals.push(format_agg_value(aggs[ai].kind, gaccs[g][ai]))
+        }
+        out_rows.push(SqlRow { values: vals })
+    }
+    (headers, out_rows)
+}
+
+pub fn encode_partial_agg_result(res: PartialAggResult) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(1) // ok
+    b.push_byte(if res.has_group_by { 1 } else { 0 })
+    b.push_u32_be(res.headers.len().to_u32())
+    for i in 0..res.headers.len() {
+        b.push_u32_be(res.headers[i].len().to_u32())
+        b.push_str(res.headers[i])
+    }
+    b.push_u32_be(res.groups.len().to_u32())
+    for gi in 0..res.groups.len() {
+        let g = res.groups[gi]
+        b.push_u32_be(g.key.len().to_u32())
+        b.push_str(g.key)
+        b.push_u32_be(g.accs.len().to_u32())
+        for ai in 0..g.accs.len() {
+            let a = g.accs[ai]
+            b.push_u64_be(a.count)
+            b.push_u64_be(a.sum.to_u64())
+            b.push_u64_be(a.min_v.to_u64())
+            b.push_u64_be(a.max_v.to_u64())
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_partial_agg_result(raw: [u8]) -> PartialAggResult fails { DbError } {
+    let r = std.bytes.Reader.new(raw)
+    let .Some(ok_b) = r.u8() else { fail .CorruptWal { at: 0 } }
+    if ok_b == 0 { fail .Io { msg: "remote partial agg failed" } }
+    let .Some(gb_b) = r.u8() else { fail .CorruptWal { at: 1 } }
+    let .Some(hcnt) = r.u32_be() else { fail .CorruptWal { at: 2 } }
+    let headers: Vec<str> = []
+    for _i in 0..hcnt.to_u64() {
+        headers.push(read_col_str(mut r)?)
+    }
+    let .Some(gcnt) = r.u32_be() else { fail .CorruptWal { at: 0 } }
+    let groups: Vec<PartialAggGroup> = []
+    for _gi in 0..gcnt.to_u64() {
+        let key = read_col_str(mut r)?
+        let .Some(acnt) = r.u32_be() else { fail .CorruptWal { at: 0 } }
+        let accs: Vec<AggAccum> = []
+        for _ai in 0..acnt.to_u64() {
+            let .Some(cnt) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+            let .Some(sum_u) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+            let .Some(min_u) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+            let .Some(max_u) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+            accs.push(AggAccum {
+                count: cnt,
+                sum: sum_u.to_i64(),
+                min_v: min_u.to_i64(),
+                max_v: max_u.to_i64(),
+            })
+        }
+        groups.push(PartialAggGroup { key: key, accs: accs })
+    }
+    PartialAggResult { headers: headers, has_group_by: gb_b != 0, groups: groups }
+}
+
+priv fn format_agg_value(kind: AggKind, acc: AggAccum) -> str {
+    match kind {
+        .CountAll => "${acc.count}"
+        .Sum => "${acc.sum}"
+        .Min => if acc.count == 0 { "NULL" } else { "${acc.min_v}" }
+        .Max => if acc.count == 0 { "NULL" } else { "${acc.max_v}" }
+        .Avg => {
+            if acc.count == 0 {
+                "NULL"
+            } else {
+                // Fixed 2-decimal integer arithmetic (fast & exact without float formatting drift)
+                let scaled = (acc.sum * 100) / acc.count.to_i64()
+                let whole = scaled / 100
+                let frac_raw = scaled % 100
+                let frac = if frac_raw < 0 { -frac_raw } else { frac_raw }
+                if frac < 10 { "$whole.0$frac" } else { "$whole.$frac" }
+            }
+        }
+    }
+}
+
+priv fn resolve_agg_col_indices(tbl: ColumnTable, aggs: Vec<AggExpr>) -> Vec<u64> fails { DbError } {
+    let out: Vec<u64> = []
+    for i in 0..aggs.len() {
+        if aggs[i].kind is .CountAll {
+            out.push(0)
+        } else {
+            let .Some(cidx) = col_idx_by_name(tbl.columns, aggs[i].col) else {
+                fail .MalformedSql { msg: "unknown aggregate column '${aggs[i].col}'" }
+            }
+            if !(tbl.col_types[cidx] is .Int64) {
+                fail .MalformedSql { msg: "aggregate '${aggs[i].label}' requires integer column" }
+            }
+            out.push(cidx)
+        }
+    }
+    out
+}
+
+/// Ensures that only the needed columns of a part are loaded:
+///   - Local part: `Fs.read_at` for exact column byte range.
+///   - Remote R2/S3 part: HTTP `Range: bytes=offset-(offset+comp_len-1)` via `ObjectStore.get_range`!
+priv fn ensure_part_column_loaded(
+    mut part: ColumnPart,
+    col_idx: u64,
+    col_type: ColType
+)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if part.row_count == 0 {
+        return
+    }
+    let meta = part.zones[col_idx]
+    let max_out = if meta.raw_len * 2 + 4096 > 65536 { meta.raw_len * 2 + 4096 } else { 65536u64 }
+    match col_type {
+        .Int64 => {
+            if part.int_cols[col_idx].len() == 0 {
+                if part.tier is .Remote {
+                    let comp = ObjectStore.get_range(part.remote_key, meta.offset, meta.comp_len)?
+                    part.int_cols[col_idx] = decode_int64_column(comp.view_of(), max_out, meta.codec)?
+                } else {
+                    part.int_cols[col_idx] = read_pruned_int64_column(part.path, meta)?
+                }
+            }
+        }
+        _ => {
+            if part.dict_cols[col_idx].ids.len() == 0 {
+                if part.tier is .Remote {
+                    let comp = ObjectStore.get_range(part.remote_key, meta.offset, meta.comp_len)?
+                    part.dict_cols[col_idx] = decode_text_column(comp.view_of(), max_out, meta.codec)?
+                } else {
+                    part.dict_cols[col_idx] = read_pruned_text_column(part.path, meta)?
+                }
+            }
+        }
+    }
+}
+
+/// Executes partial analytical aggregations (`COUNT(*)`, `SUM`, `MIN`, `MAX`, `AVG`) returning
+/// raw mergeable `AggAccum` states per group for distributed scatter-gather merging (`P0.4`).
+pub fn ColumnTable.exec_partial_aggregate(
+    mut tbl: ColumnTable,
+    aggs: Vec<AggExpr>,
+    filters: Vec<PredFilter>,
+    group_by: Option<str>
+) -> PartialAggResult
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let agg_cols = resolve_agg_col_indices(tbl, aggs)?
+    let compiled = compile_filters(tbl, filters)?
+
+    // Case 1: Global aggregation (no GROUP BY)
+    if group_by is .None {
+        let accs: Vec<AggAccum> = []
+        for _a in 0..aggs.len() { accs.push(AggAccum.empty()) }
+
+        // 1a. Scan immutable `.bcol` parts
+        for pi in 0..tbl.parts.len() {
+            let part = tbl.parts[pi]
+            if part.deleted_count == part.row_count {
+                continue
+            }
+            if compiled.len() == 0 && part.deleted_count == 0 {
+                // O(1) metadata-only aggregation directly from Zone Maps (clean parts only)!
+                for ai in 0..aggs.len() {
+                    if aggs[ai].kind is .CountAll {
+                        accs[ai].count += part.row_count
+                    } else {
+                        let z = part.zones[agg_cols[ai]]
+                        accs[ai].count += part.row_count
+                        accs[ai].sum += z.sum_i64
+                        if z.min_i64 < accs[ai].min_v { accs[ai].min_v = z.min_i64 }
+                        if z.max_i64 > accs[ai].max_v { accs[ai].max_v = z.max_i64 }
+                    }
+                }
+                continue
+            }
+
+            if compiled.len() > 0 && !part_may_match_filters(tbl, part, filters)? {
+                continue
+            }
+
+            // Lazy column-pruned load: only load filter & aggregate columns if cold on disk
+            for fi in 0..compiled.len() {
+                let ci = compiled[fi].col_idx
+                ensure_part_column_loaded(mut tbl.parts[pi], ci, tbl.col_types[ci])?
+            }
+            for ai in 0..aggs.len() {
+                if !(aggs[ai].kind is .CountAll) {
+                    let ci = agg_cols[ai]
+                    ensure_part_column_loaded(mut tbl.parts[pi], ci, tbl.col_types[ci])?
+                }
+            }
+            let part = tbl.parts[pi]
+            let has_del = part.deleted_count > 0
+
+            // Pre-resolve Dictionary IDs for any Text `=` filters in this part (zero per-row string cmp!)
+            let dict_targets: Vec<Option<u32>> = []
+            let impossible = for fi in 0..compiled.len() {
+                let cf = compiled[fi]
+                if !cf.is_int && (cf.op is .Eq) {
+                    let d = part.dict_cols[cf.col_idx].dict
+                    let found_id: Option<u32> = for di in 0..d.len() {
+                        if d[di] == cf.str_val { break .Some(di.to_u32()) }
+                    } else { .None }
+                    if found_id.is_none() {
+                        break true
+                    }
+                    dict_targets.push(found_id)
+                } else {
+                    dict_targets.push(.None)
+                }
+            } else {
+                false
+            }
+            if impossible {
+                continue
+            }
+
+            for row in 0..part.row_count {
+                if has_del && part.deleted[row] {
+                    continue
+                }
+                let matched = for fi in 0..compiled.len() {
+                    let cf = compiled[fi]
+                    if cf.is_int {
+                        if !cmp_i64_op(part.int_cols[cf.col_idx][row], cf.op, cf.i64_val, cf.str_val) {
+                            break false
+                        }
+                    } else if dict_targets[fi] is .Some(tid) {
+                        if part.dict_cols[cf.col_idx].ids[row] != tid {
+                            break false
+                        }
+                    } else {
+                        let did = part.dict_cols[cf.col_idx].ids[row].to_u64()
+                        if !cmp_str_op(part.dict_cols[cf.col_idx].dict[did], cf.op, cf.str_val) {
+                            break false
+                        }
+                    }
+                } else {
+                    true
+                }
+                if matched {
+                    for ai in 0..aggs.len() {
+                        if aggs[ai].kind is .CountAll {
+                            accs[ai].count += 1
+                        } else {
+                            accs[ai].add(part.int_cols[agg_cols[ai]][row])
+                        }
+                    }
+                }
+            }
+            if !tbl.config.cache_columns {
+                evict_part_columns(mut tbl.parts[pi])
+            }
+        }
+
+        // 1b. Scan unflushed write buffer rows (skipped in `Eventual` mode: readers only view published parts!)
+        let buf_limit = if tbl.config.consistency is .Eventual { 0u64 } else { tbl.buf_rows }
+        let buf_has_del = tbl.buf_deleted_count > 0
+        for row in 0..buf_limit {
+            if buf_has_del && tbl.buf_deleted[row] {
+                continue
+            }
+            let matched = for fi in 0..compiled.len() {
+                let cf = compiled[fi]
+                if cf.is_int {
+                    if !cmp_i64_op(tbl.buf_ints[cf.col_idx][row], cf.op, cf.i64_val, cf.str_val) {
+                        break false
+                    }
+                } else {
+                    if !cmp_str_op(tbl.buf_strs[cf.col_idx][row], cf.op, cf.str_val) {
+                        break false
+                    }
+                }
+            } else {
+                true
+            }
+            if matched {
+                for ai in 0..aggs.len() {
+                    if aggs[ai].kind is .CountAll {
+                        accs[ai].count += 1
+                    } else {
+                        accs[ai].add(tbl.buf_ints[agg_cols[ai]][row])
+                    }
+                }
+            }
+        }
+
+        let headers: Vec<str> = []
+        for ai in 0..aggs.len() {
+            headers.push(aggs[ai].label.clone())
+        }
+        return PartialAggResult {
+            headers: headers,
+            has_group_by: false,
+            groups: [PartialAggGroup { key: "", accs: accs }],
+        }
+    }
+
+    // Case 2: GROUP BY <col> using Dictionary-ID direct array aggregation per part!
+    let .Some(gb_col_name) = group_by else {
+        return PartialAggResult { headers: [], has_group_by: true, groups: [] }
+    }
+    let .Some(gb_idx) = col_idx_by_name(tbl.columns, gb_col_name) else {
+        fail .MalformedSql { msg: "unknown GROUP BY column '$gb_col_name'" }
+    }
+
+    let group_keys: Vec<str> = []
+    let group_map: Map<str, u64> = Map.new()
+    let group_accs: Vec<Vec<AggAccum>> = []
+
+    // 2a. Aggregate each `.bcol` part using direct dict-ID array indexing (zero hash per row!)
+    for pi in 0..tbl.parts.len() {
+        let part = tbl.parts[pi]
+        if part.deleted_count == part.row_count {
+            continue
+        }
+        if compiled.len() > 0 && !part_may_match_filters(tbl, part, filters)? {
+            continue
+        }
+        ensure_part_column_loaded(mut tbl.parts[pi], gb_idx, tbl.col_types[gb_idx])?
+        for fi in 0..compiled.len() {
+            let ci = compiled[fi].col_idx
+            ensure_part_column_loaded(mut tbl.parts[pi], ci, tbl.col_types[ci])?
+        }
+        for ai in 0..aggs.len() {
+            if !(aggs[ai].kind is .CountAll) {
+                let ci = agg_cols[ai]
+                ensure_part_column_loaded(mut tbl.parts[pi], ci, tbl.col_types[ci])?
+            }
+        }
+        let part = tbl.parts[pi]
+        let has_del = part.deleted_count > 0
+
+        let dict_targets: Vec<Option<u32>> = []
+        let impossible = for fi in 0..compiled.len() {
+            let cf = compiled[fi]
+            if !cf.is_int && (cf.op is .Eq) {
+                let d = part.dict_cols[cf.col_idx].dict
+                let found_id: Option<u32> = for di in 0..d.len() {
+                    if d[di] == cf.str_val { break .Some(di.to_u32()) }
+                } else { .None }
+                if found_id.is_none() { break true }
+                dict_targets.push(found_id)
+            } else {
+                dict_targets.push(.None)
+            }
+        } else { false }
+        if impossible {
+            continue
+        }
+
+        if !(tbl.col_types[gb_idx] is .Int64) {
+            let dcol = part.dict_cols[gb_idx]
+            let n_local = dcol.dict.len()
+            let local_accs: Vec<Vec<AggAccum>> = []
+            let local_hit: Vec<bool> = Vec.filled(n_local, false)
+            for _d in 0..n_local {
+                let row_a: Vec<AggAccum> = []
+                for _ai in 0..aggs.len() { row_a.push(AggAccum.empty()) }
+                local_accs.push(row_a)
+            }
+
+            for row in 0..part.row_count {
+                if has_del && part.deleted[row] {
+                    continue
+                }
+                let matched = for fi in 0..compiled.len() {
+                    let cf = compiled[fi]
+                    if cf.is_int {
+                        if !cmp_i64_op(part.int_cols[cf.col_idx][row], cf.op, cf.i64_val, cf.str_val) {
+                            break false
+                        }
+                    } else if dict_targets[fi] is .Some(tid) {
+                        if part.dict_cols[cf.col_idx].ids[row] != tid {
+                            break false
+                        }
+                    } else {
+                        let did = part.dict_cols[cf.col_idx].ids[row].to_u64()
+                        if !cmp_str_op(part.dict_cols[cf.col_idx].dict[did], cf.op, cf.str_val) {
+                            break false
+                        }
+                    }
+                } else {
+                    true
+                }
+                if matched {
+                    let g = dcol.ids[row].to_u64()
+                    local_hit[g] = true
+                    for ai in 0..aggs.len() {
+                        if aggs[ai].kind is .CountAll {
+                            local_accs[g][ai].count += 1
+                        } else {
+                            local_accs[g][ai].add(part.int_cols[agg_cols[ai]][row])
+                        }
+                    }
+                }
+            }
+
+            // Merge per-part dictionary buckets into global groups (only O(distinct_groups)!)
+            for g in 0..n_local {
+                if !local_hit[g] { continue }
+                let gkey = dcol.dict[g]
+                let gslot = match group_map.lookup(gkey) {
+                    .Some(s) => s
+                    .None => {
+                        let s = group_keys.len()
+                        group_keys.push(gkey.clone())
+                        group_map.insert(gkey.clone(), s)
+                        let fresh: Vec<AggAccum> = []
+                        for _ai in 0..aggs.len() { fresh.push(AggAccum.empty()) }
+                        group_accs.push(fresh)
+                        s
+                    }
+                }
+                for ai in 0..aggs.len() {
+                    let la = local_accs[g][ai]
+                    group_accs[gslot][ai].count += la.count
+                    group_accs[gslot][ai].sum += la.sum
+                    if la.min_v < group_accs[gslot][ai].min_v { group_accs[gslot][ai].min_v = la.min_v }
+                    if la.max_v > group_accs[gslot][ai].max_v { group_accs[gslot][ai].max_v = la.max_v }
+                }
+            }
+        } else {
+            // Int64 GROUP BY
+            for row in 0..part.row_count {
+                if has_del && part.deleted[row] {
+                    continue
+                }
+                let matched = for fi in 0..compiled.len() {
+                    let cf = compiled[fi]
+                    if cf.is_int {
+                        if !cmp_i64_op(part.int_cols[cf.col_idx][row], cf.op, cf.i64_val, cf.str_val) {
+                            break false
+                        }
+                    } else if dict_targets[fi] is .Some(tid) {
+                        if part.dict_cols[cf.col_idx].ids[row] != tid {
+                            break false
+                        }
+                    } else {
+                        let did = part.dict_cols[cf.col_idx].ids[row].to_u64()
+                        if !cmp_str_op(part.dict_cols[cf.col_idx].dict[did], cf.op, cf.str_val) {
+                            break false
+                        }
+                    }
+                } else {
+                    true
+                }
+                if matched {
+                    let gkey = "${part.int_cols[gb_idx][row]}"
+                    let gslot = match group_map.lookup(gkey) {
+                        .Some(s) => s
+                        .None => {
+                            let s = group_keys.len()
+                            group_keys.push(gkey.clone())
+                            group_map.insert(gkey.clone(), s)
+                            let fresh: Vec<AggAccum> = []
+                            for _ai in 0..aggs.len() { fresh.push(AggAccum.empty()) }
+                            group_accs.push(fresh)
+                            s
+                        }
+                    }
+                    for ai in 0..aggs.len() {
+                        if aggs[ai].kind is .CountAll {
+                            group_accs[gslot][ai].count += 1
+                        } else {
+                            group_accs[gslot][ai].add(part.int_cols[agg_cols[ai]][row])
+                        }
+                    }
+                }
+            }
+        }
+        if !tbl.config.cache_columns {
+            evict_part_columns(mut tbl.parts[pi])
+        }
+    }
+
+    // 2b. Merge unflushed write buffer rows (skipped in `Eventual` mode: readers only view published parts!)
+    let buf_limit2 = if tbl.config.consistency is .Eventual { 0u64 } else { tbl.buf_rows }
+    let buf_has_del2 = tbl.buf_deleted_count > 0
+    for row in 0..buf_limit2 {
+        if buf_has_del2 && tbl.buf_deleted[row] {
+            continue
+        }
+        let matched = for fi in 0..compiled.len() {
+            let cf = compiled[fi]
+            if cf.is_int {
+                if !cmp_i64_op(tbl.buf_ints[cf.col_idx][row], cf.op, cf.i64_val, cf.str_val) {
+                    break false
+                }
+            } else {
+                if !cmp_str_op(tbl.buf_strs[cf.col_idx][row], cf.op, cf.str_val) {
+                    break false
+                }
+            }
+        } else {
+            true
+        }
+        if matched {
+            let gkey = if tbl.col_types[gb_idx] is .Int64 {
+                "${tbl.buf_ints[gb_idx][row]}"
+            } else {
+                tbl.buf_strs[gb_idx][row].clone()
+            }
+            let gslot = match group_map.lookup(gkey) {
+                .Some(s) => s
+                .None => {
+                    let s = group_keys.len()
+                    group_keys.push(gkey.clone())
+                    group_map.insert(gkey.clone(), s)
+                    let fresh: Vec<AggAccum> = []
+                    for _ai in 0..aggs.len() { fresh.push(AggAccum.empty()) }
+                    group_accs.push(fresh)
+                    s
+                }
+            }
+            for ai in 0..aggs.len() {
+                if aggs[ai].kind is .CountAll {
+                    group_accs[gslot][ai].count += 1
+                } else {
+                    group_accs[gslot][ai].add(tbl.buf_ints[agg_cols[ai]][row])
+                }
+            }
+        }
+    }
+
+    let headers: Vec<str> = [tbl.columns[gb_idx].clone()]
+    for ai in 0..aggs.len() { headers.push(aggs[ai].label.clone()) }
+    let groups: Vec<PartialAggGroup> = []
+    for g in 0..group_keys.len() {
+        groups.push(PartialAggGroup { key: group_keys[g].clone(), accs: group_accs[g].clone() })
+    }
+    PartialAggResult { headers: headers, has_group_by: true, groups: groups }
+}
+
+/// Executes analytical aggregations (`COUNT(*)`, `SUM`, `MIN`, `MAX`, `AVG`) with optional
+/// `WHERE` predicates and optional `GROUP BY col` directly over compressed columnar parts!
+pub fn ColumnTable.exec_aggregate(
+    mut tbl: ColumnTable,
+    aggs: Vec<AggExpr>,
+    filters: Vec<PredFilter>,
+    group_by: Option<str>
+) -> (Vec<str>, Vec<SqlRow>)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let partial = tbl.exec_partial_aggregate(aggs, filters, group_by)?
+    merge_partial_aggregates([partial], aggs)
+}
+
+/// Scans live rows from a columnar table with optional predicates and LIMIT (`SELECT * FROM col_tbl`).
+pub fn ColumnTable.select_rows(
+    mut tbl: ColumnTable,
+    filters: Vec<PredFilter>,
+    limit: Option<u64>
+) -> Vec<SqlRow>
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let compiled = compile_filters(tbl, filters)?
+
+    let out: Vec<SqlRow> = []
+    for pi in 0..tbl.parts.len() {
+        if limit is .Some(lim) && out.len() >= lim { break }
+        if tbl.parts[pi].deleted_count == tbl.parts[pi].row_count {
+            continue
+        }
+        if compiled.len() > 0 && !part_may_match_filters(tbl, tbl.parts[pi], filters)? {
+            continue
+        }
+        for c in 0..tbl.columns.len() {
+            ensure_part_column_loaded(mut tbl.parts[pi], c, tbl.col_types[c])?
+        }
+        let part = tbl.parts[pi]
+        let has_del = part.deleted_count > 0
+        for row in 0..part.row_count {
+            if limit is .Some(lim) && out.len() >= lim { break }
+            if has_del && part.deleted[row] {
+                continue
+            }
+            let matched = for fi in 0..compiled.len() {
+                let cf = compiled[fi]
+                if cf.is_int {
+                    if !cmp_i64_op(part.int_cols[cf.col_idx][row], cf.op, cf.i64_val, cf.str_val) {
+                        break false
+                    }
+                } else {
+                    let did = part.dict_cols[cf.col_idx].ids[row].to_u64()
+                    if !cmp_str_op(part.dict_cols[cf.col_idx].dict[did], cf.op, cf.str_val) {
+                        break false
+                    }
+                }
+            } else {
+                true
+            }
+            if matched {
+                let vals: Vec<str> = []
+                for c in 0..tbl.columns.len() {
+                    if tbl.col_types[c] is .Int64 {
+                        let iv = part.int_cols[c][row]
+                        vals.push(if iv == col_i64_null_sentinel() { sql_null_sentinel() } else { "$iv" })
+                    } else {
+                        let did = part.dict_cols[c].ids[row].to_u64()
+                        vals.push(part.dict_cols[c].dict[did].clone())
+                    }
+                }
+                out.push(SqlRow { values: vals })
+            }
+        }
+        if !tbl.config.cache_columns {
+            evict_part_columns(mut tbl.parts[pi])
+        }
+    }
+
+    let buf_limit_sel = if tbl.config.consistency is .Eventual { 0u64 } else { tbl.buf_rows }
+    let buf_has_del = tbl.buf_deleted_count > 0
+    for row in 0..buf_limit_sel {
+        if limit is .Some(lim) && out.len() >= lim { break }
+        if buf_has_del && tbl.buf_deleted[row] {
+            continue
+        }
+        let matched = for fi in 0..compiled.len() {
+            let cf = compiled[fi]
+            if cf.is_int {
+                if !cmp_i64_op(tbl.buf_ints[cf.col_idx][row], cf.op, cf.i64_val, cf.str_val) {
+                    break false
+                }
+            } else {
+                if !cmp_str_op(tbl.buf_strs[cf.col_idx][row], cf.op, cf.str_val) {
+                    break false
+                }
+            }
+        } else {
+            true
+        }
+        if matched {
+            let vals: Vec<str> = []
+            for c in 0..tbl.columns.len() {
+                if tbl.col_types[c] is .Int64 {
+                    let iv = tbl.buf_ints[c][row]
+                    vals.push(if iv == col_i64_null_sentinel() { sql_null_sentinel() } else { "$iv" })
+                } else {
+                    vals.push(tbl.buf_strs[c][row].clone())
+                }
+            }
+            out.push(SqlRow { values: vals })
+        }
+    }
+    out
+}
+
+/// Deletes matching live rows from a columnar table using per-part positional delete bitmaps (`.del`).
+/// Immutable `.bcol` parts are never rewritten during DELETE; Zone Maps skip non-matching parts!
+pub fn ColumnTable.delete_rows(mut tbl: ColumnTable, filters: Vec<PredFilter>) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let compiled = compile_filters(tbl, filters)?
+    let total_deleted: u64 = 0
+
+    // 1. Mark matching live rows in immutable `.bcol` parts
+    for pi in 0..tbl.parts.len() {
+        if tbl.parts[pi].deleted_count == tbl.parts[pi].row_count {
+            continue
+        }
+        if compiled.len() > 0 && !part_may_match_filters(tbl, tbl.parts[pi], filters)? {
+            continue
+        }
+        for fi in 0..compiled.len() {
+            let ci = compiled[fi].col_idx
+            ensure_part_column_loaded(mut tbl.parts[pi], ci, tbl.col_types[ci])?
+        }
+
+        let dict_targets: Vec<Option<u32>> = []
+        let impossible = for fi in 0..compiled.len() {
+            let cf = compiled[fi]
+            if !cf.is_int && (cf.op is .Eq) {
+                let d = tbl.parts[pi].dict_cols[cf.col_idx].dict
+                let found_id: Option<u32> = for di in 0..d.len() {
+                    if d[di] == cf.str_val { break .Some(di.to_u32()) }
+                } else { .None }
+                if found_id.is_none() { break true }
+                dict_targets.push(found_id)
+            } else {
+                dict_targets.push(.None)
+            }
+        } else { false }
+        if impossible {
+            continue
+        }
+
+        let part_newly_deleted: u64 = 0
+        let rc = tbl.parts[pi].row_count
+        for row in 0..rc {
+            if tbl.parts[pi].deleted_count > 0 && tbl.parts[pi].deleted[row] {
+                continue
+            }
+            let matched = for fi in 0..compiled.len() {
+                let cf = compiled[fi]
+                if cf.is_int {
+                    if !cmp_i64_op(tbl.parts[pi].int_cols[cf.col_idx][row], cf.op, cf.i64_val, cf.str_val) {
+                        break false
+                    }
+                } else if dict_targets[fi] is .Some(tid) {
+                    if tbl.parts[pi].dict_cols[cf.col_idx].ids[row] != tid {
+                        break false
+                    }
+                } else {
+                    let did = tbl.parts[pi].dict_cols[cf.col_idx].ids[row].to_u64()
+                    if !cmp_str_op(tbl.parts[pi].dict_cols[cf.col_idx].dict[did], cf.op, cf.str_val) {
+                        break false
+                    }
+                }
+            } else {
+                true
+            }
+            if matched {
+                if tbl.parts[pi].deleted.len() == 0 {
+                    tbl.parts[pi].deleted = Vec.filled(rc, false)
+                }
+                tbl.parts[pi].deleted[row] = true
+                tbl.parts[pi].deleted_count += 1
+                part_newly_deleted += 1
+                total_deleted += 1
+            }
+        }
+        if part_newly_deleted > 0 {
+            let mirror = !(tbl.config.cold_tier is .None)
+            save_delete_mask(
+                tbl.parts[pi].del_path,
+                col_del_remote_key(tbl.name, tbl.remote_scope, tbl.parts[pi].id),
+                mirror,
+                tbl.parts[pi].deleted,
+                tbl.parts[pi].deleted_count,
+            )?
+        }
+        if !tbl.config.cache_columns {
+            evict_part_columns(mut tbl.parts[pi])
+        }
+    }
+
+    // 2. Mark matching live rows in the unflushed write buffer
+    let buf_newly_deleted: u64 = 0
+    for row in 0..tbl.buf_rows {
+        if tbl.buf_deleted_count > 0 && tbl.buf_deleted[row] {
+            continue
+        }
+        let matched = for fi in 0..compiled.len() {
+            let cf = compiled[fi]
+            if cf.is_int {
+                if !cmp_i64_op(tbl.buf_ints[cf.col_idx][row], cf.op, cf.i64_val, cf.str_val) {
+                    break false
+                }
+            } else {
+                if !cmp_str_op(tbl.buf_strs[cf.col_idx][row], cf.op, cf.str_val) {
+                    break false
+                }
+            }
+        } else {
+            true
+        }
+        if matched {
+            if tbl.buf_deleted.len() == 0 {
+                tbl.buf_deleted = Vec.filled(tbl.buf_rows, false)
+            }
+            tbl.buf_deleted[row] = true
+            tbl.buf_deleted_count += 1
+            buf_newly_deleted += 1
+            total_deleted += 1
+        }
+    }
+    if buf_newly_deleted > 0 {
+        sync_buf_wal(tbl)?
+    }
+
+    if total_deleted > 0 {
+        tbl.rev += 1
+        maybe_auto_compact(mut tbl)?
+    }
+    total_deleted
+}
+
+/// Automatically triggers `compact()` if `auto_compact_dead_pct > 0` and dead rows exceed threshold.
+priv fn maybe_auto_compact(mut tbl: ColumnTable)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let pct = tbl.config.auto_compact_dead_pct
+    if pct == 0 {
+        return
+    }
+    let has_dirty_part = for pi in 0..tbl.parts.len() {
+        if tbl.parts[pi].deleted_count > 0 { break true }
+    } else { false }
+    if !has_dirty_part {
+        return
+    }
+    let st = tbl.stats()
+    let total_phys = st.total_rows + st.dead_rows
+    if st.dead_rows > 0 && total_phys > 0 && (st.dead_rows * 100) >= (total_phys * pct) {
+        let _ = tbl.compact()?
+    }
+}
+
+/// Updates matching live rows in a columnar table via atomic delete-bitmap + copy-on-write append:
+///   1. Validates all SET column names & Int64 types upfront (zero partial mutations on error).
+///   2. Marks matching old row positions deleted (persisting `.del` masks atomically).
+///   3. Appends the updated row versions into the write buffer (auto-flushing clean `.bcol` parts).
+pub fn ColumnTable.update_rows(
+    mut tbl: ColumnTable,
+    sets: Vec<WhereFilter>,
+    filters: Vec<PredFilter>
+) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if sets.len() == 0 {
+        fail .MalformedSql { msg: "UPDATE requires at least one SET assignment" }
+    }
+    // Validate all SET targets upfront before mutating anything
+    let set_cols: Vec<u64> = []
+    let set_vals: Vec<str> = []
+    for si in 0..sets.len() {
+        let .Some(cidx) = col_idx_by_name(tbl.columns, sets[si].col) else {
+            fail .MalformedSql { msg: "unknown column '${sets[si].col}' in UPDATE" }
+        }
+        if tbl.col_types[cidx] is .Int64 {
+            let _ = std.num.parse_i64(sets[si].val) catch {
+                _ => fail .MalformedSql { msg: "expected integer for column '${sets[si].col}', got '${sets[si].val}'" }
+            }
+        }
+        set_cols.push(cidx)
+        set_vals.push(sets[si].val.clone())
+    }
+
+    let compiled = compile_filters(tbl, filters)?
+    let new_rows: Vec<Vec<str>> = []
+
+    // 1. Scan immutable `.bcol` parts
+    for pi in 0..tbl.parts.len() {
+        if tbl.parts[pi].deleted_count == tbl.parts[pi].row_count {
+            continue
+        }
+        if compiled.len() > 0 && !part_may_match_filters(tbl, tbl.parts[pi], filters)? {
+            continue
+        }
+        for fi in 0..compiled.len() {
+            let ci = compiled[fi].col_idx
+            ensure_part_column_loaded(mut tbl.parts[pi], ci, tbl.col_types[ci])?
+        }
+
+        let dict_targets: Vec<Option<u32>> = []
+        let impossible = for fi in 0..compiled.len() {
+            let cf = compiled[fi]
+            if !cf.is_int && (cf.op is .Eq) {
+                let d = tbl.parts[pi].dict_cols[cf.col_idx].dict
+                let found_id: Option<u32> = for di in 0..d.len() {
+                    if d[di] == cf.str_val { break .Some(di.to_u32()) }
+                } else { .None }
+                if found_id.is_none() { break true }
+                dict_targets.push(found_id)
+            } else {
+                dict_targets.push(.None)
+            }
+        } else { false }
+        if impossible {
+            continue
+        }
+
+        let part_hits: Vec<u64> = []
+        let rc = tbl.parts[pi].row_count
+        for row in 0..rc {
+            if tbl.parts[pi].deleted_count > 0 && tbl.parts[pi].deleted[row] {
+                continue
+            }
+            let matched = for fi in 0..compiled.len() {
+                let cf = compiled[fi]
+                if cf.is_int {
+                    if !cmp_i64_op(tbl.parts[pi].int_cols[cf.col_idx][row], cf.op, cf.i64_val, cf.str_val) {
+                        break false
+                    }
+                } else if dict_targets[fi] is .Some(tid) {
+                    if tbl.parts[pi].dict_cols[cf.col_idx].ids[row] != tid {
+                        break false
+                    }
+                } else {
+                    let did = tbl.parts[pi].dict_cols[cf.col_idx].ids[row].to_u64()
+                    if !cmp_str_op(tbl.parts[pi].dict_cols[cf.col_idx].dict[did], cf.op, cf.str_val) {
+                        break false
+                    }
+                }
+            } else {
+                true
+            }
+            if matched {
+                part_hits.push(row)
+            }
+        }
+
+        if part_hits.len() > 0 {
+            // Load all columns only for parts that actually had matching rows
+            for c in 0..tbl.columns.len() {
+                ensure_part_column_loaded(mut tbl.parts[pi], c, tbl.col_types[c])?
+            }
+            if tbl.parts[pi].deleted.len() == 0 {
+                tbl.parts[pi].deleted = Vec.filled(rc, false)
+            }
+            for hi in 0..part_hits.len() {
+                let row = part_hits[hi]
+                let vals: Vec<str> = []
+                for c in 0..tbl.columns.len() {
+                    if tbl.col_types[c] is .Int64 {
+                        vals.push("${tbl.parts[pi].int_cols[c][row]}")
+                    } else {
+                        let did = tbl.parts[pi].dict_cols[c].ids[row].to_u64()
+                        vals.push(tbl.parts[pi].dict_cols[c].dict[did].clone())
+                    }
+                }
+                for si in 0..set_cols.len() {
+                    vals[set_cols[si]] = set_vals[si].clone()
+                }
+                new_rows.push(vals)
+                tbl.parts[pi].deleted[row] = true
+                tbl.parts[pi].deleted_count += 1
+            }
+            let mirror = !(tbl.config.cold_tier is .None)
+            save_delete_mask(
+                tbl.parts[pi].del_path,
+                col_del_remote_key(tbl.name, tbl.remote_scope, tbl.parts[pi].id),
+                mirror,
+                tbl.parts[pi].deleted,
+                tbl.parts[pi].deleted_count,
+            )?
+        }
+        if !tbl.config.cache_columns {
+            evict_part_columns(mut tbl.parts[pi])
+        }
+    }
+
+    // 2. Scan unflushed write buffer (capture current buf_rows before appending new versions!)
+    let orig_buf_rows = tbl.buf_rows
+    let buf_mutated = false
+    for row in 0..orig_buf_rows {
+        if tbl.buf_deleted_count > 0 && tbl.buf_deleted[row] {
+            continue
+        }
+        let matched = for fi in 0..compiled.len() {
+            let cf = compiled[fi]
+            if cf.is_int {
+                if !cmp_i64_op(tbl.buf_ints[cf.col_idx][row], cf.op, cf.i64_val, cf.str_val) {
+                    break false
+                }
+            } else {
+                if !cmp_str_op(tbl.buf_strs[cf.col_idx][row], cf.op, cf.str_val) {
+                    break false
+                }
+            }
+        } else {
+            true
+        }
+        if matched {
+            let vals: Vec<str> = []
+            for c in 0..tbl.columns.len() {
+                if tbl.col_types[c] is .Int64 {
+                    let iv = tbl.buf_ints[c][row]
+                    vals.push(if iv == col_i64_null_sentinel() { sql_null_sentinel() } else { "$iv" })
+                } else {
+                    vals.push(tbl.buf_strs[c][row].clone())
+                }
+            }
+            for si in 0..set_cols.len() {
+                vals[set_cols[si]] = set_vals[si].clone()
+            }
+            new_rows.push(vals)
+            if tbl.buf_deleted.len() == 0 {
+                tbl.buf_deleted = Vec.filled(orig_buf_rows, false)
+            }
+            tbl.buf_deleted[row] = true
+            tbl.buf_deleted_count += 1
+            buf_mutated = true
+        }
+    }
+
+    let updated_count = new_rows.len()
+    if buf_mutated {
+        sync_buf_wal(tbl)?
+    }
+    if updated_count > 0 {
+        let _ = tbl.insert_batch(new_rows)?
+        maybe_auto_compact(mut tbl)?
+    }
+    updated_count
+}
+
+/// Rewrites dirty `.bcol` parts (`deleted_count > 0`) to physically reclaim disk/bucket space,
+/// deletes obsolete local `.bcol`/`.del` files and remote R2/S3 objects, and restores O(parts) Zone Maps!
+pub fn ColumnTable.compact(mut tbl: ColumnTable) -> ColumnStorageStats
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let clean_parts: Vec<ColumnPart> = []
+    let dead_local_files: Vec<str> = []
+    let dead_remote_keys: Vec<str> = []
+    let surviving_rows: Vec<Vec<str>> = []
+
+    for pi in 0..tbl.parts.len() {
+        if tbl.parts[pi].deleted_count == 0 {
+            clean_parts.push(tbl.parts[pi].clone())
+            continue
+        }
+        dead_local_files.push(tbl.parts[pi].del_path.clone())
+        if !(tbl.config.cold_tier is .None) && ObjectStore.is_configured() {
+            dead_remote_keys.push(col_del_remote_key(tbl.name, tbl.remote_scope, tbl.parts[pi].id))
+        }
+        if tbl.parts[pi].tier is .Remote {
+            dead_remote_keys.push(tbl.parts[pi].remote_key.clone())
+        } else {
+            dead_local_files.push(tbl.parts[pi].path.clone())
+        }
+        if tbl.parts[pi].deleted_count < tbl.parts[pi].row_count {
+            for c in 0..tbl.columns.len() {
+                ensure_part_column_loaded(mut tbl.parts[pi], c, tbl.col_types[c])?
+            }
+            let part = tbl.parts[pi]
+            for row in 0..part.row_count {
+                if part.deleted[row] { continue }
+                let vals: Vec<str> = []
+                for c in 0..tbl.columns.len() {
+                    if tbl.col_types[c] is .Int64 {
+                        let iv = part.int_cols[c][row]
+                        vals.push(if iv == col_i64_null_sentinel() { sql_null_sentinel() } else { "$iv" })
+                    } else {
+                        let did = part.dict_cols[c].ids[row].to_u64()
+                        vals.push(part.dict_cols[c].dict[did].clone())
+                    }
+                }
+                surviving_rows.push(vals)
+            }
+        }
+    }
+
+    tbl.parts = clean_parts
+    if surviving_rows.len() > 0 {
+        let _ = tbl.insert_batch(surviving_rows)?
+    }
+    let _ = tbl.flush_part()?
+    tbl.rev += 1
+    // Persist the updated manifest atomically BEFORE deleting obsolete local/remote files (crash-safe!)
+    save_col_manifest(tbl)?
+    for i in 0..dead_local_files.len() {
+        let p = dead_local_files[i]
+        let exists = std.sys.Fs.exists(p) catch { e => fail io_err(e) }
+        if exists {
+            std.sys.Fs.remove(p) catch { e => fail io_err(e) }
+        }
+    }
+    for i in 0..dead_remote_keys.len() {
+        ObjectStore.delete_object(dead_remote_keys[i])?
+    }
+    tbl.stats()
+}
+
+/// Formats `SHOW STORAGE` summary rows for columnar tables (including local vs remote tier breakdown).
+pub fn columnar_storage_rows(tables: Vec<ColumnTable>) -> Vec<SqlRow> {
+    let out: Vec<SqlRow> = []
+    for i in 0..tables.len() {
+        let st = tables[i].stats()
+        let ratio_str = if st.disk_bytes > 0 {
+            let rx10 = (st.raw_bytes * 10) / st.disk_bytes
+            "${rx10 / 10}.${rx10 % 10}x"
+        } else {
+            "unflushed"
+        }
+        out.push(SqlRow {
+            values: [
+                tables[i].name.clone(),
+                "COLUMNAR",
+                "${st.total_rows}",
+                "${st.dead_rows}",
+                "${st.part_count}",
+                "${st.raw_bytes}",
+                "${st.local_bytes}",
+                "${st.remote_bytes}",
+                ratio_str,
+                tables[i].config.summary(),
+            ],
+        })
+    }
+    out
+}
+
+/// 4-way per-table lock-striped columnar registry (`P0.2`):
+///   - Mutations only lock the single stripe owning `crc32c(lower(table)) % 4` (zero cross-table contention).
+///   - Analytical queries (`SELECT`, `COUNT`/`SUM`/`GROUP BY`) take a point-in-time snapshot under a µs lock,
+///     release the mutex IMMEDIATELY, and execute scans + Zstd decode + R2/S3 HTTP Range I/O 100% in parallel!
+pub fn col_stripe_slot(table_name: str) -> u64 {
+    let lower = std.text.ascii_lower_str(table_name)
+    std.hash.crc32c(std.bytes.of_str(lower).view_of()).to_u64() % 4
+}
+
+pub fn col_stripes_insert_table(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    move tbl: ColumnTable
+) {
+    let slot = col_stripe_slot(tbl.name)
+    let want = std.text.ascii_lower_str(tbl.name)
+    if slot == 0 {
+        c0.with { mut cts =>
+            let exists = for i in 0..cts.len() { if std.text.ascii_lower_str(cts[i].name) == want { break true } } else { false }
+            if !exists { cts.push(move tbl) }
+        }
+    } else if slot == 1 {
+        c1.with { mut cts =>
+            let exists = for i in 0..cts.len() { if std.text.ascii_lower_str(cts[i].name) == want { break true } } else { false }
+            if !exists { cts.push(move tbl) }
+        }
+    } else if slot == 2 {
+        c2.with { mut cts =>
+            let exists = for i in 0..cts.len() { if std.text.ascii_lower_str(cts[i].name) == want { break true } } else { false }
+            if !exists { cts.push(move tbl) }
+        }
+    } else {
+        c3.with { mut cts =>
+            let exists = for i in 0..cts.len() { if std.text.ascii_lower_str(cts[i].name) == want { break true } } else { false }
+            if !exists { cts.push(move tbl) }
+        }
+    }
+}
+
+pub fn col_stripes_set_sync_all(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    mode: u8
+) {
+    c0.with { mut cts => for i in 0..cts.len() { cts[i].buf_sync_mode = mode } }
+    c1.with { mut cts => for i in 0..cts.len() { cts[i].buf_sync_mode = mode } }
+    c2.with { mut cts => for i in 0..cts.len() { cts[i].buf_sync_mode = mode } }
+    c3.with { mut cts => for i in 0..cts.len() { cts[i].buf_sync_mode = mode } }
+}
+
+pub fn col_stripes_storage_rows(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>
+) -> Vec<SqlRow> {
+    let out: Vec<SqlRow> = []
+    let r0 = c0.with { cts => columnar_storage_rows(cts) }
+    for i in 0..r0.len() { out.push(r0[i].clone()) }
+    let r1 = c1.with { cts => columnar_storage_rows(cts) }
+    for i in 0..r1.len() { out.push(r1[i].clone()) }
+    let r2 = c2.with { cts => columnar_storage_rows(cts) }
+    for i in 0..r2.len() { out.push(r2[i].clone()) }
+    let r3 = c3.with { cts => columnar_storage_rows(cts) }
+    for i in 0..r3.len() { out.push(r3[i].clone()) }
+    out
+}
+
+priv fn stripe_take_snapshot(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str) -> Option<ColumnTable> {
+    bucket.with { cts =>
+        for i in 0..cts.len() {
+            if std.text.ascii_lower_str(cts[i].name) == want {
+                if cts[i].config.consistency is .Eventual {
+                    // P1.1: Zero-copy of hot ingest buffer! Clone ONLY published immutable parts metadata!
+                    break .Some(cts[i].published_snapshot())
+                }
+                break .Some(cts[i].clone())
+            }
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn stripe_publish_due(bucket: std.sync.Mutex<Vec<ColumnTable>>) -> u64
+    needs { std.sys.Fs, ObjectStore }
+{
+    bucket.with { mut cts =>
+        let published: u64 = 0
+        for i in 0..cts.len() {
+            if !(cts[i].config.consistency is .Eventual) || cts[i].buf_rows == 0 {
+                continue
+            }
+            cts[i].ticks_since_publish += 1
+            if cts[i].ticks_since_publish >= cts[i].config.publish_interval_s {
+                let fl = try cts[i].flush_part()
+                if fl is .Ok(.Some(_)) {
+                    cts[i].ticks_since_publish = 0
+                    cts[i].rev += 1
+                    published += 1
+                }
+            }
+        }
+        published
+    }
+}
+
+/// P1.1: Background 1-second tick across all 4 columnar stripes; publishes any `Eventual` table
+/// whose unpublished buffer has waited `>= publish_interval_s` seconds!
+pub fn col_stripes_tick_publish(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>
+) -> u64
+    needs { std.sys.Fs, ObjectStore }
+{
+    let n = stripe_publish_due(c0)
+        + stripe_publish_due(c1)
+        + stripe_publish_due(c2)
+        + stripe_publish_due(c3)
+    n
+}
+
+priv fn stripe_refresh_remote(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, scopes: Vec<str>) -> bool
+    needs { std.sys.Fs, ObjectStore }
+{
+    bucket.with { mut cts =>
+        for i in 0..cts.len() {
+            if std.text.ascii_lower_str(cts[i].name) == want {
+                let r = try cts[i].refresh_from_remote_scopes(scopes)
+                break match r {
+                    .Ok(changed) => changed
+                    .Err(_) => false
+                }
+            }
+        } else {
+            false
+        }
+    }
+}
+
+/// P1.4 + Multi-Primary R2 Refresh: Zero-copy stateless Read-Only Replica refresh directly from
+/// one or more Primary node scopes (`n1`, `n2`, ...) in R2/S3 (skips primary row streaming entirely!).
+pub fn col_stripes_refresh_from_remote(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    scopes: Vec<str>
+) -> bool
+    needs { std.sys.Fs, ObjectStore }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    if slot == 0 { stripe_refresh_remote(c0, want, scopes) }
+    else if slot == 1 { stripe_refresh_remote(c1, want, scopes) }
+    else if slot == 2 { stripe_refresh_remote(c2, want, scopes) }
+    else { stripe_refresh_remote(c3, want, scopes) }
+}
+
+/// Lock-free MVCC snapshot partial aggregation for distributed scatter-gather merging (`P0.4`).
+pub fn col_stripes_exec_partial_agg(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    aggs: Vec<AggExpr>,
+    filters: Vec<PredFilter>,
+    group_by: Option<str>
+) -> PartialAggResult
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    let snap_opt = if slot == 0 {
+        stripe_take_snapshot(c0, want)
+    } else if slot == 1 {
+        stripe_take_snapshot(c1, want)
+    } else if slot == 2 {
+        stripe_take_snapshot(c2, want)
+    } else {
+        stripe_take_snapshot(c3, want)
+    }
+    let .Some(snap) = snap_opt else {
+        fail .MalformedSql { msg: "aggregate SELECT requires an ENGINE = COLUMNAR table" }
+    }
+    snap.exec_partial_aggregate(aggs, filters, group_by)?
+}
+
+/// Returns `(rev, live_rows)` for replica columnar sync (`P0.4`).
+pub fn col_stripes_dump_if_newer(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    known_rev: u64
+) -> Option<(u64, Vec<SqlRow>)>
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    let snap_opt = if slot == 0 {
+        stripe_take_snapshot(c0, want)
+    } else if slot == 1 {
+        stripe_take_snapshot(c1, want)
+    } else if slot == 2 {
+        stripe_take_snapshot(c2, want)
+    } else {
+        stripe_take_snapshot(c3, want)
+    }
+    let .Some(snap) = snap_opt else {
+        return .None
+    }
+    if snap.rev == known_rev {
+        return .None
+    }
+    let rows = snap.select_rows([], .None)?
+    .Some((snap.rev, rows))
+}
+
+/// Atomically replaces a replica's local columnar table with freshly synced rows from cluster primaries.
+pub fn col_stripes_replace_table(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    move tbl: ColumnTable
+) {
+    let slot = col_stripe_slot(tbl.name)
+    let want = std.text.ascii_lower_str(tbl.name)
+    if slot == 0 {
+        c0.with { mut cts =>
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    cts[i] = move tbl
+                    return
+                }
+            }
+            cts.push(move tbl)
+        }
+    } else if slot == 1 {
+        c1.with { mut cts =>
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    cts[i] = move tbl
+                    return
+                }
+            }
+            cts.push(move tbl)
+        }
+    } else if slot == 2 {
+        c2.with { mut cts =>
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    cts[i] = move tbl
+                    return
+                }
+            }
+            cts.push(move tbl)
+        }
+    } else {
+        c3.with { mut cts =>
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    cts[i] = move tbl
+                    return
+                }
+            }
+            cts.push(move tbl)
+        }
+    }
+}
+
+/// Lock-free MVCC snapshot aggregation: copies point-in-time table state in µs, releases stripe mutex,
+/// and executes scans + Zstd decode + R2/S3 HTTP Range I/O completely concurrently!
+pub fn col_stripes_exec_agg(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    aggs: Vec<AggExpr>,
+    filters: Vec<PredFilter>,
+    group_by: Option<str>
+) -> (Vec<str>, Vec<SqlRow>)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    let snap_opt = if slot == 0 {
+        stripe_take_snapshot(c0, want)
+    } else if slot == 1 {
+        stripe_take_snapshot(c1, want)
+    } else if slot == 2 {
+        stripe_take_snapshot(c2, want)
+    } else {
+        stripe_take_snapshot(c3, want)
+    }
+    let .Some(snap) = snap_opt else {
+        fail .MalformedSql { msg: "aggregate SELECT requires an ENGINE = COLUMNAR table" }
+    }
+    snap.exec_aggregate(aggs, filters, group_by)?
+}
+
+/// Lock-free MVCC snapshot row scan (`SELECT * FROM col_tbl ...`) executed outside any mutex.
+pub fn col_stripes_select_rows(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    filters: Vec<PredFilter>,
+    limit: Option<u64>
+) -> Vec<SqlRow>
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    let snap_opt = if slot == 0 {
+        stripe_take_snapshot(c0, want)
+    } else if slot == 1 {
+        stripe_take_snapshot(c1, want)
+    } else if slot == 2 {
+        stripe_take_snapshot(c2, want)
+    } else {
+        stripe_take_snapshot(c3, want)
+    }
+    let .Some(snap) = snap_opt else {
+        fail .TableNotFound { name: table.clone() }
+    }
+    snap.select_rows(filters, limit)?
+}
+
+priv fn stripe_insert_row(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, values: Vec<str>)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let r: Result<(), DbError> = bucket.with { mut cts =>
+        try {
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    cts[i].insert_row(values)?
+                    break ()
+                }
+            } else {
+                fail .TableNotFound { name: table.clone() }
+            }
+        }
+    }
+    if r is .Err(e) { fail e }
+}
+
+pub fn col_stripes_insert_row(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    values: Vec<str>
+)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    if slot == 0 { stripe_insert_row(c0, want, table, values)? }
+    else if slot == 1 { stripe_insert_row(c1, want, table, values)? }
+    else if slot == 2 { stripe_insert_row(c2, want, table, values)? }
+    else { stripe_insert_row(c3, want, table, values)? }
+}
+
+priv fn stripe_insert_batch(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, rows: Vec<Vec<str>>) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let r: Result<u64, DbError> = bucket.with { mut cts =>
+        try {
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    break cts[i].insert_batch(rows)?
+                }
+            } else {
+                fail .TableNotFound { name: table.clone() }
+            }
+        }
+    }
+    match r { .Ok(v) => v, .Err(e) => fail e }
+}
+
+pub fn col_stripes_insert_batch(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    rows: Vec<Vec<str>>
+) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    if slot == 0 { stripe_insert_batch(c0, want, table, rows)? }
+    else if slot == 1 { stripe_insert_batch(c1, want, table, rows)? }
+    else if slot == 2 { stripe_insert_batch(c2, want, table, rows)? }
+    else { stripe_insert_batch(c3, want, table, rows)? }
+}
+
+priv fn stripe_update_rows(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, sets: Vec<WhereFilter>, filters: Vec<PredFilter>) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let r: Result<u64, DbError> = bucket.with { mut cts =>
+        try {
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    break cts[i].update_rows(sets, filters)?
+                }
+            } else {
+                fail .TableNotFound { name: table.clone() }
+            }
+        }
+    }
+    match r { .Ok(v) => v, .Err(e) => fail e }
+}
+
+pub fn col_stripes_update_rows(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    sets: Vec<WhereFilter>,
+    filters: Vec<PredFilter>
+) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    if slot == 0 { stripe_update_rows(c0, want, table, sets, filters)? }
+    else if slot == 1 { stripe_update_rows(c1, want, table, sets, filters)? }
+    else if slot == 2 { stripe_update_rows(c2, want, table, sets, filters)? }
+    else { stripe_update_rows(c3, want, table, sets, filters)? }
+}
+
+priv fn stripe_delete_rows(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, filters: Vec<PredFilter>) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let r: Result<u64, DbError> = bucket.with { mut cts =>
+        try {
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    break cts[i].delete_rows(filters)?
+                }
+            } else {
+                fail .TableNotFound { name: table.clone() }
+            }
+        }
+    }
+    match r { .Ok(v) => v, .Err(e) => fail e }
+}
+
+pub fn col_stripes_delete_rows(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    filters: Vec<PredFilter>
+) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    if slot == 0 { stripe_delete_rows(c0, want, table, filters)? }
+    else if slot == 1 { stripe_delete_rows(c1, want, table, filters)? }
+    else if slot == 2 { stripe_delete_rows(c2, want, table, filters)? }
+    else { stripe_delete_rows(c3, want, table, filters)? }
+}
+
+priv fn stripe_flush(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str) -> QueryResult
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let r: Result<QueryResult, DbError> = bucket.with { mut cts =>
+        try {
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    let _ = cts[i].flush_part()?
+                    let st = cts[i].stats()
+                    break QueryResult.Flushed {
+                        table: cts[i].name.clone(),
+                        parts: st.part_count,
+                        disk_bytes: st.disk_bytes,
+                        raw_bytes: st.raw_bytes,
+                    }
+                }
+            } else {
+                fail .TableNotFound { name: table.clone() }
+            }
+        }
+    }
+    match r { .Ok(v) => v, .Err(e) => fail e }
+}
+
+pub fn col_stripes_flush(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str
+) -> QueryResult
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    if slot == 0 { stripe_flush(c0, want, table)? }
+    else if slot == 1 { stripe_flush(c1, want, table)? }
+    else if slot == 2 { stripe_flush(c2, want, table)? }
+    else { stripe_flush(c3, want, table)? }
+}
+
+priv fn stripe_compact(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str) -> QueryResult
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let r: Result<QueryResult, DbError> = bucket.with { mut cts =>
+        try {
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    let st = cts[i].compact()?
+                    break QueryResult.Compacted {
+                        table: cts[i].name.clone(),
+                        live_rows: st.total_rows,
+                        parts: st.part_count,
+                        disk_bytes: st.disk_bytes,
+                    }
+                }
+            } else {
+                fail .TableNotFound { name: table.clone() }
+            }
+        }
+    }
+    match r { .Ok(v) => v, .Err(e) => fail e }
+}
+
+pub fn col_stripes_compact(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str
+) -> QueryResult
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    if slot == 0 { stripe_compact(c0, want, table)? }
+    else if slot == 1 { stripe_compact(c1, want, table)? }
+    else if slot == 2 { stripe_compact(c2, want, table)? }
+    else { stripe_compact(c3, want, table)? }
+}
+
+priv fn stripe_set_config(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, cfg: ColumnarConfig)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let r: Result<(), DbError> = bucket.with { mut cts =>
+        try {
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    cts[i].set_config(cfg)?
+                    break ()
+                }
+            }
+        }
+    }
+    if r is .Err(e) { fail e }
+}
+
+pub fn col_stripes_set_config(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    cfg: ColumnarConfig
+)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    if slot == 0 { stripe_set_config(c0, want, cfg)? }
+    else if slot == 1 { stripe_set_config(c1, want, cfg)? }
+    else if slot == 2 { stripe_set_config(c2, want, cfg)? }
+    else { stripe_set_config(c3, want, cfg)? }
+}
+
+/// P3.2: Truncates all parts and buffered rows from a columnar table (keeps schema & config).
+pub fn ColumnTable.truncate(mut tbl: ColumnTable)
+    needs { std.sys.Fs, ObjectStore }
+{
+    for pi in 0..tbl.parts.len() {
+        let p = tbl.parts[pi]
+        if p.tier is .Local {
+            let r1 = try std.sys.Fs.remove(p.path)
+            if r1 is .Err(e) { let _ = e }
+        } else if ObjectStore.is_configured() && !p.remote_key.is_empty() {
+            let r1 = try ObjectStore.delete_object(p.remote_key)
+            if r1 is .Err(e) { let _ = e }
+        }
+        let r2 = try std.sys.Fs.remove(p.del_path)
+        if r2 is .Err(e) { let _ = e }
+    }
+    tbl.parts.clear()
+    for c in 0..tbl.columns.len() {
+        tbl.buf_ints[c].clear()
+        tbl.buf_strs[c].clear()
+    }
+    tbl.buf_rows = 0
+    tbl.buf_deleted.clear()
+    tbl.buf_deleted_count = 0
+    tbl.rev += 1
+    let cr = try clear_buf_wal(tbl.data_dir)
+    if cr is .Err(e) { let _ = e }
+    let mr = try save_col_manifest(tbl)
+    if mr is .Err(e) { let _ = e }
+}
+
+/// P3.2: Adds a new column (populated with SQL NULL sentinel for existing buffered rows & compacted parts).
+pub fn ColumnTable.add_column(mut tbl: ColumnTable, col_name: str, col_type: ColType)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    // Load existing rows so newly added column stays consistent across all parts
+    let existing = tbl.select_rows([], .None)?
+    tbl.truncate()
+    tbl.columns.push(col_name.clone())
+    tbl.col_types.push(col_type)
+    tbl.buf_ints.push([])
+    tbl.buf_strs.push([])
+    let upgraded: Vec<Vec<str>> = []
+    for i in 0..existing.len() {
+        let vals = existing[i].values.clone()
+        vals.push(sql_null_sentinel())
+        upgraded.push(vals)
+    }
+    if upgraded.len() > 0 {
+        let _ = tbl.insert_batch(upgraded)?
+    }
+    tbl.rev += 1
+}
+
+priv fn stripe_drop_table(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str)
+    needs { std.sys.Fs, ObjectStore }
+{
+    bucket.with { mut cts =>
+        let kept: Vec<ColumnTable> = []
+        for i in 0..cts.len() {
+            if std.text.ascii_lower_str(cts[i].name) == want {
+                cts[i].truncate()
+            } else {
+                kept.push(cts[i].clone())
+            }
+        }
+        cts = kept
+    }
+}
+
+pub fn col_stripes_drop_table(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str
+)
+    needs { std.sys.Fs, ObjectStore }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    if slot == 0 { stripe_drop_table(c0, want) }
+    else if slot == 1 { stripe_drop_table(c1, want) }
+    else if slot == 2 { stripe_drop_table(c2, want) }
+    else { stripe_drop_table(c3, want) }
+}
+
+priv fn stripe_truncate(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str)
+    needs { std.sys.Fs, ObjectStore }
+{
+    bucket.with { mut cts =>
+        for i in 0..cts.len() {
+            if std.text.ascii_lower_str(cts[i].name) == want {
+                cts[i].truncate()
+                break
+            }
+        }
+    }
+}
+
+pub fn col_stripes_truncate(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str
+)
+    needs { std.sys.Fs, ObjectStore }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    if slot == 0 { stripe_truncate(c0, want) }
+    else if slot == 1 { stripe_truncate(c1, want) }
+    else if slot == 2 { stripe_truncate(c2, want) }
+    else { stripe_truncate(c3, want) }
+}
+
+priv fn stripe_add_col(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, col_name: str, col_type: ColType)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let r: Result<(), DbError> = bucket.with { mut cts =>
+        try {
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    cts[i].add_column(col_name, col_type)?
+                    break ()
+                }
+            }
+        }
+    }
+    if r is .Err(e) { fail e }
+}
+
+pub fn col_stripes_add_column(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    col_name: str,
+    col_type: ColType
+)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    if slot == 0 { stripe_add_col(c0, want, col_name, col_type)? }
+    else if slot == 1 { stripe_add_col(c1, want, col_name, col_type)? }
+    else if slot == 2 { stripe_add_col(c2, want, col_name, col_type)? }
+    else { stripe_add_col(c3, want, col_name, col_type)? }
+}
+
+test "columnar table: delta+zstd & dict+rle+zstd compression, column pruning, and analytics" {
+    provide { std.sys.MemFs, ObjectStore.Disabled } {
+        let cfg = ColumnarConfig { part_rows: 200, ..ColumnarConfig.default() }
+        let tbl = ColumnTable.new(
+            "events",
+            "col_data",
+            ["id", "tenant", "kind", "latency_ms", "amount"],
+            [ColType.Int64, ColType.Text, ColType.Text, ColType.Int64, ColType.Int64],
+            1,
+            cfg,
+        )
+
+        // Insert 400 rows -> triggers 2 immutable compressed `.bcol` parts
+        for i in 0..400u64 {
+            let tenant = "tenant_${i % 4}"
+            let kind = if i % 2 == 0 { "click" } else { "purchase" }
+            let lat = "${10 + (i % 50)}"
+            let amt = if i % 2 == 0 { "0" } else { "${100 + (i % 20)}" }
+            tbl.insert_row(["$i", tenant, kind, lat, amt])?
+        }
+
+        let st = tbl.stats()
+        assert st.total_rows == 400
+        assert st.part_count == 2
+        // Compression ratio check: Delta+Dict+Zstd should shrink raw data > 5x!
+        assert st.disk_bytes * 5 < st.raw_bytes
+
+        // True column pruning from disk: read ONLY column 4 (amount) directly from part 1!
+        let pruned_amt = read_pruned_int64_column(tbl.parts[0].path, tbl.parts[0].zones[4])?
+        assert pruned_amt.len() == 200
+        assert pruned_amt[0] == 0
+        assert pruned_amt[1] == 101
+
+        let pruned_kind = read_pruned_text_column(tbl.parts[0].path, tbl.parts[0].zones[2])?
+        assert pruned_kind.dict.len() == 2
+        assert pruned_kind.ids.len() == 200
+
+        // Global zone-map aggregation (O(parts))
+        let (_, g_rows) = tbl.exec_aggregate(
+            [
+                AggExpr { kind: AggKind.CountAll, col: "", label: "count" },
+                AggExpr { kind: AggKind.Sum, col: "amount", label: "sum_amount" },
+            ],
+            [],
+            .None,
+        )?
+        assert g_rows.len() == 1
+        assert g_rows[0].values[0] == "400"
+
+        // Filtered aggregation with dictionary pushdown + integer range predicate
+        let (_, f_rows) = tbl.exec_aggregate(
+            [AggExpr { kind: AggKind.CountAll, col: "", label: "count" }],
+            [
+                PredFilter { col: "kind", op: CmpOp.Eq, val: "purchase" },
+                PredFilter { col: "amount", op: CmpOp.Ge, val: "110" },
+            ],
+            .None,
+        )?
+        assert f_rows[0].values[0] == "100"
+
+        // GROUP BY kind using direct dict-ID array aggregation
+        let (_, gb_rows) = tbl.exec_aggregate(
+            [
+                AggExpr { kind: AggKind.CountAll, col: "", label: "count" },
+                AggExpr { kind: AggKind.Sum, col: "amount", label: "sum_amount" },
+            ],
+            [],
+            .Some("kind"),
+        )?
+        assert gb_rows.len() == 2
+    }
+}
+
+test "columnar crash-restart recovery: col_manifest.bin + .del bitmaps + remote R2 parts + torn buf.wal tail" {
+    provide { std.sys.MemFs, ObjectStore.Mem } {
+        let cfg = ColumnarConfig {
+            part_rows: 4,
+            auto_compact_dead_pct: 0,
+            compression: CompressionCodec.Zstd,
+            cache_columns: false,
+            hot_local_bytes: 350,
+            cold_tier: ColdTierMode.R2,
+            cold_only: false,
+            consistency: ColumnConsistency.Strong,
+            publish_interval_s: 30,
+            ingest_wal: IngestWalMode.Sync,
+            sort_by: "",
+        }
+        let cols: Vec<str> = ["id", "tenant", "kind", "amount"]
+        let types: Vec<ColType> = [ColType.Int64, ColType.Text, ColType.Text, ColType.Int64]
+
+        // Session 1: write 10 rows -> 2 flushed parts (1 spilled to R2, 1 local) + 2 unflushed rows in buf.wal
+        let t1 = ColumnTable.open("events", "restart_col", cols, types, 1, cfg)?
+        let _ = t1.insert_batch([
+            ["1", "acme", "click", "10"],
+            ["2", "acme", "purchase", "100"],
+            ["3", "zeta", "click", "20"],
+            ["4", "zeta", "purchase", "200"],
+            ["5", "acme", "purchase", "300"],
+            ["6", "zeta", "click", "30"],
+            ["7", "acme", "purchase", "400"],
+            ["8", "zeta", "click", "40"],
+            ["9", "acme", "purchase", "500"],
+            ["10", "zeta", "click", "50"],
+        ])?
+        // Delete 1 row from part 1 (id=2, amount=100) and 1 row from unflushed buffer (id=10, amount=50)
+        assert t1.delete_rows([PredFilter { col: "id", op: CmpOp.Eq, val: "2" }])? == 1
+        assert t1.delete_rows([PredFilter { col: "id", op: CmpOp.Eq, val: "10" }])? == 1
+        // Update 1 row in flushed part 2 (id=5: amount 300 -> 350)
+        assert t1.update_rows(
+            [WhereFilter { col: "amount", val: "350" }],
+            [PredFilter { col: "id", op: CmpOp.Eq, val: "5" }],
+        )? == 1
+
+        // Simulate power loss mid-write: append 7 garbage bytes to `buf.wal`
+        let wpath = col_buf_wal_path("restart_col")
+        let wfd = std.sys.Fs.open(wpath, std.sys.OpenHow.Append)?
+        defer { std.sys.Fs.close_quiet(move wfd) }
+        std.sys.Fs.write_all(wfd, [222u8, 173u8, 190u8, 239u8, 1u8, 2u8, 3u8])?
+
+        let expect_stats = t1.stats()
+        let (_, expect_agg) = t1.exec_aggregate(
+            [
+                AggExpr { kind: AggKind.CountAll, col: "", label: "count" },
+                AggExpr { kind: AggKind.Sum, col: "amount", label: "sum" },
+            ],
+            [],
+            .None,
+        )?
+        let (_, expect_filt) = t1.exec_aggregate(
+            [
+                AggExpr { kind: AggKind.CountAll, col: "", label: "count" },
+                AggExpr { kind: AggKind.Sum, col: "amount", label: "sum" },
+            ],
+            [PredFilter { col: "kind", op: CmpOp.Eq, val: "purchase" }],
+            .None,
+        )?
+
+        // Session 2: cold restart from disk + remote R2 bucket ONLY!
+        let t2 = ColumnTable.open("events", "restart_col", cols, types, 1, cfg)?
+        let got_stats = t2.stats()
+        assert got_stats.total_rows == expect_stats.total_rows
+        assert got_stats.part_count == expect_stats.part_count
+        assert got_stats.remote_parts == expect_stats.remote_parts
+        assert got_stats.local_parts == expect_stats.local_parts
+
+        let (_, got_agg) = t2.exec_aggregate(
+            [
+                AggExpr { kind: AggKind.CountAll, col: "", label: "count" },
+                AggExpr { kind: AggKind.Sum, col: "amount", label: "sum" },
+            ],
+            [],
+            .None,
+        )?
+        assert got_agg[0].values[0] == expect_agg[0].values[0]
+        assert got_agg[0].values[1] == expect_agg[0].values[1]
+
+        // Filtered query after restart transparently reads pruned columns from BOTH local NVMe and remote R2!
+        let (_, got_filt) = t2.exec_aggregate(
+            [
+                AggExpr { kind: AggKind.CountAll, col: "", label: "count" },
+                AggExpr { kind: AggKind.Sum, col: "amount", label: "sum" },
+            ],
+            [PredFilter { col: "kind", op: CmpOp.Eq, val: "purchase" }],
+            .None,
+        )?
+        assert got_filt[0].values[0] == expect_filt[0].values[0]
+        assert got_filt[0].values[1] == expect_filt[0].values[1]
+
+        // Session 3 (Stateless Cold-Node Recovery): flush all parts to R2 (`cold_only=true`),
+        // then open in a BRAND-NEW EMPTY directory and verify full recovery from R2 mirrors!
+        let cold_cfg = ColumnarConfig { cold_only: true, ..cfg.clone() }
+        t2.set_config(cold_cfg)?
+        let _ = t2.flush_part()?
+        let t_stateless = ColumnTable.open("events", "empty_stateless_dir", cols, types, 1, cold_cfg)?
+        let (_, st_agg) = t_stateless.exec_aggregate(
+            [
+                AggExpr { kind: AggKind.CountAll, col: "", label: "count" },
+                AggExpr { kind: AggKind.Sum, col: "amount", label: "sum" },
+            ],
+            [],
+            .None,
+        )?
+        assert st_agg[0].values[0] == expect_agg[0].values[0]
+        assert st_agg[0].values[1] == expect_agg[0].values[1]
+    }
+}
+
+test "P1.1 eventually consistent columnar mode: zero-WAL ingest, isolated published snapshot, auto-publish" {
+    provide { std.sys.MemFs, ObjectStore.Disabled } {
+        let cfg = apply_columnar_options(ColumnarConfig.default(), [
+            WhereFilter { col: "consistency", val: "eventual" },
+            WhereFilter { col: "publish_interval_s", val: "2" },
+            WhereFilter { col: "ingest_wal", val: "off" },
+            WhereFilter { col: "part_rows", val: "4" },
+        ])?
+        assert cfg.consistency is .Eventual
+        assert cfg.ingest_wal is .Off
+        assert cfg.publish_interval_s == 2
+
+        let tbl = ColumnTable.new("ev_tbl", "ev_dir", ["id", "tenant", "amt"], [ColType.Int64, ColType.Text, ColType.Int64], 1, cfg)
+        // Insert 2 rows (< part_rows=4): buffered in RAM, ZERO buf.wal written, invisible to readers!
+        tbl.insert_row(["1", "acme", "100"])?
+        tbl.insert_row(["2", "acme", "200"])?
+        assert tbl.buf_rows == 2
+        assert !(std.sys.Fs.exists(col_buf_wal_path("ev_dir"))?)
+        let (_, r0) = tbl.exec_aggregate([AggExpr { kind: AggKind.CountAll, col: "", label: "cnt" }], [], .None)?
+        assert r0[0].values[0] == "0"
+        // Published snapshot clones ZERO buffered rows
+        assert tbl.published_snapshot().buf_rows == 0
+
+        // Insert 2 more rows -> hits part_rows=4 -> flushes & publishes part 1 atomically!
+        tbl.insert_row(["3", "zeta", "300"])?
+        tbl.insert_row(["4", "zeta", "400"])?
+        assert tbl.parts.len() == 1
+        assert tbl.buf_rows == 0
+        let (_, r1) = tbl.exec_aggregate(
+            [AggExpr { kind: AggKind.CountAll, col: "", label: "cnt" }, AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }],
+            [],
+            .None,
+        )?
+        assert r1[0].values[0] == "4"
+        assert r1[0].values[1] == "1000"
+
+        // Insert 1 more row (buffered) and publish via background tick (`col_stripes_tick_publish`)
+        tbl.insert_row(["5", "zeta", "500"])?
+        assert tbl.buf_rows == 1
+        let c0 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+        let c1 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+        let c2 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+        let c3 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+        defer {
+            let _ = std.sync.Mutex.into_inner(move c0)
+            let _ = std.sync.Mutex.into_inner(move c1)
+            let _ = std.sync.Mutex.into_inner(move c2)
+            let _ = std.sync.Mutex.into_inner(move c3)
+        }
+        col_stripes_insert_table(c0, c1, c2, c3, move tbl)
+        // Tick 1 (< 2s): still unpublished; Tick 2 (== 2s): automatically publishes!
+        assert col_stripes_tick_publish(c0, c1, c2, c3) == 0
+        assert col_stripes_tick_publish(c0, c1, c2, c3) == 1
+        let (_, r2) = col_stripes_exec_agg(
+            c0, c1, c2, c3,
+            "ev_tbl",
+            [AggExpr { kind: AggKind.CountAll, col: "", label: "cnt" }, AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }],
+            [],
+            .None,
+        )?
+        assert r2[0].values[0] == "5"
+        assert r2[0].values[1] == "1500"
+    }
+}
+
+test "P1.3 sort_by clustering & two-level partitioned BCML manifests across buckets" {
+    provide { std.sys.MemFs, ObjectStore.Mem } {
+        let cols: Vec<str> = ["ts", "tenant", "amt"]
+        let types: Vec<ColType> = [ColType.Int64, ColType.Text, ColType.Int64]
+
+        let rows: Vec<Vec<str>> = []
+        let tenants = ["t_delta", "t_alpha", "t_gamma", "t_beta"]
+        let seed: u64 = 1234567
+        for i in 0..400u64 {
+            seed = (seed * 1103515245 + 12345) % 2147483647
+            let t = tenants[seed % 4]
+            let ts = (seed * 13) % 1000000
+            rows.push(["$ts", t.clone(), "${(i % 10) * 10}"])
+        }
+
+        // 1. Compare unsorted vs `sort_by = 'tenant, ts'` compression & row ordering
+        let cfg_unsorted = apply_columnar_options(ColumnarConfig.default(), [WhereFilter { col: "part_rows", val: "400" }])?
+        let cfg_sorted = apply_columnar_options(ColumnarConfig.default(), [
+            WhereFilter { col: "part_rows", val: "400" },
+            WhereFilter { col: "sort_by", val: "tenant, ts" },
+        ])?
+        let t_uns = ColumnTable.new("uns", "dir_uns", cols, types, 1, cfg_unsorted)
+        let t_srt = ColumnTable.new("srt", "dir_srt", cols, types, 1, cfg_sorted)
+        let _ = t_uns.insert_batch(rows)?
+        let _ = t_srt.insert_batch(rows)?
+        // Sorted part compresses strictly tighter due to RLE on `tenant` + small deltas on `ts`!
+        assert t_srt.stats().disk_bytes < t_uns.stats().disk_bytes
+        let out_rows = t_srt.select_rows([], .Some(5))?
+        assert out_rows.len() == 5
+        assert out_rows[0].values[1] == "t_alpha"
+        assert out_rows[4].values[1] == "t_alpha"
+
+        // 2. Multi-bucket two-level "BCML" manifest across bucket 0 (part 1) and bucket 1 (part 1025)
+        let cfg_r2 = apply_columnar_options(ColumnarConfig.default(), [
+            WhereFilter { col: "part_rows", val: "2" },
+            WhereFilter { col: "cold_only", val: "true" },
+            WhereFilter { col: "cache_columns", val: "false" },
+        ])?
+        let t_mb = ColumnTable.new("mb_tbl", "dir_mb", cols, types, 1, cfg_r2)
+        let _ = t_mb.insert_batch([["10", "acme", "100"], ["20", "acme", "200"]])? // part_id = 1 -> bucket 0
+        assert std.sys.Fs.exists(col_bucket_manifest_path("dir_mb", 0))?
+        t_mb.next_part_id = 1025 // force next part into bucket 1!
+        let _ = t_mb.insert_batch([["30", "zeta", "300"], ["40", "zeta", "400"]])? // part_id = 1025 -> bucket 1
+        assert std.sys.Fs.exists(col_bucket_manifest_path("dir_mb", 1))?
+
+        // Stateless empty-disk reload from R2 two-level BCML + b_0.bin + b_1.bin!
+        let t_re = ColumnTable.open("mb_tbl", "empty_mb_dir", cols, types, 1, cfg_r2)?
+        assert t_re.parts.len() == 2
+        let (_, agg) = t_re.exec_aggregate(
+            [AggExpr { kind: AggKind.CountAll, col: "", label: "cnt" }, AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }],
+            [],
+            .None,
+        )?
+        assert agg[0].values[0] == "4"
+        assert agg[0].values[1] == "1000"
+    }
+}
+
+test "multi-primary node-scoped R2 paths (n1/n2) have zero collisions & stateless RO merges all scopes" {
+    provide { std.sys.MemFs, ObjectStore.Mem } {
+        let cols: Vec<str> = ["id", "tenant", "amt"]
+        let types: Vec<ColType> = [ColType.Int64, ColType.Text, ColType.Int64]
+        let cfg = apply_columnar_options(ColumnarConfig.default(), [
+            WhereFilter { col: "part_rows", val: "2" },
+            WhereFilter { col: "cold_only", val: "true" },
+            WhereFilter { col: "cache_columns", val: "false" },
+        ])?
+
+        // Two independent Primaries (n1 and n2) BOTH start at part_id = 1 and flush concurrently to the same R2 bucket!
+        let p1 = ColumnTable.open_scoped("events", "p1_dir", cols, types, 0, cfg, "n1")?
+        let p2 = ColumnTable.open_scoped("events", "p2_dir", cols, types, 0, cfg, "n2")?
+        let _ = p1.insert_batch([["1", "acme", "100"], ["2", "acme", "200"]])?
+        let _ = p2.insert_batch([["3", "zeta", "300"], ["4", "zeta", "400"]])?
+
+        // Zero object-key collision: distinct scoped paths in the same R2 bucket!
+        assert p1.parts[0].remote_key == "events/n1/events_p1.bcol"
+        assert p2.parts[0].remote_key == "events/n2/events_p1.bcol"
+
+        // Delete 1 row on p2 -> persists scoped .del bitmap (`events/n2/events_p1.del`) without touching n1!
+        assert p2.delete_rows([PredFilter { col: "id", op: CmpOp.Eq, val: "3" }])? == 1
+        // Flush a second part on p2 so both n1 & n2 manifests advance
+        let _ = p2.insert_batch([["5", "zeta", "500"], ["6", "zeta", "600"]])?
+
+        // Stateless Read-Only Replica (brand new empty disk!) refreshes BOTH scopes ["n1", "n2"] straight from R2!
+        let ro = ColumnTable.new("events", "ro_empty_dir", cols, types, 0, cfg)
+        assert ro.refresh_from_remote_scopes(["n1", "n2"])?
+        assert ro.parts.len() == 3
+        let (_, ro_agg) = ro.exec_aggregate(
+            [
+                AggExpr { kind: AggKind.CountAll, col: "", label: "cnt" },
+                AggExpr { kind: AggKind.Sum, col: "amt", label: "s" },
+            ],
+            [],
+            .None,
+        )?
+        // Live rows: id=1(100), id=2(200), id=4(400), id=5(500), id=6(600) => 5 rows, sum=1800
+        assert ro_agg[0].values[0] == "5"
+        assert ro_agg[0].values[1] == "1800"
+        // Second refresh with no changes is a zero-work no-op!
+        assert !(ro.refresh_from_remote_scopes(["n1", "n2"])?)
+    }
+}

@@ -1,0 +1,663 @@
+namespace bloodsql
+
+/// A single replicated mutation stored in a shard's Write-Ahead Log.
+/// Every write AND every live shard split is ordered in this log so
+/// read-only replicas replay splits in exact causal order.
+@derive(Eq)
+pub enum WalKind {
+    Put { key: Vec<u8>, val: Vec<u8> },
+    Delete { key: Vec<u8> },
+    SplitMarker { mid_key: Vec<u8>, left: ShardId, right: ShardId, new_epoch: u64 },
+}
+
+@derive(Eq)
+pub struct WalFrame {
+    pub lsn: Lsn,
+    pub epoch: u64,
+    pub kind: WalKind,
+}
+
+pub struct DecodedWal {
+    pub frames: Vec<WalFrame>,
+    pub valid_bytes: u64,
+    pub had_torn_tail: bool,
+}
+
+priv fn tag_put() -> u8 { 1 }
+priv fn tag_delete() -> u8 { 2 }
+priv fn tag_split() -> u8 { 3 }
+
+/// Encodes one WAL frame:
+///   [crc32c: u32_be][body_len: u32_be][body...]
+/// where body is:
+///   [lsn: u64_be][epoch: u64_be][kind_tag: u8][payload...]
+pub fn encode_wal_frame(frame: WalFrame) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u64_be(frame.lsn.raw)
+    body.push_u64_be(frame.epoch)
+    match frame.kind {
+        .Put { key, val } => {
+            body.push_byte(tag_put())
+            body.push_u32_be(key.len().to_u32())
+            body.push_bytes(key.view_of())
+            body.push_u32_be(val.len().to_u32())
+            body.push_bytes(val.view_of())
+        }
+        .Delete { key } => {
+            body.push_byte(tag_delete())
+            body.push_u32_be(key.len().to_u32())
+            body.push_bytes(key.view_of())
+        }
+        .SplitMarker { mid_key, left, right, new_epoch } => {
+            body.push_byte(tag_split())
+            body.push_u32_be(mid_key.len().to_u32())
+            body.push_bytes(mid_key.view_of())
+            body.push_u64_be(left.raw)
+            body.push_u64_be(right.raw)
+            body.push_u64_be(new_epoch)
+        }
+    }
+
+    let crc = std.hash.crc32c(body.view_of())
+    let out = std.bytes.Bytes.with_capacity(8 + body.len())
+    out.push_u32_be(crc)
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a single self-contained WAL frame, validating its CRC32C checksum.
+pub fn decode_wal_frame(raw: [u8]) -> WalFrame fails { DbError } {
+    if raw.len() < 8 {
+        fail .CorruptWal { at: 0 }
+    }
+    let want_crc = std.bytes.load_u32_be(raw, 0)
+    let body_len = std.bytes.load_u32_be(raw, 4).to_u64()
+    if raw.len() != 8 + body_len {
+        fail .CorruptWal { at: 0 }
+    }
+    let r = std.bytes.Reader.new(raw)
+    let _ = r.skip(8)
+    let .Some(body) = r.take(body_len) else {
+        fail .CorruptWal { at: 8 }
+    }
+    let got_crc = std.hash.crc32c(body)
+    if got_crc != want_crc {
+        fail .CorruptWal { at: 0 }
+    }
+    decode_body(body, 0)?
+}
+
+priv fn decode_body(body: [u8], offset: u64) -> WalFrame fails { DbError } {
+    let r = std.bytes.Reader.new(body)
+    let .Some(lsn_raw) = r.u64_be() else { fail .CorruptWal { at: offset } }
+    let .Some(epoch) = r.u64_be() else { fail .CorruptWal { at: offset } }
+    let .Some(tag) = r.u8() else { fail .CorruptWal { at: offset } }
+
+    let kind: WalKind = if tag == tag_put() {
+        let .Some(klen) = r.u32_be() else { fail .CorruptWal { at: offset } }
+        let .Some(kslice) = r.take(klen.to_u64()) else { fail .CorruptWal { at: offset } }
+        let .Some(vlen) = r.u32_be() else { fail .CorruptWal { at: offset } }
+        let .Some(vslice) = r.take(vlen.to_u64()) else { fail .CorruptWal { at: offset } }
+        WalKind.Put { key: kslice.to_vec(), val: vslice.to_vec() }
+    } else if tag == tag_delete() {
+        let .Some(klen) = r.u32_be() else { fail .CorruptWal { at: offset } }
+        let .Some(kslice) = r.take(klen.to_u64()) else { fail .CorruptWal { at: offset } }
+        WalKind.Delete { key: kslice.to_vec() }
+    } else if tag == tag_split() {
+        let .Some(klen) = r.u32_be() else { fail .CorruptWal { at: offset } }
+        let .Some(kslice) = r.take(klen.to_u64()) else { fail .CorruptWal { at: offset } }
+        let .Some(left_raw) = r.u64_be() else { fail .CorruptWal { at: offset } }
+        let .Some(right_raw) = r.u64_be() else { fail .CorruptWal { at: offset } }
+        let .Some(new_epoch) = r.u64_be() else { fail .CorruptWal { at: offset } }
+        WalKind.SplitMarker {
+            mid_key: kslice.to_vec(),
+            left: ShardId { raw: left_raw },
+            right: ShardId { raw: right_raw },
+            new_epoch: new_epoch,
+        }
+    } else {
+        fail .CorruptWal { at: offset }
+    }
+
+    if !r.is_empty() {
+        fail .CorruptWal { at: offset }
+    }
+
+    WalFrame {
+        lsn: Lsn { raw: lsn_raw },
+        epoch: epoch,
+        kind: kind,
+    }
+}
+
+/// Scans a WAL byte stream from offset 0. Stops cleanly at the first
+/// truncated or checksum-failing tail frame (power-loss torn write).
+pub fn decode_wal_stream(data: [u8]) -> DecodedWal {
+    let frames: Vec<WalFrame> = []
+    let pos: u64 = 0
+    let total = data.len()
+    let torn = false
+
+    while pos < total {
+        if total - pos < 8 {
+            torn = true
+            break
+        }
+        let want_crc = std.bytes.load_u32_be(data, pos)
+        let body_len = std.bytes.load_u32_be(data, pos + 4).to_u64()
+        let frame_len = 8 + body_len
+        if total - pos < frame_len {
+            torn = true
+            break
+        }
+        let r = std.bytes.Reader.new(data)
+        let _ = r.seek(pos + 8)
+        let .Some(body) = r.take(body_len) else {
+            torn = true
+            break
+        }
+        if std.hash.crc32c(body) != want_crc {
+            torn = true
+            break
+        }
+        let decoded = try decode_body(body, pos)
+        if decoded is .Ok(frame) {
+            frames.push(move frame)
+            pos += frame_len
+        } else {
+            torn = true
+            break
+        }
+    }
+
+    DecodedWal {
+        frames: frames,
+        valid_bytes: pos,
+        had_torn_tail: torn,
+    }
+}
+
+/// One durable write request sent to the Group-Commit WAL actor.
+pub linear struct WalCommitReq {
+    pub path: str,
+    pub data: Vec<u8>,
+    pub stable: bool,
+    pub reply: std.sync.Sink<u8>,
+}
+
+/// Encodes one Group-Commit WAL envelope tagged with its target shard WAL path:
+///   [crc32c: u32_be][body_len: u32_be][path_len: u32_be][path][wal_frame_bytes]
+priv fn push_gc_envelope(mut out: std.bytes.Bytes, path: str, frame: [u8]) {
+    let body = std.bytes.Bytes.with_capacity(4 + path.len() + frame.len())
+    body.push_u32_be(path.len().to_u32())
+    body.push_str(path)
+    body.push_bytes(frame)
+    let crc = std.hash.crc32c(body.view_of())
+    out.push_u32_be(crc)
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(body.view_of())
+}
+
+/// Replays any uncommitted envelopes from a shared Group-Commit WAL into their
+/// respective per-shard WAL files (stopping cleanly at any power-loss torn tail),
+/// then truncates the Group-Commit WAL. Idempotent across repeated crashes!
+pub fn replay_group_commit_wal(group_wal_path: str) -> u64
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let exists = std.sys.Fs.exists(group_wal_path) catch { e => fail io_err(e) }
+    if !exists {
+        return 0
+    }
+    let raw = std.sys.Fs.read(group_wal_path) catch { e => fail io_err(e) }
+    let pos: u64 = 0
+    let total = raw.len()
+    let replayed: u64 = 0
+
+    while pos < total {
+        if total - pos < 8 {
+            break
+        }
+        let want_crc = std.bytes.load_u32_be(raw.view_of(), pos)
+        let body_len = std.bytes.load_u32_be(raw.view_of(), pos + 4).to_u64()
+        let env_len = 8 + body_len
+        if total - pos < env_len {
+            break
+        }
+        let r = std.bytes.Reader.new(raw.view_of())
+        let _ = r.seek(pos + 8)
+        let .Some(body) = r.take(body_len) else {
+            break
+        }
+        if std.hash.crc32c(body) != want_crc {
+            break
+        }
+        let br = std.bytes.Reader.new(body)
+        let .Some(plen) = br.u32_be() else { break }
+        let .Some(pbytes) = br.take(plen.to_u64()) else { break }
+        let path_res = try std.bytes.to_str(pbytes)
+        let .Ok(target_path) = path_res else { break }
+        let rem = br.remaining()
+        let .Some(frame_bytes) = br.take(rem) else { break }
+
+        let fd = std.sys.Fs.open(target_path, std.sys.OpenHow.Append) catch { e => fail io_err(e) }
+        let w_res = try {
+            std.sys.Fs.write_all(fd, frame_bytes) catch { e => fail io_err(e) }
+            std.sys.Fs.sync(fd, std.os.SyncMode.Ordered) catch { e => fail io_err(e) }
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if w_res is .Err(e) {
+            fail e
+        }
+        replayed += 1
+        pos += env_len
+    }
+
+    if total > 0 {
+        let empty: Vec<u8> = []
+        std.sys.Fs.write(group_wal_path, empty) catch { e => fail io_err(e) }
+    }
+    replayed
+}
+
+/// Dedicated Group-Commit WAL writer loop:
+///   1. Blocks for the first durable write request.
+///   2. Drains every other concurrent writer queued via non-blocking `try_recv()`.
+///   3. Appends the entire coalesced batch (path-tagged + CRC32C) to a single open WAL `Fd`
+///      and issues ONE `Fs.sync` (`F_BARRIERFSYNC` or `F_FULLFSYNC`) for ALL batched writers!
+///   4. Replies to every waiting client simultaneously.
+pub fn run_group_commit_actor(
+    wal_path: str,
+    req_ch: std.sync.Channel<WalCommitReq>
+)
+    needs { std.sys.Fs }
+{
+    let fd_res = try std.sys.Fs.open(wal_path, std.sys.OpenHow.Append)
+    let .Ok(fd) = fd_res else {
+        return
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+
+    let batch = std.bytes.Bytes.with_capacity(16384)
+
+    while true {
+        let first_res = try req_ch.recv()
+        let .Ok(first) = first_res else {
+            return
+        }
+        batch.clear()
+        let replies = std.Vec.new_linear<std.sync.Sink<u8>>()
+        let WalCommitReq { path, data, stable, reply } = move first
+        let need_stable = stable
+        push_gc_envelope(mut batch, path, data.view_of())
+        std.Vec.push_linear(mut replies, move reply)
+
+        // Coalesce all concurrent writers already queued in the channel
+        let draining = true
+        while draining && replies.len() < 64 {
+            match req_ch.try_recv() {
+                .Ok(next) => {
+                    let WalCommitReq { path: npath, data: ndata, stable: nstable, reply: nreply } = move next
+                    if nstable { need_stable = true }
+                    push_gc_envelope(mut batch, npath, ndata.view_of())
+                    std.Vec.push_linear(mut replies, move nreply)
+                }
+                .Err(_) => {
+                    draining = false
+                }
+            }
+        }
+
+        let sync_mode = if need_stable {
+            std.os.SyncMode.Stable
+        } else {
+            std.os.SyncMode.Ordered
+        }
+        let io_res = try {
+            std.sys.Fs.write_all(fd, batch.view_of())?
+            std.sys.Fs.sync(fd, sync_mode)?
+        }
+        let status: u8 = if io_res is .Ok(_) { 1 } else { 0 }
+
+        std.Vec.drain_with(move replies) { move sink =>
+            let _ = sink.send(status)
+            std.sync.Sink.release(move sink)
+        }
+    }
+}
+
+/// Submits one durable WAL frame through the Group-Commit actor and waits until synced.
+pub fn submit_group_commit(
+    req_ch: std.sync.Channel<WalCommitReq>,
+    path: str,
+    data: [u8],
+    stable: bool
+)
+    fails { DbError }
+{
+    let reply_ch = std.sync.Channel.new<u8>(1)
+    defer { std.sync.Channel.release(move reply_ch) }
+    let reply_sink = reply_ch.sink()
+    let req = WalCommitReq {
+        path: path.clone(),
+        data: data.to_vec(),
+        stable: stable,
+        reply: move reply_sink,
+    }
+    match req_ch.send(move req) {
+        .Ok(_) => ()
+        .Err(.Closed { item }) => {
+            let WalCommitReq { reply, .. } = move item
+            std.sync.Sink.release(move reply)
+            fail .Io { msg: "group commit channel closed" }
+        }
+        .Err(.Full { item }) => {
+            let WalCommitReq { reply, .. } = move item
+            std.sync.Sink.release(move reply)
+            fail .Io { msg: "group commit channel full" }
+        }
+    }
+    let ok = reply_ch.recv() catch { _ => fail .Io { msg: "group commit reply closed" } }
+    if ok == 0 {
+        fail .Io { msg: "group commit disk sync failed" }
+    }
+}
+
+/// Linear handle owning one persistently open append-only WAL file descriptor.
+pub linear struct OpenWalFd {
+    pub path: str,
+    pub fd: std.os.Fd,
+}
+
+priv fn close_open_wal(move item: OpenWalFd) needs { std.sys.Fs } {
+    let OpenWalFd { fd, .. } = move item
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn close_wal_pool(move pool: std.sync.Mutex<Vec<OpenWalFd>>) needs { std.sys.Fs } {
+    let entries = std.sync.Mutex.into_inner(move pool)
+    std.Vec.drain_with(move entries) { move item =>
+        close_open_wal(move item)
+    }
+}
+
+/// Pluggable WAL append service:
+///   - `sync_mode`: `0` = async (page cache), `1` = Ordered (`F_BARRIERFSYNC`), `2` = Stable (`F_FULLFSYNC`)
+///   - `WalSink.Direct` (default): opens/appends/closes per call (great for tests/MemFs)
+///   - `WalSink.Pooled`: 8-way lock-striped persistent open `Fd` pool
+///   - `WalSink.GroupCommit`: wraps `WalSink` for async writes and coalesces durable syncs onto 1 NVMe barrier!
+pub shareable service WalSink default WalSink.Direct {
+    fn append_bytes(path: str, data: [u8], sync_mode: u8) fails { DbError };
+}
+
+pub layer WalSink.Direct: WalSink needs { std.sys.Fs } {
+    fn append_bytes(path: str, data: [u8], sync_mode: u8) fails { DbError } {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append) catch { e => fail io_err(e) }
+        defer { std.sys.Fs.close_quiet(move fd) }
+        std.sys.Fs.write_all(fd, data) catch { e => fail io_err(e) }
+        if sync_mode == 1 {
+            std.sys.Fs.sync(fd, std.os.SyncMode.Ordered) catch { e => fail io_err(e) }
+        } else if sync_mode >= 2 {
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable) catch { e => fail io_err(e) }
+        }
+    }
+}
+
+priv fn append_to_bucket(
+    bucket: std.sync.Mutex<Vec<OpenWalFd>>,
+    path: str,
+    data: [u8],
+    sync_mode: u8
+)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let res: Result<(), DbError> = bucket.with { mut list =>
+        try {
+            let found = for i in 0..list.len() {
+                if list[i].path == path {
+                    std.sys.Fs.write_all(list[i].fd, data) catch { e => fail io_err(e) }
+                    if sync_mode == 1 {
+                        std.sys.Fs.sync(list[i].fd, std.os.SyncMode.Ordered) catch { e => fail io_err(e) }
+                    } else if sync_mode >= 2 {
+                        std.sys.Fs.sync(list[i].fd, std.os.SyncMode.Stable) catch { e => fail io_err(e) }
+                    }
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append) catch { e => fail io_err(e) }
+                let w_res = try {
+                    std.sys.Fs.write_all(fd, data) catch { e => fail io_err(e) }
+                    if sync_mode == 1 {
+                        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered) catch { e => fail io_err(e) }
+                    } else if sync_mode >= 2 {
+                        std.sys.Fs.sync(fd, std.os.SyncMode.Stable) catch { e => fail io_err(e) }
+                    }
+                }
+                if w_res is .Err(e) {
+                    std.sys.Fs.close_quiet(move fd)
+                    fail e
+                }
+                std.Vec.push_linear(mut list, move OpenWalFd { path: path.clone(), fd: move fd })
+            }
+        }
+    }
+    if res is .Err(e) {
+        fail e
+    }
+}
+
+/// 8-way lock-striped persistent WAL descriptor pool so concurrent shards
+/// write to their own WAL files in parallel with zero cross-shard lock contention.
+pub layer WalSink.Pooled: WalSink needs { std.sys.Fs } {
+    let b0: std.sync.Mutex<Vec<OpenWalFd>> = std.sync.Mutex.new(std.Vec.new_linear<OpenWalFd>())
+    let b1: std.sync.Mutex<Vec<OpenWalFd>> = std.sync.Mutex.new(std.Vec.new_linear<OpenWalFd>())
+    let b2: std.sync.Mutex<Vec<OpenWalFd>> = std.sync.Mutex.new(std.Vec.new_linear<OpenWalFd>())
+    let b3: std.sync.Mutex<Vec<OpenWalFd>> = std.sync.Mutex.new(std.Vec.new_linear<OpenWalFd>())
+    let b4: std.sync.Mutex<Vec<OpenWalFd>> = std.sync.Mutex.new(std.Vec.new_linear<OpenWalFd>())
+    let b5: std.sync.Mutex<Vec<OpenWalFd>> = std.sync.Mutex.new(std.Vec.new_linear<OpenWalFd>())
+    let b6: std.sync.Mutex<Vec<OpenWalFd>> = std.sync.Mutex.new(std.Vec.new_linear<OpenWalFd>())
+    let b7: std.sync.Mutex<Vec<OpenWalFd>> = std.sync.Mutex.new(std.Vec.new_linear<OpenWalFd>())
+    defer close_wal_pool(move b0)
+    defer close_wal_pool(move b1)
+    defer close_wal_pool(move b2)
+    defer close_wal_pool(move b3)
+    defer close_wal_pool(move b4)
+    defer close_wal_pool(move b5)
+    defer close_wal_pool(move b6)
+    defer close_wal_pool(move b7)
+
+    fn append_bytes(path: str, data: [u8], sync_mode: u8) fails { DbError } {
+        let slot = std.hash.crc32c(std.bytes.of_str(path).view_of()) % 8
+        if slot == 0 {
+            append_to_bucket(b0, path, data, sync_mode)?
+        } else if slot == 1 {
+            append_to_bucket(b1, path, data, sync_mode)?
+        } else if slot == 2 {
+            append_to_bucket(b2, path, data, sync_mode)?
+        } else if slot == 3 {
+            append_to_bucket(b3, path, data, sync_mode)?
+        } else if slot == 4 {
+            append_to_bucket(b4, path, data, sync_mode)?
+        } else if slot == 5 {
+            append_to_bucket(b5, path, data, sync_mode)?
+        } else if slot == 6 {
+            append_to_bucket(b6, path, data, sync_mode)?
+        } else {
+            append_to_bucket(b7, path, data, sync_mode)?
+        }
+    }
+}
+
+/// Group-Commit wrapping layer:
+///   - Async writes (`sync_mode == 0`) go straight through the underlying lock-striped `WalSink`.
+///   - Durable writes (`sync_mode >= 1`) coalesce through the Group-Commit WAL actor so all
+///     concurrent writers share ONE `write_all` + ONE `Fs.sync` barrier!
+pub layer WalSink.GroupCommit(req_ch: std.sync.Channel<WalCommitReq>): WalSink needs { WalSink } {
+    fn append_bytes(path: str, data: [u8], sync_mode: u8) fails { DbError } {
+        if sync_mode == 0 {
+            WalSink.append_bytes(path, data, 0)?
+            return
+        }
+        submit_group_commit(req_ch, path, data, sync_mode >= 2)?
+    }
+}
+
+/// Persistent append-only WAL backed by `std.sys.Fs` and `WalSink`.
+pub struct WalLog {
+    pub path: str,
+    pub sync_mode: u8, // 0 = off, 1 = Ordered (F_BARRIERFSYNC), 2 = Stable (F_FULLFSYNC)
+    pub raw_frames: Vec<Vec<u8>>,
+    pub lsns: Vec<Lsn>,
+}
+
+pub fn WalLog.open_or_create(path: str) -> (WalLog, DecodedWal)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let exists = std.sys.Fs.exists(path) catch { e => fail io_err(e) }
+    if !exists {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append) catch { e => fail io_err(e) }
+        std.sys.Fs.close_quiet(move fd)
+        let log = WalLog {
+            path: path.clone(),
+            sync_mode: 1,
+            raw_frames: [],
+            lsns: [],
+        }
+        let decoded = DecodedWal { frames: [], valid_bytes: 0, had_torn_tail: false }
+        return (log, decoded)
+    }
+
+    let bytes = std.sys.Fs.read(path) catch { e => fail io_err(e) }
+    let decoded = decode_wal_stream(bytes.view_of())
+
+    if decoded.had_torn_tail {
+        let trimmed = bytes.slice(0, decoded.valid_bytes)
+        std.sys.Fs.write(path, trimmed) catch { e => fail io_err(e) }
+    }
+
+    let raw_frames: Vec<Vec<u8>> = []
+    let lsns: Vec<Lsn> = []
+    for i in 0..decoded.frames.len() {
+        let f = decoded.frames[i]
+        raw_frames.push(encode_wal_frame(f))
+        lsns.push(f.lsn)
+    }
+
+    let log = WalLog {
+        path: path.clone(),
+        sync_mode: 1,
+        raw_frames: raw_frames,
+        lsns: lsns,
+    }
+    (log, decoded)
+}
+
+pub fn WalLog.append(mut log: WalLog, frame: WalFrame) -> Vec<u8>
+    needs { WalSink }
+    fails { DbError }
+{
+    let encoded = encode_wal_frame(frame)
+    WalSink.append_bytes(log.path, encoded.view_of(), log.sync_mode)?
+    log.raw_frames.push(encoded.clone())
+    log.lsns.push(frame.lsn)
+    encoded
+}
+
+/// Returns raw encoded WAL frames strictly after `after_lsn` for replica streaming.
+pub fn WalLog.frames_after(log: WalLog, after_lsn: Lsn) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for i in 0..log.lsns.len() {
+        if log.lsns[i].raw > after_lsn.raw {
+            out.push(log.raw_frames[i].clone())
+        }
+    }
+    out
+}
+
+test "wal encode decode roundtrip and torn tail recovery" {
+    provide { std.sys.MemFs, WalSink.Direct } {
+        let (log, init) = WalLog.open_or_create("shard0.wal")?
+        assert init.frames.len() == 0
+
+        let f1 = WalFrame {
+            lsn: Lsn { raw: 1 },
+            epoch: 1,
+            kind: WalKind.Put { key: std.bytes.of_str("k1"), val: std.bytes.of_str("v1") },
+        }
+        let f2 = WalFrame {
+            lsn: Lsn { raw: 2 },
+            epoch: 1,
+            kind: WalKind.Delete { key: std.bytes.of_str("k1") },
+        }
+        let _ = log.append(f1)?
+        let _ = log.append(f2)?
+
+        // Simulate a crash leaving 5 garbage bytes at the end of the WAL file
+        let disk = std.sys.Fs.read("shard0.wal")?
+        disk.push(0xDE)
+        disk.push(0xAD)
+        disk.push(0xBE)
+        disk.push(0xEF)
+        disk.push(0x01)
+        std.sys.Fs.write("shard0.wal", disk)?
+
+        let (recovered_log, recovered) = WalLog.open_or_create("shard0.wal")?
+        assert recovered.had_torn_tail
+        assert recovered.frames.len() == 2
+        assert recovered.frames[0].lsn.raw == 1
+        assert recovered.frames[1].lsn.raw == 2
+        assert recovered_log.frames_after(Lsn { raw: 1 }).len() == 1
+    }
+}
+
+test "group-commit WAL crash recovery with torn tail replays into shard WAL" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Pooled } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodsql_gc_rec_")?
+        defer { let _ = try tmp.close() }
+        let s0_wal = std.path.join(tmp.path(), "s0.wal")
+        let gc_wal = std.path.join(tmp.path(), "group_commit.wal")
+
+        let gc_ch = std.sync.Channel.new<WalCommitReq>(16)
+        defer {
+            std.sync.Channel.close_drain(move gc_ch) { move req =>
+                let WalCommitReq { reply, .. } = move req
+                std.sync.Sink.release(move reply)
+            }
+        }
+
+        provide { WalSink.GroupCommit(gc_ch) } {
+            scope {
+                let actor = fork {
+                    run_group_commit_actor(gc_wal, gc_ch)
+                }
+                defer {
+                    std.sync.Channel.close(gc_ch)
+                    std.tasks.Task.join_ok(move actor)
+                }
+
+                let eng = ShardEngine.open(ShardId { raw: 0 }, [], [], 1, s0_wal)?
+                let _ = eng.put(std.bytes.of_str("k1"), std.bytes.of_str("durable_v1"))?
+                let _ = eng.put(std.bytes.of_str("k2"), std.bytes.of_str("durable_v2"))?
+            }
+        }
+
+        // Append torn garbage bytes to group_commit.wal simulating sudden power loss
+        let fd = std.sys.Fs.open(gc_wal, std.sys.OpenHow.Append)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        let junk: [u8; 5] = [0xDE, 0xAD, 0xBE, 0xEF, 0x42]
+        std.sys.Fs.write_all(fd, junk)?
+
+        // Replay group_commit.wal -> shard WAL, then reopen shard from disk!
+        let replayed = replay_group_commit_wal(gc_wal)?
+        assert replayed == 2
+        let reopened = ShardEngine.open(ShardId { raw: 0 }, [], [], 1, s0_wal)?
+        assert reopened.get_at(std.bytes.of_str("k1").view_of(), reopened.applied_lsn)? == .Some(std.bytes.of_str("durable_v1"))
+        assert reopened.get_at(std.bytes.of_str("k2").view_of(), reopened.applied_lsn)? == .Some(std.bytes.of_str("durable_v2"))
+    }
+}

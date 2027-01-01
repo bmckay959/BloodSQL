@@ -1,0 +1,2033 @@
+namespace bloodsql
+
+@derive(Eq)
+pub struct TableIndex {
+    pub name: str,
+    pub col_idxs: Vec<u64>,
+}
+
+@derive(Eq)
+pub struct TableSchema {
+    pub name: str,
+    pub columns: Vec<str>,
+    pub col_types: Vec<ColType>,
+    pub pk_idx: u64,
+    pub shard_idx: u64,
+    pub shard_hashed: bool,
+    pub engine: TableEngine,
+    pub col_config: ColumnarConfig,
+    pub indexes: Vec<TableIndex>,
+}
+
+@derive(Eq)
+pub struct SqlRow {
+    pub values: Vec<str>,
+}
+
+@derive(Eq)
+pub struct WhereFilter {
+    pub col: str,
+    pub val: str,
+}
+
+pub enum SqlStmt {
+    CreateTable { name: str, columns: Vec<str>, col_types: Vec<ColType>, shard_col: str, shard_hashed: bool, engine: TableEngine, config: ColumnarConfig },
+    PresplitTable { table: str, num_shards: u64, split_points: Vec<str> },
+    AlterTableOptions { table: str, opts: Vec<WhereFilter> },
+    AlterTableAddCol { table: str, col_name: str, col_type: ColType },
+    DropTable { table: str, if_exists: bool },
+    TruncateTable { table: str },
+    CreateIndex { name: str, table: str, cols: Vec<str> },
+    Insert { table: str, values: Vec<str> },
+    InsertBatch { table: str, rows: Vec<Vec<str>> },
+    Update { table: str, sets: Vec<WhereFilter>, filters: Vec<PredFilter> },
+    Select {
+        table: str,
+        proj_cols: Vec<str>,
+        distinct: bool,
+        filters: Vec<PredFilter>,
+        or_branches: Vec<Vec<PredFilter>>,
+        order_by: Vec<(str, bool)>,
+        limit: Option<u64>,
+        offset: u64,
+    },
+    SelectAgg {
+        table: str,
+        aggs: Vec<AggExpr>,
+        filters: Vec<PredFilter>,
+        group_by: Option<str>,
+        having: Option<PredFilter>,
+        order_by: Vec<(str, bool)>,
+        limit: Option<u64>,
+    },
+    SelectJoin {
+        left_table: str,
+        right_table: str,
+        left_col: str,
+        right_col: str,
+        proj_cols: Vec<str>,
+        filters: Vec<PredFilter>,
+        order_by: Vec<(str, bool)>,
+        limit: Option<u64>,
+        offset: u64,
+    },
+    Delete { table: str, filters: Vec<PredFilter> },
+    FlushTable { table: str },
+    CompactTable { table: str },
+    Begin,
+    Commit,
+    Rollback,
+}
+
+pub enum QueryResult {
+    Created { table: str, shard_col: str },
+    Altered { table: str, summary: str },
+    Dropped { table: str },
+    Truncated { table: str },
+    IndexCreated { name: str, table: str, col: str },
+    Presplit { table: str, shards: u64 },
+    Inserted { shard: ShardId, primary: NodeId, lsn: Lsn },
+    BatchInserted { count: u64 },
+    Updated { shard: ShardId, primary: NodeId, lsn: Lsn },
+    ColUpdated { count: u64 },
+    Deleted { shard: ShardId, primary: NodeId, lsn: Lsn },
+    ColDeleted { count: u64 },
+    Flushed { table: str, parts: u64, disk_bytes: u64, raw_bytes: u64 },
+    Compacted { table: str, live_rows: u64, parts: u64, disk_bytes: u64 },
+    Rows { columns: Vec<str>, rows: Vec<SqlRow>, served_by: Vec<NodeId> },
+    TxBegun,
+    TxCommitted { writes: u64 },
+    TxRolledBack,
+}
+
+/// Top-level BloodSQL database combining a scalable Cluster + SQL schema catalog
+/// + Columnar tables + session causal watermark (`session_lsn`) + ACID transaction session.
+pub struct BloodSql {
+    pub data_dir: str,
+    pub cluster: Cluster,
+    pub tables: Vec<TableSchema>,
+    pub col_tables: Vec<ColumnTable>,
+    pub session_lsn: Map<ShardId, Lsn>,
+    pub tx: TxSession,
+    pub next_tx_id: u64,
+}
+
+pub fn BloodSql.single_node(data_dir: str, addr: str, now_ms: u64) -> BloodSql
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let cluster = Cluster.single_node(data_dir, addr, now_ms)?
+    BloodSql {
+        data_dir: data_dir.clone(),
+        cluster: cluster,
+        tables: [],
+        col_tables: [],
+        session_lsn: Map.new(),
+        tx: TxSession.idle(),
+        next_tx_id: 1,
+    }
+}
+
+/// Replays any committed-but-not-finished 2PC transactions from `tx_2pc.wal` idempotently.
+pub fn BloodSql.recover_2pc(mut db: BloodSql, now_ms: u64) -> u64
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    let pending = recover_committed_2pc_txs(db.data_dir)?
+    let replayed: u64 = 0
+    for i in 0..pending.len() {
+        let p = pending[i]
+        for wi in 0..p.writes.len() {
+            let w = p.writes[wi]
+            let receipt = if w.is_delete {
+                db.cluster.delete(w.key, now_ms)?
+            } else {
+                db.cluster.put(w.key, w.val, now_ms)?
+            }
+            db.session_lsn.insert(receipt.shard, receipt.lsn)
+        }
+        log_2pc_done(db.data_dir, p.tx_id)?
+        replayed += 1
+    }
+    replayed
+}
+
+priv fn BloodSql.find_table(db: BloodSql, name: str) -> Option<TableSchema> {
+    let want = std.text.ascii_lower_str(name)
+    for i in 0..db.tables.len() {
+        if std.text.ascii_lower_str(db.tables[i].name) == want {
+            return .Some(db.tables[i].clone())
+        }
+    }
+    .None
+}
+
+/// Encodes ordered shard key: `t/{table}/{shard_val}/{pk_val}`.
+/// Putting `shard_val` first guarantees all rows sharing a shard key co-locate on one shard.
+pub fn encode_row_key(table: str, shard_val: str, pk_val: str) -> Vec<u8> {
+    std.bytes.of_str("t/$table/$shard_val/$pk_val")
+}
+
+pub fn encode_table_prefix(table: str) -> Vec<u8> {
+    std.bytes.of_str("t/$table/")
+}
+
+pub fn encode_shard_prefix(table: str, shard_val: str) -> Vec<u8> {
+    std.bytes.of_str("t/$table/$shard_val/")
+}
+
+priv fn shard_hex_nibble(n: u64) -> u8 {
+    if n < 10 { (48 + n).to_u8() } else { (87 + n).to_u8() }
+}
+
+/// Deterministic 16-bit hash bucket (`"0000"`..`"ffff"`) for `SHARD BY HASH(col)`.
+/// Spreads monotonic IDs, timestamps, and skewed tenant names uniformly across all shards!
+pub fn hash_shard_bucket(val: str) -> str {
+    let h = (std.hash.crc32c(std.bytes.of_str(val).view_of()) & 65535).to_u64()
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_byte(shard_hex_nibble((h >> 12) & 15))
+    b.push_byte(shard_hex_nibble((h >> 8) & 15))
+    b.push_byte(shard_hex_nibble((h >> 4) & 15))
+    b.push_byte(shard_hex_nibble(h & 15))
+    std.bytes.to_str(b.view_of()) ?? "0000"
+}
+
+pub fn shard_key_token(schema: TableSchema, raw_shard_val: str) -> str {
+    if schema.shard_hashed {
+        "${hash_shard_bucket(raw_shard_val)}_$raw_shard_val"
+    } else {
+        raw_shard_val.clone()
+    }
+}
+
+/// Generates `num_shards - 1` sorted uniform split points for `PRESPLIT TABLE ... INTO N SHARDS`.
+pub fn generate_presplit_points(hashed: bool, num_shards: u64) -> Vec<str> {
+    if num_shards <= 1 { return [] }
+    let clamped = if num_shards > 64 { 64u64 } else { num_shards }
+    let pts: Vec<str> = []
+    if hashed {
+        for k in 1..clamped {
+            let v = (k * 65536) / clamped
+            let b = std.bytes.Bytes.with_capacity(4)
+            b.push_byte(shard_hex_nibble((v >> 12) & 15))
+            b.push_byte(shard_hex_nibble((v >> 8) & 15))
+            b.push_byte(shard_hex_nibble((v >> 4) & 15))
+            b.push_byte(shard_hex_nibble(v & 15))
+            pts.push(std.bytes.to_str(b.view_of()) ?? "8000")
+        }
+    } else {
+        let alpha = "0123456789abcdefghijklmnopqrstuvwxyz"
+        let ab = std.bytes.of_str(alpha)
+        for k in 1..clamped {
+            let idx = (k * ab.len()) / clamped
+            let ci = if idx < ab.len() { idx } else { ab.len() - 1 }
+            let s = alpha[ci..ci + 1].clone()
+            if !pts.contains(s) { pts.push(s) }
+        }
+    }
+    pts
+}
+
+/// Length-prefixed binary row encoding (safe for arbitrary string contents).
+pub fn encode_row_values(values: Vec<str>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(values.len().to_u32())
+    for i in 0..values.len() {
+        let s = values[i]
+        b.push_u32_be(s.len().to_u32())
+        b.push_str(s)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_row_values(raw: [u8]) -> Vec<str> fails { DbError } {
+    let r = std.bytes.Reader.new(raw)
+    let .Some(count) = r.u32_be() else {
+        fail .MalformedSql { msg: "corrupt row header" }
+    }
+    let out: Vec<str> = []
+    for _i in 0..count.to_u64() {
+        let .Some(slen) = r.u32_be() else {
+            fail .MalformedSql { msg: "corrupt column length" }
+        }
+        let .Some(slice) = r.take(slen.to_u64()) else {
+            fail .MalformedSql { msg: "truncated column bytes" }
+        }
+        let s = std.bytes.to_str(slice) catch { _ => fail .MalformedSql { msg: "invalid utf8 in row" } }
+        out.push(s)
+    }
+    out
+}
+
+priv fn strip_quotes(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() >= 2 && s.starts_with("'") && s.ends_with("'") {
+        return s[1..s.len() - 1].clone()
+    }
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") {
+        return s[1..s.len() - 1].clone()
+    }
+    s.clone()
+}
+
+priv fn split_csv_clean(raw: str) -> Vec<str> {
+    let parts = raw.split(",")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let item = strip_quotes(parts[i])
+        if item.len() > 0 {
+            out.push(item)
+        }
+    }
+    out
+}
+
+priv fn split_top_level_commas(clause: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(clause)
+    let n = bytes.len()
+    let start: u64 = 0
+    let in_sq = false
+    let in_dq = false
+    let i: u64 = 0
+    while i < n {
+        let ch = bytes[i]
+        if ch == 39 && !in_dq { // '\''
+            in_sq = !in_sq
+        } else if ch == 34 && !in_sq { // '"'
+            in_dq = !in_dq
+        } else if ch == 44 && !in_sq && !in_dq { // ','
+            let seg = clause[start..i].trim()
+            if !seg.is_empty() { out.push(seg.clone()) }
+            start = i + 1
+        }
+        i += 1
+    }
+    let tail = clause[start..n].trim()
+    if !tail.is_empty() { out.push(tail.clone()) }
+    out
+}
+
+priv fn parse_set_clause(clause: str) -> Vec<WhereFilter> fails { DbError } {
+    let out: Vec<WhereFilter> = []
+    let parts = split_top_level_commas(clause)
+    for i in 0..parts.len() {
+        let item = parts[i].trim()
+        let eq_pos = item.find("=") catch {
+            _ => fail .MalformedSql { msg: "expected col = val in SET clause" }
+        }
+        out.push(WhereFilter {
+            col: item[0..eq_pos].trim().clone(),
+            val: parse_sql_literal(item[eq_pos + 1..item.len()]),
+        })
+    }
+    if out.len() == 0 {
+        fail .MalformedSql { msg: "SET clause cannot be empty" }
+    }
+    out
+}
+
+/// Applies `SET col = val` assignments to a decoded row, returning updated values.
+pub fn apply_row_updates(
+    schema: TableSchema,
+    existing: Vec<str>,
+    sets: Vec<WhereFilter>
+) -> Vec<str>
+    fails { DbError }
+{
+    let updated = existing.clone()
+    for i in 0..sets.len() {
+        let s = sets[i]
+        let .Some(cidx) = find_col_idx(schema, s.col) else {
+            fail .MalformedSql { msg: "unknown column '${s.col}' in UPDATE" }
+        }
+        if cidx == schema.shard_idx || cidx == schema.pk_idx {
+            fail .MalformedSql { msg: "updating primary/shard key column '${s.col}' is not supported" }
+        }
+        updated[cidx] = s.val.clone()
+    }
+    updated
+}
+
+priv fn parse_pred_where_clause(clause: str) -> Vec<PredFilter> fails { DbError } {
+    parse_and_preds(clause)?
+}
+
+priv fn parse_values_tuples(raw: str) -> Vec<Vec<str>> fails { DbError } {
+    let rows: Vec<Vec<str>> = []
+    let bytes = std.bytes.of_str(raw)
+    let n = bytes.len()
+    let i: u64 = 0
+    let in_quote = false
+    while i < n {
+        let ch = bytes[i]
+        if ch == 39 { // '\''
+            in_quote = !in_quote
+            i += 1
+            continue
+        }
+        if !in_quote && ch == 40 { // '('
+            let start = i + 1
+            i += 1
+            let q = false
+            while i < n {
+                let b = bytes[i]
+                if b == 39 {
+                    q = !q
+                } else if !q && b == 41 { // ')'
+                    break
+                }
+                i += 1
+            }
+            if i >= n {
+                fail .MalformedSql { msg: "unterminated '(' in INSERT VALUES" }
+            }
+            let tuple_str = raw[start..i]
+            rows.push(split_values_tuple(tuple_str))
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    if rows.len() == 0 {
+        fail .MalformedSql { msg: "missing VALUES tuple in INSERT" }
+    }
+    rows
+}
+
+priv fn parse_agg_item(item_raw: str) -> Option<AggExpr> fails { DbError } {
+    let item = item_raw.trim()
+    let lower = std.text.ascii_lower_str(item)
+    let (expr_part, alias_opt): (str, Option<str>) = match try lower.find(" as ") {
+        .Ok(apos) => (item[0..apos].trim().clone(), .Some(item[apos + 4..item.len()].trim().clone()))
+        .Err(_) => (item.clone(), .None)
+    }
+    let el = std.text.ascii_lower_str(expr_part)
+    let open_res = try el.find("(")
+    let .Ok(op) = open_res else {
+        return .None
+    }
+    let cp = el.find_from(")", op) catch {
+        _ => fail .MalformedSql { msg: "missing ')' in aggregate '$expr_part'" }
+    }
+    let func_name = el[0..op].trim()
+    let arg = expr_part[op + 1..cp].trim().clone()
+    let label = match alias_opt {
+        .Some(a) => a
+        .None => expr_part.clone()
+    }
+    if func_name == "count" {
+        return .Some(AggExpr { kind: AggKind.CountAll, col: "", label: label })
+    }
+    if func_name == "sum" {
+        return .Some(AggExpr { kind: AggKind.Sum, col: arg, label: label })
+    }
+    if func_name == "min" {
+        return .Some(AggExpr { kind: AggKind.Min, col: arg, label: label })
+    }
+    if func_name == "max" {
+        return .Some(AggExpr { kind: AggKind.Max, col: arg, label: label })
+    }
+    if func_name == "avg" {
+        return .Some(AggExpr { kind: AggKind.Avg, col: arg, label: label })
+    }
+    fail .MalformedSql { msg: "unsupported aggregate function '$func_name'" }
+}
+
+/// Parses a subset of SQL:
+///   - `CREATE TABLE name (c1 [TYPE], c2 [TYPE], ...) [ENGINE = ROW|COLUMNAR] [SHARD BY col]`
+///   - `INSERT INTO name VALUES (v1, v2, ...)[, (...), ...]`
+///   - `UPDATE name SET c = v [, ...] WHERE ...`
+///   - `SELECT * FROM name [WHERE c1 = v1 [AND c2 = v2]] [LIMIT N]`
+///   - `SELECT [col,] COUNT(*), SUM(c), MIN(c), MAX(c), AVG(c) FROM name [WHERE ...] [GROUP BY col]`
+///   - `DELETE FROM name WHERE c1 = v1 [AND c2 = v2]`
+///   - `FLUSH TABLE name`
+pub fn parse_sql(input: str) -> SqlStmt fails { DbError } {
+    let s = input.trim()
+    let clean = if s.ends_with(";") { s[0..s.len() - 1].trim() } else { s }
+    let lower = std.text.ascii_lower_str(clean)
+
+    if lower == "begin" || lower == "begin transaction" || lower == "start transaction" {
+        return SqlStmt.Begin
+    }
+    if lower == "commit" || lower == "commit transaction" || lower == "end" || lower == "end transaction" {
+        return SqlStmt.Commit
+    }
+    if lower == "rollback" || lower == "rollback transaction" || lower == "abort" {
+        return SqlStmt.Rollback
+    }
+
+    if lower.starts_with("flush table ") {
+        let table = clean[12..clean.len()].trim().clone()
+        if table.is_empty() {
+            fail .MalformedSql { msg: "missing table name in FLUSH TABLE" }
+        }
+        return SqlStmt.FlushTable { table: table }
+    }
+
+    if lower.starts_with("compact table ") {
+        let table = clean[14..clean.len()].trim().clone()
+        if table.is_empty() {
+            fail .MalformedSql { msg: "missing table name in COMPACT TABLE" }
+        }
+        return SqlStmt.CompactTable { table: table }
+    }
+
+    if lower.starts_with("drop table ") {
+        let rest = clean[11..clean.len()].trim()
+        let rl = std.text.ascii_lower_str(rest)
+        let (if_exists, tname) = if rl.starts_with("if exists ") {
+            (true, rest[10..rest.len()].trim().clone())
+        } else {
+            (false, rest.clone())
+        }
+        if tname.is_empty() { fail .MalformedSql { msg: "missing table name in DROP TABLE" } }
+        return SqlStmt.DropTable { table: tname, if_exists: if_exists }
+    }
+
+    if lower.starts_with("truncate ") {
+        let rest = clean[9..clean.len()].trim()
+        let rl = std.text.ascii_lower_str(rest)
+        let tname = if rl.starts_with("table ") { rest[6..rest.len()].trim().clone() } else { rest.clone() }
+        if tname.is_empty() { fail .MalformedSql { msg: "missing table name in TRUNCATE" } }
+        return SqlStmt.TruncateTable { table: tname }
+    }
+
+    if lower.starts_with("presplit table ") {
+        let rest = clean[15..clean.len()].trim()
+        let rl = std.text.ascii_lower_str(rest)
+        if (try rl.find(" into ")) is .Ok(ipos) {
+            let tname = rest[0..ipos].trim().clone()
+            let after = rest[ipos + 6..rest.len()].trim()
+            let ntok = after.split(" ")[0].trim()
+            let nval = std.num.parse_u64(ntok) catch {
+                _ => fail .MalformedSql { msg: "invalid shard count in PRESPLIT TABLE: $ntok" }
+            }
+            if nval < 2 || nval > 64 {
+                fail .MalformedSql { msg: "PRESPLIT shard count must be between 2 and 64" }
+            }
+            return SqlStmt.PresplitTable { table: tname, num_shards: nval, split_points: [] }
+        }
+        if (try rl.find(" at ")) is .Ok(apos) {
+            let tname = rest[0..apos].trim().clone()
+            let after = rest[apos + 4..rest.len()].trim()
+            let op = after.find("(") catch { _ => fail .MalformedSql { msg: "expected '(' after PRESPLIT TABLE ... AT" } }
+            let cp = after.find_from(")", op) catch { _ => fail .MalformedSql { msg: "expected ')' in PRESPLIT TABLE ... AT (...)" } }
+            let pts_str = after[op + 1..cp].clone()
+            let pts = split_values_tuple(pts_str)
+            if pts.len() == 0 {
+                fail .MalformedSql { msg: "PRESPLIT AT (...) requires at least one split point" }
+            }
+            return SqlStmt.PresplitTable { table: tname, num_shards: 0, split_points: pts }
+        }
+        fail .MalformedSql { msg: "expected: PRESPLIT TABLE <t> INTO <N> SHARDS or PRESPLIT TABLE <t> AT ('v1', 'v2', ...)" }
+    }
+
+    if lower.starts_with("create index ") {
+        let on_pos = lower.find(" on ") catch { _ => fail .MalformedSql { msg: "expected: CREATE INDEX <name> ON <table> (<col1>[, <col2>, ...])" } }
+        let idx_name = clean[13..on_pos].trim().clone()
+        let after_on = clean[on_pos + 4..clean.len()].trim()
+        let op = after_on.find("(") catch { _ => fail .MalformedSql { msg: "missing '(' in CREATE INDEX" } }
+        let cp = after_on.find_from(")", op) catch { _ => fail .MalformedSql { msg: "missing ')' in CREATE INDEX" } }
+        let tname = after_on[0..op].trim().clone()
+        let cols_str = after_on[op + 1..cp].clone()
+        let raw_cols = cols_str.split(",")
+        let cols: Vec<str> = []
+        for ci in 0..raw_cols.len() {
+            let ct = raw_cols[ci].trim().split(" ")[0].trim()
+            if !ct.is_empty() { cols.push(ct.clone()) }
+        }
+        if idx_name.is_empty() || tname.is_empty() || cols.len() == 0 {
+            fail .MalformedSql { msg: "malformed CREATE INDEX" }
+        }
+        return SqlStmt.CreateIndex { name: idx_name, table: tname, cols: cols }
+    }
+
+    if lower.starts_with("alter table ") {
+        if (try lower.find(" add column ")) is .Ok(apos) {
+            let table = clean[12..apos].trim().clone()
+            let rest = clean[apos + 12..clean.len()].trim()
+            let toks = rest.split(" ")
+            let cname = toks[0].trim().clone()
+            let ctype = if toks.len() >= 2 { parse_sql_col_type(toks[1]) } else { ColType.Text }
+            return SqlStmt.AlterTableAddCol { table: table, col_name: cname, col_type: ctype }
+        }
+        if (try lower.find(" add ")) is .Ok(apos) && (try lower.find(" set ")).is_err() {
+            let table = clean[12..apos].trim().clone()
+            let rest = clean[apos + 5..clean.len()].trim()
+            let toks = rest.split(" ")
+            let cname = toks[0].trim().clone()
+            let ctype = if toks.len() >= 2 { parse_sql_col_type(toks[1]) } else { ColType.Text }
+            return SqlStmt.AlterTableAddCol { table: table, col_name: cname, col_type: ctype }
+        }
+        let set_pos = lower.find(" set ") catch { _ => fail .MalformedSql { msg: "expected: ALTER TABLE <name> SET (key = val, ...) or ADD COLUMN <col> <type>" } }
+        let table = clean[12..set_pos].trim().clone()
+        let open_p = clean.find_from("(", set_pos) catch { _ => fail .MalformedSql { msg: "missing '(' in ALTER TABLE SET (...)" } }
+        let close_p = clean.find_from(")", open_p) catch { _ => fail .MalformedSql { msg: "missing ')' in ALTER TABLE SET (...)" } }
+        if close_p <= open_p + 1 {
+            fail .MalformedSql { msg: "empty option list in ALTER TABLE SET (...)" }
+        }
+        let opts = parse_set_clause(clean[open_p + 1..close_p])?
+        return SqlStmt.AlterTableOptions { table: table, opts: opts }
+    }
+
+    if lower.starts_with("create table ") {
+        let open_idx = clean.find("(") catch { _ => fail .MalformedSql { msg: "missing '(' in CREATE TABLE" } }
+        let close_idx = clean.find(")") catch { _ => fail .MalformedSql { msg: "missing ')' in CREATE TABLE" } }
+        if close_idx <= open_idx {
+            fail .MalformedSql { msg: "malformed column list" }
+        }
+        let name = clean[13..open_idx].trim().clone()
+        let col_raw = clean[open_idx + 1..close_idx]
+        let cols_raw = split_csv_clean(col_raw)
+        if cols_raw.len() == 0 {
+            fail .MalformedSql { msg: "table must have at least one column" }
+        }
+        // Parse column names and SQL types (INT/BIGINT/INTEGER/INT64 -> Int64, else Text)
+        let cols: Vec<str> = []
+        let col_types: Vec<ColType> = []
+        for i in 0..cols_raw.len() {
+            let tokens = cols_raw[i].split(" ")
+            let cname = tokens[0].trim().clone()
+            let ctype = if tokens.len() >= 2 {
+                parse_sql_col_type(tokens[1])
+            } else {
+                ColType.Text
+            }
+            cols.push(cname)
+            col_types.push(ctype)
+        }
+        let tail = clean[close_idx + 1..clean.len()].trim()
+        let tail_lower = std.text.ascii_lower_str(tail)
+        let engine = if (try tail_lower.find("engine = columnar")).is_ok()
+            || (try tail_lower.find("engine=columnar")).is_ok()
+        {
+            TableEngine.Columnar
+        } else {
+            TableEngine.Row
+        }
+        let (shard_col, shard_hashed): (str, bool) = match try tail_lower.find("shard by ") {
+            .Ok(spos) => {
+                let after = tail[spos + 9..tail.len()].trim()
+                let alow = std.text.ascii_lower_str(after)
+                if alow.starts_with("hash(") || alow.starts_with("hash (") {
+                    let op = after.find("(") catch { _ => fail .MalformedSql { msg: "missing '(' in SHARD BY HASH(col)" } }
+                    let cp = after.find_from(")", op) catch { _ => fail .MalformedSql { msg: "missing ')' in SHARD BY HASH(col)" } }
+                    (after[op + 1..cp].trim().clone(), true)
+                } else {
+                    let after_clean = after.replace("(", "").replace(")", "")
+                    let first_tok = after_clean.split(" ")[0].trim()
+                    (first_tok.clone(), false)
+                }
+            }
+            .Err(_) => (cols[0].clone(), false)
+        }
+        let config = match try tail_lower.find("with") {
+            .Ok(wpos) => {
+                let w_open = tail.find_from("(", wpos) catch {
+                    _ => fail .MalformedSql { msg: "missing '(' after WITH in CREATE TABLE" }
+                }
+                let w_close = tail.find_from(")", w_open) catch {
+                    _ => fail .MalformedSql { msg: "missing ')' after WITH (...) in CREATE TABLE" }
+                }
+                let opts = parse_set_clause(tail[w_open + 1..w_close])?
+                apply_columnar_options(ColumnarConfig.default(), opts)?
+            }
+            .Err(_) => ColumnarConfig.default()
+        }
+        return SqlStmt.CreateTable {
+            name: name,
+            columns: cols,
+            col_types: col_types,
+            shard_col: shard_col,
+            shard_hashed: shard_hashed,
+            engine: engine,
+            config: config,
+        }
+    }
+
+    if lower.starts_with("insert into ") {
+        let val_pos = lower.find(" values") catch { _ => fail .MalformedSql { msg: "missing VALUES in INSERT" } }
+        let table = clean[12..val_pos].trim().clone()
+        let rows = parse_values_tuples(clean[val_pos + 7..clean.len()])?
+        if rows.len() == 1 {
+            return SqlStmt.Insert { table: table, values: rows[0].clone() }
+        }
+        return SqlStmt.InsertBatch { table: table, rows: rows }
+    }
+
+    if lower.starts_with("update ") {
+        let set_pos = lower.find(" set ") catch { _ => fail .MalformedSql { msg: "missing SET in UPDATE" } }
+        let table = clean[7..set_pos].trim().clone()
+        let where_res = try lower.find(" where ")
+        if where_res is .Ok(where_pos) {
+            if where_pos <= set_pos + 5 {
+                fail .MalformedSql { msg: "malformed UPDATE syntax" }
+            }
+            let sets = parse_set_clause(clean[set_pos + 5..where_pos])?
+            let filters = parse_pred_where_clause(clean[where_pos + 7..clean.len()])?
+            return SqlStmt.Update { table: table, sets: sets, filters: filters }
+        }
+        let sets = parse_set_clause(clean[set_pos + 5..clean.len()])?
+        return SqlStmt.Update { table: table, sets: sets, filters: [] }
+    }
+
+    if lower.starts_with("select ") {
+        let from_pos = lower.find(" from ") catch { _ => fail .MalformedSql { msg: "missing FROM in SELECT" } }
+        let proj_part_raw = clean[7..from_pos].trim()
+        let proj_low = std.text.ascii_lower_str(proj_part_raw)
+        let (distinct, proj_raw) = if proj_low.starts_with("distinct ") {
+            (true, proj_part_raw[9..proj_part_raw.len()].trim())
+        } else {
+            (false, proj_part_raw)
+        }
+
+        // Parse trailing OFFSET, LIMIT, ORDER BY, HAVING, GROUP BY right-to-left
+        let tail = clean[from_pos + 6..clean.len()].trim().clone()
+        let offset_val: u64 = 0
+        if (try std.text.ascii_lower_str(tail).find(" offset ")) is .Ok(opos) {
+            let oraw = tail[opos + 8..tail.len()].trim()
+            offset_val = std.num.parse_u64(oraw) catch { _ => fail .MalformedSql { msg: "invalid OFFSET value: $oraw" } }
+            tail = tail[0..opos].trim().clone()
+        }
+        let limit_opt: Option<u64> = .None
+        if (try std.text.ascii_lower_str(tail).find(" limit ")) is .Ok(lpos) {
+            let lraw = tail[lpos + 7..tail.len()].trim()
+            let lval = std.num.parse_u64(lraw) catch { _ => fail .MalformedSql { msg: "invalid LIMIT value: $lraw" } }
+            limit_opt = .Some(lval)
+            tail = tail[0..lpos].trim().clone()
+        }
+        let order_by_opt: Vec<(str, bool)> = []
+        if (try std.text.ascii_lower_str(tail).find(" order by ")) is .Ok(obpos) {
+            let obraw = tail[obpos + 10..tail.len()].trim()
+            let obitems = obraw.split(",")
+            for oi in 0..obitems.len() {
+                let item = obitems[oi].trim()
+                if item.is_empty() { continue }
+                let obtoks = item.split(" ")
+                let obcol = obtoks[0].trim().clone()
+                let desc = obtoks.len() >= 2 && std.text.ascii_lower_str(obtoks[obtoks.len() - 1].trim()) == "desc"
+                order_by_opt.push((obcol, desc))
+            }
+            tail = tail[0..obpos].trim().clone()
+        }
+        let having_opt: Option<PredFilter> = .None
+        if (try std.text.ascii_lower_str(tail).find(" having ")) is .Ok(hpos) {
+            let hraw = tail[hpos + 8..tail.len()].trim()
+            let hpreds = parse_and_preds(hraw)?
+            if hpreds.len() > 0 { having_opt = .Some(hpreds[0].clone()) }
+            tail = tail[0..hpos].trim().clone()
+        }
+        let gb_clause_opt: Option<str> = .None
+        if (try std.text.ascii_lower_str(tail).find(" group by ")) is .Ok(gpos) {
+            let graw = tail[gpos + 10..tail.len()].trim()
+            let gparts = graw.split(",")
+            let gclean: Vec<str> = []
+            for gi in 0..gparts.len() {
+                let gc = gparts[gi].trim()
+                if !gc.is_empty() { gclean.push(gc.clone()) }
+            }
+            if gclean.len() > 0 {
+                gb_clause_opt = .Some(std.text.join(gclean, ","))
+            }
+            tail = tail[0..gpos].trim().clone()
+        }
+
+        // Split WHERE from table / JOIN clause
+        let (from_part, filters, or_branches): (str, Vec<PredFilter>, Vec<Vec<PredFilter>>) =
+            match try std.text.ascii_lower_str(tail).find(" where ") {
+                .Ok(wpos) => {
+                    let (fs, obs) = parse_where_expr(tail[wpos + 7..tail.len()])?
+                    (tail[0..wpos].trim().clone(), fs, obs)
+                }
+                .Err(_) => (tail.trim().clone(), [], [])
+            }
+
+        // Check for JOIN (`t1 [INNER] JOIN t2 ON t1.c1 = t2.c2`)
+        let fp_low = std.text.ascii_lower_str(from_part)
+        let join_pos_opt: Option<(u64, u64)> = match try fp_low.find(" inner join ") {
+            .Ok(p) => .Some((p, 12))
+            .Err(_) => match try fp_low.find(" join ") {
+                .Ok(p) => .Some((p, 6))
+                .Err(_) => .None
+            }
+        }
+        if join_pos_opt is .Some((jpos, jlen)) {
+            let left_table = from_part[0..jpos].trim().clone()
+            let after_j = from_part[jpos + jlen..from_part.len()].trim()
+            let aj_low = std.text.ascii_lower_str(after_j)
+            let on_pos = aj_low.find(" on ") catch { _ => fail .MalformedSql { msg: "expected ON clause in JOIN" } }
+            let right_table = after_j[0..on_pos].trim().clone()
+            let on_expr = after_j[on_pos + 4..after_j.len()].trim()
+            let eq_pos = on_expr.find("=") catch { _ => fail .MalformedSql { msg: "expected '=' in JOIN ON clause" } }
+            let lcol = on_expr[0..eq_pos].trim().clone()
+            let rcol = on_expr[eq_pos + 1..on_expr.len()].trim().clone()
+            let proj_cols: Vec<str> = []
+            if proj_raw != "*" {
+                let items = proj_raw.split(",")
+                for pi in 0..items.len() {
+                    let it = items[pi].trim()
+                    if !it.is_empty() { proj_cols.push(it.clone()) }
+                }
+            }
+            return SqlStmt.SelectJoin {
+                left_table: left_table,
+                right_table: right_table,
+                left_col: lcol,
+                right_col: rcol,
+                proj_cols: proj_cols,
+                filters: filters,
+                order_by: order_by_opt,
+                limit: limit_opt,
+                offset: offset_val,
+            }
+        }
+
+        // Inspect projection list: `*`, plain columns, or aggregate expressions
+        if proj_raw == "*" {
+            return SqlStmt.Select {
+                table: from_part,
+                proj_cols: [],
+                distinct: distinct,
+                filters: filters,
+                or_branches: or_branches,
+                order_by: order_by_opt,
+                limit: limit_opt,
+                offset: offset_val,
+            }
+        }
+        let proj_items = proj_raw.split(",")
+        let aggs: Vec<AggExpr> = []
+        let non_agg_cols: Vec<str> = []
+        for pi in 0..proj_items.len() {
+            let item = proj_items[pi].trim()
+            if item.is_empty() { continue }
+            match parse_agg_item(item)? {
+                .Some(ae) => aggs.push(ae)
+                .None => non_agg_cols.push(item.clone())
+            }
+        }
+        if aggs.len() > 0 {
+            let final_gb: Option<str> = match gb_clause_opt {
+                .Some(g) => .Some(g)
+                .None => if non_agg_cols.len() > 0 { .Some(std.text.join(non_agg_cols, ",")) } else { .None }
+            }
+            return SqlStmt.SelectAgg {
+                table: from_part,
+                aggs: aggs,
+                filters: filters,
+                group_by: final_gb,
+                having: having_opt,
+                order_by: order_by_opt,
+                limit: limit_opt,
+            }
+        }
+        return SqlStmt.Select {
+            table: from_part,
+            proj_cols: non_agg_cols,
+            distinct: distinct,
+            filters: filters,
+            or_branches: or_branches,
+            order_by: order_by_opt,
+            limit: limit_opt,
+            offset: offset_val,
+        }
+    }
+
+    if lower.starts_with("delete from ") {
+        let rest = clean[12..clean.len()].trim()
+        let rest_lower = std.text.ascii_lower_str(rest)
+        let where_res = try rest_lower.find(" where ")
+        if where_res is .Ok(wpos) {
+            let table = rest[0..wpos].trim().clone()
+            let filters = parse_pred_where_clause(rest[wpos + 7..rest.len()])?
+            return SqlStmt.Delete { table: table, filters: filters }
+        }
+        return SqlStmt.Delete { table: rest.clone(), filters: [] }
+    }
+
+    fail .MalformedSql { msg: "unsupported SQL statement: $clean" }
+}
+
+pub fn find_col_idx(schema: TableSchema, col_name: str) -> Option<u64> {
+    let want = std.text.ascii_lower_str(col_name)
+    for i in 0..schema.columns.len() {
+        if std.text.ascii_lower_str(schema.columns[i]) == want {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn find_eq_pred_val(filters: Vec<PredFilter>, col_name: str) -> Option<str> {
+    let want = std.text.ascii_lower_str(col_name)
+    for i in 0..filters.len() {
+        if (filters[i].op is .Eq) && std.text.ascii_lower_str(filters[i].col) == want {
+            return .Some(filters[i].val.clone())
+        }
+    }
+    .None
+}
+
+pub fn row_matches_preds(schema: TableSchema, values: Vec<str>, filters: Vec<PredFilter>) -> bool {
+    for i in 0..filters.len() {
+        let f = filters[i]
+        let .Some(cidx) = find_col_idx(schema, f.col) else {
+            return false
+        }
+        if cidx >= values.len() {
+            return false
+        }
+        let is_int = cidx < schema.col_types.len() && (schema.col_types[cidx] is .Int64)
+        if !cell_matches_pred(values[cidx], is_int, f) {
+            return false
+        }
+    }
+    true
+}
+
+/// Executes a SQL statement against the BloodSQL cluster:
+///   - `INSERT` / `DELETE`: routes to the authoritative Primary & records session LSN.
+///   - `SELECT`: routes to Read-Only Replicas (with causal Read-Your-Writes watermark!).
+pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
+    needs { std.sys.Fs, WalSink, ObjectStore }
+    fails { DbError }
+{
+    let stmt = parse_sql(sql)?
+    match stmt {
+        .Begin => {
+            let snaps = db.cluster.snapshot_lsns()
+            let tid = db.next_tx_id
+            db.next_tx_id += 1
+            db.tx.begin(tid, snaps)?
+            QueryResult.TxBegun
+        }
+        .Rollback => {
+            db.tx.reset()
+            QueryResult.TxRolledBack
+        }
+        .Commit => {
+            if !db.tx.active {
+                fail .MalformedSql { msg: "no active transaction to COMMIT" }
+            }
+            let tid = db.tx.tx_id
+            let writes = db.tx.writes.clone()
+            let col_sqls = db.tx.col_sqls.clone()
+            let sync_mode: u8 = if db.cluster.nodes.len() > 0 && db.cluster.nodes[0].shards.len() > 0 {
+                db.cluster.nodes[0].shards[0].wal.sync_mode
+            } else {
+                1
+            }
+
+            // Phase 1 (Validate & PREPARE): verify shard routes, leases, and First-Committer-Wins write-write conflicts!
+            let valid_res: Result<(), DbError> = try {
+                for wi in 0..writes.len() {
+                    let route = db.cluster.catalog.locate(writes[wi].key.view_of())?
+                    if now_ms > route.lease_until_ms {
+                        fail .LeaseExpired { shard_id: route.id.raw }
+                    }
+                    if db.tx.snapshot_lsns.lookup(route.id) is .Some(snap_lsn) {
+                        if db.cluster.latest_lsn_for_key(writes[wi].key.view_of())? is .Some(cur_lsn) {
+                            if cur_lsn.raw > snap_lsn.raw {
+                                let kstr = std.bytes.to_str(writes[wi].key.view_of()) ?? "<key>"
+                                fail .WriteConflict { key: kstr }
+                            }
+                        }
+                    }
+                }
+            }
+            if valid_res is .Err(e) {
+                log_2pc_abort(db.data_dir, tid, sync_mode)?
+                db.tx.reset()
+                fail e
+            }
+
+            if writes.len() > 0 {
+                log_2pc_prepare(db.data_dir, tid, writes, sync_mode)?
+                // Phase 2 (COMMIT decision — point of no return)
+                log_2pc_commit(db.data_dir, tid, sync_mode)?
+                for wi in 0..writes.len() {
+                    let w = writes[wi]
+                    let receipt = if w.is_delete {
+                        db.cluster.delete(w.key, now_ms)?
+                    } else {
+                        db.cluster.put(w.key, w.val, now_ms)?
+                    }
+                    db.session_lsn.insert(receipt.shard, receipt.lsn)
+                }
+                log_2pc_done(db.data_dir, tid)?
+            }
+            db.tx.reset()
+            for ci in 0..col_sqls.len() {
+                let _ = db.exec(col_sqls[ci], now_ms)?
+            }
+            QueryResult.TxCommitted { writes: writes.len() + col_sqls.len() }
+        }
+        .CreateTable { name, columns, col_types, shard_col, shard_hashed, engine, config } => {
+            if db.find_table(name) is .Some(_) {
+                fail .TableExists { name: name }
+            }
+            let shard_idx: u64 = 0
+            let found_shard_col = false
+            let want_sc = std.text.ascii_lower_str(shard_col)
+            for i in 0..columns.len() {
+                if std.text.ascii_lower_str(columns[i]) == want_sc {
+                    shard_idx = i
+                    found_shard_col = true
+                    break
+                }
+            }
+            if !found_shard_col {
+                fail .MalformedSql { msg: "SHARD BY column '$shard_col' not in table columns" }
+            }
+            if engine is .Columnar {
+                let col_dir = std.path.join(db.data_dir, "col_$name")
+                db.col_tables.push(ColumnTable.new(name, col_dir, columns, col_types, shard_idx, config))
+            }
+            db.tables.push(TableSchema {
+                name: name.clone(),
+                columns: columns,
+                col_types: col_types,
+                pk_idx: 0,
+                shard_idx: shard_idx,
+                shard_hashed: shard_hashed,
+                engine: engine,
+                col_config: config,
+                indexes: [],
+            })
+            QueryResult.Created { table: name, shard_col: shard_col }
+        }
+        .PresplitTable { table, num_shards, split_points } => {
+            let .Some(sc) = db.find_table(table) else { fail .TableNotFound { name: table } }
+            let pts = if split_points.len() > 0 { split_points } else { generate_presplit_points(sc.shard_hashed, num_shards) }
+            let primaries: Vec<NodeId> = []
+            for ni in 0..db.cluster.catalog.nodes.len() {
+                if db.cluster.catalog.nodes[ni].role is .PrimaryCapable {
+                    primaries.push(db.cluster.catalog.nodes[ni].id)
+                }
+            }
+            if primaries.len() == 0 { fail .NodeNotFound { node_id: 1 } }
+            for pi in 0..pts.len() {
+                let mid_key = encode_shard_prefix(sc.name, pts[pi])
+                let route = db.cluster.catalog.locate(mid_key.view_of())?
+                let target = primaries[(pi + 1) % primaries.len()]
+                let _ = db.cluster.split_and_rebalance(route.id, mid_key, target, now_ms)?
+            }
+            QueryResult.Presplit { table: sc.name, shards: pts.len() + 1 }
+        }
+        .DropTable { table, if_exists } => {
+            let want = std.text.ascii_lower_str(table)
+            let found_idx: Option<u64> = for i in 0..db.tables.len() {
+                if std.text.ascii_lower_str(db.tables[i].name) == want { break .Some(i) }
+            } else { .None }
+            let .Some(tidx) = found_idx else {
+                if if_exists { return QueryResult.Dropped { table: table } }
+                fail .TableNotFound { name: table }
+            }
+            let sc = db.tables[tidx].clone()
+            let kept_t: Vec<TableSchema> = []
+            for i in 0..db.tables.len() {
+                if i != tidx { kept_t.push(db.tables[i].clone()) }
+            }
+            db.tables = kept_t
+            if sc.engine is .Columnar {
+                let kept_c: Vec<ColumnTable> = []
+                for i in 0..db.col_tables.len() {
+                    if std.text.ascii_lower_str(db.col_tables[i].name) == want {
+                        db.col_tables[i].truncate()
+                    } else {
+                        kept_c.push(db.col_tables[i].clone())
+                    }
+                }
+                db.col_tables = kept_c
+            } else {
+                let scan = db.cluster.scan_prefix_causal(encode_table_prefix(sc.name).view_of(), false, db.session_lsn, now_ms)?
+                for i in 0..scan.rows.len() { let _ = db.cluster.delete(scan.rows[i].key.clone(), now_ms)? }
+                let iscan = db.cluster.scan_prefix_causal(encode_idx_table_prefix(sc.name).view_of(), false, db.session_lsn, now_ms)?
+                for i in 0..iscan.rows.len() { let _ = db.cluster.delete(iscan.rows[i].key.clone(), now_ms)? }
+            }
+            QueryResult.Dropped { table: sc.name }
+        }
+        .TruncateTable { table } => {
+            let .Some(sc) = db.find_table(table) else { fail .TableNotFound { name: table } }
+            let want = std.text.ascii_lower_str(sc.name)
+            if sc.engine is .Columnar {
+                for i in 0..db.col_tables.len() {
+                    if std.text.ascii_lower_str(db.col_tables[i].name) == want {
+                        db.col_tables[i].truncate()
+                        return QueryResult.Truncated { table: sc.name }
+                    }
+                }
+                fail .TableNotFound { name: table }
+            }
+            let scan = db.cluster.scan_prefix_causal(encode_table_prefix(sc.name).view_of(), false, db.session_lsn, now_ms)?
+            for i in 0..scan.rows.len() { let _ = db.cluster.delete(scan.rows[i].key.clone(), now_ms)? }
+            let iscan = db.cluster.scan_prefix_causal(encode_idx_table_prefix(sc.name).view_of(), false, db.session_lsn, now_ms)?
+            for i in 0..iscan.rows.len() { let _ = db.cluster.delete(iscan.rows[i].key.clone(), now_ms)? }
+            QueryResult.Truncated { table: sc.name }
+        }
+        .AlterTableAddCol { table, col_name, col_type } => {
+            let want = std.text.ascii_lower_str(table)
+            for i in 0..db.tables.len() {
+                if std.text.ascii_lower_str(db.tables[i].name) == want {
+                    db.tables[i].columns.push(col_name.clone())
+                    db.tables[i].col_types.push(col_type)
+                    if db.tables[i].engine is .Columnar {
+                        for ci in 0..db.col_tables.len() {
+                            if std.text.ascii_lower_str(db.col_tables[ci].name) == want {
+                                db.col_tables[ci].add_column(col_name, col_type)?
+                                break
+                            }
+                        }
+                    }
+                    return QueryResult.Altered { table: db.tables[i].name.clone(), summary: "ADD COLUMN $col_name" }
+                }
+            }
+            fail .TableNotFound { name: table }
+        }
+        .CreateIndex { name, table, cols } => {
+            let want = std.text.ascii_lower_str(table)
+            for i in 0..db.tables.len() {
+                if std.text.ascii_lower_str(db.tables[i].name) == want {
+                    let cidxs: Vec<u64> = []
+                    let cnames: Vec<str> = []
+                    for k in 0..cols.len() {
+                        let .Some(ci) = find_col_idx(db.tables[i], cols[k]) else {
+                            fail .MalformedSql { msg: "unknown column '${cols[k]}' in CREATE INDEX" }
+                        }
+                        cidxs.push(ci)
+                        cnames.push(db.tables[i].columns[ci].clone())
+                    }
+                    let new_idx = TableIndex { name: name.clone(), col_idxs: cidxs }
+                    db.tables[i].indexes.push(new_idx.clone())
+                    let sc = db.tables[i].clone()
+                    if !(sc.engine is .Columnar) {
+                        let scan = db.cluster.scan_prefix_causal(encode_table_prefix(sc.name).view_of(), false, db.session_lsn, now_ms)?
+                        for ri in 0..scan.rows.len() {
+                            let vals = decode_row_values(scan.rows[ri].val.view_of())?
+                            if encode_idx_key_opt(sc, new_idx, vals) is .Some(ik) {
+                                let _ = db.cluster.put(ik, scan.rows[ri].key.clone(), now_ms)?
+                            }
+                        }
+                    }
+                    return QueryResult.IndexCreated { name: name, table: sc.name, col: std.text.join(cnames, ", ") }
+                }
+            }
+            fail .TableNotFound { name: table }
+        }
+        .AlterTableOptions { table, opts } => {
+            let want = std.text.ascii_lower_str(table)
+            for i in 0..db.tables.len() {
+                if std.text.ascii_lower_str(db.tables[i].name) == want {
+                    if !(db.tables[i].engine is .Columnar) {
+                        fail .MalformedSql { msg: "ALTER TABLE SET (...) is supported on ENGINE = COLUMNAR tables" }
+                    }
+                    let next_cfg = apply_columnar_options(db.tables[i].col_config, opts)?
+                    db.tables[i].col_config = next_cfg.clone()
+                    for ci in 0..db.col_tables.len() {
+                        if std.text.ascii_lower_str(db.col_tables[ci].name) == want {
+                            db.col_tables[ci].set_config(next_cfg)?
+                            break
+                        }
+                    }
+                    return QueryResult.Altered { table: db.tables[i].name.clone(), summary: next_cfg.summary() }
+                }
+            }
+            fail .TableNotFound { name: table }
+        }
+        .Insert { table, values } => {
+            let .Some(schema) = db.find_table(table) else {
+                fail .TableNotFound { name: table }
+            }
+            if values.len() != schema.columns.len() {
+                fail .MalformedSql { msg: "column count mismatch in INSERT" }
+            }
+            if schema.engine is .Columnar {
+                if db.tx.active {
+                    db.tx.col_sqls.push(sql.clone())
+                    return QueryResult.Inserted { shard: ShardId { raw: 0 }, primary: NodeId { raw: 1 }, lsn: Lsn { raw: 0 } }
+                }
+                let want = std.text.ascii_lower_str(schema.name)
+                for i in 0..db.col_tables.len() {
+                    if std.text.ascii_lower_str(db.col_tables[i].name) == want {
+                        db.col_tables[i].insert_row(values)?
+                        return QueryResult.Inserted { shard: ShardId { raw: 0 }, primary: NodeId { raw: 1 }, lsn: Lsn { raw: 0 } }
+                    }
+                }
+                fail .TableNotFound { name: table }
+            }
+            let key = encode_row_key(schema.name, shard_key_token(schema, values[schema.shard_idx]), values[schema.pk_idx])
+            let val = encode_row_values(values)
+            if db.tx.active {
+                let route = db.cluster.catalog.locate(key.view_of())?
+                db.tx.stage_write(TxWrite { table: schema.name.clone(), key: key.clone(), val: val, is_delete: false })
+                for ii in 0..schema.indexes.len() {
+                    if encode_idx_key_opt(schema, schema.indexes[ii], values) is .Some(ik) {
+                        db.tx.stage_write(TxWrite { table: schema.name.clone(), key: ik, val: key.clone(), is_delete: false })
+                    }
+                }
+                return QueryResult.Inserted { shard: route.id, primary: route.primary, lsn: Lsn { raw: 0 } }
+            }
+            let receipt = db.cluster.put(key, val, now_ms)?
+            db.session_lsn.insert(receipt.shard, receipt.lsn)
+            for ii in 0..schema.indexes.len() {
+                if encode_idx_key_opt(schema, schema.indexes[ii], values) is .Some(ik) {
+                    let ir = db.cluster.put(ik, key, now_ms)?
+                    db.session_lsn.insert(ir.shard, ir.lsn)
+                }
+            }
+            QueryResult.Inserted {
+                shard: receipt.shard,
+                primary: receipt.primary,
+                lsn: receipt.lsn,
+            }
+        }
+        .InsertBatch { table, rows } => {
+            let .Some(schema) = db.find_table(table) else {
+                fail .TableNotFound { name: table }
+            }
+            if schema.engine is .Columnar {
+                if db.tx.active {
+                    db.tx.col_sqls.push(sql.clone())
+                    return QueryResult.BatchInserted { count: rows.len() }
+                }
+                let want = std.text.ascii_lower_str(schema.name)
+                for i in 0..db.col_tables.len() {
+                    if std.text.ascii_lower_str(db.col_tables[i].name) == want {
+                        let cnt = db.col_tables[i].insert_batch(rows)?
+                        return QueryResult.BatchInserted { count: cnt }
+                    }
+                }
+                fail .TableNotFound { name: table }
+            }
+            for ri in 0..rows.len() {
+                let vals = rows[ri]
+                if vals.len() != schema.columns.len() {
+                    fail .MalformedSql { msg: "column count mismatch in INSERT" }
+                }
+                let key = encode_row_key(schema.name, shard_key_token(schema, vals[schema.shard_idx]), vals[schema.pk_idx])
+                let enc = encode_row_values(vals)
+                if db.tx.active {
+                    db.tx.stage_write(TxWrite { table: schema.name.clone(), key: key, val: enc, is_delete: false })
+                } else {
+                    let receipt = db.cluster.put(key, enc, now_ms)?
+                    db.session_lsn.insert(receipt.shard, receipt.lsn)
+                }
+            }
+            QueryResult.BatchInserted { count: rows.len() }
+        }
+        .FlushTable { table } => {
+            let want = std.text.ascii_lower_str(table)
+            for i in 0..db.col_tables.len() {
+                if std.text.ascii_lower_str(db.col_tables[i].name) == want {
+                    let _ = db.col_tables[i].flush_part()?
+                    let st = db.col_tables[i].stats()
+                    return QueryResult.Flushed {
+                        table: db.col_tables[i].name.clone(),
+                        parts: st.part_count,
+                        disk_bytes: st.disk_bytes,
+                        raw_bytes: st.raw_bytes,
+                    }
+                }
+            }
+            fail .TableNotFound { name: table }
+        }
+        .CompactTable { table } => {
+            let want = std.text.ascii_lower_str(table)
+            for i in 0..db.col_tables.len() {
+                if std.text.ascii_lower_str(db.col_tables[i].name) == want {
+                    let st = db.col_tables[i].compact()?
+                    return QueryResult.Compacted {
+                        table: db.col_tables[i].name.clone(),
+                        live_rows: st.total_rows,
+                        parts: st.part_count,
+                        disk_bytes: st.disk_bytes,
+                    }
+                }
+            }
+            fail .TableNotFound { name: table }
+        }
+        .SelectAgg { table, aggs, filters, group_by, having, order_by, limit } => {
+            let .Some(schema) = db.find_table(table) else { fail .TableNotFound { name: table } }
+            let want = std.text.ascii_lower_str(schema.name)
+            let is_multi_gb = match group_by {
+                .Some(g) => (try g.find(",")).is_ok()
+                .None => false
+            }
+            if (schema.engine is .Columnar) && !is_multi_gb {
+                for i in 0..db.col_tables.len() {
+                    if std.text.ascii_lower_str(db.col_tables[i].name) == want {
+                        let (cols, rows) = db.col_tables[i].exec_aggregate(aggs, filters, group_by)?
+                        let (fcols, frows) = apply_agg_post(cols, rows, having, order_by, limit)?
+                        return QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
+                    }
+                }
+                fail .TableNotFound { name: table }
+            }
+            let src_rows: Vec<SqlRow> = if schema.engine is .Columnar {
+                for i in 0..db.col_tables.len() {
+                    if std.text.ascii_lower_str(db.col_tables[i].name) == want {
+                        break db.col_tables[i].select_rows(filters, .None)?
+                    }
+                } else { fail .TableNotFound { name: table } }
+            } else {
+                let scan = db.cluster.scan_prefix_causal(encode_table_prefix(schema.name).view_of(), false, db.session_lsn, now_ms)?
+                let out: Vec<SqlRow> = []
+                for k in 0..scan.rows.len() {
+                    let vals = decode_row_values(scan.rows[k].val.view_of())?
+                    if row_matches_preds(schema, vals, filters) { out.push(SqlRow { values: vals }) }
+                }
+                out
+            }
+            let (cols, rows) = exec_rows_aggregate(schema, src_rows, aggs, group_by)?
+            let (fcols, frows) = apply_agg_post(cols, rows, having, order_by, limit)?
+            QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
+        }
+        .SelectJoin { left_table, right_table, left_col, right_col, proj_cols, filters, order_by, limit, offset } => {
+            let .Some(ls) = db.find_table(left_table) else { fail .TableNotFound { name: left_table } }
+            let .Some(rs) = db.find_table(right_table) else { fail .TableNotFound { name: right_table } }
+            let lrows = match db.exec("SELECT * FROM ${ls.name}", now_ms)? {
+                .Rows { rows, .. } => rows
+                _ => []
+            }
+            let rrows = match db.exec("SELECT * FROM ${rs.name}", now_ms)? {
+                .Rows { rows, .. } => rows
+                _ => []
+            }
+            let (jcols, jrows) = exec_hash_join_rows(ls, lrows, rs, rrows, left_col, right_col, proj_cols, filters, order_by, limit, offset)?
+            QueryResult.Rows { columns: jcols, rows: jrows, served_by: [NodeId { raw: 1 }] }
+        }
+        .Update { table, sets, filters } => {
+            let .Some(schema) = db.find_table(table) else {
+                fail .TableNotFound { name: table }
+            }
+            if schema.engine is .Columnar {
+                if db.tx.active {
+                    db.tx.col_sqls.push(sql.clone())
+                    return QueryResult.ColUpdated { count: 0 }
+                }
+                let want = std.text.ascii_lower_str(schema.name)
+                for i in 0..db.col_tables.len() {
+                    if std.text.ascii_lower_str(db.col_tables[i].name) == want {
+                        let cnt = db.col_tables[i].update_rows(sets, filters)?
+                        return QueryResult.ColUpdated { count: cnt }
+                    }
+                }
+                fail .TableNotFound { name: table }
+            }
+            let .Some(shard_val) = find_eq_pred_val(filters, schema.columns[schema.shard_idx]) else {
+                fail .MalformedSql { msg: "UPDATE must filter by shard key" }
+            }
+            let .Some(pk_val) = find_eq_pred_val(filters, schema.columns[schema.pk_idx]) else {
+                fail .MalformedSql { msg: "UPDATE must filter by primary key" }
+            }
+            let key = encode_row_key(schema.name, shard_key_token(schema, shard_val), pk_val)
+            if db.tx.active {
+                let cur_raw_opt: Option<Vec<u8>> = match db.tx.lookup_staged(key.view_of()) {
+                    .Some(ov) => ov
+                    .None => db.cluster.get_at_snapshot(key.view_of(), db.tx.snapshot_lsns)?.value
+                }
+                let .Some(raw) = cur_raw_opt else {
+                    fail .MalformedSql { msg: "row not found for UPDATE" }
+                }
+                let existing = decode_row_values(raw.view_of())?
+                let updated = apply_row_updates(schema, existing, sets)?
+                let route = db.cluster.catalog.locate(key.view_of())?
+                db.tx.stage_write(TxWrite { table: schema.name.clone(), key: key.clone(), val: encode_row_values(updated), is_delete: false })
+                for ii in 0..schema.indexes.len() {
+                    let idx = schema.indexes[ii]
+                    if index_cols_changed(idx, existing, updated) {
+                        if encode_idx_key_opt(schema, idx, existing) is .Some(old_ik) {
+                            db.tx.stage_write(TxWrite { table: schema.name.clone(), key: old_ik, val: [], is_delete: true })
+                        }
+                        if encode_idx_key_opt(schema, idx, updated) is .Some(new_ik) {
+                            db.tx.stage_write(TxWrite { table: schema.name.clone(), key: new_ik, val: key.clone(), is_delete: false })
+                        }
+                    }
+                }
+                return QueryResult.Updated { shard: route.id, primary: route.primary, lsn: Lsn { raw: 0 } }
+            }
+            let cur = db.cluster.get(key.view_of(), ReadMode.Strong, now_ms)?
+            let .Some(raw) = cur.value else {
+                fail .MalformedSql { msg: "row not found for UPDATE" }
+            }
+            let existing = decode_row_values(raw.view_of())?
+            let updated = apply_row_updates(schema, existing, sets)?
+            let receipt = db.cluster.put(key, encode_row_values(updated), now_ms)?
+            db.session_lsn.insert(receipt.shard, receipt.lsn)
+            for ii in 0..schema.indexes.len() {
+                let idx = schema.indexes[ii]
+                if index_cols_changed(idx, existing, updated) {
+                    if encode_idx_key_opt(schema, idx, existing) is .Some(old_ik) {
+                        let dr = db.cluster.delete(old_ik, now_ms)?
+                        db.session_lsn.insert(dr.shard, dr.lsn)
+                    }
+                    if encode_idx_key_opt(schema, idx, updated) is .Some(new_ik) {
+                        let pr = db.cluster.put(new_ik, key, now_ms)?
+                        db.session_lsn.insert(pr.shard, pr.lsn)
+                    }
+                }
+            }
+            QueryResult.Updated {
+                shard: receipt.shard,
+                primary: receipt.primary,
+                lsn: receipt.lsn,
+            }
+        }
+        .Delete { table, filters } => {
+            let .Some(schema) = db.find_table(table) else {
+                fail .TableNotFound { name: table }
+            }
+            if schema.engine is .Columnar {
+                if db.tx.active {
+                    db.tx.col_sqls.push(sql.clone())
+                    return QueryResult.ColDeleted { count: 0 }
+                }
+                let want = std.text.ascii_lower_str(schema.name)
+                for i in 0..db.col_tables.len() {
+                    if std.text.ascii_lower_str(db.col_tables[i].name) == want {
+                        let cnt = db.col_tables[i].delete_rows(filters)?
+                        return QueryResult.ColDeleted { count: cnt }
+                    }
+                }
+                fail .TableNotFound { name: table }
+            }
+            let .Some(shard_val) = find_eq_pred_val(filters, schema.columns[schema.shard_idx]) else {
+                fail .MalformedSql { msg: "DELETE must filter by shard key" }
+            }
+            let .Some(pk_val) = find_eq_pred_val(filters, schema.columns[schema.pk_idx]) else {
+                fail .MalformedSql { msg: "DELETE must filter by primary key" }
+            }
+            let key = encode_row_key(schema.name, shard_key_token(schema, shard_val), pk_val)
+            if db.tx.active {
+                let route = db.cluster.catalog.locate(key.view_of())?
+                if schema.indexes.len() > 0 {
+                    let prev_opt: Option<Vec<u8>> = match db.tx.lookup_staged(key.view_of()) {
+                        .Some(ov) => ov
+                        .None => db.cluster.get_at_snapshot(key.view_of(), db.tx.snapshot_lsns)?.value
+                    }
+                    if prev_opt is .Some(raw) {
+                        let existing = decode_row_values(raw.view_of())?
+                        for ii in 0..schema.indexes.len() {
+                            if encode_idx_key_opt(schema, schema.indexes[ii], existing) is .Some(old_ik) {
+                                db.tx.stage_write(TxWrite { table: schema.name.clone(), key: old_ik, val: [], is_delete: true })
+                            }
+                        }
+                    }
+                }
+                db.tx.stage_write(TxWrite { table: schema.name, key: key, val: [], is_delete: true })
+                return QueryResult.Deleted { shard: route.id, primary: route.primary, lsn: Lsn { raw: 0 } }
+            }
+            if schema.indexes.len() > 0 {
+                let cur = db.cluster.get(key.view_of(), ReadMode.Strong, now_ms)?
+                if cur.value is .Some(raw) {
+                    let existing = decode_row_values(raw.view_of())?
+                    for ii in 0..schema.indexes.len() {
+                        if encode_idx_key_opt(schema, schema.indexes[ii], existing) is .Some(old_ik) {
+                            let dr = db.cluster.delete(old_ik, now_ms)?
+                            db.session_lsn.insert(dr.shard, dr.lsn)
+                        }
+                    }
+                }
+            }
+            let receipt = db.cluster.delete(key, now_ms)?
+            db.session_lsn.insert(receipt.shard, receipt.lsn)
+            QueryResult.Deleted {
+                shard: receipt.shard,
+                primary: receipt.primary,
+                lsn: receipt.lsn,
+            }
+        }
+        .Select { table, proj_cols, distinct, filters, or_branches, order_by, limit, offset } => {
+            let .Some(schema) = db.find_table(table) else {
+                fail .TableNotFound { name: table }
+            }
+            let needs_full_post = distinct || order_by.len() > 0 || offset > 0
+            let scan_limit: Option<u64> = if needs_full_post { .None } else { limit }
+            if schema.engine is .Columnar {
+                let want = std.text.ascii_lower_str(schema.name)
+                for i in 0..db.col_tables.len() {
+                    if std.text.ascii_lower_str(db.col_tables[i].name) == want {
+                        let raw_rows = if or_branches.len() > 0 {
+                            let all_r = db.col_tables[i].select_rows([], .None)?
+                            let matched: Vec<SqlRow> = []
+                            for ri in 0..all_r.len() {
+                                if row_matches_where(schema, all_r[ri].values, filters, or_branches) {
+                                    matched.push(all_r[ri].clone())
+                                }
+                            }
+                            matched
+                        } else {
+                            db.col_tables[i].select_rows(filters, scan_limit)?
+                        }
+                        let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, raw_rows, proj_cols, distinct, order_by, offset, limit)?
+                        return QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
+                    }
+                }
+                fail .TableNotFound { name: table }
+            }
+            let shard_val_opt: Option<str> = if or_branches.len() == 0 { find_eq_pred_val(filters, schema.columns[schema.shard_idx]) } else { .None }
+            let pk_val_opt: Option<str> = if or_branches.len() == 0 { find_eq_pred_val(filters, schema.columns[schema.pk_idx]) } else { .None }
+
+            // Fast path: single-shard point lookup when both shard_key and pk are specified
+            if shard_val_opt is .Some(sv) && pk_val_opt is .Some(pkv) {
+                let key = encode_row_key(schema.name, shard_key_token(schema, sv), pkv)
+                let (val_opt, served_node): (Option<Vec<u8>>, NodeId) = if db.tx.active {
+                    match db.tx.lookup_staged(key.view_of()) {
+                        .Some(ov) => (ov, NodeId { raw: 1 })
+                        .None => {
+                            let res = db.cluster.get_at_snapshot(key.view_of(), db.tx.snapshot_lsns)?
+                            (res.value, res.served_by)
+                        }
+                    }
+                } else {
+                    let route = db.cluster.catalog.locate(key.view_of())?
+                    let mode = match db.session_lsn.lookup(route.id) {
+                        .Some(lsn) => ReadMode.ReadYourWrites { min_lsn: lsn }
+                        .None => ReadMode.Eventual
+                    }
+                    let res = db.cluster.get(key.view_of(), mode, now_ms)?
+                    (res.value, res.served_by)
+                }
+                let rows: Vec<SqlRow> = []
+                if val_opt is .Some(raw) {
+                    let vals = decode_row_values(raw.view_of())?
+                    if row_matches_where(schema, vals, filters, or_branches) {
+                        rows.push(SqlRow { values: vals })
+                    }
+                }
+                let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, rows, proj_cols, distinct, order_by, offset, limit)?
+                return QueryResult.Rows { columns: fcols, rows: frows, served_by: [served_node] }
+            }
+
+            // P3.3 Composite Secondary Index lookup / range scan (`WHERE c1 = 'x' [AND c2 >= 10]`)
+            if or_branches.len() == 0 && !db.tx.active {
+                if find_best_index_plan(schema, filters) is .Some(iplan) {
+                    let iscan = db.cluster.scan_prefix_causal(iplan.prefix.view_of(), false, db.session_lsn, now_ms)?
+                    let rows: Vec<SqlRow> = []
+                    for i in 0..iscan.rows.len() {
+                        if !idx_key_in_plan_range(iscan.rows[i].key.view_of(), iplan) { continue }
+                        let rkey = iscan.rows[i].val.view_of()
+                        let rres = db.cluster.get(rkey, ReadMode.Eventual, now_ms)?
+                        if rres.value is .Some(raw) {
+                            let vals = decode_row_values(raw.view_of())?
+                            if row_matches_preds(schema, vals, filters) {
+                                rows.push(SqlRow { values: vals })
+                            }
+                        }
+                    }
+                    let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, rows, proj_cols, distinct, order_by, offset, limit)?
+                    return QueryResult.Rows { columns: fcols, rows: frows, served_by: iscan.served_by }
+                }
+            }
+
+            // Prefix scan: single-shard if shard_key is provided, scatter-gather otherwise.
+            let prefix = match shard_val_opt {
+                .Some(sv) => encode_shard_prefix(schema.name, shard_key_token(schema, sv))
+                .None => encode_table_prefix(schema.name)
+            }
+            let (kvs, served_by): (Vec<KvPair>, Vec<NodeId>) = if db.tx.active {
+                let scan = db.cluster.scan_prefix_at_snapshot(prefix.view_of(), db.tx.snapshot_lsns)?
+                (db.tx.overlay_scan(prefix.view_of(), scan.rows), scan.served_by)
+            } else {
+                let scan = db.cluster.scan_prefix_causal(prefix.view_of(), false, db.session_lsn, now_ms)?
+                (scan.rows, scan.served_by)
+            }
+            let rows: Vec<SqlRow> = []
+            for i in 0..kvs.len() {
+                if scan_limit is .Some(lim) && rows.len() >= lim {
+                    break
+                }
+                let vals = decode_row_values(kvs[i].val.view_of())?
+                if row_matches_where(schema, vals, filters, or_branches) {
+                    rows.push(SqlRow { values: vals })
+                }
+            }
+            let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, rows, proj_cols, distinct, order_by, offset, limit)?
+            QueryResult.Rows { columns: fcols, rows: frows, served_by: served_by }
+        }
+    }
+}
+
+test "bloodsql end-to-end: single node -> read replica -> 2 shards" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Disabled } {
+        let db = BloodSql.single_node("sqldata", "127.0.0.1:7401", 1000)?
+
+        let _ = db.exec("CREATE TABLE users (id INT, tenant TEXT, name TEXT) SHARD BY tenant", 1000)?
+        let _ = db.exec("INSERT INTO users VALUES (1, 'acme', 'Alice')", 1000)?
+        let _ = db.exec("INSERT INTO users VALUES (2, 'acme', 'Bob')", 1000)?
+        let _ = db.exec("INSERT INTO users VALUES (3, 'zeta', 'Zara')", 1000)?
+
+        // Scale reads: add Read-Only Replica node
+        let ro = db.cluster.add_read_only_node("127.0.0.1:7402")?
+        db.cluster.attach_read_replica(ShardId { raw: 0 }, ro)?
+
+        // Insert another row on Primary, sync WAL, then SELECT automatically hits Read-Only Replica!
+        let _ = db.exec("INSERT INTO users VALUES (4, 'zeta', 'Zed')", 1100)?
+        let _ = db.cluster.sync_all_replicas()?
+
+        let q1 = db.exec("SELECT * FROM users WHERE tenant = 'zeta'", 1100)?
+        if q1 is .Rows { rows, served_by, .. } {
+            assert rows.len() == 2
+            assert served_by.len() == 1
+            assert served_by[0] == ro
+        } else {
+            assert false
+        }
+
+        // Scale writes: add Node 3, split table between 'acme' and 'zeta', move right half to Node 3
+        let n3 = db.cluster.add_primary_node("127.0.0.1:7403")?
+        let (_, right_id) = db.cluster.split_and_rebalance(
+            ShardId { raw: 0 },
+            encode_shard_prefix("users", "m"),
+            n3,
+            1200,
+        )?
+
+        // New write for tenant 'zeta' routes straight to Node 3 (new shard primary)
+        let ins = db.exec("INSERT INTO users VALUES (5, 'zeta', 'Zoe')", 1300)?
+        if ins is .Inserted { shard, primary, .. } {
+            assert shard == right_id
+            assert primary == n3
+        } else {
+            assert false
+        }
+
+        // Sync WAL and run full scatter-gather SELECT across both shards on the Read-Only Replica
+        let _ = db.cluster.sync_all_replicas()?
+        let q2 = db.exec("SELECT * FROM users", 1300)?
+        if q2 is .Rows { rows, .. } {
+            assert rows.len() == 5
+        } else {
+            assert false
+        }
+
+        // UPDATE routes to Primary and propagates new MVCC version to replica
+        let _ = db.exec("UPDATE users SET name = 'Alicia' WHERE tenant = 'acme' AND id = 1", 1350)?
+        let _ = db.cluster.sync_all_replicas()?
+        let q_lim = db.exec("SELECT * FROM users LIMIT 2", 1350)?
+        if q_lim is .Rows { rows, .. } {
+            assert rows.len() == 2
+        } else {
+            assert false
+        }
+
+        // DELETE routes to Primary and propagates to replica
+        let _ = db.exec("DELETE FROM users WHERE tenant = 'acme' AND id = 2", 1400)?
+        let _ = db.cluster.sync_all_replicas()?
+        let q3 = db.exec("SELECT * FROM users WHERE tenant = 'acme'", 1400)?
+        if q3 is .Rows { rows, .. } {
+            assert rows.len() == 1
+            assert rows[0].values[2] == "Alicia"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "sql ENGINE = COLUMNAR: multi-row insert, flush, filtered agg, and GROUP BY" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Disabled } {
+        let db = BloodSql.single_node("col_sql_data", "127.0.0.1:7409", 1000)?
+        let _ = db.exec("CREATE TABLE events (id BIGINT, tenant TEXT, kind TEXT, latency_ms BIGINT, amount BIGINT) ENGINE = COLUMNAR SHARD BY tenant", 1000)?
+        let ins = db.exec("INSERT INTO events VALUES (1, 'acme', 'click', 12, 0), (2, 'acme', 'purchase', 45, 250), (3, 'zeta', 'purchase', 80, 500), (4, 'zeta', 'click', 15, 0)", 1000)?
+        if ins is .BatchInserted { count } {
+            assert count == 4
+        } else {
+            assert false
+        }
+        let fl = db.exec("FLUSH TABLE events", 1000)?
+        if fl is .Flushed { parts, .. } {
+            assert parts == 1
+        } else {
+            assert false
+        }
+        let q_all = db.exec("SELECT COUNT(*), SUM(amount), MIN(latency_ms), MAX(latency_ms) FROM events", 1000)?
+        if q_all is .Rows { rows, .. } {
+            assert rows.len() == 1
+            assert rows[0].values[0] == "4"
+            assert rows[0].values[1] == "750"
+            assert rows[0].values[2] == "12"
+            assert rows[0].values[3] == "80"
+        } else {
+            assert false
+        }
+        let q_filt = db.exec("SELECT COUNT(*), SUM(amount) FROM events WHERE kind = 'purchase' AND latency_ms >= 50", 1000)?
+        if q_filt is .Rows { rows, .. } {
+            assert rows.len() == 1
+            assert rows[0].values[0] == "1"
+            assert rows[0].values[1] == "500"
+        } else {
+            assert false
+        }
+        let q_gb = db.exec("SELECT tenant, COUNT(*), SUM(amount) FROM events GROUP BY tenant", 1000)?
+        if q_gb is .Rows { rows, .. } {
+            assert rows.len() == 2
+        } else {
+            assert false
+        }
+
+        // Insert 2 more rows (kept in unflushed write buffer) to test mixed part + buffer UPDATE/DELETE
+        let _ = db.exec("INSERT INTO events VALUES (5, 'acme', 'purchase', 30, 100), (6, 'beta', 'click', 90, 0)", 1000)?
+
+        // UPDATE across both flushed `.bcol` part (id=2) and unflushed write buffer (id=5)
+        let upd = db.exec("UPDATE events SET amount = 1000, kind = 'vip_purchase' WHERE tenant = 'acme' AND kind = 'purchase'", 1000)?
+        if upd is .ColUpdated { count } {
+            assert count == 2
+        } else {
+            assert false
+        }
+
+        // Aggregates must reflect updated values immediately (id=2: 250->1000, id=3: 500, id=5: 100->1000 => sum=2500)
+        let q_after_upd = db.exec("SELECT COUNT(*), SUM(amount) FROM events", 1000)?
+        if q_after_upd is .Rows { rows, .. } {
+            assert rows[0].values[0] == "6"
+            assert rows[0].values[1] == "2500"
+        } else {
+            assert false
+        }
+
+        // DELETE with range predicate spanning both flushed part (id=3, lat=80) and buffer (id=6, lat=90)
+        let del = db.exec("DELETE FROM events WHERE latency_ms >= 80", 1000)?
+        if del is .ColDeleted { count } {
+            assert count == 2
+        } else {
+            assert false
+        }
+
+        // Verify live count=4, sum=2000, max(latency_ms)=45, and SELECT * returns 4 live rows
+        let q_after_del = db.exec("SELECT COUNT(*), SUM(amount), MAX(latency_ms) FROM events", 1000)?
+        if q_after_del is .Rows { rows, .. } {
+            assert rows[0].values[0] == "4"
+            assert rows[0].values[1] == "2000"
+            assert rows[0].values[2] == "45"
+        } else {
+            assert false
+        }
+        let q_rows = db.exec("SELECT * FROM events WHERE kind = 'vip_purchase'", 1000)?
+        if q_rows is .Rows { rows, .. } {
+            assert rows.len() == 2
+        } else {
+            assert false
+        }
+
+        // COMPACT TABLE rewrites dirty parts, removes dead rows, and preserves exact data
+        let cmp = db.exec("COMPACT TABLE events", 1000)?
+        if cmp is .Compacted { live_rows, parts, .. } {
+            assert live_rows == 4
+            assert parts == 1
+        } else {
+            assert false
+        }
+        assert db.col_tables[0].stats().dead_rows == 0
+        let q_after_cmp = db.exec("SELECT COUNT(*), SUM(amount), MIN(latency_ms), MAX(latency_ms) FROM events", 1000)?
+        if q_after_cmp is .Rows { rows, .. } {
+            assert rows[0].values[0] == "4"
+            assert rows[0].values[1] == "2000"
+            assert rows[0].values[2] == "12"
+            assert rows[0].values[3] == "45"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "columnar per-table config: WITH (...), ALTER TABLE SET (...), disk-first cache=false, mixed codecs, auto-compact" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Mem } {
+        let db = BloodSql.single_node("col_cfg_data", "127.0.0.1:7411", 1000)?
+        let _ = db.exec(
+            "CREATE TABLE metrics (id BIGINT, kind TEXT, val BIGINT) ENGINE = COLUMNAR WITH (part_rows = 3, compression = 'none', cache_columns = false, auto_compact_dead_pct = 0, hot_local_mb = 512, cold_tier = 'r2')",
+            1000,
+        )?
+
+        // 6 rows with part_rows = 3 -> immediately produces 2 uncompressed disk-first parts
+        let _ = db.exec(
+            "INSERT INTO metrics VALUES (1, 'cpu', 10), (2, 'mem', 20), (3, 'cpu', 30), (4, 'mem', 40), (5, 'cpu', 50), (6, 'mem', 60)",
+            1000,
+        )?
+        assert db.col_tables[0].parts.len() == 2
+        assert db.col_tables[0].parts[0].zones[0].codec is .None
+        // cache_columns = false: decoded arrays stay empty in RAM!
+        assert db.col_tables[0].parts[0].int_cols[0].len() == 0
+        assert db.col_tables[0].config.hot_local_bytes == 512 * 1048576
+        assert db.col_tables[0].config.cold_tier is .R2
+
+        // Query works via lazy Fs.read_at column pruning and re-evicts columns right after
+        let q1 = db.exec("SELECT COUNT(*), SUM(val) FROM metrics WHERE kind = 'cpu'", 1000)?
+        if q1 is .Rows { rows, .. } {
+            assert rows[0].values[0] == "3"
+            assert rows[0].values[1] == "90"
+        } else {
+            assert false
+        }
+        assert db.col_tables[0].parts[0].int_cols[2].len() == 0
+
+        // ALTER TABLE live: switch to Zstd, part_rows=4, cache_columns=true, auto_compact_dead_pct=20
+        let alt = db.exec(
+            "ALTER TABLE metrics SET (part_rows = 4, compression = 'zstd', cache_columns = true, auto_compact_dead_pct = 20)",
+            1000,
+        )?
+        assert alt is .Altered { .. }
+
+        // Insert 4 more rows -> flushes 3rd part encoded with Zstd (coexists with None parts 1 & 2!)
+        let _ = db.exec(
+            "INSERT INTO metrics VALUES (7, 'cpu', 70), (8, 'mem', 80), (9, 'cpu', 90), (10, 'mem', 100)",
+            1000,
+        )?
+        assert db.col_tables[0].parts.len() == 3
+        assert db.col_tables[0].parts[2].zones[0].codec is .Zstd
+
+        // Delete 3 of 10 rows (30% >= 20% auto_compact_dead_pct) -> triggers automatic compaction!
+        let del = db.exec("DELETE FROM metrics WHERE val >= 80", 1000)?
+        if del is .ColDeleted { count } {
+            assert count == 3
+        } else {
+            assert false
+        }
+        assert db.col_tables[0].stats().total_rows == 7
+        assert db.col_tables[0].stats().dead_rows == 0
+
+        // Exact sum of 10+20+30+40+50+60+70 = 280 across mixed-then-compacted parts
+        let q2 = db.exec("SELECT COUNT(*), SUM(val) FROM metrics", 1000)?
+        if q2 is .Rows { rows, .. } {
+            assert rows[0].values[0] == "7"
+            assert rows[0].values[1] == "280"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "cold-tier storage: cold_only mode + hybrid hot_local spill + Range column pruning + remote GC" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Mem } {
+        let db = BloodSql.single_node("tier_data", "127.0.0.1:7412", 1000)?
+
+        // 1. Cold-Only table (zero local .bcol files; direct upload to R2/S3 on flush)
+        let _ = db.exec(
+            "CREATE TABLE cold_events (id BIGINT, tenant TEXT, kind TEXT, amount BIGINT) ENGINE = COLUMNAR WITH (part_rows = 4, cold_only = true, cache_columns = false, auto_compact_dead_pct = 0)",
+            1000,
+        )?
+        let _ = db.exec(
+            "INSERT INTO cold_events VALUES (1, 'acme', 'click', 0), (2, 'acme', 'purchase', 100), (3, 'zeta', 'click', 0), (4, 'zeta', 'purchase', 200), (5, 'acme', 'purchase', 300), (6, 'zeta', 'click', 0), (7, 'acme', 'click', 0), (8, 'zeta', 'purchase', 400)",
+            1000,
+        )?
+        let st_cold = db.col_tables[0].stats()
+        assert st_cold.local_parts == 0
+        assert st_cold.remote_parts == 2
+        assert st_cold.local_bytes == 0
+        assert st_cold.remote_bytes > 0
+        // Confirm local .bcol files were never left on disk
+        assert !(std.sys.Fs.exists(db.col_tables[0].parts[0].path)?)
+        assert ObjectStore.stats().put_count >= 2
+
+        // Unfiltered global agg answers from local Zone Maps with ZERO remote Range GETs!
+        let q_zm = db.exec("SELECT COUNT(*), SUM(amount) FROM cold_events", 1000)?
+        if q_zm is .Rows { rows, .. } {
+            assert rows[0].values[0] == "8"
+            assert rows[0].values[1] == "1000"
+        } else {
+            assert false
+        }
+        assert ObjectStore.stats().range_get_count == 0
+
+        // Filtered agg fetches ONLY `kind` + `amount` slices via Range GETs (< total remote bytes!)
+        let q_rng = db.exec("SELECT COUNT(*), SUM(amount) FROM cold_events WHERE kind = 'purchase'", 1000)?
+        if q_rng is .Rows { rows, .. } {
+            assert rows[0].values[0] == "4"
+            assert rows[0].values[1] == "1000"
+        } else {
+            assert false
+        }
+        let ost = ObjectStore.stats()
+        assert ost.range_get_count == 4 // 2 parts x 2 queried columns (never fetched `id` or `tenant`!)
+        assert ost.range_bytes_read < st_cold.remote_bytes
+
+        // DELETE + UPDATE + COMPACT on cold_only table rewrites dirty remote parts & deletes old remote objects!
+        let _ = db.exec("DELETE FROM cold_events WHERE id = 2", 1000)?
+        let _ = db.exec("UPDATE cold_events SET amount = 500 WHERE id = 8", 1000)?
+        let _ = db.exec("COMPACT TABLE cold_events", 1000)?
+        let st_after = db.col_tables[0].stats()
+        assert st_after.total_rows == 7
+        assert st_after.dead_rows == 0
+        assert st_after.local_parts == 0
+        assert st_after.remote_parts > 0
+        assert ObjectStore.stats().delete_count >= 2
+        let q_final = db.exec("SELECT COUNT(*), SUM(amount) FROM cold_events", 1000)?
+        if q_final is .Rows { rows, .. } {
+            assert rows[0].values[0] == "7"
+            assert rows[0].values[1] == "1000" // 0 + 200 + 300 + 0 + 0 + 500 = 1000
+        } else {
+            assert false
+        }
+
+        // 2. Hybrid Spill table (local NVMe up to hot_local_bytes, oldest parts spill automatically to R2!)
+        let _ = db.exec(
+            "CREATE TABLE hybrid_logs (id BIGINT, tenant TEXT, msg TEXT, bytes BIGINT) ENGINE = COLUMNAR WITH (part_rows = 4, cold_tier = 'r2', hot_local_bytes = 550, cache_columns = false)",
+            1000,
+        )?
+        let _ = db.exec(
+            "INSERT INTO hybrid_logs VALUES (1, 't1', 'hello_world_01', 10), (2, 't2', 'hello_world_02', 20), (3, 't1', 'hello_world_03', 30), (4, 't2', 'hello_world_04', 40), (5, 't1', 'hello_world_05', 50), (6, 't2', 'hello_world_06', 60), (7, 't1', 'hello_world_07', 70), (8, 't2', 'hello_world_08', 80), (9, 't1', 'hello_world_09', 90), (10, 't2', 'hello_world_10', 100), (11, 't1', 'hello_world_11', 110), (12, 't2', 'hello_world_12', 120)",
+            1000,
+        )?
+        let st_hyb = db.col_tables[1].stats()
+        assert st_hyb.part_count == 3
+        assert st_hyb.local_parts >= 1
+        assert st_hyb.remote_parts >= 1
+        assert st_hyb.local_bytes <= 550
+
+        // Query transparently spans BOTH remote spilled parts and hot local parts!
+        let q_hyb = db.exec("SELECT COUNT(*), SUM(bytes) FROM hybrid_logs WHERE tenant = 't1'", 1000)?
+        if q_hyb is .Rows { rows, .. } {
+            assert rows[0].values[0] == "6"
+            assert rows[0].values[1] == "360" // 10+30+50+70+90+110
+        } else {
+            assert false
+        }
+    }
+}
+
+test "P0.3 ACID transactions: BEGIN/ROLLBACK, Read-Your-Own-Writes, MVCC Snapshot Isolation, 2PC cross-shard COMMIT & crash recovery" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Disabled } {
+        let db = BloodSql.single_node("acid_data", "127.0.0.1:7420", 1000)?
+        let _ = db.exec("CREATE TABLE acct (id TEXT, tenant TEXT, bal TEXT) SHARD BY tenant", 1000)?
+        let _ = db.exec("INSERT INTO acct VALUES ('1', 'acme', '100')", 1000)?
+        let _ = db.exec("INSERT INTO acct VALUES ('2', 'zeta', '100')", 1000)?
+
+        // Split across 2 shards on 2 nodes so transactions span multiple shards via 2PC!
+        let n2 = db.cluster.add_primary_node("127.0.0.1:7421")?
+        let _ = db.cluster.split_and_rebalance(ShardId { raw: 0 }, encode_shard_prefix("acct", "m"), n2, 1100)?
+
+        // 1. ROLLBACK discards all staged cross-shard mutations completely
+        assert db.exec("BEGIN", 1200)? is .TxBegun
+        let _ = db.exec("UPDATE acct SET bal = '0' WHERE tenant = 'acme' AND id = '1'", 1200)?
+        let _ = db.exec("UPDATE acct SET bal = '200' WHERE tenant = 'zeta' AND id = '2'", 1200)?
+        // Read-Your-Own-Writes inside tx sees staged values!
+        let q_ryow = db.exec("SELECT * FROM acct WHERE tenant = 'acme' AND id = '1'", 1200)?
+        if q_ryow is .Rows { rows, .. } {
+            assert rows.len() == 1
+            assert rows[0].values[2] == "0"
+        } else { assert false }
+        // Meanwhile underlying storage is untouched before COMMIT!
+        let raw_before = db.cluster.get(encode_row_key("acct", "acme", "1").view_of(), ReadMode.Strong, 1200)?
+        if raw_before.value is .Some(rv) {
+            assert decode_row_values(rv.view_of())?[2] == "100"
+        } else { assert false }
+
+        assert db.exec("ROLLBACK", 1200)? is .TxRolledBack
+        let q_after_rb = db.exec("SELECT * FROM acct WHERE tenant = 'acme' AND id = '1'", 1200)?
+        if q_after_rb is .Rows { rows, .. } {
+            assert rows[0].values[2] == "100"
+        } else { assert false }
+
+        // 2. MVCC Snapshot Isolation: concurrent external write after BEGIN is invisible inside tx!
+        assert db.exec("BEGIN", 1300)? is .TxBegun
+        let _ = db.cluster.put(
+            encode_row_key("acct", "acme", "1"),
+            encode_row_values(["1", "acme", "999"]),
+            1300,
+        )?
+        let q_iso = db.exec("SELECT * FROM acct WHERE tenant = 'acme' AND id = '1'", 1300)?
+        if q_iso is .Rows { rows, .. } {
+            assert rows[0].values[2] == "100" // snapshot frozen at BEGIN!
+        } else { assert false }
+        assert db.exec("ROLLBACK", 1300)? is .TxRolledBack
+
+        // Reset acme back to 100 and run atomic cross-shard transfer via 2PC COMMIT
+        let _ = db.exec("UPDATE acct SET bal = '100' WHERE tenant = 'acme' AND id = '1'", 1350)?
+        assert db.exec("BEGIN", 1400)? is .TxBegun
+        let _ = db.exec("UPDATE acct SET bal = '60' WHERE tenant = 'acme' AND id = '1'", 1400)?
+        let _ = db.exec("UPDATE acct SET bal = '140' WHERE tenant = 'zeta' AND id = '2'", 1400)?
+        let _ = db.exec("INSERT INTO acct VALUES ('3', 'acme', '50')", 1400)?
+        let q_scan = db.exec("SELECT * FROM acct WHERE tenant = 'acme'", 1400)?
+        if q_scan is .Rows { rows, .. } {
+            assert rows.len() == 2
+        } else { assert false }
+        let com = db.exec("COMMIT", 1400)?
+        if com is .TxCommitted { writes } {
+            assert writes == 3
+        } else { assert false }
+
+        let q_final_1 = db.exec("SELECT * FROM acct WHERE tenant = 'acme' AND id = '1'", 1400)?
+        let q_final_2 = db.exec("SELECT * FROM acct WHERE tenant = 'zeta' AND id = '2'", 1400)?
+        if q_final_1 is .Rows { rows, .. } { assert rows[0].values[2] == "60" } else { assert false }
+        if q_final_2 is .Rows { rows, .. } { assert rows[0].values[2] == "140" } else { assert false }
+
+        // 3. Simulate crash between 2PC COMMIT decision and shard apply -> BloodSql.recover_2pc replays it!
+        let crashed_writes: Vec<TxWrite> = [
+            TxWrite { table: "acct", key: encode_row_key("acct", "acme", "1"), val: encode_row_values(["1", "acme", "10"]), is_delete: false },
+            TxWrite { table: "acct", key: encode_row_key("acct", "zeta", "2"), val: encode_row_values(["2", "zeta", "190"]), is_delete: false },
+        ]
+        log_2pc_prepare(db.data_dir, 99, crashed_writes, 0)?
+        log_2pc_commit(db.data_dir, 99, 0)?
+        let replayed = db.recover_2pc(1500)?
+        assert replayed == 1
+        let q_rec_1 = db.exec("SELECT * FROM acct WHERE tenant = 'acme' AND id = '1'", 1500)?
+        let q_rec_2 = db.exec("SELECT * FROM acct WHERE tenant = 'zeta' AND id = '2'", 1500)?
+        if q_rec_1 is .Rows { rows, .. } { assert rows[0].values[2] == "10" } else { assert false }
+        if q_rec_2 is .Rows { rows, .. } { assert rows[0].values[2] == "190" } else { assert false }
+        // Idempotent second recovery replays 0
+        assert db.recover_2pc(1500)? == 0
+    }
+}
+
+test "SHARD BY HASH(col) & PRESPLIT TABLE distribute sequential keys evenly across nodes" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Disabled } {
+        let db = BloodSql.single_node("presplit_db", "127.0.0.1:7101", 1000)?
+        let n1 = NodeId { raw: 1 }
+        let n2 = db.cluster.add_primary_node("127.0.0.1:7102")?
+
+        // 1. Hash-sharded table pre-split into 8 shards across 2 Primary nodes before inserting row #1!
+        let _ = db.exec("CREATE TABLE ev (id BIGINT, kind TEXT, amt BIGINT) SHARD BY HASH(id)", 1000)?
+        let pr = db.exec("PRESPLIT TABLE ev INTO 8 SHARDS", 1000)?
+        if pr is .Presplit { table, shards } {
+            assert table == "ev"
+            assert shards == 8
+        } else {
+            assert false
+        }
+        assert db.cluster.catalog.shards.len() == 8
+
+        // Insert 64 sequential integer IDs -> hash bucketing spreads them across BOTH node1 & node2!
+        let n1_writes: u64 = 0
+        let n2_writes: u64 = 0
+        for i in 1..65u64 {
+            let ins = db.exec("INSERT INTO ev VALUES ('$i', 'click', '${i * 10}')", 1000)?
+            if ins is .Inserted { primary, .. } {
+                if primary == n1 { n1_writes += 1 }
+                else if primary == n2 { n2_writes += 1 }
+            } else {
+                assert false
+            }
+        }
+        assert n1_writes + n2_writes == 64
+        assert n1_writes >= 16 && n2_writes >= 16
+
+        // Single-key lookup routes to 1 exact shard & returns the exact row!
+        let pt = db.exec("SELECT * FROM ev WHERE id = '42'", 1000)?
+        if pt is .Rows { rows, served_by, .. } {
+            assert rows.len() == 1
+            assert rows[0].values[0] == "42"
+            assert rows[0].values[2] == "420"
+            assert served_by.len() == 1
+        } else {
+            assert false
+        }
+
+        // Full scatter-gather scan returns all 64 rows from both nodes!
+        let all = db.exec("SELECT * FROM ev", 1000)?
+        if all is .Rows { rows, served_by, .. } {
+            assert rows.len() == 64
+            assert served_by.len() == 2
+        } else {
+            assert false
+        }
+
+        // 2. Explicit boundary pre-split (`PRESPLIT TABLE ... AT (...)`) on a range-sharded table
+        let _ = db.exec("CREATE TABLE tenants (id TEXT, tenant TEXT) SHARD BY tenant", 1000)?
+        let pr2 = db.exec("PRESPLIT TABLE tenants AT ('m', 't')", 1000)?
+        if pr2 is .Presplit { shards, .. } {
+            assert shards == 3
+        } else {
+            assert false
+        }
+    }
+}

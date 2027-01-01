@@ -1,0 +1,442 @@
+namespace bloodsql
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+priv fn format_nodes(nodes: Vec<NodeId>, cat: CatalogState) -> str {
+    let parts: Vec<str> = []
+    for i in 0..nodes.len() {
+        let nid = nodes[i]
+        let role_tag = match cat.find_node(nid) {
+            .Some(info) => match info.role {
+                .PrimaryCapable => "Primary"
+                .ReadOnly => "ReadOnly"
+                .Witness => "Witness"
+            }
+            .None => "Unknown"
+        }
+        parts.push("Node ${nid.raw} ($role_tag)")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn print_topology(cat: CatalogState) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    write_line("  Catalog v${cat.version} | Raft voters: ${cat.voters.len()} | Shards: ${cat.shards.len()}")?
+    for i in 0..cat.shards.len() {
+        let r = cat.shards[i]
+        let start_s = if r.start_key.len() == 0 { "-inf" } else { std.bytes.to_str(r.start_key.view_of()) ?? "<bin>" }
+        let end_s = if r.end_key.len() == 0 { "+inf" } else { std.bytes.to_str(r.end_key.view_of()) ?? "<bin>" }
+        let reps = if r.replicas.len() == 0 { "none" } else { format_nodes(r.replicas, cat) }
+        write_line("    Shard ${r.id.raw} [$start_s .. $end_s) epoch=${r.epoch} primary=Node ${r.primary.raw} replicas=[$reps]")?
+    }
+}
+
+priv fn run_demo() needs { std.sys.Fs, std.sys.Stdio, WalSink, ObjectStore } fails { DbError, std.sys.IoError } {
+    write_line("=== BloodSQL First-Principles Prototype ===")?
+
+    // Stage 1: Single machine, 1 shard, 0 replicas + SSTable flush
+    write_line("\n[Stage 1] Boot single-machine BloodSQL (1 node, 1 shard, 0 replicas)")?
+    let db = BloodSql.single_node("demo_data", "127.0.0.1:7401", 1000)?
+    let _ = db.recover_2pc(1000)?
+    let _ = db.exec("CREATE TABLE users (id INT, tenant TEXT, name TEXT) SHARD BY tenant", 1000)?
+    let _ = db.exec("INSERT INTO users VALUES (1, 'acme', 'Alice')", 1000)?
+    let _ = db.exec("INSERT INTO users VALUES (2, 'acme', 'Bob')", 1000)?
+    let _ = db.exec("INSERT INTO users VALUES (3, 'zeta', 'Zara')", 1000)?
+    let flushed = db.cluster.nodes[0].shards[0].flush_memtable()?
+    if flushed is .Some(meta) {
+        write_line("  Flushed Memtable -> SSTable #${meta.id} (${meta.entry_count} MVCC entries, atomic manifest written)")?
+    }
+    print_topology(db.cluster.catalog)?
+
+    // Stage 2: Scale reads with a Read-Only Replica
+    write_line("\n[Stage 2] Add Read-Only Replica (Node 2) and stream WAL")?
+    let ro = db.cluster.add_read_only_node("127.0.0.1:7402")?
+    db.cluster.attach_read_replica(ShardId { raw: 0 }, ro)?
+    let _ = db.exec("INSERT INTO users VALUES (4, 'zeta', 'Zed')", 1100)?
+    let shipped = db.cluster.sync_all_replicas()?
+    write_line("  WAL frames shipped to Node ${ro.raw}: $shipped")?
+    let q_ro = db.exec("SELECT * FROM users WHERE tenant = 'zeta'", 1100)?
+    if q_ro is .Rows { rows, served_by, .. } {
+        let who = format_nodes(served_by, db.cluster.catalog)
+        write_line("  SELECT WHERE tenant='zeta' -> ${rows.len()} rows (served by: $who)")?
+    }
+    print_topology(db.cluster.catalog)?
+
+    // Stage 3: Scale writes horizontally via zero-copy live range split + rebalance
+    write_line("\n[Stage 3] Add Primary Node 3, live-split at 'm', rebalance right shard")?
+    let n3 = db.cluster.add_primary_node("127.0.0.1:7403")?
+    let (left_id, right_id) = db.cluster.split_and_rebalance(
+        ShardId { raw: 0 },
+        encode_shard_prefix("users", "m"),
+        n3,
+        1200,
+    )?
+    write_line("  Split complete -> Left=Shard ${left_id.raw} (Node 1), Right=Shard ${right_id.raw} (Node ${n3.raw})")?
+
+    let ins = db.exec("INSERT INTO users VALUES (5, 'zeta', 'Zoe')", 1300)?
+    if ins is .Inserted { shard, primary, lsn } {
+        write_line("  INSERT ('zeta', 'Zoe') -> routed to Shard ${shard.raw} on Node ${primary.raw} (lsn=${lsn.raw})")?
+    }
+    let _ = db.cluster.sync_all_replicas()?
+
+    let q_all = db.exec("SELECT * FROM users", 1300)?
+    if q_all is .Rows { rows, served_by, .. } {
+        let who = format_nodes(served_by, db.cluster.catalog)
+        write_line("  SELECT * FROM users -> ${rows.len()} total rows across 2 shards (served by: $who)")?
+        for i in 0..rows.len() {
+            let line = std.text.join(rows[i].values, " | ")
+            write_line("    - $line")?
+        }
+    }
+    print_topology(db.cluster.catalog)?
+}
+
+priv fn flag_value(args: Vec<str>, flag: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() {
+            return .Some(args[i + 1].clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_port(raw: str) -> u16 fails { DbError } {
+    let n = std.num.parse_u64(raw) catch { _ => fail .MalformedSql { msg: "invalid port: $raw" } }
+    if n > 65535 {
+        fail .MalformedSql { msg: "port out of range: $raw" }
+    }
+    n.to_u16()
+}
+
+priv fn env_opt(name: str) -> Option<str> needs { std.sys.Env } {
+    let r = try std.os.env(name)
+    match r {
+        .Ok(v) => if v.trim().is_empty() { .None } else { .Some(v.trim().clone()) }
+        .Err(_) => .None
+    }
+}
+
+/// Resolves optional Cloudflare R2 (default) or S3-compatible cold-tier configuration from CLI flags or env vars.
+priv fn resolve_s3_config(args: Vec<str>) -> Option<S3Config> needs { std.sys.Env } {
+    let r2_acct = flag_value(args, "--r2-account-id") ?? (env_opt("BLOODSQL_R2_ACCOUNT_ID") ?? "")
+    let endpoint_raw = flag_value(args, "--s3-endpoint") ?? (env_opt("BLOODSQL_S3_ENDPOINT") ?? "")
+    let bucket = flag_value(args, "--s3-bucket") ?? (env_opt("BLOODSQL_S3_BUCKET") ?? "")
+    if bucket.is_empty() && r2_acct.is_empty() && endpoint_raw.is_empty() {
+        return .None
+    }
+    let endpoint = if !endpoint_raw.is_empty() {
+        endpoint_raw
+    } else if !r2_acct.is_empty() {
+        "https://$r2_acct.r2.cloudflarestorage.com"
+    } else {
+        return .None
+    }
+    let region_name = flag_value(args, "--s3-region") ?? (env_opt("BLOODSQL_S3_REGION") ?? "auto")
+    let access_key = flag_value(args, "--s3-access-key") ?? (env_opt("AWS_ACCESS_KEY_ID") ?? "")
+    let secret_key = flag_value(args, "--s3-secret-key") ?? (env_opt("AWS_SECRET_ACCESS_KEY") ?? "")
+    let prefix = flag_value(args, "--s3-prefix") ?? (env_opt("BLOODSQL_S3_PREFIX") ?? "bloodsql")
+    let cache_mb_s = flag_value(args, "--cache-mb") ?? (env_opt("BLOODSQL_CACHE_MB") ?? "64")
+    let cache_mb_opt: Option<u64> = try std.num.parse_u64(cache_mb_s)
+    let cache_bytes = (cache_mb_opt ?? 64u64) * 1048576
+    let disk_cache_dir = flag_value(args, "--disk-cache-dir") ?? (env_opt("BLOODSQL_DISK_CACHE_DIR") ?? "")
+    .Some(S3Config {
+        endpoint: endpoint,
+        bucket: bucket,
+        region_name: region_name,
+        access_key: access_key,
+        secret_key: secret_key,
+        prefix: prefix,
+        cache_bytes: cache_bytes,
+        disk_cache_dir: disk_cache_dir,
+    })
+}
+
+priv fn run_server(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Env, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
+    fails { DbError, std.sys.IoError }
+{
+    let data_dir = flag_value(args, "--data") ?? "./bloodsql_data"
+    let pg_port_str = flag_value(args, "--pg-port") ?? "5432"
+    let peer_port_str = flag_value(args, "--peer-port") ?? "7401"
+    let shards_str = flag_value(args, "--shards") ?? "1"
+    let metrics_port_str = flag_value(args, "--metrics-port") ?? "0"
+    let metrics_port = parse_port(metrics_port_str)?
+    let auto_split_mb_s = flag_value(args, "--auto-split-mb") ?? "0"
+    let auto_split_mb_opt: Option<u64> = try std.num.parse_u64(auto_split_mb_s)
+    let auto_split_bytes = (auto_split_mb_opt ?? 0u64) * 1048576
+    let auth_user = flag_value(args, "--auth-user") ?? (env_opt("BLOODSQL_AUTH_USER") ?? "postgres")
+    let auth_pw = flag_value(args, "--auth-password") ?? (env_opt("BLOODSQL_AUTH_PASSWORD") ?? "")
+    let cluster_secret = PeerAuth.secret()
+    let tls_cert = flag_value(args, "--tls-cert") ?? (env_opt("BLOODSQL_TLS_CERT") ?? "")
+    let tls_key = flag_value(args, "--tls-key") ?? (env_opt("BLOODSQL_TLS_KEY") ?? "")
+    if !tls_cert.is_empty() || !tls_key.is_empty() {
+        let ce = std.sys.Fs.exists(tls_cert) catch { e => fail io_err(e) }
+        let ke = std.sys.Fs.exists(tls_key) catch { e => fail io_err(e) }
+        if !ce || !ke {
+            fail .Io { msg: "TLS cert/key file not found (cert='$tls_cert', key='$tls_key')" }
+        }
+        write_line("  TLS note         : cert/key validated (Blood v0.0.29 tls.awslc is client-only; terminate client TLS at Envoy/nginx/Cloudflare proxy)")?
+    }
+    let pg_port = parse_port(pg_port_str)?
+    let peer_port = parse_port(peer_port_str)?
+    let num_shards = std.num.parse_u64(shards_str) catch { _ => fail .MalformedSql { msg: "invalid --shards: $shards_str" } }
+
+    let follow_opt: Option<std.sys.SocketAddr> = match flag_value(args, "--follow") {
+        .Some(s) => {
+            let parsed = std.sys.SocketAddr.parse(s) catch {
+                _ => fail .MalformedSql { msg: "invalid --follow address (expected host:port): $s" }
+            }
+            .Some(parsed)
+        }
+        .None => .None
+    }
+
+    let join_opt: Option<std.sys.SocketAddr> = match flag_value(args, "--join") {
+        .Some(s) => {
+            let parsed = std.sys.SocketAddr.parse(s) catch {
+                _ => fail .MalformedSql { msg: "invalid --join address (expected host:port): $s" }
+            }
+            .Some(parsed)
+        }
+        .None => .None
+    }
+
+    // Single-machine multi-shard parallel server mode (when --shards > 1 and standalone)
+    if num_shards > 1 && follow_opt.is_none() && join_opt.is_none() {
+        if !auth_pw.is_empty() {
+            let init_rbac = RbacState.with_admin(auth_user, auth_pw, cluster_secret)
+            std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
+            save_rbac_file(data_dir, init_rbac)?
+        }
+        let node = ParallelNode.open(data_dir, num_shards)?
+        let pg_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(pg_port), std.sys.ListenOptions {}) catch {
+            e => {
+                node.close()
+                fail io_err(e)
+            }
+        }
+        defer { std.sys.Net.close_quiet(move pg_listener) }
+        let actual_pg = std.sys.Net.local_port(pg_listener) catch {
+            e => {
+                node.close()
+                fail io_err(e)
+            }
+        }
+        write_line("BloodSQL [Parallel Sharded Primary: ${node.num_shards} shards] listening:") catch {
+            e => {
+                node.close()
+                fail e
+            }
+        }
+        write_line("  Postgres v3 wire : 127.0.0.1:$actual_pg  (connect via: psql -h 127.0.0.1 -p $actual_pg)") catch {
+            e => {
+                node.close()
+                fail e
+            }
+        }
+        write_line("  Data directory   : $data_dir") catch {
+            e => {
+                node.close()
+                fail e
+            }
+        }
+        serve_pg_parallel(pg_listener, move node, 0)?
+        return
+    }
+
+    // Unified Multi-Process Live Cluster Mode (Seed Primary, --follow Read-Only Replica, or --join Peer)
+    let pg_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(pg_port), std.sys.ListenOptions {}) catch {
+        e => fail io_err(e)
+    }
+    defer { std.sys.Net.close_quiet(move pg_listener) }
+
+    let peer_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(peer_port), std.sys.ListenOptions {}) catch {
+        e => fail io_err(e)
+    }
+    defer { std.sys.Net.close_quiet(move peer_listener) }
+
+    let actual_pg = std.sys.Net.local_port(pg_listener) catch { e => fail io_err(e) }
+    let actual_peer = std.sys.Net.local_port(peer_listener) catch { e => fail io_err(e) }
+    let self_peer_addr = "127.0.0.1:$actual_peer"
+
+    let (seed_opt, role, mode_label): (Option<std.sys.SocketAddr>, NodeRole, str) = match follow_opt {
+        .Some(s) => (.Some(s), NodeRole.ReadOnly, "Read-Only Replica (following ${s.text()})")
+        .None => match join_opt {
+            .Some(j) => (.Some(j), NodeRole.PrimaryCapable, "Sharded Peer Primary (joined ${j.text()})")
+            .None => (.None, NodeRole.PrimaryCapable, "Primary Seed Node")
+        }
+    }
+
+    if !auth_pw.is_empty() {
+        let init_rbac = RbacState.with_admin(auth_user, auth_pw, cluster_secret)
+        std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
+        save_rbac_file(data_dir, init_rbac)?
+    }
+    let live_node = LiveNode.boot(data_dir, self_peer_addr, seed_opt, role)?
+    live_node.meta.with { mut m =>
+        m.metrics_port = metrics_port
+        m.auto_split_bytes = auto_split_bytes
+    }
+    let my_id = live_node.meta.with { m => m.node_id.raw }
+    write_line("BloodSQL [node$my_id — $mode_label] listening:") catch {
+        e => {
+            live_node.close()
+            fail e
+        }
+    }
+    write_line("  Postgres v3 wire : 127.0.0.1:$actual_pg  (connect via: psql -h 127.0.0.1 -p $actual_pg)") catch {
+        e => {
+            live_node.close()
+            fail e
+        }
+    }
+    write_line("  Peer TCP RPC     : $self_peer_addr") catch {
+        e => {
+            live_node.close()
+            fail e
+        }
+    }
+    write_line("  Data directory   : $data_dir") catch {
+        e => {
+            live_node.close()
+            fail e
+        }
+    }
+    if metrics_port > 0 {
+        write_line("  Metrics HTTP     : http://127.0.0.1:$metrics_port/metrics  (health: /healthz)") catch {
+            e => {
+                live_node.close()
+                fail e
+            }
+        }
+    }
+
+    serve_live_node(pg_listener, peer_listener, move live_node, 16)
+}
+
+priv fn run_stop_cli(args: Vec<str>)
+    needs { std.sys.Net, std.sys.Stdio, PeerAuth }
+    fails { DbError, std.sys.IoError }
+{
+    let addr_str = flag_value(args, "--addr") ?? "127.0.0.1:7401"
+    let addr = std.sys.SocketAddr.parse(addr_str) catch {
+        _ => fail .MalformedSql { msg: "invalid --addr (expected host:port): $addr_str" }
+    }
+    peer_shutdown(addr)?
+    write_line("Shutdown signal sent to $addr_str")?
+}
+
+priv fn run_sql_cli(args: Vec<str>)
+    needs { std.sys.Net, std.sys.Stdio, PeerAuth }
+    fails { DbError, std.sys.IoError }
+{
+    let addr_str = flag_value(args, "--addr") ?? "127.0.0.1:7401"
+    let addr = std.sys.SocketAddr.parse(addr_str) catch {
+        _ => fail .MalformedSql { msg: "invalid --addr (expected host:port): $addr_str" }
+    }
+    if args.len() < 2 {
+        fail .MalformedSql { msg: "usage: bloodsql sql [--addr host:port] \"<SQL>\"" }
+    }
+    let query = args[args.len() - 1]
+    let reply = peer_exec_sql(addr, query)?
+    if !reply.ok {
+        write_line("ERROR: ${reply.message}")?
+        return
+    }
+    if reply.columns.len() > 0 {
+        write_line(std.text.join(reply.columns, " | "))?
+        for i in 0..reply.rows.len() {
+            write_line(std.text.join(reply.rows[i].values, " | "))?
+        }
+    }
+    write_line(reply.message)?
+}
+
+priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    write_line("BloodSQL — First-Principles Sharded Primary/Read-Only SQL Database")?
+    write_line("Usage:")?
+    write_line("  bloodsql demo                                        Run in-memory 1-node -> RO replica -> 2-shard demo")?
+    write_line("  bloodsql start [--data DIR] [--pg-port 5432] [--peer-port 7401] [--metrics-port 9100] [--auto-split-mb N]")?
+    write_line("                 [--shards 1..8] [--join HOST:PORT | --follow HOST:PORT]")?
+    write_line("                 [--auth-user USER] [--auth-password PASS] [--cluster-secret SECRET] [--tls-cert FILE --tls-key FILE]")?
+    write_line("                 [--r2-account-id ID | --s3-endpoint URL] [--s3-bucket NAME] [--s3-region auto] [--s3-access-key K] [--s3-secret-key S]")?
+    write_line("  bloodsql restore --data DIR [--r2-account-id ID | --s3-endpoint URL] [--s3-bucket NAME] ...")?
+    write_line("  bloodsql sql [--addr 127.0.0.1:7401] \"<SQL>\"         Execute SQL over Peer TCP RPC")?
+    write_line("  bloodsql stop [--addr 127.0.0.1:7401]                Gracefully stop a running BloodSQL peer")?
+}
+
+pub fn main() fails { DbError, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 0 || args[0] == "demo" {
+            provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Disabled } {
+                run_demo()?
+            }
+            return
+        }
+        let peer_secret = flag_value(args, "--cluster-secret") ?? (env_opt("BLOODSQL_CLUSTER_SECRET") ?? "")
+        if args[0] == "start" {
+            match resolve_s3_config(args) {
+                .Some(s3_cfg) => {
+                    write_line("Cold-tier ObjectStore enabled: ${s3_cfg.endpoint}/${s3_cfg.bucket}/${s3_cfg.prefix} (region=${s3_cfg.region_name})")?
+                    provide {
+                        crypto.awslc.Sys,
+                        crypto.awslc.Live,
+                        tls.awslc.Sys,
+                        tls.awslc.Live,
+                        http.DnsLookup,
+                        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+                        WalSink.Pooled,
+                        ObjectStore.S3(s3_cfg),
+                        PeerAuth.Shared(peer_secret),
+                    } {
+                        run_server(args)?
+                    }
+                }
+                .None => {
+                    provide { WalSink.Pooled, ObjectStore.Disabled, PeerAuth.Shared(peer_secret) } {
+                        run_server(args)?
+                    }
+                }
+            }
+            return
+        }
+        if args[0] == "restore" {
+            let data_dir = flag_value(args, "--data") ?? "./bloodsql_restored"
+            match resolve_s3_config(args) {
+                .Some(s3_cfg) => {
+                    provide {
+                        crypto.awslc.Sys,
+                        crypto.awslc.Live,
+                        tls.awslc.Sys,
+                        tls.awslc.Live,
+                        http.DnsLookup,
+                        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+                        ObjectStore.S3(s3_cfg),
+                    } {
+                        let cnt = restore_pitr_snapshot(data_dir)?
+                        write_line("Restored $cnt PITR WAL/metadata file(s) into $data_dir")?
+                    }
+                }
+                .None => {
+                    fail .Io { msg: "restore requires R2/S3 flags (--r2-account-id or --s3-endpoint, --s3-bucket, credentials)" }
+                }
+            }
+            return
+        }
+        if args[0] == "sql" {
+            provide { PeerAuth.Shared(peer_secret) } {
+                run_sql_cli(args)?
+            }
+            return
+        }
+        if args[0] == "stop" {
+            provide { PeerAuth.Shared(peer_secret) } {
+                run_stop_cli(args)?
+            }
+            return
+        }
+        print_usage()?
+    }
+}

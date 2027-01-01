@@ -1,0 +1,256 @@
+namespace bloodsql
+
+/// Finite-state protocol model of BloodSQL's sharded primary + read-only replica
+/// + live split + epoch-fenced handoff protocol, exhaustively model-checked with `verify.spec`.
+@derive(Copy, Eq, Hash)
+pub struct ProtoState {
+    pub split: bool,
+    pub right_primary: u8,     // 1 = Node 1, 2 = Node 2
+    pub left_epoch: u8,
+    pub right_epoch: u8,
+    pub p_k0: u8,
+    pub p_k1: u8,
+    pub p_left_lsn: u8,
+    pub p_right_lsn: u8,
+    pub r_k0: u8,
+    pub r_k1: u8,
+    pub r_left_lsn: u8,
+    pub r_right_lsn: u8,
+    pub r_left_epoch: u8,
+    pub r_right_epoch: u8,
+    pub acked_k0: u8,
+    pub acked_k1: u8,
+    pub acked_lsn0: u8,
+    pub acked_lsn1: u8,
+    pub stale_write_accepted: bool,
+    pub writes_done: u8,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum ProtoAction {
+    WriteK0 { val: u8 },
+    WriteK1 { val: u8 },
+    ReplicateLeft,
+    ReplicateRight,
+    SplitAtOne,
+    HandoffRightToN2,
+    AttemptZombieWriteRight,
+}
+
+@derive(Copy, Eq)
+pub struct ProtoModel {
+    pub max_writes: u8,
+}
+
+impl verify.Model<ProtoState, ProtoAction> for ProtoModel {
+    fn init(_m: ProtoModel, mut out: Vec<ProtoState>) {
+        // Boot single node: 1 shard [0, 2) on Node 1 at epoch 1, 1 attached RO replica
+        out.push(ProtoState {
+            split: false,
+            right_primary: 1,
+            left_epoch: 1,
+            right_epoch: 1,
+            p_k0: 0,
+            p_k1: 0,
+            p_left_lsn: 0,
+            p_right_lsn: 0,
+            r_k0: 0,
+            r_k1: 0,
+            r_left_lsn: 0,
+            r_right_lsn: 0,
+            r_left_epoch: 1,
+            r_right_epoch: 1,
+            acked_k0: 0,
+            acked_k1: 0,
+            acked_lsn0: 0,
+            acked_lsn1: 0,
+            stale_write_accepted: false,
+            writes_done: 0,
+        })
+    }
+
+    fn actions(m: ProtoModel, s: ProtoState, mut out: Vec<ProtoAction>) {
+        if s.writes_done < m.max_writes {
+            let next_val = s.writes_done + 1
+            out.push(ProtoAction.WriteK0 { val: next_val })
+            out.push(ProtoAction.WriteK1 { val: next_val })
+        }
+        if s.r_left_lsn < s.p_left_lsn {
+            out.push(ProtoAction.ReplicateLeft)
+        }
+        if s.split && s.r_right_lsn < s.p_right_lsn {
+            out.push(ProtoAction.ReplicateRight)
+        }
+        if !s.split {
+            out.push(ProtoAction.SplitAtOne)
+        }
+        if s.split && s.right_primary == 1 {
+            out.push(ProtoAction.HandoffRightToN2)
+        }
+        if s.split && s.right_primary == 2 {
+            out.push(ProtoAction.AttemptZombieWriteRight)
+        }
+    }
+
+    fn step(m: ProtoModel, s: ProtoState, a: ProtoAction) -> Option<ProtoState> {
+        let next = s
+        match a {
+            .WriteK0 { val } => {
+                if s.writes_done >= m.max_writes { return .None }
+                next.p_k0 = val
+                next.p_left_lsn += 1
+                if !s.split {
+                    next.p_right_lsn = next.p_left_lsn
+                }
+                next.acked_k0 = val
+                next.acked_lsn0 = next.p_left_lsn
+                next.writes_done += 1
+                .Some(next)
+            }
+            .WriteK1 { val } => {
+                if s.writes_done >= m.max_writes { return .None }
+                next.p_k1 = val
+                if !s.split {
+                    next.p_left_lsn += 1
+                    next.p_right_lsn = next.p_left_lsn
+                    next.acked_lsn1 = next.p_left_lsn
+                } else {
+                    next.p_right_lsn += 1
+                    next.acked_lsn1 = next.p_right_lsn
+                }
+                next.acked_k1 = val
+                next.writes_done += 1
+                .Some(next)
+            }
+            .ReplicateLeft => {
+                if s.r_left_lsn >= s.p_left_lsn { return .None }
+                // Apply WAL stream to read-only replica
+                next.r_k0 = s.p_k0
+                next.r_left_lsn = s.p_left_lsn
+                next.r_left_epoch = s.left_epoch
+                if !s.split {
+                    next.r_k1 = s.p_k1
+                    next.r_right_lsn = s.p_left_lsn
+                    next.r_right_epoch = s.left_epoch
+                }
+                .Some(next)
+            }
+            .ReplicateRight => {
+                if !s.split || s.r_right_lsn >= s.p_right_lsn { return .None }
+                next.r_k1 = s.p_k1
+                next.r_right_lsn = s.p_right_lsn
+                next.r_right_epoch = s.right_epoch
+                .Some(next)
+            }
+            .SplitAtOne => {
+                if s.split { return .None }
+                // Flush replica to split barrier, emit SplitMarker, bump epoch on both halves
+                let split_lsn = s.p_left_lsn + 1
+                let new_epoch = s.left_epoch + 1
+                next.split = true
+                next.left_epoch = new_epoch
+                next.right_epoch = new_epoch
+                next.p_left_lsn = split_lsn
+                next.p_right_lsn = split_lsn
+                // Replica processes SplitMarker in causal order
+                next.r_k0 = s.p_k0
+                next.r_k1 = s.p_k1
+                next.r_left_lsn = split_lsn
+                next.r_right_lsn = split_lsn
+                next.r_left_epoch = new_epoch
+                next.r_right_epoch = new_epoch
+                .Some(next)
+            }
+            .HandoffRightToN2 => {
+                if !s.split || s.right_primary != 1 { return .None }
+                // Atomic handoff: bump epoch, move primary of right shard to Node 2
+                let new_epoch = s.right_epoch + 1
+                next.right_primary = 2
+                next.right_epoch = new_epoch
+                next.r_right_epoch = new_epoch
+                .Some(next)
+            }
+            .AttemptZombieWriteRight => {
+                if !s.split || s.right_primary != 2 { return .None }
+                // Old primary (Node 1) tries writing with stale epoch (right_epoch - 1).
+                // Epoch fencing MUST reject it!
+                let zombie_epoch = s.right_epoch - 1
+                if zombie_epoch >= s.r_right_epoch {
+                    next.stale_write_accepted = true
+                }
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: ProtoModel, s: ProtoState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: No zombie primary write ever bypasses epoch fencing
+        if s.stale_write_accepted {
+            broken.push(verify.FailureId.invariant("fencing", verify.FailureKind.Custom("zombie write accepted")))
+        }
+        // Invariant 2: Every acknowledged write is durable on its authoritative primary
+        if s.p_k0 != s.acked_k0 || s.p_k1 != s.acked_k1 {
+            broken.push(verify.FailureId.invariant("durability", verify.FailureKind.Custom("acked write lost")))
+        }
+        // Invariant 3: Read-Your-Writes causal consistency on read-only replicas
+        if s.r_left_lsn >= s.acked_lsn0 && s.r_k0 != s.acked_k0 {
+            broken.push(verify.FailureId.invariant("ryw_left", verify.FailureKind.Custom("stale replica read on left shard")))
+        }
+        if s.r_right_lsn >= s.acked_lsn1 && s.r_k1 != s.acked_k1 {
+            broken.push(verify.FailureId.invariant("ryw_right", verify.FailureKind.Custom("stale replica read on right shard")))
+        }
+        // Invariant 4: Replica fencing epochs never exceed catalog epochs
+        if s.r_left_epoch > s.left_epoch || s.r_right_epoch > s.right_epoch {
+            broken.push(verify.FailureId.invariant("epoch_bounds", verify.FailureKind.Custom("replica epoch ahead of catalog")))
+        }
+        // Invariant 5: Rebalance requires prior split and monotonic epoch >= 3
+        if s.right_primary == 2 && (!s.split || s.right_epoch < 3) {
+            broken.push(verify.FailureId.invariant("handoff_order", verify.FailureKind.Custom("invalid handoff state")))
+        }
+    }
+}
+
+test "verify.spec exhaustively proves split, replication, and fencing invariants" {
+    let model = verify.spec<ProtoModel, ProtoState, ProtoAction>(ProtoModel { max_writes: 3 })
+    let explored = model.try_explore(verify.ExploreOptions {
+        name: "bloodsql_protocol_safety",
+        max_states: .Some(50000),
+    })
+    explored.verdict.assert_proved()
+    assert explored.space.is_exhausted()
+    assert explored.space.states_len() > 20
+}
+
+test "fault injection: zombie primary fenced by epoch and corrupt WAL rejected" {
+    provide { std.sys.MemFs, WalSink.Direct } {
+        let primary = ShardEngine.open(ShardId { raw: 0 }, [], [], 2, "p.wal")?
+        let replica = ShardEngine.open(ShardId { raw: 0 }, [], [], 2, "r.wal")?
+
+        // Primary at epoch 2 writes frame LSN 1 -> replica accepts it
+        let _ = primary.put(std.bytes.of_str("k"), std.bytes.of_str("good"))?
+        let frames = primary.wal.frames_after(Lsn { raw: 0 })
+        let _ = replica.apply_replicated(frames[0].view_of())?
+
+        // Simulate a zombie primary from stale epoch 1 trying to ship LSN 2
+        let zombie_frame = encode_wal_frame(WalFrame {
+            lsn: Lsn { raw: 2 },
+            epoch: 1,
+            kind: WalKind.Put { key: std.bytes.of_str("k"), val: std.bytes.of_str("stale_overwrite") },
+        })
+        let fenced = try replica.apply_replicated(zombie_frame.view_of())
+        assert fenced is .Err(DbError.FencedEpoch { .. })
+
+        // Simulate a bit-flipped WAL frame over the network -> CRC32C rejects it
+        let corrupt = encode_wal_frame(WalFrame {
+            lsn: Lsn { raw: 2 },
+            epoch: 2,
+            kind: WalKind.Put { key: std.bytes.of_str("k"), val: std.bytes.of_str("flipped") },
+        })
+        corrupt[corrupt.len() - 1] = corrupt[corrupt.len() - 1] ^ 0xFF
+        let rejected = try replica.apply_replicated(corrupt.view_of())
+        assert rejected is .Err(DbError.CorruptWal { .. })
+
+        // Replica value remains untouched
+        assert replica.get_at(std.bytes.of_str("k").view_of(), replica.applied_lsn)? == .Some(std.bytes.of_str("good"))
+    }
+}
