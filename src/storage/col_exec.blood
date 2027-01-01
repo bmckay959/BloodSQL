@@ -1778,6 +1778,57 @@ pub fn columnar_storage_rows(tables: Vec<ColumnTable>) -> Vec<SqlRow> {
     out
 }
 
+/// Formats `SHOW SEGMENTS [FOR <table>]` per-part introspection rows (tier, pin status, sizes, Zone Map summary).
+pub fn columnar_segment_rows(node_label: str, tables: Vec<ColumnTable>, filter_table: Option<str>) -> Vec<SqlRow> {
+    let want_opt: Option<str> = match filter_table {
+        .Some(t) => .Some(std.text.ascii_lower_str(t.trim()))
+        .None => .None
+    }
+    let out: Vec<SqlRow> = []
+    for ti in 0..tables.len() {
+        let tbl = tables[ti]
+        if want_opt is .Some(w) && std.text.ascii_lower_str(tbl.name) != w {
+            continue
+        }
+        for pi in 0..tbl.parts.len() {
+            let p = tbl.parts[pi]
+            let tier_s = if p.tier is .Remote { "Remote" } else { "Local" }
+            let pin_s = if p.pinned { "true" } else { "false" }
+            let live_r = p.row_count - p.deleted_count
+            let zparts: Vec<str> = []
+            let zmax = if tbl.columns.len() < 2 { tbl.columns.len() } else { 2u64 }
+            for zi in 0..zmax {
+                if zi < p.zones.len() {
+                    let z = p.zones[zi]
+                    if z.col_type is .Int64 {
+                        zparts.push("${tbl.columns[zi]}:[${z.min_i64}..${z.max_i64}]")
+                    } else {
+                        zparts.push("${tbl.columns[zi]}:[${z.min_str}..${z.max_str}]")
+                    }
+                }
+            }
+            let zsum = std.text.join(zparts, " ")
+            out.push(SqlRow {
+                values: [
+                    node_label.clone(),
+                    tbl.name.clone(),
+                    "${p.id}",
+                    tier_s,
+                    pin_s,
+                    "$live_r",
+                    "${p.deleted_count}",
+                    "${p.file_bytes}",
+                    "${p.raw_bytes}",
+                    "${p.last_used_seq}",
+                    p.remote_key.clone(),
+                    zsum,
+                ],
+            })
+        }
+    }
+    out
+}
+
 /// P3.2: Truncates all parts and buffered rows from a columnar table (keeps schema & config).
 pub fn ColumnTable.truncate(mut tbl: ColumnTable)
     needs { std.sys.Fs, ObjectStore }

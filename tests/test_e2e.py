@@ -519,6 +519,17 @@ def test_presplit_hash_sharding_multi_primary_r2_and_ro_replica(tmp: str):
 
         # Primary distributed scatter-gather aggregation matches exact global totals
         assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM hash_ev")[1] == [["24", "3000"]]
+
+        # Cluster-wide admin introspection: SHOW NODES, SHOW SEGMENTS, SHOW CONFIG
+        _, node_rows, _, nerr = pg_query(c1, "SHOW NODES")
+        assert nerr is None and len(node_rows) == 3, (node_rows, nerr)
+        assert all(r[3] == "online" for r in node_rows), node_rows
+        _, seg_rows, _, serr = pg_query(c1, "SHOW SEGMENTS FOR hash_ev")
+        assert serr is None and len(seg_rows) >= 2, (seg_rows, serr)
+        seg_nodes = {r[0] for r in seg_rows}
+        assert "node1" in seg_nodes and "node2" in seg_nodes, seg_rows
+        _, cfg_rows, _, cerr = pg_query(c1, "SHOW CONFIG FOR hash_ev")
+        assert cerr is None and any(r[1] == "shard_by" and r[2] == "HASH(id)" for r in cfg_rows), (cfg_rows, cerr)
         c1.close()
 
         # Stateless Read-Only Replica automatically refreshes BOTH n1 & n2 scopes directly from R2!

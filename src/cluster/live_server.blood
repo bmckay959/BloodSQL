@@ -2,6 +2,102 @@ namespace bloodsql
 
 // Live cluster TCP peer RPC handler, PG wire connection worker, WAL tailer, Raft ticker, and server loop.
 
+priv fn parse_show_target_table(sql_clean: str, prefix_len: u64) -> Option<str> {
+    if sql_clean.len() <= prefix_len { return .None }
+    let rest = sql_clean[prefix_len..sql_clean.len()].trim()
+    if rest.is_empty() { return .None }
+    let rl = std.text.ascii_lower_str(rest)
+    if rl.starts_with("for ") {
+        let t = rest[4..rest.len()].trim()
+        if t.is_empty() { .None } else { .Some(t.clone()) }
+    } else {
+        .Some(rest.clone())
+    }
+}
+
+priv fn gather_live_nodes_rows(
+    meta_lock: std.sync.Mutex<LiveMeta>,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    local_only: bool
+) -> Vec<SqlRow>
+    needs { std.sys.Fs, std.sys.Net, ObjectStore, PeerAuth }
+{
+    let (self_id, cat, ddir, m_snap) = meta_lock.with { m =>
+        let snap = LiveMeta {
+            node_id: m.node_id, role: m.role, self_peer_addr: m.self_peer_addr.clone(),
+            seed_addr: m.seed_addr, data_dir: m.data_dir.clone(), catalog: m.catalog.clone(),
+            schemas: m.schemas.clone(), sync_mode: m.sync_mode, next_tx_id: m.next_tx_id,
+            raft: m.raft.clone(), rbac: m.rbac.clone(), metrics: m.metrics,
+            metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes,
+        }
+        (m.node_id, m.catalog.clone(), m.data_dir.clone(), snap)
+    }
+    let (cparts, cloc, crem) = col_stripes_totals(c0, c1, c2, c3)
+    let dbytes = local_data_dir_bytes(ddir)
+    let rows: Vec<SqlRow> = [local_node_status_row(m_snap, cparts, cloc, crem, dbytes, ObjectStore.stats())]
+    if local_only {
+        return rows
+    }
+    for ni in 0..cat.nodes.len() {
+        let n = cat.nodes[ni]
+        if n.id == self_id { continue }
+        let pushed = false
+        let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+        if paddr_res is .Ok(paddr) {
+            let rep_res = try peer_exec_sql(paddr, "LOCAL SHOW NODES")
+            if rep_res is .Ok(rep) && rep.ok && rep.rows.len() > 0 {
+                for ri in 0..rep.rows.len() { rows.push(rep.rows[ri].clone()) }
+                pushed = true
+            }
+        }
+        if !pushed {
+            let r_s = match n.role { .PrimaryCapable => "Primary", .ReadOnly => "ReadOnly", .Witness => "Witness" }
+            let owned: u64 = 0
+            for si in 0..cat.shards.len() {
+                if cat.shards[si].primary == n.id || cat.shards[si].replicas.contains(n.id) { owned += 1 }
+            }
+            rows.push(SqlRow {
+                values: ["node${n.id.raw}", r_s, n.addr.clone(), "unreachable", "unknown", "$owned", "0", "0", "0", "0", "0", "0", "0", "0"],
+            })
+        }
+    }
+    rows
+}
+
+priv fn gather_live_segment_rows(
+    meta_lock: std.sync.Mutex<LiveMeta>,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    sql_clean: str,
+    filter_table: Option<str>,
+    local_only: bool
+) -> Vec<SqlRow>
+    needs { std.sys.Net, PeerAuth }
+{
+    let (self_id, self_role, cat) = meta_lock.with { m => (m.node_id, m.role, m.catalog.clone()) }
+    let rows = col_stripes_segment_rows(c0, c1, c2, c3, "node${self_id.raw}", filter_table)
+    if local_only || (self_role is .ReadOnly) {
+        return rows
+    }
+    for ni in 0..cat.nodes.len() {
+        let n = cat.nodes[ni]
+        if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
+        let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+        if paddr_res is .Ok(paddr) {
+            let rep_res = try peer_exec_sql(paddr, "LOCAL $sql_clean")
+            if rep_res is .Ok(rep) && rep.ok {
+                for ri in 0..rep.rows.len() { rows.push(rep.rows[ri].clone()) }
+            }
+        }
+    }
+    rows
+}
+
 priv fn handle_live_peer_req(
     meta_lock: std.sync.Mutex<LiveMeta>,
     c0: std.sync.Mutex<Vec<ColumnTable>>,
@@ -326,6 +422,32 @@ priv fn handle_live_peer_req(
                     columns: ["shard_id", "range", "epoch", "primary", "replicas"],
                     rows: rows,
                 }), false)
+            } else if lshow == "show nodes" {
+                let rows = gather_live_nodes_rows(meta_lock, c0, c1, c2, c3, local_only)
+                return (encode_sql_reply(RemoteSqlReply {
+                    ok: true,
+                    message: "SELECT ${rows.len()}",
+                    columns: ["node", "role", "addr", "status", "raft_role", "shards", "col_parts", "local_bytes", "remote_bytes", "disk_bytes", "queries", "writes", "errors", "cache_hits"],
+                    rows: rows,
+                }), false)
+            } else if lshow == "show segments" || lshow.starts_with("show segments ") {
+                let ft = parse_show_target_table(sql_clean, 13)
+                let rows = gather_live_segment_rows(meta_lock, c0, c1, c2, c3, sql_clean, ft, local_only)
+                return (encode_sql_reply(RemoteSqlReply {
+                    ok: true,
+                    message: "SELECT ${rows.len()}",
+                    columns: ["node", "table", "part_id", "tier", "pinned", "live_rows", "dead_rows", "file_bytes", "raw_bytes", "last_used", "remote_key", "zone_summary"],
+                    rows: rows,
+                }), false)
+            } else if lshow == "show config" || lshow.starts_with("show config ") {
+                let ft = parse_show_target_table(sql_clean, 11)
+                let rows = meta_lock.with { m => config_status_rows(m, ft, ObjectStore.is_configured()) }
+                return (encode_sql_reply(RemoteSqlReply {
+                    ok: true,
+                    message: "SELECT ${rows.len()}",
+                    columns: ["scope", "key", "value"],
+                    rows: rows,
+                }), false)
             }
         }
         let rpc_tx = TxSession.idle()
@@ -546,6 +668,20 @@ priv fn live_pg_conn(
                 let (met, rft) = meta_lock.with { m => (m.metrics, m.raft.clone()) }
                 let rows = metrics_status_rows(met, rft, ObjectStore.stats())
                 send_rows_and_ready(fd, ["metric", "value"], rows)?
+                continue
+            } else if lower_show == "show nodes" {
+                let rows = gather_live_nodes_rows(meta_lock, c0, c1, c2, c3, false)
+                send_rows_and_ready(fd, ["node", "role", "addr", "status", "raft_role", "shards", "col_parts", "local_bytes", "remote_bytes", "disk_bytes", "queries", "writes", "errors", "cache_hits"], rows)?
+                continue
+            } else if lower_show == "show segments" || lower_show.starts_with("show segments ") {
+                let ft = parse_show_target_table(sql_clean, 13)
+                let rows = gather_live_segment_rows(meta_lock, c0, c1, c2, c3, sql_clean, ft, false)
+                send_rows_and_ready(fd, ["node", "table", "part_id", "tier", "pinned", "live_rows", "dead_rows", "file_bytes", "raw_bytes", "last_used", "remote_key", "zone_summary"], rows)?
+                continue
+            } else if lower_show == "show config" || lower_show.starts_with("show config ") {
+                let ft = parse_show_target_table(sql_clean, 11)
+                let rows = meta_lock.with { m => config_status_rows(m, ft, ObjectStore.is_configured()) }
+                send_rows_and_ready(fd, ["scope", "key", "value"], rows)?
                 continue
             }
         } else if starts_with_ci(sql_clean, "explain ") {

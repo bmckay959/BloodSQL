@@ -102,6 +102,126 @@ pub fn metrics_status_rows(m: NodeMetrics, raft: RaftState, obj: ObjectStoreStat
     ]
 }
 
+/// Computes local file bytes in `data_dir` (WALs, SSTs, metadata) for `SHOW NODES`.
+pub fn local_data_dir_bytes(data_dir: str) -> u64 needs { std.sys.Fs } {
+    let entries_res = try std.sys.Fs.list(data_dir)
+    let .Ok(entries) = entries_res else { return 0 }
+    let total: u64 = 0
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if name.ends_with(".wal") || name.ends_with(".bin") || name.ends_with(".sst") || name.ends_with(".manifest") {
+            let full = std.path.join(data_dir, name)
+            let rd = try std.sys.Fs.read(full)
+            if rd is .Ok(bs) { total += bs.len() }
+        }
+    }
+    total
+}
+
+/// Formats a single local node's status/resource row for `SHOW NODES`.
+pub fn local_node_status_row(
+    m: LiveMeta,
+    col_parts: u64,
+    col_local_bytes: u64,
+    col_remote_bytes: u64,
+    dir_bytes: u64,
+    obj: ObjectStoreStats
+) -> SqlRow {
+    let role_s = match m.role {
+        .PrimaryCapable => "Primary"
+        .ReadOnly => "ReadOnly"
+        .Witness => "Witness"
+    }
+    let owned: u64 = 0
+    for i in 0..m.catalog.shards.len() {
+        let r = m.catalog.shards[i]
+        if r.primary == m.node_id || r.replicas.contains(m.node_id) {
+            owned += 1
+        }
+    }
+    SqlRow {
+        values: [
+            "node${m.node_id.raw}",
+            role_s,
+            m.self_peer_addr.clone(),
+            "online",
+            raft_role_name(m.raft.role),
+            "$owned",
+            "$col_parts",
+            "$col_local_bytes",
+            "$col_remote_bytes",
+            "${dir_bytes + col_local_bytes}",
+            "${m.metrics.queries_total}",
+            "${m.metrics.writes_total}",
+            "${m.metrics.errors_total}",
+            "${obj.cache_hits}",
+        ],
+    }
+}
+
+/// Formats structured `SHOW CONFIG [FOR <table>]` rows covering node runtime settings and table configs.
+pub fn config_status_rows(m: LiveMeta, filter_table: Option<str>, obj_configured: bool) -> Vec<SqlRow> {
+    let want_opt: Option<str> = match filter_table {
+        .Some(t) => .Some(std.text.ascii_lower_str(t.trim()))
+        .None => .None
+    }
+    let out: Vec<SqlRow> = []
+    if want_opt.is_none() {
+        let role_s = match m.role {
+            .PrimaryCapable => "PrimaryCapable"
+            .ReadOnly => "ReadOnly"
+            .Witness => "Witness"
+        }
+        let sync_s = if m.sync_mode == 0 { "off" } else if m.sync_mode == 2 { "stable" } else { "on" }
+        out.push(SqlRow { values: ["node", "node_id", "node${m.node_id.raw}"] })
+        out.push(SqlRow { values: ["node", "role", role_s] })
+        out.push(SqlRow { values: ["node", "peer_addr", m.self_peer_addr.clone()] })
+        out.push(SqlRow { values: ["node", "data_dir", m.data_dir.clone()] })
+        out.push(SqlRow { values: ["node", "synchronous_commit", sync_s] })
+        out.push(SqlRow { values: ["node", "auto_split_bytes", "${m.auto_split_bytes}"] })
+        out.push(SqlRow { values: ["node", "metrics_port", "${m.metrics_port}"] })
+        out.push(SqlRow { values: ["node", "auth_required", if m.rbac.auth_required { "true" } else { "false" }] })
+        out.push(SqlRow { values: ["node", "object_store", if obj_configured { "configured" } else { "disabled" }] })
+    }
+    for i in 0..m.schemas.len() {
+        let sc = m.schemas[i]
+        if want_opt is .Some(w) && std.text.ascii_lower_str(sc.name) != w {
+            continue
+        }
+        let scope = "table:${sc.name}"
+        let eng = if sc.engine is .Columnar { "COLUMNAR" } else { "ROW" }
+        let sby = if sc.shard_hashed { "HASH(${sc.columns[sc.shard_idx]})" } else { sc.columns[sc.shard_idx].clone() }
+        let idx_names: Vec<str> = []
+        for ii in 0..sc.indexes.len() { idx_names.push(sc.indexes[ii].name.clone()) }
+        out.push(SqlRow { values: [scope.clone(), "engine", eng] })
+        out.push(SqlRow { values: [scope.clone(), "shard_by", sby] })
+        out.push(SqlRow { values: [scope.clone(), "columns", std.text.join(sc.columns, ", ")] })
+        out.push(SqlRow { values: [scope.clone(), "indexes", std.text.join(idx_names, ", ")] })
+        if sc.engine is .Columnar {
+            let cfg = sc.col_config
+            let codec_s = if cfg.compression is .Zstd { "zstd" } else { "none" }
+            let tier_s = match cfg.cold_tier { .None => "none", .R2 => "r2", .S3 => "s3" }
+            let cons_s = if cfg.consistency is .Eventual { "eventual" } else { "strong" }
+            let wal_s = match cfg.ingest_wal { .Sync => "sync", .Batched => "batched", .Off => "off" }
+            let evict_s = if cfg.tier_eviction is .Lru { "lru" } else { "fifo" }
+            out.push(SqlRow { values: [scope.clone(), "part_rows", "${cfg.part_rows}"] })
+            out.push(SqlRow { values: [scope.clone(), "auto_compact_dead_pct", "${cfg.auto_compact_dead_pct}"] })
+            out.push(SqlRow { values: [scope.clone(), "compression", codec_s] })
+            out.push(SqlRow { values: [scope.clone(), "cache_columns", if cfg.cache_columns { "true" } else { "false" }] })
+            out.push(SqlRow { values: [scope.clone(), "hot_local_bytes", "${cfg.hot_local_bytes}"] })
+            out.push(SqlRow { values: [scope.clone(), "cold_tier", tier_s] })
+            out.push(SqlRow { values: [scope.clone(), "cold_only", if cfg.cold_only { "true" } else { "false" }] })
+            out.push(SqlRow { values: [scope.clone(), "tier_eviction", evict_s] })
+            out.push(SqlRow { values: [scope.clone(), "promote_on_read", if cfg.promote_on_read { "true" } else { "false" }] })
+            out.push(SqlRow { values: [scope.clone(), "consistency", cons_s] })
+            out.push(SqlRow { values: [scope.clone(), "publish_interval_s", "${cfg.publish_interval_s}"] })
+            out.push(SqlRow { values: [scope.clone(), "ingest_wal", wal_s] })
+            out.push(SqlRow { values: [scope.clone(), "sort_by", cfg.sort_by.clone()] })
+        }
+    }
+    out
+}
+
 /// Lightweight HTTP/1.1 `/metrics` & `/healthz` listener for Prometheus scraping and Kubernetes probes.
 pub fn serve_metrics_http(
     port: u16,
