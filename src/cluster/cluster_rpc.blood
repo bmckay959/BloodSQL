@@ -551,6 +551,7 @@ pub fn rpc_apply_kv(target_addr: std.sys.SocketAddr, req: ApplyKvReq)
 pub fn rpc_tag_col_partial_agg() -> u8 { 14 }
 pub fn rpc_tag_col_sync() -> u8 { 15 }
 pub fn rpc_tag_sync_rbac() -> u8 { 25 }
+pub fn rpc_tag_sync_transfusions() -> u8 { 26 }
 
 /// Client RPC: pushes updated RBAC state (users, roles, grants) to a peer node immediately.
 pub fn rpc_sync_rbac(target_addr: std.sys.SocketAddr, rbac: RbacState)
@@ -559,6 +560,18 @@ pub fn rpc_sync_rbac(target_addr: std.sys.SocketAddr, rbac: RbacState)
     let payload = encode_rbac_bytes(rbac)
     let b = std.bytes.Bytes.with_capacity(1 + payload.len())
     b.push_byte(rpc_tag_sync_rbac())
+    b.push_bytes(payload.view_of())
+    let r = try cluster_rpc_call(target_addr, b.view_of())
+    if r is .Err(e) { let _ = e }
+}
+
+/// Client RPC: pushes updated Transfusion definitions to a peer Primary node immediately.
+pub fn rpc_sync_transfusions(target_addr: std.sys.SocketAddr, specs: Vec<TransfusionSpec>)
+    needs { std.sys.Net, PeerAuth }
+{
+    let payload = encode_transfusions_bytes(specs)
+    let b = std.bytes.Bytes.with_capacity(1 + payload.len())
+    b.push_byte(rpc_tag_sync_transfusions())
     b.push_bytes(payload.view_of())
     let r = try cluster_rpc_call(target_addr, b.view_of())
     if r is .Err(e) { let _ = e }

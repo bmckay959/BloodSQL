@@ -31,7 +31,7 @@ priv fn gather_live_nodes_rows(
             seed_addr: m.seed_addr, data_dir: m.data_dir.clone(), catalog: m.catalog.clone(),
             schemas: m.schemas.clone(), sync_mode: m.sync_mode, next_tx_id: m.next_tx_id,
             raft: m.raft.clone(), rbac: m.rbac.clone(), metrics: m.metrics,
-            metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes,
+            metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, transfusions: m.transfusions.clone(),
         }
         (m.node_id, m.catalog.clone(), m.data_dir.clone(), snap)
     }
@@ -369,6 +369,175 @@ priv fn broadcast_rbac_to_peers(meta_lock: std.sync.Mutex<LiveMeta>, rbac: RbacS
     }
 }
 
+priv fn broadcast_transfusions_to_peers(meta_lock: std.sync.Mutex<LiveMeta>, specs: Vec<TransfusionSpec>)
+    needs { std.sys.Net, PeerAuth }
+{
+    let (self_id, cat) = meta_lock.with { m => (m.node_id, m.catalog.clone()) }
+    for ni in 0..cat.nodes.len() {
+        let n = cat.nodes[ni]
+        if n.id == self_id { continue }
+        let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+        if paddr_res is .Ok(paddr) {
+            rpc_sync_transfusions(paddr, specs)
+        }
+    }
+}
+
+priv fn gather_live_transfusions_rows(meta_lock: std.sync.Mutex<LiveMeta>, local_only: bool) -> Vec<SqlRow>
+    needs { std.sys.Net, PeerAuth }
+{
+    let (self_id, cat, local_rows) = meta_lock.with { m =>
+        (m.node_id, m.catalog.clone(), local_transfusions_rows(m.transfusions))
+    }
+    if local_only { return local_rows }
+    let all_rows = local_rows
+    for ni in 0..cat.nodes.len() {
+        let n = cat.nodes[ni]
+        if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
+        let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+        if paddr_res is .Ok(paddr) {
+            let rep_res = try peer_exec_sql(paddr, "LOCAL SHOW TRANSFUSIONS")
+            if rep_res is .Ok(rep) && rep.ok {
+                for ri in 0..rep.rows.len() { all_rows.push(rep.rows[ri].clone()) }
+            }
+        }
+    }
+    merge_transfusion_rows(all_rows)
+}
+
+/// Executes Transfusion DDL & control statements (`CREATE`, `RUN`, `PAUSE`, `RESUME`, `DROP TRANSFUSION`).
+priv fn exec_transfusion_sql(
+    meta_lock: std.sync.Mutex<LiveMeta>,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    sql_clean: str,
+    local_only: bool
+) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
+    fails { DbError }
+{
+    let low = std.text.ascii_lower_str(sql_clean.trim())
+    if low.starts_with("create transfusion ") {
+        if !local_only {
+            if find_raft_leader_addr(meta_lock) is .Some(leader_addr) {
+                let rep = peer_exec_sql(leader_addr, sql_clean)?
+                if !rep.ok { fail .MalformedSql { msg: rep.message } }
+                return rep.message
+            }
+        }
+        let spec = parse_create_transfusion_sql(sql_clean)?
+        let (ddir, all_specs): (str, Vec<TransfusionSpec>) = meta_lock.with { mut m =>
+            let kept: Vec<TransfusionSpec> = []
+            for i in 0..m.transfusions.specs.len() {
+                if std.text.ascii_lower_str(m.transfusions.specs[i].name) != std.text.ascii_lower_str(spec.name) {
+                    kept.push(m.transfusions.specs[i].clone())
+                }
+            }
+            kept.push(spec.clone())
+            m.transfusions.specs = kept.clone()
+            (m.data_dir.clone(), kept)
+        }
+        save_transfusions_file(ddir, all_specs.clone())?
+        broadcast_transfusions_to_peers(meta_lock, all_specs)
+        return "CREATE TRANSFUSION ${spec.name} INTO ${spec.table}"
+    }
+    if low.starts_with("pause transfusion ") || low.starts_with("resume transfusion ") {
+        let do_pause = low.starts_with("pause ")
+        let tname = if do_pause { sql_clean[18..sql_clean.len()].trim().clone() } else { sql_clean[19..sql_clean.len()].trim().clone() }
+        if !local_only {
+            if find_raft_leader_addr(meta_lock) is .Some(leader_addr) {
+                let rep = peer_exec_sql(leader_addr, sql_clean)?
+                if !rep.ok { fail .MalformedSql { msg: rep.message } }
+                return rep.message
+            }
+        }
+        let (found, ddir, all_specs) = meta_lock.with { mut m =>
+            let ok = false
+            for i in 0..m.transfusions.specs.len() {
+                if std.text.ascii_lower_str(m.transfusions.specs[i].name) == std.text.ascii_lower_str(tname) {
+                    m.transfusions.specs[i].paused = do_pause
+                    ok = true
+                }
+            }
+            (ok, m.data_dir.clone(), m.transfusions.specs.clone())
+        }
+        if !found { fail .MalformedSql { msg: "transfusion '$tname' not found" } }
+        save_transfusions_file(ddir, all_specs.clone())?
+        broadcast_transfusions_to_peers(meta_lock, all_specs)
+        return if do_pause { "PAUSE TRANSFUSION $tname" } else { "RESUME TRANSFUSION $tname" }
+    }
+    if low.starts_with("drop transfusion ") {
+        let tname = sql_clean[17..sql_clean.len()].trim().clone()
+        if !local_only {
+            if find_raft_leader_addr(meta_lock) is .Some(leader_addr) {
+                let rep = peer_exec_sql(leader_addr, sql_clean)?
+                if !rep.ok { fail .MalformedSql { msg: rep.message } }
+                return rep.message
+            }
+        }
+        let (found, ddir, all_specs) = meta_lock.with { mut m =>
+            let ok = false
+            let kept: Vec<TransfusionSpec> = []
+            for i in 0..m.transfusions.specs.len() {
+                if std.text.ascii_lower_str(m.transfusions.specs[i].name) == std.text.ascii_lower_str(tname) {
+                    ok = true
+                } else {
+                    kept.push(m.transfusions.specs[i].clone())
+                }
+            }
+            m.transfusions.specs = kept.clone()
+            (ok, m.data_dir.clone(), kept)
+        }
+        if !found { fail .MalformedSql { msg: "transfusion '$tname' not found" } }
+        save_transfusions_file(ddir, all_specs.clone())?
+        broadcast_transfusions_to_peers(meta_lock, all_specs)
+        return "DROP TRANSFUSION $tname"
+    }
+    if low.starts_with("run transfusion ") {
+        let tname = sql_clean[16..sql_clean.len()].trim().clone()
+        let (self_id, cat, spec_opt) = meta_lock.with { m =>
+            let found: Option<TransfusionSpec> = for i in 0..m.transfusions.specs.len() {
+                if std.text.ascii_lower_str(m.transfusions.specs[i].name) == std.text.ascii_lower_str(tname) {
+                    break .Some(m.transfusions.specs[i].clone())
+                }
+            } else { .None }
+            (m.node_id, m.catalog.clone(), found)
+        }
+        let .Some(spec) = spec_opt else { fail .MalformedSql { msg: "transfusion '$tname' not found" } }
+        let (tot_files, tot_rows) = run_transfusion_local(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, spec)
+        if !local_only {
+            for ni in 0..cat.nodes.len() {
+                let n = cat.nodes[ni]
+                if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
+                let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                if paddr_res is .Ok(paddr) {
+                    let rep_res = try peer_exec_sql(paddr, "LOCAL RUN TRANSFUSION $tname")
+                    if rep_res is .Ok(rep) && rep.ok {
+                        let toks = rep.message.split(" ")
+                        for ti in 0..toks.len() {
+                            if toks[ti].starts_with("files=") {
+                                let p: Option<u64> = try std.num.parse_u64(toks[ti][6..toks[ti].len()])
+                                tot_files += p ?? 0
+                            } else if toks[ti].starts_with("rows=") {
+                                let p: Option<u64> = try std.num.parse_u64(toks[ti][5..toks[ti].len()])
+                                tot_rows += p ?? 0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return "RUN TRANSFUSION $tname files=$tot_files rows=$tot_rows"
+    }
+    fail .MalformedSql { msg: "unsupported transfusion command: $sql_clean" }
+}
+
 priv fn handle_live_peer_req(
     meta_lock: std.sync.Mutex<LiveMeta>,
     c0: std.sync.Mutex<Vec<ColumnTable>>,
@@ -381,7 +550,7 @@ priv fn handle_live_peer_req(
     b3: std.sync.Mutex<Vec<ShardEngine>>,
     raw_req: [u8]
 ) -> (Vec<u8>, bool)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
 {
     let .Some(req_vec) = peer_unwrap_auth(PeerAuth.secret(), raw_req) else {
         return ([0u8], false)
@@ -392,6 +561,20 @@ priv fn handle_live_peer_req(
 
     if tag == 99 { // Shutdown
         return ([1u8], true)
+    }
+
+    if tag == rpc_tag_sync_transfusions() {
+        let dec_res = try decode_transfusions_bytes(req[1..req.len()])
+        if dec_res is .Ok(.Some(new_specs)) {
+            let ddir = meta_lock.with { mut m =>
+                m.transfusions.specs = new_specs.clone()
+                m.data_dir.clone()
+            }
+            let sr = try save_transfusions_file(ddir, new_specs)
+            if sr is .Err(e) { let _ = e }
+            return ([1u8], false)
+        }
+        return ([0u8], false)
     }
 
     if tag == rpc_tag_sync_rbac() {
@@ -460,7 +643,7 @@ priv fn handle_live_peer_req(
                     sync_mode: m.sync_mode,
                     next_tx_id: m.next_tx_id,
                     raft: m.raft.clone(),
-                    rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes,
+                    rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, transfusions: m.transfusions.clone(),
                 }
                 (rep, snap)
             }
@@ -765,7 +948,28 @@ priv fn handle_live_peer_req(
                     columns: ["table", "column", "type", "codec", "segments", "raw_bytes", "comp_bytes", "ratio", "savings_pct", "distinct_est", "min_val", "max_val"],
                     rows: rows,
                 }), false)
+            } else if lshow == "show transfusions" {
+                let rows = gather_live_transfusions_rows(meta_lock, local_only)
+                return (encode_sql_reply(RemoteSqlReply {
+                    ok: true,
+                    message: "SELECT ${rows.len()}",
+                    columns: ["name", "table", "bucket", "prefix", "format", "sharded", "status", "poll_s", "on_complete", "files_ok", "files_err", "rows_ingested", "bytes_ingested", "last_error"],
+                    rows: rows,
+                }), false)
             }
+        }
+        if starts_with_ci(sql_clean, "create transfusion ")
+            || starts_with_ci(sql_clean, "run transfusion ")
+            || starts_with_ci(sql_clean, "pause transfusion ")
+            || starts_with_ci(sql_clean, "resume transfusion ")
+            || starts_with_ci(sql_clean, "drop transfusion ")
+        {
+            let tres = try exec_transfusion_sql(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, sql_clean, local_only)
+            let rep = match tres {
+                .Ok(msg) => RemoteSqlReply { ok: true, message: msg, columns: [], rows: [] }
+                .Err(e) => RemoteSqlReply { ok: false, message: std.text.show(e), columns: [], rows: [] }
+            }
+            return (encode_sql_reply(rep), false)
         }
         if starts_with_ci(sql_clean, "create role ")
             || starts_with_ci(sql_clean, "create user ")
@@ -837,7 +1041,7 @@ priv fn live_pg_conn(
     b2: std.sync.Mutex<Vec<ShardEngine>>,
     b3: std.sync.Mutex<Vec<ShardEngine>>
 )
-    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
     fails { DbError }
 {
     let rx = PgRxBuf.new()
@@ -1058,7 +1262,23 @@ priv fn live_pg_conn(
                 let rows = gather_live_columns_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, sql_clean, ft, false)
                 send_rows_and_ready(fd, ["table", "column", "type", "codec", "segments", "raw_bytes", "comp_bytes", "ratio", "savings_pct", "distinct_est", "min_val", "max_val"], rows)?
                 continue
+            } else if lower_show == "show transfusions" {
+                let rows = gather_live_transfusions_rows(meta_lock, false)
+                send_rows_and_ready(fd, ["name", "table", "bucket", "prefix", "format", "sharded", "status", "poll_s", "on_complete", "files_ok", "files_err", "rows_ingested", "bytes_ingested", "last_error"], rows)?
+                continue
             }
+        } else if starts_with_ci(sql_clean, "create transfusion ")
+            || starts_with_ci(sql_clean, "run transfusion ")
+            || starts_with_ci(sql_clean, "pause transfusion ")
+            || starts_with_ci(sql_clean, "resume transfusion ")
+            || starts_with_ci(sql_clean, "drop transfusion ")
+        {
+            let tres = try exec_transfusion_sql(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, sql_clean, false)
+            match tres {
+                .Ok(msg) => send_frame_and_ready(fd, pg_command_complete(msg).view_of())?
+                .Err(e) => send_frame_and_ready(fd, pg_error_response(std.text.show(e)).view_of())?
+            }
+            continue
         } else if starts_with_ci(sql_clean, "explain ") {
             let inner_sql = sql_clean[8..sql_clean.len()].trim()
             let (schemas_e, cat_e) = meta_lock.with { m => (m.schemas.clone(), m.catalog.clone()) }
@@ -1312,7 +1532,7 @@ priv fn live_pg_worker(
     b2: std.sync.Mutex<Vec<ShardEngine>>,
     b3: std.sync.Mutex<Vec<ShardEngine>>
 )
-    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
 {
     while true {
         let fd_res = try ch.recv()
@@ -1339,7 +1559,7 @@ priv fn live_wal_tailer(
     b2: std.sync.Mutex<Vec<ShardEngine>>,
     b3: std.sync.Mutex<Vec<ShardEngine>>
 )
-    needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
 {
     let col_revs: Map<str, u64> = Map.new()
     let col_cache: Map<str, Vec<SqlRow>> = Map.new()
@@ -1350,6 +1570,7 @@ priv fn live_wal_tailer(
         if pub_ticks >= 100 {
             pub_ticks = 0
             let _ = col_stripes_tick_publish(c0, c1, c2, c3)
+            tick_transfusions_local(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3)
         }
         let (self_id, role, seed_opt, data_dir, cat) = meta_lock.with { m =>
             (m.node_id, m.role, m.seed_addr, m.data_dir.clone(), m.catalog.clone())
@@ -1668,7 +1889,7 @@ priv fn run_peer_pool_and_wait(
     b2: std.sync.Mutex<Vec<ShardEngine>>,
     b3: std.sync.Mutex<Vec<ShardEngine>>
 )
-    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
 {
     scope {
         let peer_workers = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -1723,7 +1944,7 @@ priv fn live_peer_worker(
     b2: std.sync.Mutex<Vec<ShardEngine>>,
     b3: std.sync.Mutex<Vec<ShardEngine>>
 )
-    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
 {
     while true {
         let fd_res = try peer_ch.recv()
@@ -1753,7 +1974,7 @@ pub fn serve_live_node(
     move node: LiveNode,
     pg_workers: u64
 )
-    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
 {
     let LiveNode { meta, c0, c1, c2, c3, b0, b1, b2, b3 } = move node
     defer {

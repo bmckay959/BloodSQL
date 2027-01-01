@@ -566,6 +566,44 @@ pub fn col_stripes_select_rows(
     res
 }
 
+priv fn stripe_attach_bcol(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, raw: [u8]) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let res: Result<u64, DbError> = bucket.with { mut cts =>
+        try {
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    break cts[i].attach_raw_bcol(raw)?
+                }
+            } else {
+                fail .TableNotFound { name: table.clone() }
+            }
+        }
+    }
+    match res { .Ok(v) => v, .Err(e) => fail e }
+}
+
+/// Direct Transfusion: attaches a pre-encoded `.bcol` file directly to a columnar table with zero re-encoding!
+pub fn col_stripes_attach_bcol(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    raw: [u8]
+) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    if slot == 0 { stripe_attach_bcol(c0, want, table, raw)? }
+    else if slot == 1 { stripe_attach_bcol(c1, want, table, raw)? }
+    else if slot == 2 { stripe_attach_bcol(c2, want, table, raw)? }
+    else { stripe_attach_bcol(c3, want, table, raw)? }
+}
+
 priv fn stripe_warm_parts(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, filters: Vec<PredFilter>, pin: bool) -> (u64, u64)
     needs { std.sys.Fs, ObjectStore }
     fails { DbError }

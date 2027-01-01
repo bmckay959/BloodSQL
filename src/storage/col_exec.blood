@@ -365,6 +365,113 @@ pub fn ColumnTable.flush_part(mut tbl: ColumnTable) -> Option<u64>
     .Some(file_size)
 }
 
+/// Direct Transfusion (`FORMAT = 'bcol'`): validates a pre-built `.bcol` file's magic, CRC32C,
+/// and schema column count, writes/uploads it atomically, and attaches it directly to `tbl.parts`
+/// with ZERO row parsing or Zstd decompression/re-encoding!
+pub fn ColumnTable.attach_raw_bcol(mut tbl: ColumnTable, raw: [u8]) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if raw.len() < 26 {
+        fail .MalformedSql { msg: "invalid .bcol file: too short" }
+    }
+    let magic = bcol_magic()
+    if raw[0] != magic[0] || raw[1] != magic[1] || raw[2] != magic[2] || raw[3] != magic[3] {
+        fail .MalformedSql { msg: "invalid .bcol file: bad magic header" }
+    }
+    let r = std.bytes.Reader.new(raw)
+    let _ = r.skip(6) // magic(4) + version(2)
+    let .Some(row_count) = r.u64_be() else { fail .MalformedSql { msg: "corrupt .bcol row_count" } }
+    let .Some(col_cnt_u) = r.u32_be() else { fail .MalformedSql { msg: "corrupt .bcol col_count" } }
+    let col_cnt = col_cnt_u.to_u64()
+    if col_cnt != tbl.columns.len() {
+        fail .MalformedSql { msg: ".bcol column count ($col_cnt) does not match table '${tbl.name}' (${tbl.columns.len()})" }
+    }
+    let .Some(want_crc) = r.u32_be() else { fail .MalformedSql { msg: "corrupt .bcol crc" } }
+    let .Some(meta_len_u) = r.u32_be() else { fail .MalformedSql { msg: "corrupt .bcol meta_len" } }
+    let meta_len = meta_len_u.to_u64()
+    let .Some(meta_slice) = r.take(meta_len) else { fail .MalformedSql { msg: "truncated .bcol metadata" } }
+    if std.hash.crc32c(meta_slice) != want_crc {
+        fail .MalformedSql { msg: "invalid .bcol metadata CRC32C checksum" }
+    }
+    let mr = std.bytes.Reader.new(meta_slice)
+    let cur_off: u64 = 26 + meta_len
+    let zones: Vec<ColZoneMeta> = []
+    let empty_ints: Vec<Vec<i64>> = []
+    let empty_dicts: Vec<DictColumn> = []
+    let total_raw: u64 = 0
+    for _c in 0..col_cnt {
+        let .Some(ct_b) = mr.u8() else { fail .MalformedSql { msg: "truncated .bcol zone" } }
+        let .Some(cd_b) = mr.u8() else { fail .MalformedSql { msg: "truncated .bcol zone" } }
+        let .Some(comp_len) = mr.u64_be() else { fail .MalformedSql { msg: "truncated .bcol zone" } }
+        let .Some(raw_len) = mr.u64_be() else { fail .MalformedSql { msg: "truncated .bcol zone" } }
+        let .Some(min_u) = mr.u64_be() else { fail .MalformedSql { msg: "truncated .bcol zone" } }
+        let .Some(max_u) = mr.u64_be() else { fail .MalformedSql { msg: "truncated .bcol zone" } }
+        let .Some(sum_u) = mr.u64_be() else { fail .MalformedSql { msg: "truncated .bcol zone" } }
+        let .Some(dist_c) = mr.u64_be() else { fail .MalformedSql { msg: "truncated .bcol zone" } }
+        if cur_off + comp_len > raw.len() {
+            fail .MalformedSql { msg: "truncated .bcol column payload" }
+        }
+        total_raw += raw_len
+        zones.push(ColZoneMeta {
+            col_type: if ct_b == 0 { ColType.Int64 } else { ColType.Text },
+            codec: if cd_b == 0 { CompressionCodec.Zstd } else { CompressionCodec.None },
+            offset: cur_off,
+            comp_len: comp_len,
+            raw_len: raw_len,
+            min_i64: min_u.to_i64(),
+            max_i64: max_u.to_i64(),
+            sum_i64: sum_u.to_i64(),
+            min_str: "",
+            max_str: "\u{007f}",
+            distinct_count: dist_c,
+        })
+        cur_off += comp_len
+        empty_ints.push([])
+        empty_dicts.push(DictColumn { dict: [], ids: [] })
+    }
+
+    std.sys.Fs.make_dir_all(tbl.data_dir) catch { e => fail io_err(e) }
+    let part_id = tbl.next_part_id
+    tbl.next_part_id += 1
+    let path = std.path.join(tbl.data_dir, "${tbl.name}_p$part_id.bcol")
+    let del_path = std.path.join(tbl.data_dir, "${tbl.name}_p$part_id.del")
+    let remote_key = col_part_remote_key(tbl.name, tbl.remote_scope, part_id)
+    let use_cold_only = !(tbl.config.cold_tier is .None) && tbl.config.cold_only
+    let tier = if use_cold_only {
+        ObjectStore.put_object(remote_key, raw)?
+        PartTier.Remote
+    } else {
+        std.sys.Fs.write_atomic(path, raw) catch { e => fail io_err(e) }
+        PartTier.Local
+    }
+    tbl.rev += 1
+    tbl.access_seq += 1
+    tbl.parts.push(ColumnPart {
+        id: part_id,
+        path: path,
+        del_path: del_path,
+        remote_key: remote_key,
+        tier: tier,
+        last_used_seq: tbl.access_seq,
+        pinned: false,
+        remote_synced: use_cold_only,
+        row_count: row_count,
+        file_bytes: raw.len(),
+        raw_bytes: total_raw,
+        zones: zones,
+        int_cols: empty_ints,
+        dict_cols: empty_dicts,
+        deleted: [],
+        deleted_count: 0,
+    })
+    if !use_cold_only {
+        enforce_tier_policy(mut tbl)?
+    }
+    save_col_manifest_buckets(tbl, .Some(part_manifest_bucket(part_id)))?
+    row_count
+}
+
 pub struct ColumnStorageStats {
     pub total_rows: u64,
     pub dead_rows: u64,

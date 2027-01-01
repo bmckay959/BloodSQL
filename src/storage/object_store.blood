@@ -286,7 +286,7 @@ pub layer ObjectStore.Mem: ObjectStore {
 }
 
 /// Extracts normalized `host[:port]` authority from an `http://` or `https://` endpoint URL.
-priv fn s3_host_from_endpoint(endpoint: str) -> str fails { DbError } {
+pub fn s3_host_from_endpoint(endpoint: str) -> str fails { DbError } {
     let trimmed = endpoint.trim()
     let no_trail = if trimmed.ends_with("/") { trimmed[0..trimmed.len() - 1].clone() } else { trimmed.clone() }
     let after_scheme = if no_trail.starts_with("https://") {
@@ -307,7 +307,7 @@ priv fn s3_host_from_endpoint(endpoint: str) -> str fails { DbError } {
     host_part
 }
 
-priv fn s3_base_url(endpoint: str) -> str {
+pub fn s3_base_url(endpoint: str) -> str {
     let t = endpoint.trim()
     if t.ends_with("/") { t[0..t.len() - 1].clone() } else { t.clone() }
 }
@@ -335,10 +335,11 @@ priv fn s3_now_timestamp() -> std.time.Timestamp needs { std.sys.Clock } fails {
     }
 }
 
-priv fn s3_sign_request(
+pub fn s3_sign_request_with_query(
     cfg: S3Config,
     method: str,
     path: str,
+    query: Vec<(str, str)>,
     host: str,
     extra_headers: Vec<(str, str)>,
     body: [u8]
@@ -363,7 +364,7 @@ priv fn s3_sign_request(
     let input = s3.sigv4.SignInput {
         method: method.clone(),
         path: path.clone(),
-        query: [],
+        query: query.clone(),
         headers: headers,
         payload: s3.sigv4.hash_payload(body),
         timestamp: ts,
@@ -371,6 +372,20 @@ priv fn s3_sign_request(
     s3.sigv4.sign(creds, scope, input, s3.sigv4.PathEncoding.Single) catch {
         e => fail .Io { msg: "S3 SigV4 sign failed: ${std.text.show(e)}" }
     }
+}
+
+priv fn s3_sign_request(
+    cfg: S3Config,
+    method: str,
+    path: str,
+    host: str,
+    extra_headers: Vec<(str, str)>,
+    body: [u8]
+) -> s3.sigv4.SignedHeaders
+    needs { std.sys.Clock, crypto.Crypto }
+    fails { DbError }
+{
+    s3_sign_request_with_query(cfg, method, path, [], host, extra_headers, body)?
 }
 
 /// Real S3-compatible Object Store layer (Cloudflare R2 by default, plus AWS S3 / MinIO / Tigris).

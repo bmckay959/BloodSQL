@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Permanent BloodSQL live multi-process E2E & mock-S3 HTTP regression suite."""
 from __future__ import annotations
+import hashlib
 import http.server
 import os
 import shutil
@@ -10,6 +11,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -191,6 +193,26 @@ def start_mock_s3():
             self.end_headers()
 
         def do_GET(self):
+            parts = urllib.parse.urlsplit(self.path)
+            qs = urllib.parse.parse_qs(parts.query)
+            if qs.get("list-type") == ["2"]:
+                bkt_pfx = parts.path.rstrip("/") + "/"
+                pfx = qs.get("prefix", [""])[0]
+                full_pfx = bkt_pfx + pfx
+                items = []
+                with state.lock:
+                    for k in sorted(state.objects.keys()):
+                        if k.startswith(full_pfx):
+                            rel = k[len(bkt_pfx):]
+                            etag = hashlib.md5(state.objects[k]).hexdigest()
+                            items.append(f"<Contents><Key>{rel}</Key><ETag>\"{etag}\"</ETag></Contents>")
+                xml = ("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult>" + "".join(items) + "</ListBucketResult>").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(xml)))
+                self.end_headers()
+                self.wfile.write(xml)
+                return
             with state.lock:
                 data = state.objects.get(self.path)
             if data is None:
@@ -585,6 +607,166 @@ def test_presplit_hash_sharding_multi_primary_r2_and_ro_replica(tmp: str):
         srv.shutdown()
 
 
+def test_transfusions_separate_intake_bucket_and_preshard(tmp: str):
+    # Completely separate mock S3 servers: one for DB cold-tier storage, one for external Transfusion intake!
+    data_srv, data_s3_port, _data_s3 = start_mock_s3()
+    intake_srv, intake_s3_port, intake_s3 = start_mock_s3()
+    pg1, peer1 = free_port(), free_port()
+    pg2, peer2 = free_port(), free_port()
+    procs = []
+    data_s3_args = [
+        "--s3-endpoint", f"http://127.0.0.1:{data_s3_port}",
+        "--s3-bucket", "db-cold-data", "--s3-region", "auto",
+        "--s3-access-key", "db_ak", "--s3-secret-key", "db_sk", "--cache-mb", "16",
+    ]
+    try:
+        p1 = subprocess.Popen([
+            BIN, "start", "--data", os.path.join(tmp, "tf_n1"),
+            "--pg-port", str(pg1), "--peer-port", str(peer1), *data_s3_args,
+        ], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        procs.append(p1)
+        wait_port(pg1)
+        wait_port(peer1)
+
+        p2 = subprocess.Popen([
+            BIN, "start", "--data", os.path.join(tmp, "tf_n2"),
+            "--pg-port", str(pg2), "--peer-port", str(peer2),
+            "--join", f"127.0.0.1:{peer1}", *data_s3_args,
+        ], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        procs.append(p2)
+        wait_port(pg2)
+        time.sleep(0.25)
+
+        c1 = pg_connect(pg1)
+        assert pg_query(
+            c1,
+            "CREATE TABLE tf_ev (id BIGINT, tenant TEXT, amt BIGINT) ENGINE = COLUMNAR SHARD BY HASH(id) WITH (part_rows = 10)",
+        )[3] is None
+        assert pg_query(c1, "PRESPLIT TABLE tf_ev INTO 4 SHARDS")[3] is None
+
+        # Use `bloodsql preshard` CLI helper to split 40 rows (id=1..40, amt=10..400, sum=8200) into 4 shard dirs
+        raw_csv = os.path.join(tmp, "raw_events.csv")
+        staged_dir = os.path.join(tmp, "staged_events")
+        with open(raw_csv, "w") as f:
+            f.write("id,tenant,amt\n")
+            for i in range(1, 41):
+                f.write(f"{i},t{i % 4},{i * 10}\n")
+
+        ps_r = subprocess.run([
+            BIN, "preshard", "--input", raw_csv, "--out-dir", staged_dir,
+            "--shards", "4", "--shard-col", "0", "--header",
+        ], capture_output=True, text=True)
+        assert ps_r.returncode == 0 and "Pre-sharded 40 row(s)" in ps_r.stdout, ps_r.stdout + ps_r.stderr
+
+        # Upload pre-sharded files into the SEPARATE intake bucket under `events/shard_<i>/batch_0001.csv`
+        uploaded = 0
+        for s_idx in range(4):
+            fp = os.path.join(staged_dir, f"shard_{s_idx}", "batch_0001.csv")
+            if os.path.exists(fp):
+                with open(fp, "rb") as f:
+                    body = f.read()
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{intake_s3_port}/intake-bkt/events/shard_{s_idx}/batch_0001.csv",
+                    data=body,
+                    method="PUT",
+                )
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    assert resp.status == 200
+                uploaded += 1
+        assert uploaded == 4
+
+        # Create Transfusion pointing to the separate intake bucket + credentials!
+        create_tf = (
+            f"CREATE TRANSFUSION ev_pipe INTO tf_ev WITH ("
+            f"endpoint = 'http://127.0.0.1:{intake_s3_port}', "
+            f"bucket = 'intake-bkt', prefix = 'events', region = 'auto', "
+            f"access_key = 'intake_ak', secret_key = 'super_secret_intake_key', "
+            f"format = 'csv', header = true, sharded = 'by_shard', "
+            f"poll_interval_s = 60, on_complete = 'delete')"
+        )
+        _, _, ctag, cerr = pg_query(c1, create_tf)
+        assert cerr is None and "CREATE TRANSFUSION ev_pipe" in (ctag or ""), (ctag, cerr)
+
+        # Trigger immediate zero-hop cluster-wide Transfusion across both node1 and node2!
+        _, _, rtag, rerr = pg_query(c1, "RUN TRANSFUSION ev_pipe")
+        assert rerr is None and "files=4 rows=40" in (rtag or ""), (rtag, rerr)
+
+        # Verify exact distributed totals across both Primary nodes
+        assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM tf_ev")[1] == [["40", "8200"]]
+
+        # Verify intake bucket objects were deleted (`on_complete = 'delete'`)
+        with intake_s3.lock:
+            assert len(intake_s3.objects) == 0, f"expected intake objects deleted, remaining={list(intake_s3.objects.keys())}"
+
+        # Re-uploading an identical object & re-running must ingest 0 duplicate rows (exactly-once ledger!)
+        fp0 = os.path.join(staged_dir, "shard_0", "batch_0001.csv")
+        with open(fp0, "rb") as f:
+            urllib.request.urlopen(urllib.request.Request(
+                f"http://127.0.0.1:{intake_s3_port}/intake-bkt/events/shard_0/batch_0001.csv",
+                data=f.read(), method="PUT",
+            ), timeout=3).read()
+        _, _, rtag2, rerr2 = pg_query(c1, "RUN TRANSFUSION ev_pipe")
+        assert rerr2 is None and "files=0 rows=0" in (rtag2 or ""), (rtag2, rerr2)
+        assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM tf_ev")[1] == [["40", "8200"]]
+
+        # SHOW TRANSFUSIONS merges stats across node1+node2 and NEVER exposes secret_key!
+        _, tf_rows, _, tf_err = pg_query(c1, "SHOW TRANSFUSIONS")
+        assert tf_err is None and len(tf_rows) == 1, (tf_rows, tf_err)
+        row_flat = " ".join(str(x) for x in tf_rows[0])
+        assert "super_secret_intake_key" not in row_flat, row_flat
+        assert tf_rows[0][0] == "ev_pipe" and tf_rows[0][1] == "tf_ev" and tf_rows[0][2] == "intake-bkt", tf_rows[0]
+        assert tf_rows[0][6] == "active" and tf_rows[0][9] == "4" and tf_rows[0][11] == "40", tf_rows[0]
+
+        # Direct .bcol Transfusion: grab a real .bcol file produced on disk by node1 and attach it to a fresh table!
+        bcol_files = []
+        for root, _dirs, files in os.walk(os.path.join(tmp, "tf_n1")):
+            for fn in files:
+                if fn.endswith(".bcol"):
+                    bcol_files.append(os.path.join(root, fn))
+        assert len(bcol_files) >= 1, "expected at least one local .bcol file"
+        with open(bcol_files[0], "rb") as f:
+            bcol_bytes = f.read()
+        assert pg_query(c1, "CREATE TABLE tf_direct (id BIGINT, tenant TEXT, amt BIGINT) ENGINE = COLUMNAR SHARD BY HASH(id)")[3] is None
+        urllib.request.urlopen(urllib.request.Request(
+            f"http://127.0.0.1:{intake_s3_port}/intake-bkt/bcol_drop/n1/part_direct.bcol",
+            data=bcol_bytes, method="PUT",
+        ), timeout=3).read()
+        assert pg_query(
+            c1,
+            f"CREATE TRANSFUSION bcol_pipe INTO tf_direct WITH ("
+            f"endpoint = 'http://127.0.0.1:{intake_s3_port}', bucket = 'intake-bkt', prefix = 'bcol_drop', "
+            f"access_key = 'intake_ak', secret_key = 'bcol_sk', format = 'bcol', sharded = 'by_node', "
+            f"poll_interval_s = 60, on_complete = 'keep')",
+        )[3] is None
+        _, _, btag, berr = pg_query(c1, "RUN TRANSFUSION bcol_pipe")
+        assert berr is None and "files=1" in (btag or ""), (btag, berr)
+        direct_cnt = int(pg_query(c1, "SELECT COUNT(*) FROM tf_direct")[1][0][0])
+        assert direct_cnt > 0, f"expected rows from direct .bcol attach, got {direct_cnt}"
+
+        # PAUSE / RESUME / DROP lifecycle
+        assert pg_query(c1, "PAUSE TRANSFUSION ev_pipe")[3] is None
+        tfs_p = {r[0]: r for r in pg_query(c1, "SHOW TRANSFUSIONS")[1]}
+        assert tfs_p["ev_pipe"][6] == "paused", tfs_p
+        assert pg_query(c1, "RESUME TRANSFUSION ev_pipe")[3] is None
+        tfs_r = {r[0]: r for r in pg_query(c1, "SHOW TRANSFUSIONS")[1]}
+        assert tfs_r["ev_pipe"][6] == "active", tfs_r
+        assert pg_query(c1, "DROP TRANSFUSION ev_pipe")[3] is None
+        assert pg_query(c1, "DROP TRANSFUSION bcol_pipe")[3] is None
+        assert pg_query(c1, "SHOW TRANSFUSIONS")[1] == []
+        c1.close()
+        print("[PASS] E2E Suite 5: BloodSQL Transfusions (Separate Intake Bucket, preshard CLI, Zero-Hop 2-Primary CSV, Exactly-Once Ledger, Direct .bcol Attach, Lifecycle)")
+    finally:
+        for p in procs:
+            p.terminate()
+        for p in procs:
+            try:
+                p.wait(timeout=3)
+            except Exception:
+                p.kill()
+        data_srv.shutdown()
+        intake_srv.shutdown()
+
+
 def main():
     assert os.path.exists(BIN), f"build ./bloodsql first: {BIN}"
     tmp = tempfile.mkdtemp(prefix="bloodsql_e2e_")
@@ -593,6 +775,7 @@ def main():
         test_real_http_s3_and_pitr_restore(tmp)
         test_parallel_node_shards4(tmp)
         test_presplit_hash_sharding_multi_primary_r2_and_ro_replica(tmp)
+        test_transfusions_separate_intake_bucket_and_preshard(tmp)
         print("\nALL PERMANENT E2E & MOCK-S3 REGRESSION SUITES PASSED!")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

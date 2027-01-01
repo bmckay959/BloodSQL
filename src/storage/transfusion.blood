@@ -1,0 +1,963 @@
+namespace bloodsql
+
+// BloodSQL Transfusions — Zero-Hop Continuous Bulk Ingest from Separate R2/S3 Intake Buckets:
+//   - Separate intake bucket + dedicated credentials per Transfusion (isolated from cold-tier data bucket)
+//   - Pre-sharded zero-hop routing (`by_shard`: `<prefix>shard_<pos>/`, `by_node`: `<prefix>n<id>/`, or `auto`)
+//   - Formats: `csv`, `tsv`, `ndjson`, and `bcol` (Direct Transfusion — zero-CPU `.bcol` attach!)
+//   - Durable exactly-once ledger (`transfusions_ledger.bin`) + optional `on_complete = 'delete' | 'keep'`
+//   - SQL control: `CREATE TRANSFUSION`, `SHOW TRANSFUSIONS`, `RUN/PAUSE/RESUME/DROP TRANSFUSION`
+//   - Producer CLI helper: `bloodsql preshard --input data.csv --out-dir ./staged --shards N --shard-col 0 --hash`
+
+@derive(Copy, Eq)
+pub enum TransfusionFormat {
+    Csv,
+    Tsv,
+    Ndjson,
+    Bcol,
+}
+
+@derive(Copy, Eq)
+pub enum TransfusionShardMode {
+    ByShard,
+    ByNode,
+    Auto,
+}
+
+@derive(Copy, Eq)
+pub enum TransfusionComplete {
+    Keep,
+    Delete,
+}
+
+@derive(Eq)
+pub struct TransfusionSpec {
+    pub name: str,
+    pub table: str,
+    pub endpoint: str,
+    pub bucket: str,
+    pub region_name: str,
+    pub access_key: str,
+    pub secret_key: str,
+    pub prefix: str,
+    pub format: TransfusionFormat,
+    pub has_header: bool,
+    pub shard_mode: TransfusionShardMode,
+    pub poll_interval_s: u64,
+    pub on_complete: TransfusionComplete,
+    pub paused: bool,
+}
+
+@derive(Eq)
+pub struct TransfusionStats {
+    pub files_ok: u64,
+    pub files_err: u64,
+    pub rows_ingested: u64,
+    pub bytes_ingested: u64,
+    pub ticks_since_poll: u64,
+    pub last_error: str,
+}
+
+pub fn TransfusionStats.zero() -> TransfusionStats {
+    TransfusionStats {
+        files_ok: 0,
+        files_err: 0,
+        rows_ingested: 0,
+        bytes_ingested: 0,
+        ticks_since_poll: 0,
+        last_error: "",
+    }
+}
+
+pub struct TransfusionState {
+    pub specs: Vec<TransfusionSpec>,
+    pub stats: Map<str, TransfusionStats>,
+    pub ledger: Map<str, bool>,
+}
+
+pub fn TransfusionState.empty() -> TransfusionState {
+    TransfusionState {
+        specs: [],
+        stats: Map.new(),
+        ledger: Map.new(),
+    }
+}
+
+pub fn transfusion_format_name(f: TransfusionFormat) -> str {
+    match f {
+        .Csv => "csv"
+        .Tsv => "tsv"
+        .Ndjson => "ndjson"
+        .Bcol => "bcol"
+    }
+}
+
+pub fn transfusion_shard_mode_name(m: TransfusionShardMode) -> str {
+    match m {
+        .ByShard => "by_shard"
+        .ByNode => "by_node"
+        .Auto => "auto"
+    }
+}
+
+pub fn transfusion_complete_name(c: TransfusionComplete) -> str {
+    match c {
+        .Keep => "keep"
+        .Delete => "delete"
+    }
+}
+
+priv fn tf_push_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_be(s.len().to_u32())
+    b.push_str(s)
+}
+
+priv fn tf_read_str(mut r: std.bytes.Reader) -> str fails { DbError } {
+    let .Some(n) = r.u32_be() else { fail .CorruptWal { at: 0 } }
+    let .Some(sl) = r.take(n.to_u64()) else { fail .CorruptWal { at: 0 } }
+    std.bytes.to_str(sl) catch { _ => fail .CorruptWal { at: 0 } }
+}
+
+/// Serializes `Vec<TransfusionSpec>` with CRC32C framing for disk persistence & peer sync.
+pub fn encode_transfusions_bytes(specs: Vec<TransfusionSpec>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(specs.len().to_u32())
+    for i in 0..specs.len() {
+        let s = specs[i]
+        tf_push_str(mut b, s.name)
+        tf_push_str(mut b, s.table)
+        tf_push_str(mut b, s.endpoint)
+        tf_push_str(mut b, s.bucket)
+        tf_push_str(mut b, s.region_name)
+        tf_push_str(mut b, s.access_key)
+        tf_push_str(mut b, s.secret_key)
+        tf_push_str(mut b, s.prefix)
+        let fb: u8 = match s.format { .Csv => 0, .Tsv => 1, .Ndjson => 2, .Bcol => 3 }
+        b.push_byte(fb)
+        b.push_byte(if s.has_header { 1 } else { 0 })
+        let sb: u8 = match s.shard_mode { .ByShard => 0, .ByNode => 1, .Auto => 2 }
+        b.push_byte(sb)
+        b.push_u64_be(s.poll_interval_s)
+        b.push_byte(if s.on_complete is .Delete { 1 } else { 0 })
+        b.push_byte(if s.paused { 1 } else { 0 })
+    }
+    let crc = std.hash.crc32c(b.view_of())
+    let out = std.bytes.Bytes.with_capacity(8 + b.len())
+    out.push_u32_be(crc)
+    out.push_u32_be(b.len().to_u32())
+    out.push_bytes(b.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_transfusions_bytes(raw: [u8]) -> Option<Vec<TransfusionSpec>> fails { DbError } {
+    if raw.len() < 8 { return .None }
+    let want_crc = std.bytes.load_u32_be(raw, 0)
+    let blen = std.bytes.load_u32_be(raw, 4).to_u64()
+    if raw.len() != 8 + blen { return .None }
+    let rf = std.bytes.Reader.new(raw)
+    let _ = rf.skip(8)
+    let .Some(body) = rf.take(blen) else { return .None }
+    if std.hash.crc32c(body) != want_crc { return .None }
+    let r = std.bytes.Reader.new(body)
+    let .Some(cnt) = r.u32_be() else { return .None }
+    let out: Vec<TransfusionSpec> = []
+    for _i in 0..cnt.to_u64() {
+        let name = tf_read_str(mut r)?
+        let table = tf_read_str(mut r)?
+        let endpoint = tf_read_str(mut r)?
+        let bucket = tf_read_str(mut r)?
+        let region_name = tf_read_str(mut r)?
+        let access_key = tf_read_str(mut r)?
+        let secret_key = tf_read_str(mut r)?
+        let prefix = tf_read_str(mut r)?
+        let .Some(fb) = r.u8() else { return .None }
+        let .Some(hb) = r.u8() else { return .None }
+        let .Some(sb) = r.u8() else { return .None }
+        let .Some(poll_s) = r.u64_be() else { return .None }
+        let .Some(cb) = r.u8() else { return .None }
+        let .Some(pb) = r.u8() else { return .None }
+        let fmt = if fb == 1 { TransfusionFormat.Tsv }
+            else if fb == 2 { TransfusionFormat.Ndjson }
+            else if fb == 3 { TransfusionFormat.Bcol }
+            else { TransfusionFormat.Csv }
+        let sm = if sb == 1 { TransfusionShardMode.ByNode }
+            else if sb == 2 { TransfusionShardMode.Auto }
+            else { TransfusionShardMode.ByShard }
+        out.push(TransfusionSpec {
+            name: name,
+            table: table,
+            endpoint: endpoint,
+            bucket: bucket,
+            region_name: region_name,
+            access_key: access_key,
+            secret_key: secret_key,
+            prefix: prefix,
+            format: fmt,
+            has_header: hb != 0,
+            shard_mode: sm,
+            poll_interval_s: poll_s,
+            on_complete: if cb == 1 { TransfusionComplete.Delete } else { TransfusionComplete.Keep },
+            paused: pb != 0,
+        })
+    }
+    .Some(out)
+}
+
+pub fn save_transfusions_file(data_dir: str, specs: Vec<TransfusionSpec>)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let out = encode_transfusions_bytes(specs)
+    let path = std.path.join(data_dir, "transfusions.bin")
+    std.sys.Fs.write_atomic(path, out.view_of()) catch { e => fail io_err(e) }
+}
+
+pub fn load_transfusions_file(data_dir: str) -> Vec<TransfusionSpec>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let path = std.path.join(data_dir, "transfusions.bin")
+    let ex = std.sys.Fs.exists(path) catch { e => fail io_err(e) }
+    if !ex { return [] }
+    let raw = std.sys.Fs.read(path) catch { e => fail io_err(e) }
+    (decode_transfusions_bytes(raw.view_of())?) ?? []
+}
+
+pub fn append_transfusion_ledger(data_dir: str, ledger_key: str) needs { std.sys.Fs } {
+    let path = std.path.join(data_dir, "transfusions_ledger.log")
+    let existing: Vec<u8> = match try std.sys.Fs.read(path) {
+        .Ok(raw) => raw
+        .Err(_) => []
+    }
+    let b = std.bytes.Bytes.with_capacity(existing.len() + ledger_key.len() + 2)
+    b.push_bytes(existing.view_of())
+    b.push_str("$ledger_key\n")
+    let wr = try std.sys.Fs.write_atomic(path, b.view_of())
+    if wr is .Err(e) { let _ = e }
+}
+
+pub fn load_transfusion_ledger(data_dir: str) -> Map<str, bool> needs { std.sys.Fs } {
+    let out: Map<str, bool> = Map.new()
+    let path = std.path.join(data_dir, "transfusions_ledger.log")
+    let raw: Vec<u8> = match try std.sys.Fs.read(path) {
+        .Ok(v) => v
+        .Err(_) => return out
+    }
+    let txt = std.bytes.to_str(raw.view_of()) ?? ""
+    let lines = txt.split("\n")
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if !ln.is_empty() { out.insert(ln.clone(), true) }
+    }
+    out
+}
+
+pub fn load_transfusion_state(data_dir: str) -> TransfusionState
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let specs = load_transfusions_file(data_dir)?
+    let ledger = load_transfusion_ledger(data_dir)
+    TransfusionState { specs: specs, stats: Map.new(), ledger: ledger }
+}
+
+/// Parses `CREATE TRANSFUSION <name> INTO <table> WITH (key = val, ...)`.
+pub fn parse_create_transfusion_sql(sql_clean: str) -> TransfusionSpec fails { DbError } {
+    let low = std.text.ascii_lower_str(sql_clean)
+    if !low.starts_with("create transfusion ") {
+        fail .MalformedSql { msg: "expected CREATE TRANSFUSION <name> INTO <table> WITH (...)" }
+    }
+    let into_pos = low.find(" into ") catch {
+        _ => fail .MalformedSql { msg: "expected INTO <table> in CREATE TRANSFUSION" }
+    }
+    let name = sql_clean[19..into_pos].trim().clone()
+    if name.is_empty() { fail .MalformedSql { msg: "missing transfusion name" } }
+    let after_into = sql_clean[into_pos + 6..sql_clean.len()].trim()
+    let ai_low = std.text.ascii_lower_str(after_into)
+    let wpos = ai_low.find(" with") catch {
+        _ => fail .MalformedSql { msg: "expected WITH (...) options in CREATE TRANSFUSION" }
+    }
+    let table = after_into[0..wpos].trim().clone()
+    if table.is_empty() { fail .MalformedSql { msg: "missing target table in CREATE TRANSFUSION" } }
+    let op = after_into.find_from("(", wpos) catch { _ => fail .MalformedSql { msg: "missing '(' in WITH (...)" } }
+    let cp = after_into.find_from(")", op) catch { _ => fail .MalformedSql { msg: "missing ')' in WITH (...)" } }
+    let opts_raw = after_into[op + 1..cp]
+    let items = split_top_level_commas_balanced(opts_raw)
+
+    let endpoint = ""
+    let bucket = ""
+    let region_name = "auto"
+    let access_key = ""
+    let secret_key = ""
+    let prefix = ""
+    let fmt = TransfusionFormat.Csv
+    let has_header = false
+    let shard_mode = TransfusionShardMode.ByShard
+    let poll_s: u64 = 15
+    let on_complete = TransfusionComplete.Keep
+
+    for i in 0..items.len() {
+        let it = items[i].trim()
+        if it.is_empty() { continue }
+        let eq = it.find("=") catch { _ => fail .MalformedSql { msg: "expected key = value in WITH: $it" } }
+        let k = std.text.ascii_lower_str(it[0..eq].trim())
+        let v = parse_sql_literal(it[eq + 1..it.len()])
+        let vl = std.text.ascii_lower_str(v)
+        if k == "endpoint" || k == "s3_endpoint" { endpoint = v }
+        else if k == "bucket" || k == "s3_bucket" { bucket = v }
+        else if k == "region" || k == "s3_region" { region_name = v }
+        else if k == "access_key" || k == "s3_access_key" { access_key = v }
+        else if k == "secret_key" || k == "s3_secret_key" { secret_key = v }
+        else if k == "prefix" { prefix = v }
+        else if k == "format" {
+            if vl == "csv" { fmt = TransfusionFormat.Csv }
+            else if vl == "tsv" { fmt = TransfusionFormat.Tsv }
+            else if vl == "ndjson" || vl == "jsonl" { fmt = TransfusionFormat.Ndjson }
+            else if vl == "bcol" { fmt = TransfusionFormat.Bcol }
+            else { fail .MalformedSql { msg: "unsupported transfusion format '$v' (expected csv, tsv, ndjson, bcol)" } }
+        } else if k == "header" {
+            has_header = vl == "true" || vl == "1" || vl == "yes"
+        } else if k == "sharded" || k == "shard_mode" {
+            if vl == "by_shard" || vl == "shard" { shard_mode = TransfusionShardMode.ByShard }
+            else if vl == "by_node" || vl == "node" { shard_mode = TransfusionShardMode.ByNode }
+            else if vl == "auto" || vl == "false" || vl == "none" { shard_mode = TransfusionShardMode.Auto }
+            else { fail .MalformedSql { msg: "unsupported sharded mode '$v' (expected by_shard, by_node, auto)" } }
+        } else if k == "poll_interval_s" || k == "poll_s" {
+            let p: Option<u64> = try std.num.parse_u64(v)
+            let pv = p ?? 15
+            poll_s = if pv < 1 { 1 } else { pv }
+        } else if k == "on_complete" {
+            if vl == "delete" { on_complete = TransfusionComplete.Delete }
+            else if vl == "keep" { on_complete = TransfusionComplete.Keep }
+            else { fail .MalformedSql { msg: "unsupported on_complete '$v' (expected keep or delete)" } }
+        } else {
+            fail .MalformedSql { msg: "unknown CREATE TRANSFUSION option '$k'" }
+        }
+    }
+    if endpoint.is_empty() || bucket.is_empty() {
+        fail .MalformedSql { msg: "CREATE TRANSFUSION requires separate intake bucket 'endpoint' and 'bucket'" }
+    }
+    // Normalize prefix to have trailing '/' when non-empty
+    let norm_prefix = if prefix.is_empty() {
+        ""
+    } else {
+        let p1 = if prefix.starts_with("/") { prefix[1..prefix.len()].clone() } else { prefix.clone() }
+        if p1.ends_with("/") { p1 } else { "$p1/" }
+    }
+    TransfusionSpec {
+        name: name,
+        table: table,
+        endpoint: endpoint,
+        bucket: bucket,
+        region_name: region_name,
+        access_key: access_key,
+        secret_key: secret_key,
+        prefix: norm_prefix,
+        format: fmt,
+        has_header: has_header,
+        shard_mode: shard_mode,
+        poll_interval_s: poll_s,
+        on_complete: on_complete,
+        paused: false,
+    }
+}
+
+priv fn tf_s3_cfg(spec: TransfusionSpec) -> S3Config {
+    S3Config {
+        endpoint: spec.endpoint.clone(),
+        bucket: spec.bucket.clone(),
+        region_name: spec.region_name.clone(),
+        access_key: spec.access_key.clone(),
+        secret_key: spec.secret_key.clone(),
+        prefix: "",
+        cache_bytes: 0,
+        disk_cache_dir: "",
+    }
+}
+
+/// Parses S3/R2 `ListObjectsV2` XML response into `(key, etag)` pairs.
+pub fn parse_s3_list_xml(xml: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let pos: u64 = 0
+    while pos < xml.len() {
+        let cstart_res = try xml.find_from("<Contents>", pos)
+        let .Ok(cstart) = cstart_res else { break }
+        let cend_res = try xml.find_from("</Contents>", cstart)
+        let .Ok(cend) = cend_res else { break }
+        let block = xml[cstart..cend]
+        let key_s = match try block.find("<Key>") {
+            .Ok(ks) => match try block.find_from("</Key>", ks + 5) {
+                .Ok(ke) => block[ks + 5..ke].trim().clone()
+                .Err(_) => ""
+            }
+            .Err(_) => ""
+        }
+        let etag_s = match try block.find("<ETag>") {
+            .Ok(es) => match try block.find_from("</ETag>", es + 6) {
+                .Ok(ee) => block[es + 6..ee].trim().replace("&quot;", "").replace("\"", "")
+                .Err(_) => ""
+            }
+            .Err(_) => ""
+        }
+        if !key_s.is_empty() && !key_s.ends_with("/") {
+            out.push((key_s, etag_s))
+        }
+        pos = cend + 11
+    }
+    out
+}
+
+/// Lists objects under `full_prefix` in the Transfusion's dedicated R2/S3 intake bucket using ListObjectsV2.
+pub fn transfusion_list_objects(spec: TransfusionSpec, full_prefix: str) -> Vec<(str, str)>
+    needs { http.Client, std.sys.Clock, crypto.Crypto }
+    fails { DbError }
+{
+    let cfg = tf_s3_cfg(spec)
+    let host = s3_host_from_endpoint(cfg.endpoint)?
+    let path = "/${cfg.bucket}"
+    let query: Vec<(str, str)> = [("list-type", "2"), ("prefix", full_prefix.clone())]
+    let empty: [u8; 0] = []
+    let url = "${s3_base_url(cfg.endpoint)}$path?list-type=2&prefix=$full_prefix"
+    let req0 = http.ClientRequest.get(url)
+    let req_final = if !cfg.access_key.is_empty() && !cfg.secret_key.is_empty() {
+        let signed = s3_sign_request_with_query(cfg, "GET", path, query, host, [], empty)?
+        let r1 = req0.with_header("x-amz-date", signed.amz_date) catch { _ => fail .Io { msg: "bad header" } }
+        let r2 = r1.with_header("x-amz-content-sha256", signed.content_sha256) catch { _ => fail .Io { msg: "bad header" } }
+        r2.with_header("authorization", signed.authorization) catch { _ => fail .Io { msg: "bad header" } }
+    } else {
+        req0
+    }
+    let resp = http.Client.execute(req_final) catch {
+        e => fail .Io { msg: "Transfusion ListObjectsV2 failed: ${e.describe()}" }
+    }
+    if !resp.is_ok() {
+        fail .Io { msg: "Transfusion ListObjectsV2 HTTP ${resp.status}" }
+    }
+    let xml = std.bytes.to_str(resp.bytes()) ?? ""
+    parse_s3_list_xml(xml)
+}
+
+pub fn transfusion_get_object(spec: TransfusionSpec, key: str) -> Vec<u8>
+    needs { http.Client, std.sys.Clock, crypto.Crypto }
+    fails { DbError }
+{
+    let cfg = tf_s3_cfg(spec)
+    let host = s3_host_from_endpoint(cfg.endpoint)?
+    let clean_key = if key.starts_with("/") { key[1..key.len()].clone() } else { key.clone() }
+    let path = "/${cfg.bucket}/$clean_key"
+    let url = "${s3_base_url(cfg.endpoint)}$path"
+    let empty: [u8; 0] = []
+    let req0 = http.ClientRequest.get(url)
+    let req_final = if !cfg.access_key.is_empty() && !cfg.secret_key.is_empty() {
+        let signed = s3_sign_request_with_query(cfg, "GET", path, [], host, [], empty)?
+        let r1 = req0.with_header("x-amz-date", signed.amz_date) catch { _ => fail .Io { msg: "bad header" } }
+        let r2 = r1.with_header("x-amz-content-sha256", signed.content_sha256) catch { _ => fail .Io { msg: "bad header" } }
+        r2.with_header("authorization", signed.authorization) catch { _ => fail .Io { msg: "bad header" } }
+    } else {
+        req0
+    }
+    let resp = http.Client.execute(req_final) catch {
+        e => fail .Io { msg: "Transfusion GET $key failed: ${e.describe()}" }
+    }
+    if !resp.is_ok() {
+        fail .Io { msg: "Transfusion GET $key HTTP ${resp.status}" }
+    }
+    resp.bytes().to_vec()
+}
+
+pub fn transfusion_delete_object(spec: TransfusionSpec, key: str)
+    needs { http.Client, std.sys.Clock, crypto.Crypto }
+    fails { DbError }
+{
+    let cfg = tf_s3_cfg(spec)
+    let host = s3_host_from_endpoint(cfg.endpoint)?
+    let clean_key = if key.starts_with("/") { key[1..key.len()].clone() } else { key.clone() }
+    let path = "/${cfg.bucket}/$clean_key"
+    let url = "${s3_base_url(cfg.endpoint)}$path"
+    let empty: [u8; 0] = []
+    let req0 = http.ClientRequest.delete(url)
+    let req_final = if !cfg.access_key.is_empty() && !cfg.secret_key.is_empty() {
+        let signed = s3_sign_request_with_query(cfg, "DELETE", path, [], host, [], empty)?
+        let r1 = req0.with_header("x-amz-date", signed.amz_date) catch { _ => fail .Io { msg: "bad header" } }
+        let r2 = r1.with_header("x-amz-content-sha256", signed.content_sha256) catch { _ => fail .Io { msg: "bad header" } }
+        r2.with_header("authorization", signed.authorization) catch { _ => fail .Io { msg: "bad header" } }
+    } else {
+        req0
+    }
+    let resp = http.Client.execute(req_final) catch {
+        e => fail .Io { msg: "Transfusion DELETE $key failed: ${e.describe()}" }
+    }
+    if !resp.is_ok() && resp.status != 204 && resp.status != 404 {
+        fail .Io { msg: "Transfusion DELETE $key HTTP ${resp.status}" }
+    }
+}
+
+/// Parses an NDJSON line (`{"col1": 1, "col2": "val"}`) into ordered row values matching `schema.columns`.
+priv fn parse_ndjson_line_for_schema(line: str, schema: TableSchema) -> Vec<str> {
+    let s = line.trim()
+    let fields: Map<str, str> = Map.new()
+    if s.len() >= 2 && s.starts_with("{") && s.ends_with("}") {
+        let inner = s[1..s.len() - 1]
+        let pairs = split_top_level_commas_balanced(inner)
+        for i in 0..pairs.len() {
+            let p = pairs[i].trim()
+            if (try p.find(":")) is .Ok(cp) {
+                let k_raw = p[0..cp].trim()
+                let k = if k_raw.len() >= 2 && k_raw.starts_with("\"") && k_raw.ends_with("\"") {
+                    k_raw[1..k_raw.len() - 1].clone()
+                } else { k_raw.clone() }
+                let v_raw = p[cp + 1..p.len()].trim()
+                let v = if v_raw.len() >= 2 && v_raw.starts_with("\"") && v_raw.ends_with("\"") {
+                    v_raw[1..v_raw.len() - 1].clone()
+                } else if std.text.ascii_lower_str(v_raw) == "null" {
+                    sql_null_sentinel()
+                } else {
+                    v_raw.clone()
+                }
+                fields.insert(std.text.ascii_lower_str(k), v)
+            }
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity(schema.columns.len())
+    for ci in 0..schema.columns.len() {
+        let ck = std.text.ascii_lower_str(schema.columns[ci])
+        out.push(fields.lookup(ck) ?? sql_null_sentinel())
+    }
+    out
+}
+
+/// Parses CSV/TSV/NDJSON object bytes into typed row batches.
+pub fn parse_transfusion_rows(raw: [u8], spec: TransfusionSpec, schema: TableSchema) -> Vec<Vec<str>> fails { DbError } {
+    if spec.format is .Ndjson {
+        let txt = std.bytes.to_str(raw) catch { _ => fail .MalformedSql { msg: "invalid utf8 in ndjson file" } }
+        let lines = txt.split("\n")
+        let out: Vec<Vec<str>> = []
+        for i in 0..lines.len() {
+            let ln = lines[i].trim()
+            if !ln.is_empty() {
+                out.push(parse_ndjson_line_for_schema(ln, schema))
+            }
+        }
+        return out
+    }
+    let delim: u8 = if spec.format is .Tsv { 9 } else { 44 } // '\t' or ','
+    let carry = std.bytes.Bytes.with_capacity(4096)
+    let skip_hdr = spec.has_header
+    let out: Vec<Vec<str>> = []
+    feed_copy_chunk(mut carry, raw, delim, mut skip_hdr, mut out)?
+    finish_copy_carry(mut carry, delim, mut skip_hdr, mut out)?
+    out
+}
+
+/// Computes the exact list of intake S3/R2 prefixes owned by `self_id` for zero-hop polling!
+pub fn transfusion_owned_prefixes(spec: TransfusionSpec, self_id: NodeId, cat: CatalogState) -> Vec<str> {
+    match spec.shard_mode {
+        .ByNode => ["${spec.prefix}n${self_id.raw}/"]
+        .ByShard => {
+            let out: Vec<str> = []
+            for i in 0..cat.shards.len() {
+                let r = cat.shards[i]
+                if r.primary == self_id {
+                    let p_pos = "${spec.prefix}shard_$i/"
+                    if !out.contains(p_pos) { out.push(p_pos) }
+                    let p_id = "${spec.prefix}shard_${r.id.raw}/"
+                    if !out.contains(p_id) { out.push(p_id) }
+                }
+            }
+            out
+        }
+        .Auto => [spec.prefix.clone()]
+    }
+}
+
+priv fn auto_node_owns_key(key: str, self_id: NodeId, cat: CatalogState) -> bool {
+    let primaries: Vec<NodeId> = []
+    for i in 0..cat.nodes.len() {
+        if cat.nodes[i].role is .PrimaryCapable {
+            primaries.push(cat.nodes[i].id)
+        }
+    }
+    if primaries.len() <= 1 { return true }
+    let h = std.hash.crc32c(std.bytes.of_str(key).view_of()).to_u64()
+    primaries[h % primaries.len()] == self_id
+}
+
+/// Executes one poll & ingest cycle of `spec` on the local Primary node (0-hop for `by_shard` & `by_node`!).
+/// Returns `(files_ingested, rows_ingested)`.
+pub fn run_transfusion_local(
+    meta_lock: std.sync.Mutex<LiveMeta>,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    spec: TransfusionSpec
+) -> (u64, u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
+{
+    let (self_id, self_role, data_dir, cat, schema_opt) = meta_lock.with { m =>
+        (m.node_id, m.role, m.data_dir.clone(), m.catalog.clone(), find_live_schema(m.schemas, spec.table))
+    }
+    if self_role is .ReadOnly { return (0, 0) }
+    let .Some(schema) = schema_opt else {
+        meta_lock.with { mut m =>
+            let st = m.transfusions.stats.lookup(spec.name) ?? TransfusionStats.zero()
+            st.last_error = "target table '${spec.table}' not found"
+            m.transfusions.stats.insert(spec.name.clone(), st)
+        }
+        return (0, 0)
+    }
+
+    let prefixes = transfusion_owned_prefixes(spec, self_id, cat)
+    let files_done: u64 = 0
+    let rows_done: u64 = 0
+
+    for pi in 0..prefixes.len() {
+        let pfx = prefixes[pi]
+        let list_res = try transfusion_list_objects(spec, pfx)
+        let .Ok(objs) = list_res else {
+            if list_res is .Err(e) {
+                meta_lock.with { mut m =>
+                    let st = m.transfusions.stats.lookup(spec.name) ?? TransfusionStats.zero()
+                    st.last_error = std.text.show(e)
+                    m.transfusions.stats.insert(spec.name.clone(), st)
+                }
+            }
+            continue
+        }
+        for oi in 0..objs.len() {
+            let (obj_key, etag) = objs[oi]
+            if (spec.shard_mode is .Auto) && !auto_node_owns_key(obj_key, self_id, cat) {
+                continue
+            }
+            let lkey = "${spec.name}:$obj_key:$etag"
+            let already = meta_lock.with { m => m.transfusions.ledger.lookup(lkey).is_some() }
+            if already { continue }
+
+            let ing_res: Result<(u64, u64), DbError> = try {
+                let raw = transfusion_get_object(spec, obj_key)?
+                let byte_len = raw.len()
+                let ingested_rows: u64 = if spec.format is .Bcol {
+                    if !(schema.engine is .Columnar) {
+                        fail DbError.MalformedSql { msg: "bcol direct transfusion requires ENGINE = COLUMNAR table" }
+                    }
+                    col_stripes_attach_bcol(c0, c1, c2, c3, schema.name, raw.view_of())?
+                } else {
+                    let rows = parse_transfusion_rows(raw.view_of(), spec, schema)?
+                    if rows.len() == 0 {
+                        0
+                    } else if schema.engine is .Columnar {
+                        if !(spec.shard_mode is .Auto) {
+                            // Zero-hop direct-to-local columnar ingest!
+                            let n = col_stripes_insert_batch(c0, c1, c2, c3, schema.name, rows)?
+                            let _ = col_stripes_flush(c0, c1, c2, c3, schema.name)?
+                            n
+                        } else {
+                            // Auto mode: route rows by shard key across Primaries
+                            let local_rows: Vec<Vec<str>> = []
+                            let remote_ids: Vec<NodeId> = []
+                            let remote_batches: Vec<Vec<Vec<str>>> = []
+                            for ri in 0..rows.len() {
+                                let vs = rows[ri]
+                                let sp = encode_shard_prefix(schema.name, shard_key_token(schema, vs[schema.shard_idx]))
+                                let route = cat.locate(sp.view_of())?
+                                if route.primary == self_id {
+                                    local_rows.push(vs.clone())
+                                } else {
+                                    let slot_opt: Option<u64> = for j in 0..remote_ids.len() {
+                                        if remote_ids[j] == route.primary { break .Some(j) }
+                                    } else { .None }
+                                    match slot_opt {
+                                        .Some(j) => remote_batches[j].push(vs.clone())
+                                        .None => {
+                                            remote_ids.push(route.primary)
+                                            remote_batches.push([vs.clone()])
+                                        }
+                                    }
+                                }
+                            }
+                            let cnt: u64 = 0
+                            if local_rows.len() > 0 {
+                                cnt += col_stripes_insert_batch(c0, c1, c2, c3, schema.name, local_rows)?
+                                let _ = col_stripes_flush(c0, c1, c2, c3, schema.name)?
+                            }
+                            for j in 0..remote_ids.len() {
+                                let .Some(pinfo) = cat.find_node(remote_ids[j]) else {
+                                    fail DbError.NodeNotFound { node_id: remote_ids[j].raw }
+                                }
+                                let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail DbError.Io { msg: "bad primary addr" } }
+                                let bsql = format_col_insert_sql(schema, remote_batches[j])
+                                let rep = peer_exec_sql(paddr, bsql)?
+                                if !rep.ok { fail DbError.MalformedSql { msg: rep.message } }
+                                cnt += remote_batches[j].len()
+                            }
+                            cnt
+                        }
+                    } else {
+                        // Row-store table
+                        for ri in 0..rows.len() {
+                            let vs = rows[ri]
+                            let k = encode_row_key(schema.name, shard_key_token(schema, vs[schema.shard_idx]), vs[schema.pk_idx])
+                            let route = cat.locate(k.view_of())?
+                            let enc = encode_row_values(vs)
+                            if route.primary == self_id {
+                                let _ = live_shard_put(b0, b1, b2, b3, route.id, k, enc)?
+                            } else {
+                                let .Some(pinfo) = cat.find_node(route.primary) else {
+                                    fail DbError.NodeNotFound { node_id: route.primary.raw }
+                                }
+                                let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail DbError.Io { msg: "bad primary addr" } }
+                                rpc_apply_kv(paddr, ApplyKvReq { shard_id: route.id, key: k, val: enc, is_delete: false })?
+                            }
+                        }
+                        rows.len()
+                    }
+                }
+                if spec.on_complete is .Delete {
+                    transfusion_delete_object(spec, obj_key)?
+                }
+                (ingested_rows, byte_len)
+            }
+
+            match ing_res {
+                .Ok((rcnt, blen)) => {
+                    append_transfusion_ledger(data_dir, lkey)
+                    meta_lock.with { mut m =>
+                        m.transfusions.ledger.insert(lkey.clone(), true)
+                        let st = m.transfusions.stats.lookup(spec.name) ?? TransfusionStats.zero()
+                        st.files_ok += 1
+                        st.rows_ingested += rcnt
+                        st.bytes_ingested += blen
+                        st.last_error = ""
+                        m.transfusions.stats.insert(spec.name.clone(), st)
+                    }
+                    files_done += 1
+                    rows_done += rcnt
+                }
+                .Err(e) => {
+                    meta_lock.with { mut m =>
+                        let st = m.transfusions.stats.lookup(spec.name) ?? TransfusionStats.zero()
+                        st.files_err += 1
+                        st.last_error = std.text.show(e)
+                        m.transfusions.stats.insert(spec.name.clone(), st)
+                    }
+                }
+            }
+        }
+    }
+    (files_done, rows_done)
+}
+
+/// 1-second background ticker across all active Transfusions on this Primary node.
+pub fn tick_transfusions_local(
+    meta_lock: std.sync.Mutex<LiveMeta>,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>
+)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
+{
+    let due: Vec<TransfusionSpec> = meta_lock.with { mut m =>
+        if m.role is .ReadOnly { return [] }
+        let out: Vec<TransfusionSpec> = []
+        for i in 0..m.transfusions.specs.len() {
+            let sp = m.transfusions.specs[i]
+            if sp.paused { continue }
+            let st = m.transfusions.stats.lookup(sp.name) ?? TransfusionStats.zero()
+            st.ticks_since_poll += 1
+            if st.ticks_since_poll >= sp.poll_interval_s {
+                st.ticks_since_poll = 0
+                out.push(sp.clone())
+            }
+            m.transfusions.stats.insert(sp.name.clone(), st)
+        }
+        out
+    }
+    for i in 0..due.len() {
+        let _ = run_transfusion_local(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, due[i])
+    }
+}
+
+/// Formats local `SHOW TRANSFUSIONS` rows (credentials strictly redacted!).
+pub fn local_transfusions_rows(tf: TransfusionState) -> Vec<SqlRow> {
+    let out: Vec<SqlRow> = []
+    for i in 0..tf.specs.len() {
+        let sp = tf.specs[i]
+        let st = tf.stats.lookup(sp.name) ?? TransfusionStats.zero()
+        let status = if sp.paused { "paused" } else { "active" }
+        let pfx = if sp.prefix.is_empty() { "/" } else { sp.prefix.clone() }
+        let err_s = if st.last_error.is_empty() { "—" } else { st.last_error.clone() }
+        out.push(SqlRow {
+            values: [
+                sp.name.clone(),
+                sp.table.clone(),
+                sp.bucket.clone(),
+                pfx,
+                transfusion_format_name(sp.format),
+                transfusion_shard_mode_name(sp.shard_mode),
+                status,
+                "${sp.poll_interval_s}",
+                transfusion_complete_name(sp.on_complete),
+                "${st.files_ok}",
+                "${st.files_err}",
+                "${st.rows_ingested}",
+                "${st.bytes_ingested}",
+                err_s,
+            ],
+        })
+    }
+    out
+}
+
+/// Merges `SHOW TRANSFUSIONS` rows across all Primary nodes into exact cluster-wide totals.
+pub fn merge_transfusion_rows(all_rows: Vec<SqlRow>) -> Vec<SqlRow> {
+    let out: Vec<SqlRow> = []
+    let idx_map: Map<str, u64> = Map.new()
+    for i in 0..all_rows.len() {
+        let r = all_rows[i]
+        if r.values.len() < 14 { continue }
+        let key = std.text.ascii_lower_str(r.values[0])
+        match idx_map.lookup(key) {
+            .None => {
+                idx_map.insert(key, out.len())
+                out.push(r.clone())
+            }
+            .Some(slot) => {
+                let cur = out[slot].values
+                let fok = tf_parse_u64(cur[9]) + tf_parse_u64(r.values[9])
+                let ferr = tf_parse_u64(cur[10]) + tf_parse_u64(r.values[10])
+                let rows = tf_parse_u64(cur[11]) + tf_parse_u64(r.values[11])
+                let bytes = tf_parse_u64(cur[12]) + tf_parse_u64(r.values[12])
+                let err_s = if cur[13] != "—" { cur[13].clone() } else { r.values[13].clone() }
+                out[slot].values[9] = "$fok"
+                out[slot].values[10] = "$ferr"
+                out[slot].values[11] = "$rows"
+                out[slot].values[12] = "$bytes"
+                out[slot].values[13] = err_s
+            }
+        }
+    }
+    out
+}
+
+priv fn tf_parse_u64(s: str) -> u64 {
+    let p: Option<u64> = try std.num.parse_u64(s.trim())
+    p ?? 0
+}
+
+/// Producer CLI helper (`bloodsql preshard`): splits a CSV file into pre-sharded output directories
+/// matching BloodSQL's exact `SHARD BY HASH(col)` / `PRESPLIT TABLE ... INTO N SHARDS` boundaries!
+pub fn preshard_csv_file(
+    input_path: str,
+    out_dir: str,
+    num_shards: u64,
+    shard_col_idx: u64,
+    has_header: bool
+) -> (u64, Vec<u64>)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    if num_shards == 0 || num_shards > 64 {
+        fail .MalformedSql { msg: "--shards must be between 1 and 64" }
+    }
+    let raw = std.sys.Fs.read(input_path) catch { e => fail io_err(e) }
+    let txt = std.bytes.to_str(raw.view_of()) catch { _ => fail .MalformedSql { msg: "invalid utf8 in $input_path" } }
+    let lines = txt.split("\n")
+    let header_line = ""
+    let start_idx: u64 = 0
+    if has_header && lines.len() > 0 {
+        header_line = lines[0].trim().clone()
+        start_idx = 1
+    }
+    let buckets: Vec<Vec<str>> = []
+    let counts: Vec<u64> = []
+    for _s in 0..num_shards {
+        let init: Vec<str> = []
+        if has_header && !header_line.is_empty() { init.push(header_line.clone()) }
+        buckets.push(init)
+        counts.push(0)
+    }
+    let total_rows: u64 = 0
+    for i in start_idx..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() { continue }
+        let cols = ln.split(",")
+        if shard_col_idx >= cols.len() { continue }
+        let sval = cols[shard_col_idx].trim()
+        let h16 = (std.hash.crc32c(std.bytes.of_str(sval).view_of()) & 65535).to_u64()
+        let slot = (h16 * num_shards) / 65536
+        let idx = if slot < num_shards { slot } else { num_shards - 1 }
+        buckets[idx].push(ln.clone())
+        counts[idx] += 1
+        total_rows += 1
+    }
+    for s in 0..num_shards {
+        let sdir = std.path.join(out_dir, "shard_$s")
+        std.sys.Fs.make_dir_all(sdir) catch { e => fail io_err(e) }
+        let out_file = std.path.join(sdir, "batch_0001.csv")
+        let body = "${std.text.join(buckets[s], "\n")}\n"
+        std.sys.Fs.write_atomic(out_file, std.bytes.of_str(body).view_of()) catch { e => fail io_err(e) }
+    }
+    (total_rows, counts)
+}
+
+test "Transfusion: SQL parser, S3 ListObjectsV2 XML parser, codec roundtrip, Direct .bcol attach & preshard CLI" {
+    provide { std.sys.MemFs, ObjectStore.Disabled } {
+        // 1. Parse CREATE TRANSFUSION with separate intake bucket & credentials
+        let spec = parse_create_transfusion_sql(
+            "CREATE TRANSFUSION ev_in INTO events WITH (endpoint = 'http://127.0.0.1:9999', bucket = 'intake-bkt', prefix = 'events', access_key = 'ak_in', secret_key = 'sk_in', format = 'csv', header = true, sharded = 'by_shard', poll_interval_s = 10, on_complete = 'delete')",
+        )?
+        assert spec.name == "ev_in"
+        assert spec.table == "events"
+        assert spec.bucket == "intake-bkt"
+        assert spec.prefix == "events/"
+        assert spec.format is .Csv
+        assert spec.has_header
+        assert spec.shard_mode is .ByShard
+        assert spec.poll_interval_s == 10
+        assert spec.on_complete is .Delete
+
+        // 2. Binary persistence roundtrip
+        let enc = encode_transfusions_bytes([spec.clone()])
+        let dec = (decode_transfusions_bytes(enc.view_of())?) ?? []
+        assert dec.len() == 1 && dec[0] == spec
+
+        // 3. S3 ListObjectsV2 XML parsing
+        let xml = "<ListBucketResult><Contents><Key>events/shard_0/b1.csv</Key><ETag>\"abc123\"</ETag></Contents><Contents><Key>events/shard_0/</Key><ETag>\"dir\"</ETag></Contents><Contents><Key>events/shard_0/b2.csv</Key><ETag>&quot;def456&quot;</ETag></Contents></ListBucketResult>"
+        let objs = parse_s3_list_xml(xml)
+        assert objs.len() == 2
+        assert objs[0].0 == "events/shard_0/b1.csv" && objs[0].1 == "abc123"
+        assert objs[1].0 == "events/shard_0/b2.csv" && objs[1].1 == "def456"
+
+        // 4. Direct `.bcol` Transfusion (zero-CPU attach of pre-encoded .bcol segment!)
+        let src_tbl = ColumnTable.new("src_ev", "tf_src", ["id", "tenant", "amt"], [ColType.Int64, ColType.Text, ColType.Int64], 0, ColumnarConfig.default())
+        let _ = src_tbl.insert_batch([["1", "acme", "100"], ["2", "beta", "250"], ["3", "acme", "400"]])?
+        let _ = src_tbl.flush_part()?
+        let raw_bcol = std.sys.Fs.read(src_tbl.parts[0].path) catch { e => fail io_err(e) }
+
+        let dst_tbl = ColumnTable.new("dst_ev", "tf_dst", ["id", "tenant", "amt"], [ColType.Int64, ColType.Text, ColType.Int64], 0, ColumnarConfig.default())
+        let attached_rows = dst_tbl.attach_raw_bcol(raw_bcol.view_of())?
+        assert attached_rows == 3
+        let (_, agg_rows) = dst_tbl.exec_aggregate(
+            [AggExpr { kind: AggKind.CountAll, col: "", label: "c" }, AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }],
+            [],
+            .None,
+        )?
+        assert agg_rows.len() == 1 && agg_rows[0].values == ["3", "750"]
+
+        // 5. `preshard_csv_file` splits rows deterministically across shard_0..shard_3
+        std.sys.Fs.make_dir_all("ps_in") catch { e => fail io_err(e) }
+        let csv = "id,tenant,amt\n1,acme,10\n2,beta,20\n3,acme,30\n4,zeta,40\n5,acme,50\n6,beta,60\n7,zeta,70\n8,acme,80\n"
+        std.sys.Fs.write_atomic("ps_in/raw.csv", std.bytes.of_str(csv).view_of()) catch { e => fail io_err(e) }
+        let (tot, counts) = preshard_csv_file("ps_in/raw.csv", "ps_out", 4, 0, true)?
+        assert tot == 8
+        assert counts[0] + counts[1] + counts[2] + counts[3] == 8
+    }
+}

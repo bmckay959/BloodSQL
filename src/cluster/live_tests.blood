@@ -3,7 +3,19 @@ namespace bloodsql
 // Live multi-node cluster & Raft failover integration tests.
 
 test "3-node live cluster over TCP: primary + read-only replica + live split to node3" {
-    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Pooled, ObjectStore.Disabled, PeerAuth.Open } {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        WalSink.Pooled,
+        ObjectStore.Disabled,
+        PeerAuth.Open,
+    } {
         let tmp = std.r#test.TempDir.with_prefix("bloodsql_live3_")?
         defer { let _ = try tmp.close() }
         let d1 = std.path.join(tmp.path(), "n1")
@@ -202,7 +214,19 @@ test "3-node live cluster over TCP: primary + read-only replica + live split to 
 }
 
 test "P0.5 3-node Raft consensus & automatic primary failover over TCP: kill Node 1 -> surviving majority elects new leader & promotes shard" {
-    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Pooled, ObjectStore.Disabled, PeerAuth.Open } {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        WalSink.Pooled,
+        ObjectStore.Disabled,
+        PeerAuth.Open,
+    } {
         let tmp = std.r#test.TempDir.with_prefix("bloodsql_raft3_")?
         defer { let _ = try tmp.close() }
         let d1 = std.path.join(tmp.path(), "n1")

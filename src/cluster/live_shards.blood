@@ -22,6 +22,7 @@ pub struct LiveMeta {
     pub metrics: NodeMetrics,
     pub metrics_port: u16,
     pub auto_split_bytes: u64,
+    pub transfusions: TransfusionState,
 }
 
 pub linear struct LiveNode {
@@ -620,6 +621,7 @@ pub fn LiveNode.boot(
         let raft_st = RaftState.new_follower(joined.assigned_id, NodeId { raw: 1 }, joined.catalog, joined.schemas)
         save_raft_state(data_dir, raft_st)?
         let rbac_st = load_rbac_file(data_dir)? ?? RbacState.open_trust()
+        let tf_st = load_transfusion_state(data_dir)?
         let meta = LiveMeta {
             node_id: joined.assigned_id,
             role: role,
@@ -635,6 +637,7 @@ pub fn LiveNode.boot(
             metrics: NodeMetrics.zero(),
             metrics_port: 0,
             auto_split_bytes: 0,
+            transfusions: tf_st,
         }
         return LiveNode {
             meta: std.sync.Mutex.new(move meta),
@@ -714,6 +717,7 @@ pub fn LiveNode.boot(
         }
     }
     let rbac_seed = load_rbac_file(data_dir)? ?? RbacState.open_trust()
+    let tf_seed = load_transfusion_state(data_dir)?
     let meta = LiveMeta {
         node_id: n1,
         role: NodeRole.PrimaryCapable,
@@ -729,6 +733,7 @@ pub fn LiveNode.boot(
         metrics: NodeMetrics.zero(),
         metrics_port: 0,
         auto_split_bytes: 0,
+        transfusions: tf_seed,
     }
     LiveNode {
         meta: std.sync.Mutex.new(move meta),
