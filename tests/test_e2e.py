@@ -731,6 +731,28 @@ def test_transfusions_separate_intake_bucket_and_preshard(tmp: str):
         _, cfg_m = pg_query(c1, "SHOW CONFIG")[0:2]
         assert any(r[1] == "max_local_disk_pct" and r[2] == "99" for r in cfg_m), cfg_m
 
+        # Also verify transparent .csv.zst compressed Transfusion ingest!
+        zst_dir = os.path.join(tmp, "staged_zst")
+        zst_csv = os.path.join(tmp, "extra_zst.csv")
+        with open(zst_csv, "w") as f:
+            f.write("id,tenant,amt\n101,acme,1000\n102,zeta,2000\n")
+        ps_z = subprocess.run([
+            BIN, "preshard", "--input", zst_csv, "--out-dir", zst_dir,
+            "--shards", "4", "--shard-col", "0", "--header", "--compress", "zstd",
+        ], capture_output=True, text=True)
+        assert ps_z.returncode == 0 and ".csv.zst" in ps_z.stdout, ps_z.stdout + ps_z.stderr
+        for s_idx in range(4):
+            fp = os.path.join(zst_dir, f"shard_{s_idx}", "batch_0001.csv.zst")
+            if os.path.exists(fp):
+                with open(fp, "rb") as f:
+                    urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{intake_s3_port}/intake-bkt/events/shard_{s_idx}/batch_zst.csv.zst",
+                        data=f.read(), method="PUT",
+                    ), timeout=3).read()
+        _, _, ztag, zerr = pg_query(c1, "RUN TRANSFUSION ev_pipe")
+        assert zerr is None and "rows=2" in (ztag or ""), (ztag, zerr)
+        assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM tf_ev")[1] == [["42", "11200"]]
+
         # Direct .bcol Transfusion: grab a real .bcol file produced on disk by node1 and attach it to a fresh table!
         bcol_files = []
         for root, _dirs, files in os.walk(os.path.join(tmp, "tf_n1")):

@@ -579,7 +579,7 @@ priv fn exec_transfusion_sql(
             (m.node_id, m.catalog.clone(), found)
         }
         let .Some(spec) = spec_opt else { fail .MalformedSql { msg: "transfusion '$tname' not found" } }
-        let (tot_files, tot_rows) = run_transfusion_local(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, spec)
+        let (tot_files, tot_rows) = run_transfusion_local(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, spec, false)
         if !local_only {
             for ni in 0..cat.nodes.len() {
                 let n = cat.nodes[ni]

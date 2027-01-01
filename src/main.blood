@@ -369,7 +369,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("                 [--auth-user USER] [--auth-password PASS] [--cluster-secret SECRET] [--tls-cert FILE --tls-key FILE]")?
     write_line("                 [--r2-account-id ID | --s3-endpoint URL] [--s3-bucket NAME] [--s3-region auto] [--s3-access-key K] [--s3-secret-key S]")?
     write_line("  bloodsql restore --data DIR [--r2-account-id ID | --s3-endpoint URL] [--s3-bucket NAME] ...")?
-    write_line("  bloodsql preshard --input FILE --out-dir DIR --shards N [--shard-col 0] [--header]")?
+    write_line("  bloodsql preshard --input FILE --out-dir DIR --shards N [--shard-col 0] [--header] [--compress zstd|gzip]")?
     write_line("  bloodsql sql [--addr 127.0.0.1:7401] \"<SQL>\"         Execute SQL over Peer TCP RPC")?
     write_line("  bloodsql stop [--addr 127.0.0.1:7401]                Gracefully stop a running BloodSQL peer")?
 }
@@ -454,16 +454,18 @@ pub fn main() fails { DbError, std.sys.IoError } {
             let out_dir = flag_value(args, "--out-dir") ?? "./staged"
             let shards_s = flag_value(args, "--shards") ?? "4"
             let scol_s = flag_value(args, "--shard-col") ?? "0"
+            let comp_s = flag_value(args, "--compress") ?? ""
             let has_hdr = for i in 0..args.len() { if args[i] == "--header" { break true } } else { false }
             if input_p.is_empty() {
-                fail .MalformedSql { msg: "usage: bloodsql preshard --input FILE --out-dir DIR --shards N [--shard-col 0] [--header]" }
+                fail .MalformedSql { msg: "usage: bloodsql preshard --input FILE --out-dir DIR --shards N [--shard-col 0] [--header] [--compress zstd|gzip]" }
             }
             let nshards = std.num.parse_u64(shards_s) catch { _ => fail .MalformedSql { msg: "invalid --shards: $shards_s" } }
             let scol = std.num.parse_u64(scol_s) catch { _ => fail .MalformedSql { msg: "invalid --shard-col: $scol_s" } }
-            let (total, counts) = preshard_csv_file(input_p, out_dir, nshards, scol, has_hdr)?
+            let (total, counts) = preshard_csv_file(input_p, out_dir, nshards, scol, has_hdr, comp_s)?
+            let ext = if std.text.ascii_lower_str(comp_s) == "zstd" { ".csv.zst" } else if std.text.ascii_lower_str(comp_s) == "gzip" { ".csv.gz" } else { ".csv" }
             write_line("Pre-sharded $total row(s) from $input_p into $nshards shard directories under $out_dir:")?
             for s in 0..counts.len() {
-                write_line("  shard_$s/batch_0001.csv : ${counts[s]} rows")?
+                write_line("  shard_$s/batch_0001$ext : ${counts[s]} rows")?
             }
             return
         }

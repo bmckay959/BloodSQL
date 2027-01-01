@@ -645,8 +645,26 @@ priv fn auto_node_owns_key(key: str, self_id: NodeId, cat: CatalogState) -> bool
     primaries[h % primaries.len()] == self_id
 }
 
+/// Transparently decompresses Zstd (`.zst` / magic 28 B5 2F FD) or Gzip (`.gz` / magic 1F 8B) intake objects.
+pub fn decompress_transfusion_payload(raw: [u8], obj_key: str) -> Vec<u8> fails { DbError } {
+    let klow = std.text.ascii_lower_str(obj_key)
+    let is_zst = (raw.len() >= 4 && raw[0] == 40 && raw[1] == 181 && raw[2] == 47 && raw[3] == 253) || klow.ends_with(".zst")
+    if is_zst {
+        return std.compress.zstd.decompress(raw, 536870912) catch {
+            e => fail .Io { msg: "Transfusion zstd decompress failed for $obj_key: ${std.text.show(e)}" }
+        }
+    }
+    let is_gz = (raw.len() >= 2 && raw[0] == 31 && raw[1] == 139) || klow.ends_with(".gz")
+    if is_gz {
+        return std.compress.gzip.decompress(raw, 536870912) catch {
+            e => fail .Io { msg: "Transfusion gzip decompress failed for $obj_key: ${std.text.show(e)}" }
+        }
+    }
+    raw.to_vec()
+}
+
 /// Executes one poll & ingest cycle of `spec` on the local Primary node (0-hop for `by_shard` & `by_node`!).
-/// Returns `(files_ingested, rows_ingested)`.
+/// Returns `(files_ingested, rows_ingested)`. When `respect_pause` is true, stops cleanly between files if paused.
 pub fn run_transfusion_local(
     meta_lock: std.sync.Mutex<LiveMeta>,
     c0: std.sync.Mutex<Vec<ColumnTable>>,
@@ -657,7 +675,8 @@ pub fn run_transfusion_local(
     b1: std.sync.Mutex<Vec<ShardEngine>>,
     b2: std.sync.Mutex<Vec<ShardEngine>>,
     b3: std.sync.Mutex<Vec<ShardEngine>>,
-    spec: TransfusionSpec
+    spec: TransfusionSpec,
+    respect_pause: bool
 ) -> (u64, u64)
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
 {
@@ -692,6 +711,16 @@ pub fn run_transfusion_local(
             continue
         }
         for oi in 0..objs.len() {
+            if respect_pause {
+                let is_now_paused = meta_lock.with { m =>
+                    for si in 0..m.transfusions.specs.len() {
+                        if std.text.ascii_lower_str(m.transfusions.specs[si].name) == std.text.ascii_lower_str(spec.name) {
+                            break m.transfusions.specs[si].paused
+                        }
+                    } else { true }
+                }
+                if is_now_paused { return (files_done, rows_done) }
+            }
             let (obj_key, etag) = objs[oi]
             if (spec.shard_mode is .Auto) && !auto_node_owns_key(obj_key, self_id, cat) {
                 continue
@@ -710,7 +739,8 @@ pub fn run_transfusion_local(
                     }
                     col_stripes_attach_bcol(c0, c1, c2, c3, schema.name, raw.view_of())?
                 } else {
-                    let rows = parse_transfusion_rows(raw.view_of(), spec, schema)?
+                    let plain = decompress_transfusion_payload(raw.view_of(), obj_key)?
+                    let rows = parse_transfusion_rows(plain.view_of(), spec, schema)?
                     if rows.len() == 0 {
                         0
                     } else if schema.engine is .Columnar {
@@ -887,7 +917,7 @@ pub fn tick_transfusions_local(
         out
     }
     for i in 0..due.len() {
-        let _ = run_transfusion_local(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, due[i])
+        let _ = run_transfusion_local(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, due[i], true)
     }
 }
 
@@ -1018,12 +1048,14 @@ pub fn merge_transfusion_batch_rows(all_rows: Vec<SqlRow>) -> Vec<SqlRow> {
 
 /// Producer CLI helper (`bloodsql preshard`): splits a CSV file into pre-sharded output directories
 /// matching BloodSQL's exact `SHARD BY HASH(col)` / `PRESPLIT TABLE ... INTO N SHARDS` boundaries!
+/// Optional `compress_mode`: `""` / `"none"`, `"zstd"` (`.csv.zst`), or `"gzip"` (`.csv.gz`).
 pub fn preshard_csv_file(
     input_path: str,
     out_dir: str,
     num_shards: u64,
     shard_col_idx: u64,
-    has_header: bool
+    has_header: bool,
+    compress_mode: str
 ) -> (u64, Vec<u64>)
     needs { std.sys.Fs }
     fails { DbError }
@@ -1031,8 +1063,13 @@ pub fn preshard_csv_file(
     if num_shards == 0 || num_shards > 64 {
         fail .MalformedSql { msg: "--shards must be between 1 and 64" }
     }
+    let cmode = std.text.ascii_lower_str(compress_mode.trim())
+    if !cmode.is_empty() && cmode != "none" && cmode != "zstd" && cmode != "gzip" {
+        fail .MalformedSql { msg: "invalid --compress '$compress_mode' (expected none, zstd, or gzip)" }
+    }
     let raw = std.sys.Fs.read(input_path) catch { e => fail io_err(e) }
-    let txt = std.bytes.to_str(raw.view_of()) catch { _ => fail .MalformedSql { msg: "invalid utf8 in $input_path" } }
+    let plain = decompress_transfusion_payload(raw.view_of(), input_path)?
+    let txt = std.bytes.to_str(plain.view_of()) catch { _ => fail .MalformedSql { msg: "invalid utf8 in $input_path" } }
     let lines = txt.split("\n")
     let header_line = ""
     let start_idx: u64 = 0
@@ -1065,9 +1102,20 @@ pub fn preshard_csv_file(
     for s in 0..num_shards {
         let sdir = std.path.join(out_dir, "shard_$s")
         std.sys.Fs.make_dir_all(sdir) catch { e => fail io_err(e) }
-        let out_file = std.path.join(sdir, "batch_0001.csv")
         let body = "${std.text.join(buckets[s], "\n")}\n"
-        std.sys.Fs.write_atomic(out_file, std.bytes.of_str(body).view_of()) catch { e => fail io_err(e) }
+        let body_bytes = std.bytes.of_str(body)
+        if cmode == "zstd" {
+            let out_file = std.path.join(sdir, "batch_0001.csv.zst")
+            let comp = std.compress.zstd.compress(body_bytes.view_of())
+            std.sys.Fs.write_atomic(out_file, comp.view_of()) catch { e => fail io_err(e) }
+        } else if cmode == "gzip" {
+            let out_file = std.path.join(sdir, "batch_0001.csv.gz")
+            let comp = std.compress.gzip.compress(body_bytes.view_of())
+            std.sys.Fs.write_atomic(out_file, comp.view_of()) catch { e => fail io_err(e) }
+        } else {
+            let out_file = std.path.join(sdir, "batch_0001.csv")
+            std.sys.Fs.write_atomic(out_file, body_bytes.view_of()) catch { e => fail io_err(e) }
+        }
     }
     (total_rows, counts)
 }
@@ -1116,12 +1164,18 @@ test "Transfusion: SQL parser, S3 ListObjectsV2 XML parser, codec roundtrip, Dir
         )?
         assert agg_rows.len() == 1 && agg_rows[0].values == ["3", "750"]
 
-        // 5. `preshard_csv_file` splits rows deterministically across shard_0..shard_3
+        // 5. `preshard_csv_file` splits rows deterministically across shard_0..shard_3 + Zstd & Gzip roundtrip!
         std.sys.Fs.make_dir_all("ps_in") catch { e => fail io_err(e) }
         let csv = "id,tenant,amt\n1,acme,10\n2,beta,20\n3,acme,30\n4,zeta,40\n5,acme,50\n6,beta,60\n7,zeta,70\n8,acme,80\n"
         std.sys.Fs.write_atomic("ps_in/raw.csv", std.bytes.of_str(csv).view_of()) catch { e => fail io_err(e) }
-        let (tot, counts) = preshard_csv_file("ps_in/raw.csv", "ps_out", 4, 0, true)?
+        let (tot, counts) = preshard_csv_file("ps_in/raw.csv", "ps_out", 4, 0, true, "zstd")?
         assert tot == 8
         assert counts[0] + counts[1] + counts[2] + counts[3] == 8
+        let z0 = std.sys.Fs.read("ps_out/shard_0/batch_0001.csv.zst") catch { e => fail io_err(e) }
+        let p0 = decompress_transfusion_payload(z0.view_of(), "batch_0001.csv.zst")?
+        assert (std.bytes.to_str(p0.view_of()) ?? "").starts_with("id,tenant,amt")
+        let gz = std.compress.gzip.compress(std.bytes.of_str(csv).view_of())
+        let pg = decompress_transfusion_payload(gz.view_of(), "batch_0001.csv.gz")?
+        assert (std.bytes.to_str(pg.view_of()) ?? "") == csv
     }
 }
