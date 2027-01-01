@@ -1,0 +1,233 @@
+namespace bloodsql
+
+// Columnar codecs: Delta+ZigZag+Zstd (Int64), Dict+RLE+Zstd (Text), and column-pruned disk readers.
+
+priv fn zigzag_encode(v: i64) -> u64 {
+    let shifted = (v << 1).to_u64()
+    let sign = (v >> 63).to_u64()
+    shifted ^ sign
+}
+
+priv fn zigzag_decode(z: u64) -> i64 {
+    let half = (z >> 1).to_i64()
+    let mask = -((z & 1).to_i64())
+    half ^ mask
+}
+
+priv fn push_varint_u64(mut b: std.bytes.Bytes, val: u64) {
+    let v = val
+    while v >= 128 {
+        b.push_byte(((v & 127) | 128).to_u8())
+        v = v >> 7
+    }
+    b.push_byte(v.to_u8())
+}
+
+priv fn read_varint_u64(mut r: std.bytes.Reader) -> u64 fails { DbError } {
+    let result: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 {
+        let .Some(byte) = r.u8() else { fail .CorruptWal { at: 0 } }
+        result = result | ((byte & 127).to_u64() << shift)
+        if (byte & 128) == 0 {
+            return result
+        }
+        shift += 7
+    }
+    fail .CorruptWal { at: 0 }
+}
+
+/// Encodes an `Int64` column using Delta + ZigZag + LEB128 varint, optionally Zstd-compressed.
+/// Returns `(encoded_bytes, raw_uncompressed_bytes, min, max, sum)`.
+pub fn encode_int64_column(vals: Vec<i64>, codec: CompressionCodec) -> (Vec<u8>, u64, i64, i64, i64) {
+    let n = vals.len()
+    let raw_bytes = n * 8
+    if n == 0 {
+        let empty = match codec {
+            .Zstd => std.compress.zstd.compress([])
+            .None => []
+        }
+        return (empty, 0, 0, 0, 0)
+    }
+    let min_v = vals[0]
+    let max_v = vals[0]
+    let sum_v: i64 = 0
+    let buf = std.bytes.Bytes.with_capacity(n * 2 + 16)
+    push_varint_u64(mut buf, n)
+    buf.push_u64_le(vals[0].to_u64())
+    sum_v += vals[0]
+    let prev = vals[0]
+
+    for i in 1..n {
+        let cur = vals[i]
+        if cur < min_v { min_v = cur }
+        if cur > max_v { max_v = cur }
+        sum_v += cur
+        let delta = cur.wrapping_sub(prev)
+        push_varint_u64(mut buf, zigzag_encode(delta))
+        prev = cur
+    }
+
+    let comp = match codec {
+        .Zstd => std.compress.zstd.compress(buf.view_of())
+        .None => std.bytes.Bytes.into_vec(move buf)
+    }
+    (comp, raw_bytes, min_v, max_v, sum_v)
+}
+
+/// Decompresses and decodes a Delta + ZigZag (+ optional Zstd) `Int64` column.
+pub fn decode_int64_column(comp: [u8], max_out: u64, codec: CompressionCodec) -> Vec<i64> fails { DbError } {
+    let plain: Vec<u8> = match codec {
+        .Zstd => std.compress.zstd.decompress(comp, max_out) catch {
+            _ => fail .CorruptWal { at: 0 }
+        }
+        .None => comp.to_vec()
+    }
+    if plain.len() == 0 {
+        return []
+    }
+    let r = std.bytes.Reader.new(plain.view_of())
+    let n = read_varint_u64(mut r)?
+    if n == 0 {
+        return []
+    }
+    let .Some(first_u) = r.u64_le() else { fail .CorruptWal { at: 0 } }
+    let first = first_u.to_i64()
+    let out: Vec<i64> = Vec.with_capacity(n)
+    out.push(first)
+    let prev = first
+    for _i in 1..n {
+        let zz = read_varint_u64(mut r)?
+        let delta = zigzag_decode(zz)
+        let cur = prev.wrapping_add(delta)
+        out.push(cur)
+        prev = cur
+    }
+    out
+}
+
+/// Encodes a `Text` column using Dictionary + RLE-varint, optionally Zstd-compressed.
+/// Returns `(encoded_bytes, raw_bytes, dict_col, min_str, max_str)`.
+pub fn encode_text_column(vals: Vec<str>, codec: CompressionCodec) -> (Vec<u8>, u64, DictColumn, str, str) {
+    let n = vals.len()
+    let dict: Vec<str> = []
+    let lookup: Map<str, u32> = Map.new()
+    let ids: Vec<u32> = Vec.with_capacity(n)
+    let raw_bytes: u64 = 0
+    let min_s = ""
+    let max_s = ""
+
+    for i in 0..n {
+        let s = vals[i]
+        raw_bytes += 4 + s.len()
+        if i == 0 {
+            min_s = s.clone()
+            max_s = s.clone()
+        } else {
+            if std.bytes.cmp(std.bytes.of_str(s).view_of(), std.bytes.of_str(min_s).view_of()) is .Less {
+                min_s = s.clone()
+            }
+            if std.bytes.cmp(std.bytes.of_str(s).view_of(), std.bytes.of_str(max_s).view_of()) is .Greater {
+                max_s = s.clone()
+            }
+        }
+        let id = match lookup.lookup(s) {
+            .Some(existing) => existing
+            .None => {
+                let next_id = dict.len().to_u32()
+                dict.push(s.clone())
+                lookup.insert(s.clone(), next_id)
+                next_id
+            }
+        }
+        ids.push(id)
+    }
+
+    let buf = std.bytes.Bytes.new()
+    push_varint_u64(mut buf, dict.len())
+    for i in 0..dict.len() {
+        let d = dict[i]
+        push_varint_u64(mut buf, d.len())
+        buf.push_str(d)
+    }
+    push_varint_u64(mut buf, n)
+    // RLE-encode dictionary IDs: (run_len, dict_id)
+    let idx: u64 = 0
+    while idx < n {
+        let cur_id = ids[idx]
+        let run: u64 = 1
+        while idx + run < n && ids[idx + run] == cur_id {
+            run += 1
+        }
+        push_varint_u64(mut buf, run)
+        push_varint_u64(mut buf, cur_id.to_u64())
+        idx += run
+    }
+
+    let comp = match codec {
+        .Zstd => std.compress.zstd.compress(buf.view_of())
+        .None => std.bytes.Bytes.into_vec(move buf)
+    }
+    (comp, raw_bytes, DictColumn { dict: dict, ids: ids }, min_s, max_s)
+}
+
+/// Decompresses and decodes a Dictionary + RLE (+ optional Zstd) `Text` column.
+pub fn decode_text_column(comp: [u8], max_out: u64, codec: CompressionCodec) -> DictColumn fails { DbError } {
+    let plain: Vec<u8> = match codec {
+        .Zstd => std.compress.zstd.decompress(comp, max_out) catch {
+            _ => fail .CorruptWal { at: 0 }
+        }
+        .None => comp.to_vec()
+    }
+    let r = std.bytes.Reader.new(plain.view_of())
+    let dlen = read_varint_u64(mut r)?
+    let dict: Vec<str> = Vec.with_capacity(dlen)
+    for _i in 0..dlen {
+        let slen = read_varint_u64(mut r)?
+        let .Some(sbytes) = r.take(slen) else { fail .CorruptWal { at: 0 } }
+        let s = std.bytes.to_str(sbytes) catch { _ => fail .CorruptWal { at: 0 } }
+        dict.push(s)
+    }
+    let n = read_varint_u64(mut r)?
+    let ids: Vec<u32> = Vec.with_capacity(n)
+    while ids.len() < n {
+        let run = read_varint_u64(mut r)?
+        let did = read_varint_u64(mut r)?.to_u32()
+        for _k in 0..run {
+            ids.push(did)
+        }
+    }
+    DictColumn { dict: dict, ids: ids }
+}
+
+/// Reads ONLY a single column slice from a `.bcol` file on disk (true column pruning via `Fs.read_at`).
+pub fn read_pruned_int64_column(part_path: str, meta: ColZoneMeta) -> Vec<i64>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let fd = std.sys.Fs.open(part_path, std.sys.OpenHow.Read) catch { e => fail io_err(e) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let comp = std.bytes.Bytes.with_capacity(meta.comp_len)
+    let got = std.sys.Fs.read_at(fd, meta.offset, meta.comp_len, mut comp) catch { e => fail io_err(e) }
+    if got != meta.comp_len {
+        fail .CorruptWal { at: meta.offset }
+    }
+    let max_out = if meta.raw_len * 2 + 4096 > 65536 { meta.raw_len * 2 + 4096 } else { 65536u64 }
+    decode_int64_column(comp.view_of(), max_out, meta.codec)?
+}
+
+/// Reads ONLY a single dictionary-encoded `Text` column slice from a `.bcol` file on disk.
+pub fn read_pruned_text_column(part_path: str, meta: ColZoneMeta) -> DictColumn
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let fd = std.sys.Fs.open(part_path, std.sys.OpenHow.Read) catch { e => fail io_err(e) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let comp = std.bytes.Bytes.with_capacity(meta.comp_len)
+    let got = std.sys.Fs.read_at(fd, meta.offset, meta.comp_len, mut comp) catch { e => fail io_err(e) }
+    if got != meta.comp_len {
+        fail .CorruptWal { at: meta.offset }
+    }
+    let max_out = if meta.raw_len * 2 + 4096 > 65536 { meta.raw_len * 2 + 4096 } else { 65536u64 }
+    decode_text_column(comp.view_of(), max_out, meta.codec)?
+}

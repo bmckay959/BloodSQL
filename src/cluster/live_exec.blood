@@ -1,0 +1,1329 @@
+namespace bloodsql
+
+// Live cluster SQL execution, SPLIT TABLE, PRESPLIT TABLE, REMOVE NODE, and distributed routing.
+
+priv fn parse_target_node_id(tok: str) -> NodeId fails { DbError } {
+    let t = std.text.ascii_lower_str(tok.trim())
+    let num_s = if t.starts_with("node") { t[4..t.len()].clone() } else { t }
+    let raw = std.num.parse_u64(num_s) catch {
+        _ => fail .MalformedSql { msg: "invalid target node id: $tok" }
+    }
+    NodeId { raw: raw }
+}
+
+priv fn live_split_bucket(
+    bucket: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId,
+    mid_key: Vec<u8>,
+    left_id: ShardId,
+    right_id: ShardId,
+    left_wal: str,
+    right_wal: str
+) -> SplitResult
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    let res: Result<SplitResult, DbError> = bucket.with { mut list =>
+        try {
+            for i in 0..list.len() {
+                if list[i].id == sid {
+                    break list[i].split_local(mid_key, left_id, right_id, left_wal, right_wal)?
+                }
+            } else {
+                fail .ShardNotFound { shard_id: sid.raw }
+            }
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+priv fn exec_live_remove_node_sql(
+    meta_lock: std.sync.Mutex<LiveMeta>,
+    sql_clean: str
+) -> str
+    needs { std.sys.Fs, std.sys.Net, PeerAuth }
+    fails { DbError }
+{
+    let tok = sql_clean[12..sql_clean.len()].trim()
+    let target_id = parse_target_node_id(tok)?
+    let res: Result<(), DbError> = meta_lock.with { mut m =>
+        try {
+            let next_cat = m.catalog.apply(CatalogOp.RemoveNode { id: target_id })?
+            m.catalog = next_cat
+        }
+    }
+    if res is .Err(e) { fail e }
+    raft_replicate_meta(meta_lock, target_id)
+    "REMOVE NODE node${target_id.raw}"
+}
+
+/// Live SQL command: `SPLIT TABLE <table> AT '<shard_val>' TO node<N>`
+/// Splits the shard covering `t/<table>/<shard_val>/` zero-copy, ships the right half
+/// over TCP via `InstallShard` to `node<N>` (and migrates matching columnar rows if `ENGINE = COLUMNAR`),
+/// commits `CommitSplit` + `CommitHandoff`, and replicates via Raft!
+priv fn exec_live_split_sql(
+    meta_lock: std.sync.Mutex<LiveMeta>,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    sql_clean: str
+) -> str
+    needs { std.sys.Fs, std.sys.Net, WalSink, ObjectStore, PeerAuth }
+    fails { DbError }
+{
+    // Syntax: SPLIT TABLE users AT 'tenant_4' TO node2
+    let lower = std.text.ascii_lower_str(sql_clean)
+    let at_pos = lower.find(" at ") catch { _ => fail .MalformedSql { msg: "expected: SPLIT TABLE <t> AT '<val>' TO node<N>" } }
+    let to_pos = lower.find(" to ") catch { _ => fail .MalformedSql { msg: "expected: SPLIT TABLE <t> AT '<val>' TO node<N>" } }
+    if at_pos <= 12 || to_pos <= at_pos + 4 {
+        fail .MalformedSql { msg: "malformed SPLIT TABLE syntax" }
+    }
+    let table_name = sql_clean[12..at_pos].trim().clone()
+    let raw_val = sql_clean[at_pos + 4..to_pos].trim()
+    let split_val = if raw_val.len() >= 2 && (raw_val.starts_with("'") || raw_val.starts_with("\"")) {
+        raw_val[1..raw_val.len() - 1].clone()
+    } else {
+        raw_val.clone()
+    }
+    let target_id = parse_target_node_id(sql_clean[to_pos + 4..sql_clean.len()])?
+    let mid_key = encode_shard_prefix(table_name, split_val)
+
+    let snap_meta = meta_lock.with { m =>
+        LiveMeta {
+            node_id: m.node_id,
+            role: m.role,
+            self_peer_addr: m.self_peer_addr.clone(),
+            seed_addr: m.seed_addr,
+            data_dir: m.data_dir.clone(),
+            catalog: m.catalog.clone(),
+            schemas: m.schemas.clone(),
+            sync_mode: m.sync_mode,
+            next_tx_id: m.next_tx_id,
+            raft: m.raft.clone(),
+            rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes,
+        }
+    }
+
+    let route = snap_meta.catalog.locate(mid_key.view_of())?
+    if route.primary != snap_meta.node_id {
+        // Forward split command to the shard's actual primary!
+        let .Some(pinfo) = snap_meta.catalog.find_node(route.primary) else {
+            fail .NodeNotFound { node_id: route.primary.raw }
+        }
+        let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch {
+            _ => fail .Io { msg: "bad primary addr" }
+        }
+        let rep = peer_exec_sql(paddr, sql_clean)?
+        if !rep.ok {
+            fail .InvalidSplit { msg: rep.message }
+        }
+        return rep.message
+    }
+
+    let .Some(target_info) = snap_meta.catalog.find_node(target_id) else {
+        fail .NodeNotFound { node_id: target_id.raw }
+    }
+    let left_id = ShardId { raw: snap_meta.catalog.next_shard_raw }
+    let right_id = ShardId { raw: snap_meta.catalog.next_shard_raw + 1 }
+
+    let left_wal = live_wal_path(snap_meta.data_dir, snap_meta.node_id, left_id)
+    let right_wal = live_wal_path(snap_meta.data_dir, snap_meta.node_id, right_id)
+    let slot = route.id.raw % 4
+    let split = if slot == 0 {
+        live_split_bucket(b0, route.id, mid_key, left_id, right_id, left_wal, right_wal)?
+    } else if slot == 1 {
+        live_split_bucket(b1, route.id, mid_key, left_id, right_id, left_wal, right_wal)?
+    } else if slot == 2 {
+        live_split_bucket(b2, route.id, mid_key, left_id, right_id, left_wal, right_wal)?
+    } else {
+        live_split_bucket(b3, route.id, mid_key, left_id, right_id, left_wal, right_wal)?
+    }
+
+    let left_eng = split.left
+    let right_eng = split.right
+    left_eng.wal.sync_mode = snap_meta.sync_mode
+    right_eng.wal.sync_mode = snap_meta.sync_mode
+
+    // Replace old parent shard with left half locally
+    live_remove_shard(b0, b1, b2, b3, route.id)
+    live_put_shard(b0, b1, b2, b3, move left_eng)
+
+    // Compute updated catalog (CommitSplit + optional CommitHandoff to target_id)
+    let cat1 = snap_meta.catalog.apply(CatalogOp.CommitSplit {
+        old_shard: route.id,
+        left_id: left_id,
+        right_id: right_id,
+        mid_key: mid_key,
+        expected_epoch: route.epoch,
+    })?
+
+    let final_cat = if target_id != snap_meta.node_id {
+        let .Some(rr) = cat1.find_shard(right_id) else {
+            fail .ShardNotFound { shard_id: right_id.raw }
+        }
+        let cat2 = cat1.apply(CatalogOp.CommitHandoff {
+            shard: right_id,
+            new_primary: target_id,
+            expected_epoch: rr.epoch,
+            now_ms: 1000,
+            graceful: true,
+        })?
+        let .Some(final_right_route) = cat2.find_shard(right_id) else {
+            fail .ShardNotFound { shard_id: right_id.raw }
+        }
+        let target_addr = std.sys.SocketAddr.parse(target_info.addr) catch {
+            _ => fail .Io { msg: "bad target peer addr" }
+        }
+        let entries = right_eng.all_entries()?
+        rpc_install_shard(target_addr, InstallShardPacket {
+            route: final_right_route,
+            lsn: right_eng.applied_lsn,
+            entries: entries,
+            schemas: snap_meta.schemas.clone(),
+        })?
+        // P4.2: If splitting a Columnar table, migrate existing local rows >= split_val to target node!
+        if find_live_schema(snap_meta.schemas, table_name) is .Some(csc) {
+            if csc.engine is .Columnar {
+                if csc.shard_hashed {
+                    let all_local = col_stripes_select_rows(c0, c1, c2, c3, csc.name, [], .None)?
+                    let move_batch: Vec<Vec<str>> = []
+                    let keep_batch: Vec<Vec<str>> = []
+                    for ri in 0..all_local.len() {
+                        let tok = shard_key_token(csc, all_local[ri].values[csc.shard_idx])
+                        if !(std.bytes.cmp(std.bytes.of_str(tok).view_of(), std.bytes.of_str(split_val).view_of()) is .Less) {
+                            move_batch.push(all_local[ri].values.clone())
+                        } else {
+                            keep_batch.push(all_local[ri].values.clone())
+                        }
+                    }
+                    if move_batch.len() > 0 {
+                        let ship_sql = format_col_insert_sql(csc, move_batch)
+                        let ship_rep = peer_exec_sql(target_addr, ship_sql)?
+                        if !ship_rep.ok { fail .InvalidSplit { msg: ship_rep.message } }
+                        col_stripes_truncate(c0, c1, c2, c3, csc.name)
+                        if keep_batch.len() > 0 {
+                            let _ = col_stripes_insert_batch(c0, c1, c2, c3, csc.name, keep_batch)?
+                        }
+                    }
+                } else {
+                    let scol = csc.columns[csc.shard_idx]
+                    let ge_filter: Vec<PredFilter> = [PredFilter { col: scol.clone(), op: CmpOp.Ge, val: split_val.clone() }]
+                    let move_rows = col_stripes_select_rows(c0, c1, c2, c3, csc.name, ge_filter, .None)?
+                    if move_rows.len() > 0 {
+                        let raw_batch: Vec<Vec<str>> = Vec.with_capacity(move_rows.len())
+                        for ri in 0..move_rows.len() { raw_batch.push(move_rows[ri].values.clone()) }
+                        let ship_sql = format_col_insert_sql(csc, raw_batch)
+                        let ship_rep = peer_exec_sql(target_addr, ship_sql)?
+                        if !ship_rep.ok { fail .InvalidSplit { msg: ship_rep.message } }
+                        let _ = col_stripes_delete_rows(c0, c1, c2, c3, csc.name, ge_filter)?
+                    }
+                }
+            }
+        }
+        cat2
+    } else {
+        live_put_shard(b0, b1, b2, b3, move right_eng)
+        cat1
+    }
+
+    meta_lock.with { mut m =>
+        m.catalog = final_cat
+    }
+    raft_replicate_meta(meta_lock, NodeId { raw: 0 })
+    "SPLIT shard ${route.id.raw} -> left=${left_id.raw}(node${snap_meta.node_id.raw}), right=${right_id.raw}(node${target_id.raw})"
+}
+
+priv fn find_live_schema(schemas: Vec<TableSchema>, name: str) -> Option<TableSchema> {
+    let want = std.text.ascii_lower_str(name)
+    for i in 0..schemas.len() {
+        if std.text.ascii_lower_str(schemas[i].name) == want {
+            return .Some(schemas[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn ensure_local_col_tables(
+    node_id: NodeId,
+    role: NodeRole,
+    data_dir: str,
+    schemas: Vec<TableSchema>,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>
+) {
+    let scope = if role is .ReadOnly { "" } else { "n${node_id.raw}" }
+    for i in 0..schemas.len() {
+        let sc = schemas[i]
+        if sc.engine is .Columnar {
+            let cdir = std.path.join(data_dir, "col_${sc.name}")
+            let tbl = ColumnTable.new(sc.name, cdir, sc.columns, sc.col_types, sc.shard_idx, sc.col_config)
+            tbl.remote_scope = scope.clone()
+            col_stripes_insert_table(c0, c1, c2, c3, move tbl)
+        }
+    }
+}
+
+priv fn format_col_insert_sql(schema: TableSchema, rows: Vec<Vec<str>>) -> str {
+    let tuples: Vec<str> = []
+    for ri in 0..rows.len() {
+        let cells: Vec<str> = []
+        for ci in 0..rows[ri].len() {
+            if ci < schema.col_types.len() && (schema.col_types[ci] is .Int64) {
+                cells.push(rows[ri][ci].clone())
+            } else {
+                cells.push("'${rows[ri][ci]}'")
+            }
+        }
+        let inner = std.text.join(cells, ", ")
+        tuples.push("($inner)")
+    }
+    let body = std.text.join(tuples, ", ")
+    "LOCAL INSERT INTO ${schema.name} VALUES $body"
+}
+
+priv fn parse_dml_count_msg(msg: str) -> u64 {
+    let parts = msg.trim().split(" ")
+    if parts.len() >= 2 {
+        let r: Option<u64> = try std.num.parse_u64(parts[parts.len() - 1])
+        if r is .Some(n) { return n }
+    }
+    0
+}
+
+priv fn sync_one_replica_shard(
+    primary_addr: std.sys.SocketAddr,
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId
+) -> u64
+    needs { std.sys.Net, std.sys.Fs, WalSink, PeerAuth }
+{
+    let .Some(cur_lsn) = live_applied_lsn(b0, b1, b2, b3, sid) else {
+        return 0
+    }
+    let frames_res = try peer_pull_wal(primary_addr, sid, cur_lsn)
+    let .Ok(frames) = frames_res else {
+        return 0
+    }
+    if frames.len() == 0 {
+        return 0
+    }
+    live_apply_wal_frames(b0, b1, b2, b3, sid, frames)
+}
+
+/// Executes a SQL statement against a LiveNode with transparent cross-node routing:
+///   - Writes (`INSERT`/`DELETE`) run locally if this node is the shard Primary, else forward over TCP!
+///   - Reads (`SELECT`) run locally if this node owns the shard (Primary OR Read-Only Replica!),
+///     else scatter/forward over TCP to the owning node!
+pub fn exec_sql_live(
+    meta_lock: std.sync.Mutex<LiveMeta>,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    mut tx: TxSession,
+    sql_clean: str,
+    local_only: bool
+) -> QueryResult
+    needs { std.sys.Fs, std.sys.Net, WalSink, ObjectStore, PeerAuth }
+    fails { DbError }
+{
+    let stmt = parse_sql(sql_clean)?
+    match stmt {
+        .Begin => {
+            let (tid, cat) = meta_lock.with { mut m =>
+                let id = m.next_tx_id
+                m.next_tx_id += 1
+                (id, m.catalog.clone())
+            }
+            let snaps = live_snapshot_lsns(cat, b0, b1, b2, b3)
+            tx.begin(tid, snaps)?
+            QueryResult.TxBegun
+        }
+        .Rollback => {
+            tx.reset()
+            QueryResult.TxRolledBack
+        }
+        .Commit => {
+            if !tx.active {
+                fail .MalformedSql { msg: "no active transaction to COMMIT" }
+            }
+            let tid = tx.tx_id
+            let writes = tx.writes.clone()
+            let col_sqls = tx.col_sqls.clone()
+            let (self_id, self_role, data_dir, sync_mode, cat) = meta_lock.with { m =>
+                (m.node_id, m.role, m.data_dir.clone(), m.sync_mode, m.catalog.clone())
+            }
+            // Phase 1: validate shard routes AND First-Committer-Wins write-write conflicts!
+            let valid_res: Result<(), DbError> = try {
+                for wi in 0..writes.len() {
+                    let route = cat.locate(writes[wi].key.view_of())?
+                    if route.primary == self_id && !(self_role is .ReadOnly) {
+                        if tx.snapshot_lsns.lookup(route.id) is .Some(snap_lsn) {
+                            if live_shard_latest_lsn_for_key(b0, b1, b2, b3, route.id, writes[wi].key.view_of()) is .Some(cur_lsn) {
+                                if cur_lsn.raw > snap_lsn.raw {
+                                    let kstr = std.bytes.to_str(writes[wi].key.view_of()) ?? "<key>"
+                                    fail .WriteConflict { key: kstr }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if valid_res is .Err(e) {
+                log_2pc_abort(data_dir, tid, sync_mode)?
+                tx.reset()
+                fail e
+            }
+            if writes.len() > 0 {
+                log_2pc_prepare(data_dir, tid, writes, sync_mode)?
+                log_2pc_commit(data_dir, tid, sync_mode)?
+                for wi in 0..writes.len() {
+                    let w = writes[wi]
+                    let route = cat.locate(w.key.view_of())?
+                    if route.primary == self_id && !(self_role is .ReadOnly) {
+                        if w.is_delete {
+                            let _ = live_shard_delete(b0, b1, b2, b3, route.id, w.key)?
+                        } else {
+                            let _ = live_shard_put(b0, b1, b2, b3, route.id, w.key, w.val)?
+                        }
+                    } else {
+                        let .Some(pinfo) = cat.find_node(route.primary) else {
+                            fail .NodeNotFound { node_id: route.primary.raw }
+                        }
+                        let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch {
+                            _ => fail .Io { msg: "bad primary addr" }
+                        }
+                        rpc_apply_kv(paddr, ApplyKvReq {
+                            shard_id: route.id,
+                            key: w.key.clone(),
+                            val: w.val.clone(),
+                            is_delete: w.is_delete,
+                        })?
+                        if self_role is .ReadOnly {
+                            let _ = sync_one_replica_shard(paddr, b0, b1, b2, b3, route.id)
+                        }
+                    }
+                }
+                log_2pc_done(data_dir, tid)?
+            }
+            tx.reset()
+            for ci in 0..col_sqls.len() {
+                let _ = exec_sql_live(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, mut tx, col_sqls[ci], local_only)?
+            }
+            QueryResult.TxCommitted { writes: writes.len() + col_sqls.len() }
+        }
+        .CreateTable { name, columns, col_types, shard_col, shard_hashed, engine, config } => {
+            let want_sc = std.text.ascii_lower_str(shard_col)
+            let shard_idx_opt: Option<u64> = for i in 0..columns.len() {
+                if std.text.ascii_lower_str(columns[i]) == want_sc { break .Some(i) }
+            } else { .None }
+            let .Some(shard_idx) = shard_idx_opt else {
+                fail .MalformedSql { msg: "SHARD BY column '$shard_col' not in table columns" }
+            }
+            let schema = TableSchema {
+                name: name.clone(),
+                columns: columns.clone(),
+                col_types: col_types.clone(),
+                pk_idx: 0,
+                shard_idx: shard_idx,
+                shard_hashed: shard_hashed,
+                engine: engine,
+                col_config: config.clone(),
+                indexes: [],
+            }
+
+            // P4.1: Forward DDL from Read-Only Replica OR Raft Follower to the current Raft Leader!
+            let fwd_addr_opt: Option<std.sys.SocketAddr> = meta_lock.with { m =>
+                if m.role is .ReadOnly {
+                    m.seed_addr
+                } else if !(m.raft.role is .Leader) && m.catalog.voters.len() > 1 {
+                    if m.raft.leader_id is .Some(lid) && lid != m.node_id {
+                        if m.catalog.find_node(lid) is .Some(linfo) {
+                            let pr: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(linfo.addr)
+                            pr
+                        } else { Option.None }
+                    } else { Option.None }
+                } else { Option.None }
+            }
+            if fwd_addr_opt is .Some(leader_addr) && !local_only {
+                let rep = peer_exec_sql(leader_addr, sql_clean)?
+                if !rep.ok {
+                    fail .MalformedSql { msg: rep.message }
+                }
+            }
+
+            let updated_meta = meta_lock.with { mut m =>
+                if find_live_schema(m.schemas, name).is_none() {
+                    m.schemas.push(schema)
+                }
+                LiveMeta {
+                    node_id: m.node_id,
+                    role: m.role,
+                    self_peer_addr: m.self_peer_addr.clone(),
+                    seed_addr: m.seed_addr,
+                    data_dir: m.data_dir.clone(),
+                    catalog: m.catalog.clone(),
+                    schemas: m.schemas.clone(),
+                    sync_mode: m.sync_mode,
+                    next_tx_id: m.next_tx_id,
+                    raft: m.raft.clone(),
+                    rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes,
+                }
+            }
+            if engine is .Columnar {
+                let cdir = std.path.join(updated_meta.data_dir, "col_$name")
+                let tbl = ColumnTable.new(name, cdir, columns, col_types, shard_idx, config)
+                tbl.remote_scope = if updated_meta.role is .ReadOnly { "" } else { "n${updated_meta.node_id.raw}" }
+                col_stripes_insert_table(c0, c1, c2, c3, move tbl)
+            }
+            save_schemas_file(updated_meta.data_dir, updated_meta.schemas)?
+            if !local_only && !(updated_meta.role is .ReadOnly) {
+                raft_replicate_meta(meta_lock, NodeId { raw: 0 })
+            }
+            QueryResult.Created { table: name, shard_col: shard_col }
+        }
+        .PresplitTable { table, num_shards, split_points } => {
+            let (self_role, seed_opt, cat, schema_opt) = meta_lock.with { m =>
+                (m.role, m.seed_addr, m.catalog.clone(), find_live_schema(m.schemas, table))
+            }
+            if (self_role is .ReadOnly) && !local_only {
+                let .Some(seed) = seed_opt else { fail .MalformedSql { msg: "cannot forward PRESPLIT TABLE from ReadOnly replica without seed" } }
+                let rep = peer_exec_sql(seed, sql_clean)?
+                if !rep.ok { fail .InvalidSplit { msg: rep.message } }
+                let total = if split_points.len() > 0 { split_points.len() + 1 } else { num_shards }
+                return QueryResult.Presplit { table: table, shards: total }
+            }
+            let .Some(schema) = schema_opt else { fail .TableNotFound { name: table } }
+            let pts = if split_points.len() > 0 {
+                split_points
+            } else {
+                generate_presplit_points(schema.shard_hashed, num_shards)
+            }
+            let primaries: Vec<NodeId> = []
+            for ni in 0..cat.nodes.len() {
+                if cat.nodes[ni].role is .PrimaryCapable {
+                    primaries.push(cat.nodes[ni].id)
+                }
+            }
+            if primaries.len() == 0 {
+                fail .InvalidSplit { msg: "no PrimaryCapable nodes available for PRESPLIT TABLE" }
+            }
+            for pi in 0..pts.len() {
+                let target = primaries[(pi + 1) % primaries.len()]
+                let split_sql = "SPLIT TABLE ${schema.name} AT '${pts[pi]}' TO node${target.raw}"
+                let _ = exec_live_split_sql(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, split_sql)?
+            }
+            raft_replicate_meta(meta_lock, NodeId { raw: 0 })
+            QueryResult.Presplit { table: schema.name, shards: pts.len() + 1 }
+        }
+        .AlterTableOptions { table, opts } => {
+            let want = std.text.ascii_lower_str(table)
+            let (alt_res, updated_meta): (Result<(str, ColumnarConfig), DbError>, LiveMeta) = meta_lock.with { mut m =>
+                let r = try {
+                    for i in 0..m.schemas.len() {
+                        if std.text.ascii_lower_str(m.schemas[i].name) == want {
+                            if !(m.schemas[i].engine is .Columnar) {
+                                fail .MalformedSql { msg: "ALTER TABLE SET (...) is supported on ENGINE = COLUMNAR tables" }
+                            }
+                            let next_cfg = apply_columnar_options(m.schemas[i].col_config, opts)?
+                            m.schemas[i].col_config = next_cfg.clone()
+                            break (m.schemas[i].name.clone(), next_cfg)
+                        }
+                    } else {
+                        fail .TableNotFound { name: table.clone() }
+                    }
+                }
+                let snap = LiveMeta {
+                    node_id: m.node_id,
+                    role: m.role,
+                    self_peer_addr: m.self_peer_addr.clone(),
+                    seed_addr: m.seed_addr,
+                    data_dir: m.data_dir.clone(),
+                    catalog: m.catalog.clone(),
+                    schemas: m.schemas.clone(),
+                    sync_mode: m.sync_mode,
+                    next_tx_id: m.next_tx_id,
+                    raft: m.raft.clone(),
+                    rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes,
+                }
+                (r, snap)
+            }
+            let (tname, next_cfg) = match alt_res {
+                .Ok(v) => v
+                .Err(e) => fail e
+            }
+            col_stripes_set_config(c0, c1, c2, c3, tname, next_cfg)?
+            save_schemas_file(updated_meta.data_dir, updated_meta.schemas)?
+            if !local_only && !(updated_meta.role is .ReadOnly) {
+                raft_replicate_meta(meta_lock, NodeId { raw: 0 })
+            }
+            QueryResult.Altered { table: tname, summary: next_cfg.summary() }
+        }
+        .DropTable { table, if_exists } => {
+            let want = std.text.ascii_lower_str(table)
+            let (found_opt, updated_meta): (Option<TableSchema>, LiveMeta) = meta_lock.with { mut m =>
+                let f: Option<TableSchema> = .None
+                let kept: Vec<TableSchema> = []
+                for i in 0..m.schemas.len() {
+                    if std.text.ascii_lower_str(m.schemas[i].name) == want { f = .Some(m.schemas[i].clone()) }
+                    else { kept.push(m.schemas[i].clone()) }
+                }
+                m.schemas = kept
+                let snap = LiveMeta {
+                    node_id: m.node_id, role: m.role, self_peer_addr: m.self_peer_addr.clone(),
+                    seed_addr: m.seed_addr, data_dir: m.data_dir.clone(), catalog: m.catalog.clone(),
+                    schemas: m.schemas.clone(), sync_mode: m.sync_mode, next_tx_id: m.next_tx_id,
+                    raft: m.raft.clone(), rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes,
+                }
+                (f, snap)
+            }
+            let .Some(sc) = found_opt else {
+                if if_exists { return QueryResult.Dropped { table: table } }
+                fail .TableNotFound { name: table }
+            }
+            if sc.engine is .Columnar {
+                col_stripes_drop_table(c0, c1, c2, c3, sc.name)
+            } else {
+                let tp = encode_table_prefix(sc.name)
+                let ip = encode_idx_table_prefix(sc.name)
+                for si in 0..updated_meta.catalog.shards.len() {
+                    let r = updated_meta.catalog.shards[si]
+                    if r.primary == updated_meta.node_id && live_has_shard(b0, b1, b2, b3, r.id) {
+                        let kvs = live_shard_scan(b0, b1, b2, b3, r.id, tp.view_of())?
+                        for k in 0..kvs.len() { let _ = live_shard_delete(b0, b1, b2, b3, r.id, kvs[k].key.clone())? }
+                        let ikvs = live_shard_scan(b0, b1, b2, b3, r.id, ip.view_of())?
+                        for k in 0..ikvs.len() { let _ = live_shard_delete(b0, b1, b2, b3, r.id, ikvs[k].key.clone())? }
+                    }
+                }
+            }
+            save_schemas_file(updated_meta.data_dir, updated_meta.schemas)?
+            if !local_only && !(updated_meta.role is .ReadOnly) {
+                raft_replicate_meta(meta_lock, NodeId { raw: 0 })
+            }
+            QueryResult.Dropped { table: sc.name }
+        }
+        .TruncateTable { table } => {
+            let (self_id, cat, sc_opt) = meta_lock.with { m => (m.node_id, m.catalog.clone(), find_live_schema(m.schemas, table)) }
+            let .Some(sc) = sc_opt else { fail .TableNotFound { name: table } }
+            if sc.engine is .Columnar {
+                col_stripes_truncate(c0, c1, c2, c3, sc.name)
+            } else {
+                let tp = encode_table_prefix(sc.name)
+                let ip = encode_idx_table_prefix(sc.name)
+                for si in 0..cat.shards.len() {
+                    let r = cat.shards[si]
+                    if r.primary == self_id && live_has_shard(b0, b1, b2, b3, r.id) {
+                        let kvs = live_shard_scan(b0, b1, b2, b3, r.id, tp.view_of())?
+                        for k in 0..kvs.len() { let _ = live_shard_delete(b0, b1, b2, b3, r.id, kvs[k].key.clone())? }
+                        let ikvs = live_shard_scan(b0, b1, b2, b3, r.id, ip.view_of())?
+                        for k in 0..ikvs.len() { let _ = live_shard_delete(b0, b1, b2, b3, r.id, ikvs[k].key.clone())? }
+                    }
+                }
+            }
+            QueryResult.Truncated { table: sc.name }
+        }
+        .AlterTableAddCol { table, col_name, col_type } => {
+            let want = std.text.ascii_lower_str(table)
+            let (found_opt, updated_meta): (Option<(str, bool)>, LiveMeta) = meta_lock.with { mut m =>
+                let res: Option<(str, bool)> = for i in 0..m.schemas.len() {
+                    if std.text.ascii_lower_str(m.schemas[i].name) == want {
+                        m.schemas[i].columns.push(col_name.clone())
+                        m.schemas[i].col_types.push(col_type)
+                        break .Some((m.schemas[i].name.clone(), m.schemas[i].engine is .Columnar))
+                    }
+                } else { .None }
+                let snap = LiveMeta {
+                    node_id: m.node_id, role: m.role, self_peer_addr: m.self_peer_addr.clone(),
+                    seed_addr: m.seed_addr, data_dir: m.data_dir.clone(), catalog: m.catalog.clone(),
+                    schemas: m.schemas.clone(), sync_mode: m.sync_mode, next_tx_id: m.next_tx_id,
+                    raft: m.raft.clone(), rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes,
+                }
+                (res, snap)
+            }
+            let .Some((tname, is_col)) = found_opt else { fail .TableNotFound { name: table } }
+            if is_col {
+                col_stripes_add_column(c0, c1, c2, c3, tname, col_name, col_type)?
+            }
+            save_schemas_file(updated_meta.data_dir, updated_meta.schemas)?
+            if !local_only && !(updated_meta.role is .ReadOnly) {
+                raft_replicate_meta(meta_lock, NodeId { raw: 0 })
+            }
+            QueryResult.Altered { table: tname, summary: "ADD COLUMN $col_name" }
+        }
+        .CreateIndex { name, table, cols } => {
+            let want = std.text.ascii_lower_str(table)
+            let (idx_res, updated_meta): (Result<(TableSchema, TableIndex, str), DbError>, LiveMeta) = meta_lock.with { mut m =>
+                let r = try {
+                    for i in 0..m.schemas.len() {
+                        if std.text.ascii_lower_str(m.schemas[i].name) == want {
+                            let cidxs: Vec<u64> = []
+                            let cnames: Vec<str> = []
+                            for k in 0..cols.len() {
+                                let .Some(ci) = find_col_idx(m.schemas[i], cols[k]) else {
+                                    fail .MalformedSql { msg: "unknown column '${cols[k]}' in CREATE INDEX" }
+                                }
+                                cidxs.push(ci)
+                                cnames.push(m.schemas[i].columns[ci].clone())
+                            }
+                            let new_idx = TableIndex { name: name.clone(), col_idxs: cidxs }
+                            m.schemas[i].indexes.push(new_idx.clone())
+                            break (m.schemas[i].clone(), new_idx, std.text.join(cnames, ", "))
+                        }
+                    } else { fail .TableNotFound { name: table.clone() } }
+                }
+                let snap = LiveMeta {
+                    node_id: m.node_id, role: m.role, self_peer_addr: m.self_peer_addr.clone(),
+                    seed_addr: m.seed_addr, data_dir: m.data_dir.clone(), catalog: m.catalog.clone(),
+                    schemas: m.schemas.clone(), sync_mode: m.sync_mode, next_tx_id: m.next_tx_id,
+                    raft: m.raft.clone(), rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes,
+                }
+                (r, snap)
+            }
+            let (sc, new_idx, col_summary) = match idx_res { .Ok(v) => v, .Err(e) => fail e }
+            if !(sc.engine is .Columnar) {
+                let tp = encode_table_prefix(sc.name)
+                for si in 0..updated_meta.catalog.shards.len() {
+                    let r = updated_meta.catalog.shards[si]
+                    if r.primary == updated_meta.node_id && live_has_shard(b0, b1, b2, b3, r.id) {
+                        let kvs = live_shard_scan(b0, b1, b2, b3, r.id, tp.view_of())?
+                        for k in 0..kvs.len() {
+                            let vals = decode_row_values(kvs[k].val.view_of())?
+                            if encode_idx_key_opt(sc, new_idx, vals) is .Some(ik) {
+                                let iroute = updated_meta.catalog.locate(ik.view_of())?
+                                if iroute.primary == updated_meta.node_id && live_has_shard(b0, b1, b2, b3, iroute.id) {
+                                    let _ = live_shard_put(b0, b1, b2, b3, iroute.id, ik, kvs[k].key.clone())?
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            save_schemas_file(updated_meta.data_dir, updated_meta.schemas)?
+            if !local_only && !(updated_meta.role is .ReadOnly) {
+                raft_replicate_meta(meta_lock, NodeId { raw: 0 })
+            }
+            QueryResult.IndexCreated { name: name, table: sc.name, col: col_summary }
+        }
+        .Insert { table, values } => {
+            let (self_id, self_role, cat, schema_opt) = meta_lock.with { m =>
+                (m.node_id, m.role, m.catalog.clone(), find_live_schema(m.schemas, table))
+            }
+            let .Some(schema) = schema_opt else { fail .TableNotFound { name: table } }
+            if values.len() != schema.columns.len() {
+                fail .MalformedSql { msg: "column count mismatch in INSERT" }
+            }
+            if schema.engine is .Columnar {
+                if tx.active {
+                    tx.col_sqls.push(sql_clean.clone())
+                    return QueryResult.Inserted { shard: ShardId { raw: 0 }, primary: self_id, lsn: Lsn { raw: 0 } }
+                }
+                if local_only {
+                    col_stripes_insert_row(c0, c1, c2, c3, schema.name, values)?
+                    return QueryResult.Inserted { shard: ShardId { raw: 0 }, primary: self_id, lsn: Lsn { raw: 0 } }
+                }
+                let sprefix = encode_shard_prefix(schema.name, shard_key_token(schema, values[schema.shard_idx]))
+                let route = cat.locate(sprefix.view_of())?
+                if route.primary == self_id && !(self_role is .ReadOnly) {
+                    col_stripes_insert_row(c0, c1, c2, c3, schema.name, values)?
+                    return QueryResult.Inserted { shard: route.id, primary: self_id, lsn: Lsn { raw: 0 } }
+                }
+                let .Some(pinfo) = cat.find_node(route.primary) else {
+                    fail .NodeNotFound { node_id: route.primary.raw }
+                }
+                let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+                let rep = peer_exec_sql(paddr, "LOCAL $sql_clean")?
+                if !rep.ok { fail .MalformedSql { msg: rep.message } }
+                return QueryResult.Inserted { shard: route.id, primary: route.primary, lsn: Lsn { raw: 0 } }
+            }
+            let key = encode_row_key(schema.name, shard_key_token(schema, values[schema.shard_idx]), values[schema.pk_idx])
+            let route = cat.locate(key.view_of())?
+            if tx.active {
+                tx.stage_write(TxWrite { table: schema.name, key: key, val: encode_row_values(values), is_delete: false })
+                return QueryResult.Inserted { shard: route.id, primary: route.primary, lsn: Lsn { raw: 0 } }
+            }
+            if route.primary == self_id && !(self_role is .ReadOnly) {
+                let val = encode_row_values(values)
+                let lsn = live_shard_put(b0, b1, b2, b3, route.id, key, val)?
+                for ii in 0..schema.indexes.len() {
+                    if encode_idx_key_opt(schema, schema.indexes[ii], values) is .Some(ik) {
+                        let iroute = cat.locate(ik.view_of())?
+                        if iroute.primary == self_id && live_has_shard(b0, b1, b2, b3, iroute.id) {
+                            let _ = live_shard_put(b0, b1, b2, b3, iroute.id, ik, key)?
+                        }
+                    }
+                }
+                return QueryResult.Inserted { shard: route.id, primary: self_id, lsn: lsn }
+            }
+            // Forward write over TCP to authoritative shard primary
+            let .Some(pinfo) = cat.find_node(route.primary) else {
+                fail .NodeNotFound { node_id: route.primary.raw }
+            }
+            let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+            let rep = peer_exec_sql(paddr, sql_clean)?
+            if !rep.ok { fail .MalformedSql { msg: rep.message } }
+            // Read-Your-Writes: if we hold a local RO replica of this shard, pull the new WAL frame immediately
+            if self_role is .ReadOnly {
+                let _ = sync_one_replica_shard(paddr, b0, b1, b2, b3, route.id)
+            }
+            QueryResult.Inserted { shard: route.id, primary: route.primary, lsn: Lsn { raw: 0 } }
+        }
+        .InsertBatch { table, rows } => {
+            let (self_id, self_role, cat, schema_opt) = meta_lock.with { m =>
+                (m.node_id, m.role, m.catalog.clone(), find_live_schema(m.schemas, table))
+            }
+            let .Some(schema) = schema_opt else { fail .TableNotFound { name: table } }
+            if schema.engine is .Columnar {
+                if tx.active {
+                    tx.col_sqls.push(sql_clean.clone())
+                    return QueryResult.BatchInserted { count: rows.len() }
+                }
+                if local_only {
+                    let cnt = col_stripes_insert_batch(c0, c1, c2, c3, schema.name, rows)?
+                    return QueryResult.BatchInserted { count: cnt }
+                }
+                // Route columnar batch rows by SHARD BY column to their authoritative Primary node(s)!
+                let local_rows: Vec<Vec<str>> = []
+                let remote_ids: Vec<NodeId> = []
+                let remote_batches: Vec<Vec<Vec<str>>> = []
+                for ri in 0..rows.len() {
+                    let vals = rows[ri]
+                    if vals.len() != schema.columns.len() {
+                        fail .MalformedSql { msg: "column count mismatch in INSERT" }
+                    }
+                    let sprefix = encode_shard_prefix(schema.name, shard_key_token(schema, vals[schema.shard_idx]))
+                    let route = cat.locate(sprefix.view_of())?
+                    if route.primary == self_id && !(self_role is .ReadOnly) {
+                        local_rows.push(vals.clone())
+                    } else {
+                        let slot_opt: Option<u64> = for j in 0..remote_ids.len() {
+                            if remote_ids[j] == route.primary { break .Some(j) }
+                        } else { .None }
+                        match slot_opt {
+                            .Some(j) => remote_batches[j].push(vals.clone())
+                            .None => {
+                                remote_ids.push(route.primary)
+                                remote_batches.push([vals.clone()])
+                            }
+                        }
+                    }
+                }
+                let total_cnt: u64 = 0
+                if local_rows.len() > 0 {
+                    total_cnt += col_stripes_insert_batch(c0, c1, c2, c3, schema.name, local_rows)?
+                }
+                for j in 0..remote_ids.len() {
+                    let .Some(pinfo) = cat.find_node(remote_ids[j]) else {
+                        fail .NodeNotFound { node_id: remote_ids[j].raw }
+                    }
+                    let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+                    let batch_sql = format_col_insert_sql(schema, remote_batches[j])
+                    let rep = peer_exec_sql(paddr, batch_sql)?
+                    if !rep.ok { fail .MalformedSql { msg: rep.message } }
+                    total_cnt += remote_batches[j].len()
+                }
+                return QueryResult.BatchInserted { count: total_cnt }
+            }
+            for ri in 0..rows.len() {
+                let vals = rows[ri]
+                if vals.len() != schema.columns.len() {
+                    fail .MalformedSql { msg: "column count mismatch in INSERT" }
+                }
+                let key = encode_row_key(schema.name, shard_key_token(schema, vals[schema.shard_idx]), vals[schema.pk_idx])
+                let enc = encode_row_values(vals)
+                if tx.active {
+                    tx.stage_write(TxWrite { table: schema.name.clone(), key: key, val: enc, is_delete: false })
+                } else {
+                    let route = cat.locate(key.view_of())?
+                    if route.primary == self_id && !(self_role is .ReadOnly) {
+                        let _ = live_shard_put(b0, b1, b2, b3, route.id, key, enc)?
+                    } else {
+                        fail .MalformedSql { msg: "batch INSERT on row table requires local shard primary" }
+                    }
+                }
+            }
+            QueryResult.BatchInserted { count: rows.len() }
+        }
+        .FlushTable { table } => {
+            let (self_id, self_role, cat) = meta_lock.with { m => (m.node_id, m.role, m.catalog.clone()) }
+            if !local_only {
+                for ni in 0..cat.nodes.len() {
+                    let n = cat.nodes[ni]
+                    if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
+                    let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                    if paddr_res is .Ok(paddr) {
+                        let rep = peer_exec_sql(paddr, "LOCAL $sql_clean")?
+                        if !rep.ok { fail .MalformedSql { msg: rep.message } }
+                    }
+                }
+            }
+            if !(self_role is .ReadOnly) || local_only {
+                col_stripes_flush(c0, c1, c2, c3, table)?
+            } else {
+                QueryResult.Flushed { table: table, parts: 0, disk_bytes: 0, raw_bytes: 0 }
+            }
+        }
+        .CompactTable { table } => {
+            let (self_id, self_role, cat) = meta_lock.with { m => (m.node_id, m.role, m.catalog.clone()) }
+            if !local_only {
+                for ni in 0..cat.nodes.len() {
+                    let n = cat.nodes[ni]
+                    if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
+                    let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                    if paddr_res is .Ok(paddr) {
+                        let rep = peer_exec_sql(paddr, "LOCAL $sql_clean")?
+                        if !rep.ok { fail .MalformedSql { msg: rep.message } }
+                    }
+                }
+            }
+            if !(self_role is .ReadOnly) || local_only {
+                col_stripes_compact(c0, c1, c2, c3, table)?
+            } else {
+                QueryResult.Compacted { table: table, live_rows: 0, parts: 0, disk_bytes: 0 }
+            }
+        }
+        .WarmTable { table, filters, pin } => {
+            let (self_id, self_role, cat) = meta_lock.with { m => (m.node_id, m.role, m.catalog.clone()) }
+            let (warmed, pinned) = col_stripes_warm_parts(c0, c1, c2, c3, table, filters, pin)?
+            if !local_only && !(self_role is .ReadOnly) {
+                for ni in 0..cat.nodes.len() {
+                    let n = cat.nodes[ni]
+                    if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
+                    let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                    if paddr_res is .Ok(paddr) {
+                        let rep = peer_exec_sql(paddr, "LOCAL $sql_clean")?
+                        if !rep.ok { fail .MalformedSql { msg: rep.message } }
+                    }
+                }
+            }
+            QueryResult.Warmed { table: table, warmed_parts: warmed, pinned_parts: pinned }
+        }
+        .UnpinTable { table, filters } => {
+            let (self_id, self_role, cat) = meta_lock.with { m => (m.node_id, m.role, m.catalog.clone()) }
+            let unpinned = col_stripes_unpin_parts(c0, c1, c2, c3, table, filters)?
+            if !local_only && !(self_role is .ReadOnly) {
+                for ni in 0..cat.nodes.len() {
+                    let n = cat.nodes[ni]
+                    if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
+                    let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                    if paddr_res is .Ok(paddr) {
+                        let rep = peer_exec_sql(paddr, "LOCAL $sql_clean")?
+                        if !rep.ok { fail .MalformedSql { msg: rep.message } }
+                    }
+                }
+            }
+            QueryResult.Unpinned { table: table, unpinned_parts: unpinned }
+        }
+        .SelectAgg { table, aggs, filters, group_by, having, order_by, limit } => {
+            let (self_id, self_role, cat, schema_opt) = meta_lock.with { m =>
+                (m.node_id, m.role, m.catalog.clone(), find_live_schema(m.schemas, table))
+            }
+            let .Some(schema) = schema_opt else { fail .TableNotFound { name: table } }
+            let is_multi_gb = match group_by { .Some(g) => (try g.find(",")).is_ok(), .None => false }
+            if !(schema.engine is .Columnar) || is_multi_gb {
+                let src_rows = match exec_sql_live(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, mut tx, "SELECT * FROM ${schema.name}", local_only)? {
+                    .Rows { rows, .. } => {
+                        let matched: Vec<SqlRow> = []
+                        for ri in 0..rows.len() {
+                            if row_matches_preds(schema, rows[ri].values, filters) { matched.push(rows[ri].clone()) }
+                        }
+                        matched
+                    }
+                    _ => []
+                }
+                let (cols, rows) = exec_rows_aggregate(schema, src_rows, aggs, group_by)?
+                let (fcols, frows) = apply_agg_post(cols, rows, having, order_by, limit)?
+                return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
+            }
+            // Fast path: local-only RPC OR Read-Only Replica (holds full replicated columnar table locally!)
+            if local_only || (self_role is .ReadOnly) {
+                let (cols, rows) = col_stripes_exec_agg(c0, c1, c2, c3, table, aggs, filters, group_by)?
+                let (fcols, frows) = apply_agg_post(cols, rows, having, order_by, limit)?
+                return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
+            }
+            // Distributed Partial Aggregation (P0.4): scatter partial aggs across all PrimaryCapable nodes & merge!
+            let partials: Vec<PartialAggResult> = []
+            let served_by: Vec<NodeId> = [self_id]
+            partials.push(col_stripes_exec_partial_agg(c0, c1, c2, c3, table, aggs, filters, group_by)?)
+            for ni in 0..cat.nodes.len() {
+                let n = cat.nodes[ni]
+                if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
+                let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                if paddr_res is .Ok(paddr) {
+                    let remote_res = try rpc_col_partial_agg(paddr, sql_clean)
+                    if remote_res is .Ok(rp) {
+                        partials.push(rp)
+                        served_by.push(n.id)
+                    }
+                }
+            }
+            let (cols, rows) = merge_partial_aggregates(partials, aggs)
+            let (fcols, frows) = apply_agg_post(cols, rows, having, order_by, limit)?
+            QueryResult.Rows { columns: fcols, rows: frows, served_by: served_by }
+        }
+        .SelectJoin { left_table, right_table, left_col, right_col, proj_cols, filters, order_by, limit, offset } => {
+            let (self_id, ls_opt, rs_opt) = meta_lock.with { m =>
+                (m.node_id, find_live_schema(m.schemas, left_table), find_live_schema(m.schemas, right_table))
+            }
+            let .Some(ls) = ls_opt else { fail .TableNotFound { name: left_table } }
+            let .Some(rs) = rs_opt else { fail .TableNotFound { name: right_table } }
+            let lrows = match exec_sql_live(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, mut tx, "SELECT * FROM ${ls.name}", local_only)? {
+                .Rows { rows, .. } => rows
+                _ => []
+            }
+            let rrows = match exec_sql_live(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, mut tx, "SELECT * FROM ${rs.name}", local_only)? {
+                .Rows { rows, .. } => rows
+                _ => []
+            }
+            let (jcols, jrows) = exec_hash_join_rows(ls, lrows, rs, rrows, left_col, right_col, proj_cols, filters, order_by, limit, offset)?
+            QueryResult.Rows { columns: jcols, rows: jrows, served_by: [self_id] }
+        }
+        .Update { table, sets, filters } => {
+            let (self_id, self_role, cat, schema_opt) = meta_lock.with { m =>
+                (m.node_id, m.role, m.catalog.clone(), find_live_schema(m.schemas, table))
+            }
+            let .Some(schema) = schema_opt else { fail .TableNotFound { name: table } }
+            if schema.engine is .Columnar {
+                if tx.active {
+                    tx.col_sqls.push(sql_clean.clone())
+                    return QueryResult.ColUpdated { count: 0 }
+                }
+                let total_cnt: u64 = if !(self_role is .ReadOnly) || local_only {
+                    col_stripes_update_rows(c0, c1, c2, c3, schema.name, sets, filters)?
+                } else { 0 }
+                if !local_only {
+                    for ni in 0..cat.nodes.len() {
+                        let n = cat.nodes[ni]
+                        if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
+                        let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                        if paddr_res is .Ok(paddr) {
+                            let rep = peer_exec_sql(paddr, "LOCAL $sql_clean")?
+                            if rep.ok { total_cnt += parse_dml_count_msg(rep.message) }
+                        }
+                    }
+                }
+                return QueryResult.ColUpdated { count: total_cnt }
+            }
+            let .Some(sv) = find_eq_pred_val(filters, schema.columns[schema.shard_idx]) else {
+                fail .MalformedSql { msg: "UPDATE must filter by shard key" }
+            }
+            let .Some(pkv) = find_eq_pred_val(filters, schema.columns[schema.pk_idx]) else {
+                fail .MalformedSql { msg: "UPDATE must filter by primary key" }
+            }
+            let key = encode_row_key(schema.name, shard_key_token(schema, sv), pkv)
+            let route = cat.locate(key.view_of())?
+            if tx.active {
+                let existing_opt: Option<Vec<str>> = match tx.lookup_staged(key.view_of()) {
+                    .Some(.Some(v)) => .Some(decode_row_values(v.view_of())?)
+                    .Some(.None) => .None
+                    .None => if live_has_shard(b0, b1, b2, b3, route.id) {
+                        match live_shard_get_at(b0, b1, b2, b3, route.id, key.view_of(), tx.snapshot_lsns.lookup(route.id))? {
+                            .Some(raw) => .Some(decode_row_values(raw.view_of())?)
+                            .None => .None
+                        }
+                    } else if cat.find_node(route.primary) is .Some(pinfo) {
+                        let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+                        let sel_sql = "SELECT * FROM ${schema.name} WHERE ${schema.columns[schema.shard_idx]} = '$sv' AND ${schema.columns[schema.pk_idx]} = '$pkv'"
+                        let rep = peer_exec_sql(paddr, sel_sql)?
+                        if rep.ok && rep.rows.len() > 0 { .Some(rep.rows[0].values.clone()) } else { .None }
+                    } else {
+                        .None
+                    }
+                }
+                let .Some(existing) = existing_opt else {
+                    fail .MalformedSql { msg: "row not found for UPDATE" }
+                }
+                let updated = apply_row_updates(schema, existing, sets)?
+                tx.stage_write(TxWrite { table: schema.name, key: key, val: encode_row_values(updated), is_delete: false })
+                return QueryResult.Updated { shard: route.id, primary: route.primary, lsn: Lsn { raw: 0 } }
+            }
+            if route.primary == self_id && !(self_role is .ReadOnly) {
+                let .Some(raw) = live_shard_get(b0, b1, b2, b3, route.id, key.view_of())? else {
+                    fail .MalformedSql { msg: "row not found for UPDATE" }
+                }
+                let existing = decode_row_values(raw.view_of())?
+                let updated = apply_row_updates(schema, existing, sets)?
+                let lsn = live_shard_put(b0, b1, b2, b3, route.id, key, encode_row_values(updated))?
+                for ii in 0..schema.indexes.len() {
+                    let idx = schema.indexes[ii]
+                    if index_cols_changed(idx, existing, updated) {
+                        if encode_idx_key_opt(schema, idx, existing) is .Some(old_ik) {
+                            let oroute = cat.locate(old_ik.view_of())?
+                            if oroute.primary == self_id && live_has_shard(b0, b1, b2, b3, oroute.id) {
+                                let _ = live_shard_delete(b0, b1, b2, b3, oroute.id, old_ik)?
+                            }
+                        }
+                        if encode_idx_key_opt(schema, idx, updated) is .Some(new_ik) {
+                            let nroute = cat.locate(new_ik.view_of())?
+                            if nroute.primary == self_id && live_has_shard(b0, b1, b2, b3, nroute.id) {
+                                let _ = live_shard_put(b0, b1, b2, b3, nroute.id, new_ik, key)?
+                            }
+                        }
+                    }
+                }
+                return QueryResult.Updated { shard: route.id, primary: self_id, lsn: lsn }
+            }
+            let .Some(pinfo) = cat.find_node(route.primary) else {
+                fail .NodeNotFound { node_id: route.primary.raw }
+            }
+            let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+            let rep = peer_exec_sql(paddr, sql_clean)?
+            if !rep.ok { fail .MalformedSql { msg: rep.message } }
+            if self_role is .ReadOnly {
+                let _ = sync_one_replica_shard(paddr, b0, b1, b2, b3, route.id)
+            }
+            QueryResult.Updated { shard: route.id, primary: route.primary, lsn: Lsn { raw: 0 } }
+        }
+        .Delete { table, filters } => {
+            let (self_id, self_role, cat, schema_opt) = meta_lock.with { m =>
+                (m.node_id, m.role, m.catalog.clone(), find_live_schema(m.schemas, table))
+            }
+            let .Some(schema) = schema_opt else { fail .TableNotFound { name: table } }
+            if schema.engine is .Columnar {
+                if tx.active {
+                    tx.col_sqls.push(sql_clean.clone())
+                    return QueryResult.ColDeleted { count: 0 }
+                }
+                let total_cnt: u64 = if !(self_role is .ReadOnly) || local_only {
+                    col_stripes_delete_rows(c0, c1, c2, c3, schema.name, filters)?
+                } else { 0 }
+                if !local_only {
+                    for ni in 0..cat.nodes.len() {
+                        let n = cat.nodes[ni]
+                        if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
+                        let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                        if paddr_res is .Ok(paddr) {
+                            let rep = peer_exec_sql(paddr, "LOCAL $sql_clean")?
+                            if rep.ok { total_cnt += parse_dml_count_msg(rep.message) }
+                        }
+                    }
+                }
+                return QueryResult.ColDeleted { count: total_cnt }
+            }
+            let .Some(sv) = find_eq_pred_val(filters, schema.columns[schema.shard_idx]) else {
+                fail .MalformedSql { msg: "DELETE must filter by shard key" }
+            }
+            let .Some(pkv) = find_eq_pred_val(filters, schema.columns[schema.pk_idx]) else {
+                fail .MalformedSql { msg: "DELETE must filter by primary key" }
+            }
+            let key = encode_row_key(schema.name, shard_key_token(schema, sv), pkv)
+            let route = cat.locate(key.view_of())?
+            if tx.active {
+                tx.stage_write(TxWrite { table: schema.name, key: key, val: [], is_delete: true })
+                return QueryResult.Deleted { shard: route.id, primary: route.primary, lsn: Lsn { raw: 0 } }
+            }
+            if route.primary == self_id && !(self_role is .ReadOnly) {
+                if schema.indexes.len() > 0 {
+                    if live_shard_get(b0, b1, b2, b3, route.id, key.view_of())? is .Some(raw) {
+                        let existing = decode_row_values(raw.view_of())?
+                        for ii in 0..schema.indexes.len() {
+                            if encode_idx_key_opt(schema, schema.indexes[ii], existing) is .Some(old_ik) {
+                                let oroute = cat.locate(old_ik.view_of())?
+                                if oroute.primary == self_id && live_has_shard(b0, b1, b2, b3, oroute.id) {
+                                    let _ = live_shard_delete(b0, b1, b2, b3, oroute.id, old_ik)?
+                                }
+                            }
+                        }
+                    }
+                }
+                let lsn = live_shard_delete(b0, b1, b2, b3, route.id, key)?
+                return QueryResult.Deleted { shard: route.id, primary: self_id, lsn: lsn }
+            }
+            let .Some(pinfo) = cat.find_node(route.primary) else {
+                fail .NodeNotFound { node_id: route.primary.raw }
+            }
+            let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+            let rep = peer_exec_sql(paddr, sql_clean)?
+            if !rep.ok { fail .MalformedSql { msg: rep.message } }
+            if self_role is .ReadOnly {
+                let _ = sync_one_replica_shard(paddr, b0, b1, b2, b3, route.id)
+            }
+            QueryResult.Deleted { shard: route.id, primary: route.primary, lsn: Lsn { raw: 0 } }
+        }
+        .Select { table, proj_cols, distinct, filters, or_branches, order_by, limit, offset } => {
+            let (self_id, self_role, cat, schema_opt) = meta_lock.with { m =>
+                (m.node_id, m.role, m.catalog.clone(), find_live_schema(m.schemas, table))
+            }
+            let .Some(schema) = schema_opt else { fail .TableNotFound { name: table } }
+            let needs_full_post = distinct || order_by.len() > 0 || offset > 0
+            let scan_limit: Option<u64> = if needs_full_post { .None } else { limit }
+            if schema.engine is .Columnar {
+                let local_rows = if or_branches.len() > 0 {
+                    let all_r = col_stripes_select_rows(c0, c1, c2, c3, schema.name, [], .None)?
+                    let matched: Vec<SqlRow> = []
+                    for ri in 0..all_r.len() {
+                        if row_matches_where(schema, all_r[ri].values, filters, or_branches) { matched.push(all_r[ri].clone()) }
+                    }
+                    matched
+                } else {
+                    col_stripes_select_rows(c0, c1, c2, c3, schema.name, filters, scan_limit)?
+                }
+                if local_only || (self_role is .ReadOnly) {
+                    if local_only {
+                        return QueryResult.Rows { columns: schema.columns, rows: local_rows, served_by: [self_id] }
+                    }
+                    let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, local_rows, proj_cols, distinct, order_by, offset, limit)?
+                    return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
+                }
+                let all_rows = local_rows
+                let served: Vec<NodeId> = [self_id]
+                for ni in 0..cat.nodes.len() {
+                    if scan_limit is .Some(lim) && all_rows.len() >= lim { break }
+                    let n = cat.nodes[ni]
+                    if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
+                    let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                    if paddr_res is .Ok(paddr) {
+                        let rep_res = try peer_exec_sql(paddr, "LOCAL SELECT * FROM ${schema.name}")
+                        if rep_res is .Ok(rep) && rep.ok {
+                            for k in 0..rep.rows.len() {
+                                if scan_limit is .Some(lim) && all_rows.len() >= lim { break }
+                                if row_matches_where(schema, rep.rows[k].values, filters, or_branches) {
+                                    all_rows.push(rep.rows[k].clone())
+                                }
+                            }
+                            served.push(n.id)
+                        }
+                    }
+                }
+                let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, all_rows, proj_cols, distinct, order_by, offset, limit)?
+                return QueryResult.Rows { columns: fcols, rows: frows, served_by: served }
+            }
+            let sv_opt: Option<str> = if or_branches.len() == 0 { find_eq_pred_val(filters, schema.columns[schema.shard_idx]) } else { .None }
+            let pkv_opt: Option<str> = if or_branches.len() == 0 { find_eq_pred_val(filters, schema.columns[schema.pk_idx]) } else { .None }
+
+            // Fast path: single-shard point lookup (served locally by Primary OR Read-Only Replica!)
+            if sv_opt is .Some(sv) && pkv_opt is .Some(pkv) {
+                let key = encode_row_key(schema.name, shard_key_token(schema, sv), pkv)
+                let route = cat.locate(key.view_of())?
+                if tx.active {
+                    if tx.lookup_staged(key.view_of()) is .Some(ov) {
+                        let rows: Vec<SqlRow> = []
+                        if ov is .Some(raw) {
+                            let vals = decode_row_values(raw.view_of())?
+                            if row_matches_where(schema, vals, filters, or_branches) { rows.push(SqlRow { values: vals }) }
+                        }
+                        let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, rows, proj_cols, distinct, order_by, offset, limit)?
+                        return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
+                    }
+                }
+                let can_serve_local = (route.primary == self_id || (self_role is .ReadOnly))
+                    && live_has_shard(b0, b1, b2, b3, route.id)
+                if can_serve_local {
+                    let raw_opt = if tx.active {
+                        live_shard_get_at(b0, b1, b2, b3, route.id, key.view_of(), tx.snapshot_lsns.lookup(route.id))?
+                    } else {
+                        live_shard_get(b0, b1, b2, b3, route.id, key.view_of())?
+                    }
+                    let rows: Vec<SqlRow> = []
+                    if raw_opt is .Some(raw) {
+                        let vals = decode_row_values(raw.view_of())?
+                        if row_matches_where(schema, vals, filters, or_branches) { rows.push(SqlRow { values: vals }) }
+                    }
+                    let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, rows, proj_cols, distinct, order_by, offset, limit)?
+                    return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
+                }
+                if local_only {
+                    return QueryResult.Rows { columns: schema.columns, rows: [], served_by: [self_id] }
+                }
+                let .Some(pinfo) = cat.find_node(route.primary) else {
+                    fail .NodeNotFound { node_id: route.primary.raw }
+                }
+                let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+                let rep = peer_exec_sql(paddr, sql_clean)?
+                if !rep.ok { fail .MalformedSql { msg: rep.message } }
+                return QueryResult.Rows { columns: rep.columns, rows: rep.rows, served_by: [route.primary] }
+            }
+
+            // Composite secondary index fast path when table has single local shard & matching index prefix/range
+            if or_branches.len() == 0 && !tx.active && cat.shards.len() == 1 {
+                if find_best_index_plan(schema, filters) is .Some(iplan) {
+                    let r0 = cat.shards[0]
+                    if (r0.primary == self_id || (self_role is .ReadOnly)) && live_has_shard(b0, b1, b2, b3, r0.id) {
+                        let ikvs = live_shard_scan(b0, b1, b2, b3, r0.id, iplan.prefix.view_of())?
+                        let rows: Vec<SqlRow> = []
+                        for k in 0..ikvs.len() {
+                            if !idx_key_in_plan_range(ikvs[k].key.view_of(), iplan) { continue }
+                            if live_shard_get(b0, b1, b2, b3, r0.id, ikvs[k].val.view_of())? is .Some(raw) {
+                                let vals = decode_row_values(raw.view_of())?
+                                if row_matches_preds(schema, vals, filters) { rows.push(SqlRow { values: vals }) }
+                            }
+                        }
+                        let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, rows, proj_cols, distinct, order_by, offset, limit)?
+                        return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
+                    }
+                }
+            }
+
+            // Prefix scan (single-shard if shard_val given, scatter-gather across cluster otherwise)
+            let prefix = match sv_opt {
+                .Some(sv) => encode_shard_prefix(schema.name, shard_key_token(schema, sv))
+                .None => encode_table_prefix(schema.name)
+            }
+            let routes = cat.shards_for_prefix(prefix.view_of())
+            let all_rows: Vec<SqlRow> = []
+            let served_by: Vec<NodeId> = []
+            let queried_remote: Vec<NodeId> = []
+
+            for i in 0..routes.len() {
+                if scan_limit is .Some(lim) && all_rows.len() >= lim { break }
+                let r = routes[i]
+                let can_serve_local = (r.primary == self_id || (self_role is .ReadOnly))
+                    && live_has_shard(b0, b1, b2, b3, r.id)
+                if can_serve_local {
+                    let base_kvs = if tx.active {
+                        live_shard_scan_at(b0, b1, b2, b3, r.id, prefix.view_of(), tx.snapshot_lsns.lookup(r.id))?
+                    } else {
+                        live_shard_scan(b0, b1, b2, b3, r.id, prefix.view_of())?
+                    }
+                    let kvs = if tx.active { tx.overlay_scan(prefix.view_of(), base_kvs) } else { base_kvs }
+                    for k in 0..kvs.len() {
+                        if scan_limit is .Some(lim) && all_rows.len() >= lim { break }
+                        let vals = decode_row_values(kvs[k].val.view_of())?
+                        if row_matches_where(schema, vals, filters, or_branches) {
+                            all_rows.push(SqlRow { values: vals })
+                        }
+                    }
+                    if !served_by.contains(self_id) { served_by.push(self_id) }
+                } else if !local_only && !queried_remote.contains(r.primary) {
+                    queried_remote.push(r.primary)
+                    if cat.find_node(r.primary) is .Some(pinfo) {
+                        let paddr_res = try std.sys.SocketAddr.parse(pinfo.addr)
+                        if paddr_res is .Ok(paddr) {
+                            let rep = peer_exec_sql(paddr, "LOCAL SELECT * FROM ${schema.name}")?
+                            if rep.ok {
+                                for k in 0..rep.rows.len() {
+                                    if scan_limit is .Some(lim) && all_rows.len() >= lim { break }
+                                    if row_matches_where(schema, rep.rows[k].values, filters, or_branches) {
+                                        all_rows.push(rep.rows[k].clone())
+                                    }
+                                }
+                                if !served_by.contains(r.primary) { served_by.push(r.primary) }
+                            }
+                        }
+                    }
+                }
+            }
+            if local_only {
+                return QueryResult.Rows { columns: schema.columns, rows: all_rows, served_by: served_by }
+            }
+            let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, all_rows, proj_cols, distinct, order_by, offset, limit)?
+            QueryResult.Rows { columns: fcols, rows: frows, served_by: served_by }
+        }
+    }
+}

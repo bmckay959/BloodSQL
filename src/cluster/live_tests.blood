@@ -1,0 +1,345 @@
+namespace bloodsql
+
+// Live multi-node cluster & Raft failover integration tests.
+
+test "3-node live cluster over TCP: primary + read-only replica + live split to node3" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Pooled, ObjectStore.Disabled, PeerAuth.Open } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodsql_live3_")?
+        defer { let _ = try tmp.close() }
+        let d1 = std.path.join(tmp.path(), "n1")
+        let d2 = std.path.join(tmp.path(), "n2")
+        let d3 = std.path.join(tmp.path(), "n3")
+
+        // Bind listeners for Node 1 (Primary), Node 2 (Read-Only Replica), Node 3 (Writable Peer)
+        let pg2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move pg2) }
+        let peer2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move peer2) }
+        let p2_port = std.sys.Net.local_port(peer2)?
+        let p2_addr = std.sys.SocketAddr.localhost(p2_port)
+
+        let pg3 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move pg3) }
+        let peer3 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move peer3) }
+        let p3_port = std.sys.Net.local_port(peer3)?
+        let p3_addr = std.sys.SocketAddr.localhost(p3_port)
+
+        let rdy1 = std.sync.Channel.new<u16>(1)
+        defer { std.sync.Channel.release(move rdy1) }
+        let rdy2 = std.sync.Channel.new<u8>(1)
+        defer { std.sync.Channel.release(move rdy2) }
+        let rdy3 = std.sync.Channel.new<u8>(1)
+        defer { std.sync.Channel.release(move rdy3) }
+
+        scope {
+            // Node 1 owns its own listening sockets so shutting it down closes the port (real crash)!
+            let t1 = fork {
+                let res = try {
+                    let pg1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { e => fail io_err(e) }
+                    defer { std.sys.Net.close_quiet(move pg1) }
+                    let peer1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { e => fail io_err(e) }
+                    defer { std.sys.Net.close_quiet(move peer1) }
+                    let p1_port = std.sys.Net.local_port(peer1) catch { e => fail io_err(e) }
+                    let n1 = LiveNode.boot(d1, "127.0.0.1:$p1_port", .None, NodeRole.PrimaryCapable)?
+                    let _ = rdy1.send(p1_port)
+                    serve_live_node(pg1, peer1, move n1, 1)
+                }
+                if res is .Err(e) {
+                    let _ = rdy1.send(0)
+                    let _ = e
+                }
+            }
+            defer { std.tasks.Task.join_ok(move t1) }
+            let p1_port = rdy1.recv()?
+            assert p1_port > 0
+            let p1_addr = std.sys.SocketAddr.localhost(p1_port)
+            defer { let _ = try peer_shutdown(p1_addr) }
+
+            // Create table + seed initial rows on Node 1
+            let r1 = peer_exec_sql(p1_addr, "CREATE TABLE users (id TEXT, tenant TEXT, name TEXT) SHARD BY tenant")?
+            assert r1.ok
+            assert peer_exec_sql(p1_addr, "INSERT INTO users VALUES ('1', 'acme', 'Alice')")?.ok
+            assert peer_exec_sql(p1_addr, "INSERT INTO users VALUES ('2', 'zeta', 'Zara')")?.ok
+
+            // Boot Node 2 as Read-Only Replica following Node 1
+            let t2 = fork {
+                let res = try {
+                    let n2 = LiveNode.boot(d2, "127.0.0.1:$p2_port", .Some(p1_addr), NodeRole.ReadOnly)?
+                    let _ = rdy2.send(1)
+                    serve_live_node(pg2, peer2, move n2, 1)
+                }
+                if res is .Err(e) {
+                    let _ = rdy2.send(0)
+                    let _ = e
+                }
+            }
+            defer {
+                let _ = try peer_shutdown(p2_addr)
+                std.tasks.Task.join_ok(move t2)
+            }
+            assert rdy2.recv()? == 1
+
+            // Boot Node 3 as Writable Peer joining Node 1
+            let t3 = fork {
+                let res = try {
+                    let n3 = LiveNode.boot(d3, "127.0.0.1:$p3_port", .Some(p1_addr), NodeRole.PrimaryCapable)?
+                    let _ = rdy3.send(1)
+                    serve_live_node(pg3, peer3, move n3, 1)
+                }
+                if res is .Err(e) {
+                    let _ = rdy3.send(0)
+                    let _ = e
+                }
+            }
+            defer {
+                let _ = try peer_shutdown(p3_addr)
+                std.tasks.Task.join_ok(move t3)
+            }
+            assert rdy3.recv()? == 1
+
+            // Live split over TCP: move tenants >= 'm' to node3!
+            let sp = peer_exec_sql(p1_addr, "SPLIT TABLE users AT 'm' TO node3")?
+            assert sp.ok
+
+            // Write to 'zeta' via Node 1 -> transparently forwards to Node 3 (new primary)!
+            let ins_z = peer_exec_sql(p1_addr, "INSERT INTO users VALUES ('3', 'zeta', 'Zed')")?
+            assert ins_z.ok
+
+            // Query Node 3 directly for 'zeta' -> sees both Zara (migrated) and Zed (new)!
+            let q3 = peer_exec_sql(p3_addr, "SELECT * FROM users WHERE tenant = 'zeta'")?
+            assert q3.ok
+            assert q3.rows.len() == 2
+
+            // Scatter-gather SELECT * FROM users from Node 1 returns all 3 rows across both shards!
+            let q_all = peer_exec_sql(p1_addr, "SELECT * FROM users")?
+            assert q_all.ok
+            assert q_all.rows.len() == 3
+
+            // Verify Read-Only Replica (Node 2) sees both rows for 'zeta' after the live split
+            let ro_seen = for _attempt in 0..200 {
+                let q_ro = peer_exec_sql(p2_addr, "SELECT * FROM users WHERE tenant = 'zeta'")?
+                if q_ro.ok && q_ro.rows.len() == 2 {
+                    break true
+                }
+            } else {
+                false
+            }
+            assert ro_seen
+
+            // P0.4: Distributed Columnar Table across Node 1 + Node 3 + Replicated to Node 2 (Read-Only)!
+            let c_col = peer_exec_sql(p1_addr, "CREATE TABLE events (id BIGINT, tenant TEXT, kind TEXT, latency_ms BIGINT, amount BIGINT) ENGINE = COLUMNAR SHARD BY tenant")?
+            assert c_col.ok
+            // Split catalog already has Shard(left) < t/users/m/ on node1 and Shard(right) >= t/users/m/ on node3.
+            // Split `events` at 'm' onto node3 as well so 'acme' -> node1 and 'zeta' -> node3!
+            let sp_ev = peer_exec_sql(p1_addr, "SPLIT TABLE events AT 'm' TO node3")?
+            assert sp_ev.ok
+
+            // Batch insert spanning BOTH shards: 3 acme rows -> node1, 2 zeta rows -> node3 (uneven sizes to verify exact AVG merge!)
+            let ins_ev = peer_exec_sql(
+                p1_addr,
+                "INSERT INTO events VALUES (1, 'acme', 'buy', 10, 100), (2, 'acme', 'buy', 20, 200), (3, 'acme', 'click', 30, 0), (4, 'zeta', 'buy', 40, 300), (5, 'zeta', 'buy', 100, 400)",
+            )?
+            assert ins_ev.ok
+
+            // Verify data actually landed on BOTH primaries separately!
+            let loc1 = peer_exec_sql(p1_addr, "LOCAL SELECT COUNT(*) FROM events")?
+            let loc3 = peer_exec_sql(p3_addr, "LOCAL SELECT COUNT(*) FROM events")?
+            assert loc1.ok && loc1.rows[0].values[0] == "3"
+            assert loc3.ok && loc3.rows[0].values[0] == "2"
+
+            // Distributed Partial Aggregation across Node 1 + Node 3:
+            // Total count=5, sum(amount)=1000, min(lat)=10, max(lat)=100, avg(amount)=200.00!
+            let dist_agg = peer_exec_sql(p1_addr, "SELECT COUNT(*), SUM(amount), MIN(latency_ms), MAX(latency_ms), AVG(amount) FROM events")?
+            assert dist_agg.ok
+            assert dist_agg.rows.len() == 1
+            assert dist_agg.rows[0].values[0] == "5"
+            assert dist_agg.rows[0].values[1] == "1000"
+            assert dist_agg.rows[0].values[2] == "10"
+            assert dist_agg.rows[0].values[3] == "100"
+            assert dist_agg.rows[0].values[4] == "200.00"
+
+            // Distributed GROUP BY across Node 1 + Node 3 (kind='buy' exists on BOTH nodes: 2 on n1, 2 on n3 -> 4 total, sum=1000!)
+            let dist_gb = peer_exec_sql(p1_addr, "SELECT kind, COUNT(*), SUM(amount) FROM events GROUP BY kind")?
+            assert dist_gb.ok
+            assert dist_gb.rows.len() == 2
+            let buy_ok = for ri in 0..dist_gb.rows.len() {
+                if dist_gb.rows[ri].values[0] == "buy" {
+                    break dist_gb.rows[ri].values[1] == "4" && dist_gb.rows[ri].values[2] == "1000"
+                }
+            } else { false }
+            assert buy_ok
+
+            // Distributed UPDATE + DELETE across both primaries:
+            // UPDATE id=3 (on n1): amount 0 -> 500 (sum 1000 -> 1500)
+            // DELETE id=5 (on n3, lat=100, amount=400): remaining count=4, sum=1100, avg=275.00!
+            let upd_ev = peer_exec_sql(p1_addr, "UPDATE events SET amount = 500 WHERE kind = 'click'")?
+            assert upd_ev.ok
+            let del_ev = peer_exec_sql(p1_addr, "DELETE FROM events WHERE latency_ms >= 100")?
+            assert del_ev.ok
+            let after_del = peer_exec_sql(p1_addr, "SELECT COUNT(*), SUM(amount), AVG(amount) FROM events")?
+            assert after_del.ok
+            assert after_del.rows[0].values[0] == "4"
+            assert after_del.rows[0].values[1] == "1100"
+            assert after_del.rows[0].values[2] == "275.00"
+
+            // Read-Only Replica (Node 2) syncs replicated columnar rows from BOTH Primaries and answers locally!
+            let ro_col_ok = for _attempt in 0..400 {
+                let q_ro_col = peer_exec_sql(p2_addr, "SELECT COUNT(*), SUM(amount), AVG(amount) FROM events")?
+                if q_ro_col.ok && q_ro_col.rows.len() == 1
+                    && q_ro_col.rows[0].values[0] == "4"
+                    && q_ro_col.rows[0].values[1] == "1100"
+                    && q_ro_col.rows[0].values[2] == "275.00"
+                {
+                    break true
+                }
+            } else {
+                false
+            }
+            assert ro_col_ok
+        }
+    }
+}
+
+test "P0.5 3-node Raft consensus & automatic primary failover over TCP: kill Node 1 -> surviving majority elects new leader & promotes shard" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Pooled, ObjectStore.Disabled, PeerAuth.Open } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodsql_raft3_")?
+        defer { let _ = try tmp.close() }
+        let d1 = std.path.join(tmp.path(), "n1")
+        let d2 = std.path.join(tmp.path(), "n2")
+        let d3 = std.path.join(tmp.path(), "n3")
+
+        let pg2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move pg2) }
+        let peer2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move peer2) }
+        let p2_port = std.sys.Net.local_port(peer2)?
+        let p2_addr = std.sys.SocketAddr.localhost(p2_port)
+
+        let pg3 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move pg3) }
+        let peer3 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move peer3) }
+        let p3_port = std.sys.Net.local_port(peer3)?
+        let p3_addr = std.sys.SocketAddr.localhost(p3_port)
+
+        let rdy1 = std.sync.Channel.new<u16>(1)
+        defer { std.sync.Channel.release(move rdy1) }
+        let rdy2 = std.sync.Channel.new<u8>(1)
+        defer { std.sync.Channel.release(move rdy2) }
+        let rdy3 = std.sync.Channel.new<u8>(1)
+        defer { std.sync.Channel.release(move rdy3) }
+
+        scope {
+            // Node 1 owns its own listening sockets so shutting it down closes the port (real crash)!
+            let t1 = fork {
+                let res = try {
+                    let pg1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { e => fail io_err(e) }
+                    defer { std.sys.Net.close_quiet(move pg1) }
+                    let peer1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { e => fail io_err(e) }
+                    defer { std.sys.Net.close_quiet(move peer1) }
+                    let p1_port = std.sys.Net.local_port(peer1) catch { e => fail io_err(e) }
+                    let n1 = LiveNode.boot(d1, "127.0.0.1:$p1_port", .None, NodeRole.PrimaryCapable)?
+                    let _ = rdy1.send(p1_port)
+                    serve_live_node(pg1, peer1, move n1, 1)
+                }
+                if res is .Err(e) {
+                    let _ = rdy1.send(0)
+                    let _ = e
+                }
+            }
+            defer { std.tasks.Task.join_ok(move t1) }
+            let p1_port = rdy1.recv()?
+            assert p1_port > 0
+            let p1_addr = std.sys.SocketAddr.localhost(p1_port)
+            defer { let _ = try peer_shutdown(p1_addr) }
+
+            // Boot Node 2 & Node 3 as PrimaryCapable Raft voters + hot standbys
+            let t2 = fork {
+                let res = try {
+                    let n2 = LiveNode.boot(d2, "127.0.0.1:$p2_port", .Some(p1_addr), NodeRole.PrimaryCapable)?
+                    let _ = rdy2.send(1)
+                    serve_live_node(pg2, peer2, move n2, 1)
+                }
+                if res is .Err(e) {
+                    let _ = rdy2.send(0)
+                    let _ = e
+                }
+            }
+            defer {
+                let _ = try peer_shutdown(p2_addr)
+                std.tasks.Task.join_ok(move t2)
+            }
+            assert rdy2.recv()? == 1
+
+            let t3 = fork {
+                let res = try {
+                    let n3 = LiveNode.boot(d3, "127.0.0.1:$p3_port", .Some(p1_addr), NodeRole.PrimaryCapable)?
+                    let _ = rdy3.send(1)
+                    serve_live_node(pg3, peer3, move n3, 1)
+                }
+                if res is .Err(e) {
+                    let _ = rdy3.send(0)
+                    let _ = e
+                }
+            }
+            defer {
+                let _ = try peer_shutdown(p3_addr)
+                std.tasks.Task.join_ok(move t3)
+            }
+            assert rdy3.recv()? == 1
+
+            // Create table & insert initial rows on Node 1 (original Raft leader & Shard 0 primary)
+            assert peer_exec_sql(p1_addr, "CREATE TABLE ledger (id TEXT, tenant TEXT, amt TEXT) SHARD BY tenant")?.ok
+            assert peer_exec_sql(p1_addr, "INSERT INTO ledger VALUES ('1', 'acme', '500')")?.ok
+            assert peer_exec_sql(p1_addr, "INSERT INTO ledger VALUES ('2', 'beta', '750')")?.ok
+
+            // Confirm Node 2 & Node 3 hot standbys have replicated BOTH rows via WAL before crash!
+            let synced_standby = for _attempt in 0..500 {
+                let s2 = peer_get_snapshot(p2_addr, ShardId { raw: 0 })?
+                let s3 = peer_get_snapshot(p3_addr, ShardId { raw: 0 })?
+                if s2.entries.len() >= 2 && s3.entries.len() >= 2 {
+                    break true
+                }
+            } else { false }
+            assert synced_standby
+
+            // Verify 3 Raft voters in SHOW RAFT before crash
+            let raft_before = peer_exec_sql(p1_addr, "SHOW RAFT")?
+            assert raft_before.ok
+            assert raft_before.rows[0].values[1] == "Leader"
+            assert raft_before.rows[0].values[6] == "node1,node2,node3"
+
+            // KILL Node 1 (simulates sudden Primary + Raft Leader outage!)
+            peer_shutdown(p1_addr)?
+
+            // Wait for surviving 2/3 majority (Node 2 + Node 3) to:
+            //   1. Automatically elect a new Raft Leader in term >= 2
+            //   2. Automatically fail over Shard 0 from dead node1 -> node2 or node3 (epoch >= 2)!
+            let failed_over = for _attempt in 0..4000 {
+                let top2 = peer_exec_sql(p2_addr, "SHOW TOPOLOGY")?
+                let top3 = peer_exec_sql(p3_addr, "SHOW TOPOLOGY")?
+                let r2 = peer_exec_sql(p2_addr, "SHOW RAFT")?
+                let r3 = peer_exec_sql(p3_addr, "SHOW RAFT")?
+                let s0_moved = top2.ok && top2.rows.len() == 1
+                    && top2.rows[0].values[3] != "node1"
+                    && top2.rows[0].values[2] != "1"
+                    && top3.ok && top3.rows.len() == 1
+                    && top3.rows[0].values[3] == top2.rows[0].values[3]
+                let new_leader = (r2.ok && r2.rows[0].values[1] == "Leader" && r2.rows[0].values[2] != "1")
+                    || (r3.ok && r3.rows[0].values[1] == "Leader" && r3.rows[0].values[2] != "1")
+                if s0_moved && new_leader {
+                    break true
+                }
+            } else { false }
+            assert failed_over
+
+            // Execute a brand-new SQL INSERT + SELECT against surviving cluster with Node 1 DEAD!
+            let ins_after = peer_exec_sql(p2_addr, "INSERT INTO ledger VALUES ('3', 'gamma', '999')")?
+            assert ins_after.ok
+            let q_after = peer_exec_sql(p3_addr, "SELECT * FROM ledger")?
+            assert q_after.ok
+            assert q_after.rows.len() == 3
+        }
+    }
+}

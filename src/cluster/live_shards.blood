@@ -1,0 +1,859 @@
+namespace bloodsql
+
+// Unified multi-process BloodSQL Live Cluster Node:
+//   - Seed / Primary (`--pg-port 5432 --peer-port 7401`): starts with 1 shard [-inf, +inf)
+//   - Read-Only Replica (`--follow host:port`): joins cluster, pulls snapshots, tails WALs in background,
+//     serves local SELECTs across 16 concurrent worker threads, and forwards writes to Primary
+//   - Sharded Peer (`--join host:port`): joins as PrimaryCapable, receives live-split shards over TCP
+//   - Live SQL split: `SPLIT TABLE users AT 'tenant_4' TO node2` splits zero-copy & rebalances over TCP!
+
+pub struct LiveMeta {
+    pub node_id: NodeId,
+    pub role: NodeRole,
+    pub self_peer_addr: str,
+    pub seed_addr: Option<std.sys.SocketAddr>,
+    pub data_dir: str,
+    pub catalog: CatalogState,
+    pub schemas: Vec<TableSchema>,
+    pub sync_mode: u8, // 0 = off, 1 = Ordered, 2 = Stable
+    pub next_tx_id: u64,
+    pub raft: RaftState,
+    pub rbac: RbacState,
+    pub metrics: NodeMetrics,
+    pub metrics_port: u16,
+    pub auto_split_bytes: u64,
+}
+
+pub linear struct LiveNode {
+    pub meta: std.sync.Mutex<LiveMeta>,
+    pub c0: std.sync.Mutex<Vec<ColumnTable>>,
+    pub c1: std.sync.Mutex<Vec<ColumnTable>>,
+    pub c2: std.sync.Mutex<Vec<ColumnTable>>,
+    pub c3: std.sync.Mutex<Vec<ColumnTable>>,
+    pub b0: std.sync.Mutex<Vec<ShardEngine>>,
+    pub b1: std.sync.Mutex<Vec<ShardEngine>>,
+    pub b2: std.sync.Mutex<Vec<ShardEngine>>,
+    pub b3: std.sync.Mutex<Vec<ShardEngine>>,
+}
+
+priv fn live_wal_path(data_dir: str, node_id: NodeId, shard_id: ShardId) -> str {
+    "$data_dir/live_n${node_id.raw}_s${shard_id.raw}.wal"
+}
+
+priv fn upsert_shard_in_vec(mut list: Vec<ShardEngine>, move eng: ShardEngine) {
+    let sid = eng.id
+    for i in 0..list.len() {
+        if list[i].id == sid {
+            list[i] = move eng
+            return
+        }
+    }
+    list.push(move eng)
+}
+
+priv fn remove_shard_from_vec(mut list: Vec<ShardEngine>, sid: ShardId) {
+    let kept: Vec<ShardEngine> = []
+    for i in 0..list.len() {
+        if list[i].id != sid {
+            kept.push(list[i].clone())
+        }
+    }
+    list = kept
+}
+
+priv fn live_put_shard(
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    move eng: ShardEngine
+) {
+    let slot = eng.id.raw % 4
+    if slot == 0 {
+        b0.with { mut list => upsert_shard_in_vec(mut list, move eng) }
+    } else if slot == 1 {
+        b1.with { mut list => upsert_shard_in_vec(mut list, move eng) }
+    } else if slot == 2 {
+        b2.with { mut list => upsert_shard_in_vec(mut list, move eng) }
+    } else {
+        b3.with { mut list => upsert_shard_in_vec(mut list, move eng) }
+    }
+}
+
+priv fn live_remove_shard(
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId
+) {
+    let slot = sid.raw % 4
+    if slot == 0 {
+        b0.with { mut list => remove_shard_from_vec(mut list, sid) }
+    } else if slot == 1 {
+        b1.with { mut list => remove_shard_from_vec(mut list, sid) }
+    } else if slot == 2 {
+        b2.with { mut list => remove_shard_from_vec(mut list, sid) }
+    } else {
+        b3.with { mut list => remove_shard_from_vec(mut list, sid) }
+    }
+}
+
+priv fn live_has_shard(
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId
+) -> bool {
+    let slot = sid.raw % 4
+    if slot == 0 {
+        b0.with { list => for i in 0..list.len() { if list[i].id == sid { break true } } else { false } }
+    } else if slot == 1 {
+        b1.with { list => for i in 0..list.len() { if list[i].id == sid { break true } } else { false } }
+    } else if slot == 2 {
+        b2.with { list => for i in 0..list.len() { if list[i].id == sid { break true } } else { false } }
+    } else {
+        b3.with { list => for i in 0..list.len() { if list[i].id == sid { break true } } else { false } }
+    }
+}
+
+priv fn live_prepare_put_bucket(
+    bucket: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId,
+    key: Vec<u8>,
+    val: Vec<u8>
+) -> (Lsn, str, Vec<u8>, u8)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let res: Result<(Lsn, str, Vec<u8>, u8), DbError> = bucket.with { mut list =>
+        try {
+            for i in 0..list.len() {
+                if list[i].id == sid {
+                    break list[i].prepare_put(key, val)?
+                }
+            } else {
+                fail .ShardNotFound { shard_id: sid.raw }
+            }
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+priv fn live_shard_put(
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId,
+    key: Vec<u8>,
+    val: Vec<u8>
+) -> Lsn
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    let slot = sid.raw % 4
+    let (lsn, wpath, encoded, sync_mode) = if slot == 0 {
+        live_prepare_put_bucket(b0, sid, key, val)?
+    } else if slot == 1 {
+        live_prepare_put_bucket(b1, sid, key, val)?
+    } else if slot == 2 {
+        live_prepare_put_bucket(b2, sid, key, val)?
+    } else {
+        live_prepare_put_bucket(b3, sid, key, val)?
+    }
+    WalSink.append_bytes(wpath, encoded.view_of(), sync_mode)?
+    lsn
+}
+
+priv fn live_prepare_del_bucket(
+    bucket: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId,
+    key: Vec<u8>
+) -> (Lsn, str, Vec<u8>, u8)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let res: Result<(Lsn, str, Vec<u8>, u8), DbError> = bucket.with { mut list =>
+        try {
+            for i in 0..list.len() {
+                if list[i].id == sid {
+                    break list[i].prepare_delete(key)?
+                }
+            } else {
+                fail .ShardNotFound { shard_id: sid.raw }
+            }
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+priv fn live_shard_delete(
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId,
+    key: Vec<u8>
+) -> Lsn
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    let slot = sid.raw % 4
+    let (lsn, wpath, encoded, sync_mode) = if slot == 0 {
+        live_prepare_del_bucket(b0, sid, key)?
+    } else if slot == 1 {
+        live_prepare_del_bucket(b1, sid, key)?
+    } else if slot == 2 {
+        live_prepare_del_bucket(b2, sid, key)?
+    } else {
+        live_prepare_del_bucket(b3, sid, key)?
+    }
+    WalSink.append_bytes(wpath, encoded.view_of(), sync_mode)?
+    lsn
+}
+
+priv fn live_get_bucket_at(
+    bucket: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId,
+    key: [u8],
+    snap_lsn: Option<Lsn>
+) -> Option<Vec<u8>>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let res: Result<Option<Vec<u8>>, DbError> = bucket.with { list =>
+        try {
+            for i in 0..list.len() {
+                if list[i].id == sid {
+                    break list[i].get_at(key, snap_lsn ?? list[i].applied_lsn)?
+                }
+            } else {
+                fail .ShardNotFound { shard_id: sid.raw }
+            }
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+priv fn live_latest_lsn_bucket(bucket: std.sync.Mutex<Vec<ShardEngine>>, sid: ShardId, key: [u8]) -> Option<Lsn> {
+    bucket.with { list =>
+        for i in 0..list.len() {
+            if list[i].id == sid { break list[i].latest_lsn_for_key(key) }
+        } else { .None }
+    }
+}
+
+priv fn live_shard_latest_lsn_for_key(
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId,
+    key: [u8]
+) -> Option<Lsn> {
+    let slot = sid.raw % 4
+    if slot == 0 { live_latest_lsn_bucket(b0, sid, key) }
+    else if slot == 1 { live_latest_lsn_bucket(b1, sid, key) }
+    else if slot == 2 { live_latest_lsn_bucket(b2, sid, key) }
+    else { live_latest_lsn_bucket(b3, sid, key) }
+}
+
+priv fn live_shard_get_at(
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId,
+    key: [u8],
+    snap_lsn: Option<Lsn>
+) -> Option<Vec<u8>>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let slot = sid.raw % 4
+    if slot == 0 {
+        live_get_bucket_at(b0, sid, key, snap_lsn)?
+    } else if slot == 1 {
+        live_get_bucket_at(b1, sid, key, snap_lsn)?
+    } else if slot == 2 {
+        live_get_bucket_at(b2, sid, key, snap_lsn)?
+    } else {
+        live_get_bucket_at(b3, sid, key, snap_lsn)?
+    }
+}
+
+priv fn live_shard_get(
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId,
+    key: [u8]
+) -> Option<Vec<u8>>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    live_shard_get_at(b0, b1, b2, b3, sid, key, .None)?
+}
+
+priv fn live_scan_bucket_at(
+    bucket: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId,
+    prefix: [u8],
+    snap_lsn: Option<Lsn>
+) -> Vec<KvPair>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let res: Result<Vec<KvPair>, DbError> = bucket.with { list =>
+        try {
+            for i in 0..list.len() {
+                if list[i].id == sid {
+                    break list[i].scan_prefix_at(prefix, snap_lsn ?? list[i].applied_lsn)?
+                }
+            } else {
+                fail .ShardNotFound { shard_id: sid.raw }
+            }
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+priv fn live_shard_scan_at(
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId,
+    prefix: [u8],
+    snap_lsn: Option<Lsn>
+) -> Vec<KvPair>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let slot = sid.raw % 4
+    if slot == 0 {
+        live_scan_bucket_at(b0, sid, prefix, snap_lsn)?
+    } else if slot == 1 {
+        live_scan_bucket_at(b1, sid, prefix, snap_lsn)?
+    } else if slot == 2 {
+        live_scan_bucket_at(b2, sid, prefix, snap_lsn)?
+    } else {
+        live_scan_bucket_at(b3, sid, prefix, snap_lsn)?
+    }
+}
+
+priv fn live_shard_scan(
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId,
+    prefix: [u8]
+) -> Vec<KvPair>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    live_shard_scan_at(b0, b1, b2, b3, sid, prefix, .None)?
+}
+
+priv fn live_snapshot_lsns(
+    cat: CatalogState,
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>
+) -> Map<ShardId, Lsn> {
+    let out: Map<ShardId, Lsn> = Map.new()
+    for i in 0..cat.shards.len() {
+        let sid = cat.shards[i].id
+        if live_applied_lsn(b0, b1, b2, b3, sid) is .Some(lsn) {
+            out.insert(sid, lsn)
+        }
+    }
+    out
+}
+
+priv fn live_set_sync_all(
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    mode: u8
+) {
+    b0.with { mut list => for i in 0..list.len() { list[i].wal.sync_mode = mode } }
+    b1.with { mut list => for i in 0..list.len() { list[i].wal.sync_mode = mode } }
+    b2.with { mut list => for i in 0..list.len() { list[i].wal.sync_mode = mode } }
+    b3.with { mut list => for i in 0..list.len() { list[i].wal.sync_mode = mode } }
+}
+
+priv fn live_set_shard_epoch(
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId,
+    new_epoch: u64
+) {
+    let slot = sid.raw % 4
+    if slot == 0 {
+        b0.with { mut list => for i in 0..list.len() { if list[i].id == sid && new_epoch > list[i].epoch { list[i].epoch = new_epoch } } }
+    } else if slot == 1 {
+        b1.with { mut list => for i in 0..list.len() { if list[i].id == sid && new_epoch > list[i].epoch { list[i].epoch = new_epoch } } }
+    } else if slot == 2 {
+        b2.with { mut list => for i in 0..list.len() { if list[i].id == sid && new_epoch > list[i].epoch { list[i].epoch = new_epoch } } }
+    } else {
+        b3.with { mut list => for i in 0..list.len() { if list[i].id == sid && new_epoch > list[i].epoch { list[i].epoch = new_epoch } } }
+    }
+}
+
+priv fn live_pull_wal_frames(
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId,
+    after_lsn: Lsn
+) -> Option<Vec<Vec<u8>>> {
+    let slot = sid.raw % 4
+    if slot == 0 {
+        b0.with { list => for i in 0..list.len() { if list[i].id == sid { break .Some(list[i].wal.frames_after(after_lsn)) } } else { .None } }
+    } else if slot == 1 {
+        b1.with { list => for i in 0..list.len() { if list[i].id == sid { break .Some(list[i].wal.frames_after(after_lsn)) } } else { .None } }
+    } else if slot == 2 {
+        b2.with { list => for i in 0..list.len() { if list[i].id == sid { break .Some(list[i].wal.frames_after(after_lsn)) } } else { .None } }
+    } else {
+        b3.with { list => for i in 0..list.len() { if list[i].id == sid { break .Some(list[i].wal.frames_after(after_lsn)) } } else { .None } }
+    }
+}
+
+priv fn live_snapshot_bucket(
+    bucket: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId
+) -> Option<SnapshotPacket>
+    needs { std.sys.Fs }
+{
+    bucket.with { list =>
+        for i in 0..list.len() {
+            if list[i].id == sid {
+                let entries_res = try list[i].all_entries()
+                if entries_res is .Ok(entries) {
+                    break .Some(SnapshotPacket {
+                        epoch: list[i].epoch,
+                        lsn: list[i].applied_lsn,
+                        entries: entries,
+                    })
+                }
+            }
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn live_get_snapshot(
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId
+) -> Option<SnapshotPacket>
+    needs { std.sys.Fs }
+{
+    let slot = sid.raw % 4
+    if slot == 0 {
+        live_snapshot_bucket(b0, sid)
+    } else if slot == 1 {
+        live_snapshot_bucket(b1, sid)
+    } else if slot == 2 {
+        live_snapshot_bucket(b2, sid)
+    } else {
+        live_snapshot_bucket(b3, sid)
+    }
+}
+
+priv fn live_applied_lsn(
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId
+) -> Option<Lsn> {
+    let slot = sid.raw % 4
+    if slot == 0 {
+        b0.with { list => for i in 0..list.len() { if list[i].id == sid { break .Some(list[i].applied_lsn) } } else { .None } }
+    } else if slot == 1 {
+        b1.with { list => for i in 0..list.len() { if list[i].id == sid { break .Some(list[i].applied_lsn) } } else { .None } }
+    } else if slot == 2 {
+        b2.with { list => for i in 0..list.len() { if list[i].id == sid { break .Some(list[i].applied_lsn) } } else { .None } }
+    } else {
+        b3.with { list => for i in 0..list.len() { if list[i].id == sid { break .Some(list[i].applied_lsn) } } else { .None } }
+    }
+}
+
+priv fn live_apply_wal_bucket(
+    bucket: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId,
+    frames: Vec<Vec<u8>>
+) -> u64
+    needs { std.sys.Fs, WalSink }
+{
+    bucket.with { mut list =>
+        let applied: u64 = 0
+        for i in 0..list.len() {
+            if list[i].id == sid {
+                for fi in 0..frames.len() {
+                    let res = try list[i].apply_replicated(frames[fi].view_of())
+                    if res is .Ok(_) {
+                        applied += 1
+                    }
+                }
+                break
+            }
+        }
+        applied
+    }
+}
+
+priv fn live_apply_wal_frames(
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId,
+    frames: Vec<Vec<u8>>
+) -> u64
+    needs { std.sys.Fs, WalSink }
+{
+    let slot = sid.raw % 4
+    if slot == 0 {
+        live_apply_wal_bucket(b0, sid, frames)
+    } else if slot == 1 {
+        live_apply_wal_bucket(b1, sid, frames)
+    } else if slot == 2 {
+        live_apply_wal_bucket(b2, sid, frames)
+    } else {
+        live_apply_wal_bucket(b3, sid, frames)
+    }
+}
+
+/// Boots a LiveNode as either:
+///   - Seed Primary (`seed_addr = .None`)
+///   - Read-Only Replica (`seed_addr = .Some(addr)`, `role = .ReadOnly`)
+///   - Sharded Primary Peer (`seed_addr = .Some(addr)`, `role = .PrimaryCapable`)
+pub fn LiveNode.boot(
+    data_dir: str,
+    self_peer_addr: str,
+    seed_addr: Option<std.sys.SocketAddr>,
+    role: NodeRole
+) -> LiveNode
+    needs { std.sys.Fs, std.sys.Net, WalSink, ObjectStore, PeerAuth }
+    fails { DbError }
+{
+    std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
+    let _ = replay_group_commit_wal("$data_dir/live_group_commit.wal")?
+
+    let v0: Vec<ShardEngine> = []
+    let v1: Vec<ShardEngine> = []
+    let v2: Vec<ShardEngine> = []
+    let v3: Vec<ShardEngine> = []
+
+    if seed_addr is .Some(seed) {
+        let joined = rpc_join_cluster(seed, self_peer_addr, role)?
+        // Both ReadOnly replicas AND PrimaryCapable peers pull initial shard snapshots so
+        // PrimaryCapable peers act as hot standbys ready for automatic Raft failover (P0.5)!
+        for i in 0..joined.catalog.shards.len() {
+            let r = joined.catalog.shards[i]
+            if r.primary == joined.assigned_id { continue }
+            if joined.catalog.find_node(r.primary) is .Some(pinfo) {
+                let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch {
+                    std.Malformed { .. } => fail .Io { msg: "invalid primary address: ${pinfo.addr}" }
+                }
+                let snap = peer_get_snapshot(paddr, r.id)?
+                let eng = ShardEngine.from_snapshot(
+                    r.id,
+                    r.start_key,
+                    r.end_key,
+                    snap.epoch,
+                    snap.lsn,
+                    snap.entries,
+                    live_wal_path(data_dir, joined.assigned_id, r.id),
+                )?
+                let slot = eng.id.raw % 4
+                if slot == 0 { v0.push(move eng) }
+                else if slot == 1 { v1.push(move eng) }
+                else if slot == 2 { v2.push(move eng) }
+                else { v3.push(move eng) }
+            }
+        }
+        let cv0: Vec<ColumnTable> = []
+        let cv1: Vec<ColumnTable> = []
+        let cv2: Vec<ColumnTable> = []
+        let cv3: Vec<ColumnTable> = []
+        let join_scope = if role is .ReadOnly { "" } else { "n${joined.assigned_id.raw}" }
+        for i in 0..joined.schemas.len() {
+            let sc = joined.schemas[i]
+            if sc.engine is .Columnar {
+                let cdir = std.path.join(data_dir, "col_${sc.name}")
+                let tbl = ColumnTable.open_scoped(sc.name, cdir, sc.columns, sc.col_types, sc.shard_idx, sc.col_config, join_scope)?
+                let slot = col_stripe_slot(tbl.name)
+                if slot == 0 { cv0.push(move tbl) }
+                else if slot == 1 { cv1.push(move tbl) }
+                else if slot == 2 { cv2.push(move tbl) }
+                else { cv3.push(move tbl) }
+            }
+        }
+        let raft_st = RaftState.new_follower(joined.assigned_id, NodeId { raw: 1 }, joined.catalog, joined.schemas)
+        save_raft_state(data_dir, raft_st)?
+        let rbac_st = load_rbac_file(data_dir)? ?? RbacState.open_trust()
+        let meta = LiveMeta {
+            node_id: joined.assigned_id,
+            role: role,
+            self_peer_addr: self_peer_addr.clone(),
+            seed_addr: .Some(seed),
+            data_dir: data_dir.clone(),
+            catalog: joined.catalog,
+            schemas: joined.schemas,
+            sync_mode: 1,
+            next_tx_id: 1,
+            raft: raft_st,
+            rbac: rbac_st,
+            metrics: NodeMetrics.zero(),
+            metrics_port: 0,
+            auto_split_bytes: 0,
+        }
+        return LiveNode {
+            meta: std.sync.Mutex.new(move meta),
+            c0: std.sync.Mutex.new(move cv0),
+            c1: std.sync.Mutex.new(move cv1),
+            c2: std.sync.Mutex.new(move cv2),
+            c3: std.sync.Mutex.new(move cv3),
+            b0: std.sync.Mutex.new(move v0),
+            b1: std.sync.Mutex.new(move v1),
+            b2: std.sync.Mutex.new(move v2),
+            b3: std.sync.Mutex.new(move v3),
+        }
+    }
+
+    let cat = CatalogState.single_node(self_peer_addr, 1000)
+    let n1 = NodeId { raw: 1 }
+    let s0 = ShardId { raw: 0 }
+    let eng = ShardEngine.open(s0, [], [], 1, live_wal_path(data_dir, n1, s0))?
+    // P0.3: Replay any committed-but-unfinished 2PC transactions on seed primary boot
+    let pending_2pc = recover_committed_2pc_txs(data_dir)?
+    for pi in 0..pending_2pc.len() {
+        let p = pending_2pc[pi]
+        for wi in 0..p.writes.len() {
+            let w = p.writes[wi]
+            if w.is_delete {
+                let _ = eng.delete(w.key)?
+            } else {
+                let _ = eng.put(w.key, w.val)?
+            }
+        }
+        log_2pc_done(data_dir, p.tx_id)?
+    }
+    v0.push(move eng)
+    let saved_schemas = load_schemas_file(data_dir)?
+    let cv0: Vec<ColumnTable> = []
+    let cv1: Vec<ColumnTable> = []
+    let cv2: Vec<ColumnTable> = []
+    let cv3: Vec<ColumnTable> = []
+    for i in 0..saved_schemas.len() {
+        let sc = saved_schemas[i]
+        if sc.engine is .Columnar {
+            let cdir = std.path.join(data_dir, "col_${sc.name}")
+            let tbl = ColumnTable.open_scoped(sc.name, cdir, sc.columns, sc.col_types, sc.shard_idx, sc.col_config, "n${n1.raw}")?
+            let slot = col_stripe_slot(tbl.name)
+            if slot == 0 { cv0.push(move tbl) }
+            else if slot == 1 { cv1.push(move tbl) }
+            else if slot == 2 { cv2.push(move tbl) }
+            else { cv3.push(move tbl) }
+        }
+    }
+    let saved_raft_opt = load_raft_state(data_dir, n1)?
+    let (init_cat, init_schemas, raft_seed): (CatalogState, Vec<TableSchema>, RaftState) = match saved_raft_opt {
+        .Some(sr) => {
+            let r_cat = if sr.commit_index > sr.snapshot_index && sr.commit_index <= sr.snapshot_index + sr.log.len() {
+                sr.log[sr.commit_index - sr.snapshot_index - 1].catalog.clone()
+            } else {
+                cat.clone()
+            }
+            let r_sch = if sr.commit_index > sr.snapshot_index
+                && sr.commit_index <= sr.snapshot_index + sr.log.len()
+                && sr.log[sr.commit_index - sr.snapshot_index - 1].schemas.len() > saved_schemas.len()
+            {
+                sr.log[sr.commit_index - sr.snapshot_index - 1].schemas.clone()
+            } else {
+                saved_schemas.clone()
+            }
+            if r_cat.voters.len() <= 1 {
+                sr.role = RaftRole.Leader
+                sr.leader_id = .Some(n1)
+            }
+            (r_cat, r_sch, sr)
+        }
+        .None => {
+            let fresh = RaftState.new_seed(n1, cat, saved_schemas)
+            save_raft_state(data_dir, fresh)?
+            (cat, saved_schemas, fresh)
+        }
+    }
+    let rbac_seed = load_rbac_file(data_dir)? ?? RbacState.open_trust()
+    let meta = LiveMeta {
+        node_id: n1,
+        role: NodeRole.PrimaryCapable,
+        self_peer_addr: self_peer_addr.clone(),
+        seed_addr: .None,
+        data_dir: data_dir.clone(),
+        catalog: init_cat,
+        schemas: init_schemas,
+        sync_mode: 1,
+        next_tx_id: 1,
+        raft: raft_seed,
+        rbac: rbac_seed,
+        metrics: NodeMetrics.zero(),
+        metrics_port: 0,
+        auto_split_bytes: 0,
+    }
+    LiveNode {
+        meta: std.sync.Mutex.new(move meta),
+        c0: std.sync.Mutex.new(move cv0),
+        c1: std.sync.Mutex.new(move cv1),
+        c2: std.sync.Mutex.new(move cv2),
+        c3: std.sync.Mutex.new(move cv3),
+        b0: std.sync.Mutex.new(move v0),
+        b1: std.sync.Mutex.new(move v1),
+        b2: std.sync.Mutex.new(move v2),
+        b3: std.sync.Mutex.new(move v3),
+    }
+}
+
+pub fn LiveNode.close(move node: LiveNode) {
+    let LiveNode { meta, c0, c1, c2, c3, b0, b1, b2, b3 } = move node
+    let _ = std.sync.Mutex.into_inner(move meta)
+    let _ = std.sync.Mutex.into_inner(move c0)
+    let _ = std.sync.Mutex.into_inner(move c1)
+    let _ = std.sync.Mutex.into_inner(move c2)
+    let _ = std.sync.Mutex.into_inner(move c3)
+    let _ = std.sync.Mutex.into_inner(move b0)
+    let _ = std.sync.Mutex.into_inner(move b1)
+    let _ = std.sync.Mutex.into_inner(move b2)
+    let _ = std.sync.Mutex.into_inner(move b3)
+}
+
+priv fn raft_status_rows(m: LiveMeta) -> Vec<SqlRow> {
+    let leader_s = match m.raft.leader_id {
+        .Some(l) => "node${l.raw}"
+        .None => "none"
+    }
+    let vlist: Vec<str> = []
+    for i in 0..m.catalog.voters.len() {
+        vlist.push("node${m.catalog.voters[i].raw}")
+    }
+    let vstr = std.text.join(vlist, ",")
+    [SqlRow {
+        values: [
+            "node${m.node_id.raw}",
+            raft_role_name(m.raft.role),
+            "${m.raft.current_term}",
+            leader_s,
+            "${m.raft.commit_index}",
+            "${m.raft.log.len()}",
+            vstr,
+        ],
+    }]
+}
+
+/// Appends the current `(catalog, schemas)` to the Raft Leader log, persists `raft_state.bin`,
+/// replicates via `AppendEntries` to all voter peers to advance quorum `commit_index`,
+/// and syncs non-voter Read-Only replicas.
+priv fn raft_replicate_meta(meta_lock: std.sync.Mutex<LiveMeta>, skip_id: NodeId)
+    needs { std.sys.Fs, std.sys.Net, PeerAuth }
+{
+    let (self_id, is_leader, data_dir, cat, schemas, raft_snap) = meta_lock.with { mut m =>
+        let lead = m.raft.role is .Leader
+        if lead {
+            let _ = m.raft.append_leader_entry(m.catalog, m.schemas, m.catalog.voters)
+            let sr = try save_raft_state(m.data_dir, m.raft)
+            if sr is .Err(e) { let _ = e }
+        }
+        (m.node_id, lead, m.data_dir.clone(), m.catalog.clone(), m.schemas.clone(), m.raft.clone())
+    }
+    let _ = data_dir
+
+    if is_leader {
+        let committed_now = false
+        for i in 0..cat.voters.len() {
+            let vid = cat.voters[i]
+            if vid == self_id || vid == skip_id { continue }
+            if cat.find_node(vid) is .Some(ninfo) {
+                let addr_res = try std.sys.SocketAddr.parse(ninfo.addr)
+                if addr_res is .Ok(paddr) {
+                    let resp_res = if raft_snap.needs_snapshot_for(vid) {
+                        try rpc_raft_install_snapshot(paddr, InstallSnapshotReq {
+                            term: raft_snap.current_term,
+                            leader_id: self_id,
+                            last_included_index: raft_snap.snapshot_index,
+                            last_included_term: raft_snap.snapshot_term,
+                            catalog: cat.clone(),
+                            schemas: schemas.clone(),
+                        })
+                    } else {
+                        let ae = raft_snap.build_append_entries(vid)
+                        try rpc_raft_append(paddr, ae)
+                    }
+                    if resp_res is .Ok(resp) {
+                        let adv = meta_lock.with { mut m =>
+                            m.raft.handle_append_reply(vid, resp, m.catalog.voters)
+                        }
+                        if adv { committed_now = true }
+                    }
+                }
+            }
+        }
+        // Round 2: notify followers immediately of the newly advanced `leader_commit` so they apply right away!
+        if committed_now {
+            let snap2 = meta_lock.with { m => m.raft.clone() }
+            for i in 0..cat.voters.len() {
+                let vid = cat.voters[i]
+                if vid == self_id || vid == skip_id { continue }
+                if cat.find_node(vid) is .Some(ninfo) {
+                    let addr_res = try std.sys.SocketAddr.parse(ninfo.addr)
+                    if addr_res is .Ok(paddr) {
+                        let ae2 = snap2.build_append_entries(vid)
+                        let r2 = try rpc_raft_append(paddr, ae2)
+                        if r2 is .Err(e) { let _ = e }
+                    }
+                }
+            }
+        }
+    }
+
+    // Also broadcast to non-voter peers (e.g. Read-Only Replicas) or fallback if non-leader
+    let pkt = ClusterMetaPacket { catalog: cat.clone(), schemas: schemas }
+    for i in 0..cat.nodes.len() {
+        let n = cat.nodes[i]
+        if n.id == self_id || n.id == skip_id { continue }
+        if is_leader && cat.voters.contains(n.id) { continue }
+        let addr_res = try std.sys.SocketAddr.parse(n.addr)
+        if addr_res is .Ok(peer_addr) {
+            let sync_res = try rpc_sync_cluster_state(peer_addr, pkt)
+            if sync_res is .Err(e) { let _ = e }
+        }
+    }
+}

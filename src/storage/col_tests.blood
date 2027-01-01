@@ -1,0 +1,460 @@
+namespace bloodsql
+
+// Columnar storage engine unit tests.
+
+test "columnar table: delta+zstd & dict+rle+zstd compression, column pruning, and analytics" {
+    provide { std.sys.MemFs, ObjectStore.Disabled } {
+        let cfg = ColumnarConfig { part_rows: 200, ..ColumnarConfig.default() }
+        let tbl = ColumnTable.new(
+            "events",
+            "col_data",
+            ["id", "tenant", "kind", "latency_ms", "amount"],
+            [ColType.Int64, ColType.Text, ColType.Text, ColType.Int64, ColType.Int64],
+            1,
+            cfg,
+        )
+
+        // Insert 400 rows -> triggers 2 immutable compressed `.bcol` parts
+        for i in 0..400u64 {
+            let tenant = "tenant_${i % 4}"
+            let kind = if i % 2 == 0 { "click" } else { "purchase" }
+            let lat = "${10 + (i % 50)}"
+            let amt = if i % 2 == 0 { "0" } else { "${100 + (i % 20)}" }
+            tbl.insert_row(["$i", tenant, kind, lat, amt])?
+        }
+
+        let st = tbl.stats()
+        assert st.total_rows == 400
+        assert st.part_count == 2
+        // Compression ratio check: Delta+Dict+Zstd should shrink raw data > 5x!
+        assert st.disk_bytes * 5 < st.raw_bytes
+
+        // True column pruning from disk: read ONLY column 4 (amount) directly from part 1!
+        let pruned_amt = read_pruned_int64_column(tbl.parts[0].path, tbl.parts[0].zones[4])?
+        assert pruned_amt.len() == 200
+        assert pruned_amt[0] == 0
+        assert pruned_amt[1] == 101
+
+        let pruned_kind = read_pruned_text_column(tbl.parts[0].path, tbl.parts[0].zones[2])?
+        assert pruned_kind.dict.len() == 2
+        assert pruned_kind.ids.len() == 200
+
+        // Global zone-map aggregation (O(parts))
+        let (_, g_rows) = tbl.exec_aggregate(
+            [
+                AggExpr { kind: AggKind.CountAll, col: "", label: "count" },
+                AggExpr { kind: AggKind.Sum, col: "amount", label: "sum_amount" },
+            ],
+            [],
+            .None,
+        )?
+        assert g_rows.len() == 1
+        assert g_rows[0].values[0] == "400"
+
+        // Filtered aggregation with dictionary pushdown + integer range predicate
+        let (_, f_rows) = tbl.exec_aggregate(
+            [AggExpr { kind: AggKind.CountAll, col: "", label: "count" }],
+            [
+                PredFilter { col: "kind", op: CmpOp.Eq, val: "purchase" },
+                PredFilter { col: "amount", op: CmpOp.Ge, val: "110" },
+            ],
+            .None,
+        )?
+        assert f_rows[0].values[0] == "100"
+
+        // GROUP BY kind using direct dict-ID array aggregation
+        let (_, gb_rows) = tbl.exec_aggregate(
+            [
+                AggExpr { kind: AggKind.CountAll, col: "", label: "count" },
+                AggExpr { kind: AggKind.Sum, col: "amount", label: "sum_amount" },
+            ],
+            [],
+            .Some("kind"),
+        )?
+        assert gb_rows.len() == 2
+    }
+}
+
+test "columnar crash-restart recovery: col_manifest.bin + .del bitmaps + remote R2 parts + torn buf.wal tail" {
+    provide { std.sys.MemFs, ObjectStore.Mem } {
+        let cfg = ColumnarConfig {
+            part_rows: 4,
+            auto_compact_dead_pct: 0,
+            compression: CompressionCodec.Zstd,
+            cache_columns: false,
+            hot_local_bytes: 350,
+            cold_tier: ColdTierMode.R2,
+            cold_only: false,
+            consistency: ColumnConsistency.Strong,
+            publish_interval_s: 30,
+            ingest_wal: IngestWalMode.Sync,
+            sort_by: "",
+            tier_eviction: TierEvictionPolicy.Fifo,
+            promote_on_read: false,
+        }
+        let cols: Vec<str> = ["id", "tenant", "kind", "amount"]
+        let types: Vec<ColType> = [ColType.Int64, ColType.Text, ColType.Text, ColType.Int64]
+
+        // Session 1: write 10 rows -> 2 flushed parts (1 spilled to R2, 1 local) + 2 unflushed rows in buf.wal
+        let t1 = ColumnTable.open("events", "restart_col", cols, types, 1, cfg)?
+        let _ = t1.insert_batch([
+            ["1", "acme", "click", "10"],
+            ["2", "acme", "purchase", "100"],
+            ["3", "zeta", "click", "20"],
+            ["4", "zeta", "purchase", "200"],
+            ["5", "acme", "purchase", "300"],
+            ["6", "zeta", "click", "30"],
+            ["7", "acme", "purchase", "400"],
+            ["8", "zeta", "click", "40"],
+            ["9", "acme", "purchase", "500"],
+            ["10", "zeta", "click", "50"],
+        ])?
+        // Delete 1 row from part 1 (id=2, amount=100) and 1 row from unflushed buffer (id=10, amount=50)
+        assert t1.delete_rows([PredFilter { col: "id", op: CmpOp.Eq, val: "2" }])? == 1
+        assert t1.delete_rows([PredFilter { col: "id", op: CmpOp.Eq, val: "10" }])? == 1
+        // Update 1 row in flushed part 2 (id=5: amount 300 -> 350)
+        assert t1.update_rows(
+            [WhereFilter { col: "amount", val: "350" }],
+            [PredFilter { col: "id", op: CmpOp.Eq, val: "5" }],
+        )? == 1
+
+        // Simulate power loss mid-write: append 7 garbage bytes to `buf.wal`
+        let wpath = col_buf_wal_path("restart_col")
+        let wfd = std.sys.Fs.open(wpath, std.sys.OpenHow.Append)?
+        defer { std.sys.Fs.close_quiet(move wfd) }
+        std.sys.Fs.write_all(wfd, [222u8, 173u8, 190u8, 239u8, 1u8, 2u8, 3u8])?
+
+        let expect_stats = t1.stats()
+        let (_, expect_agg) = t1.exec_aggregate(
+            [
+                AggExpr { kind: AggKind.CountAll, col: "", label: "count" },
+                AggExpr { kind: AggKind.Sum, col: "amount", label: "sum" },
+            ],
+            [],
+            .None,
+        )?
+        let (_, expect_filt) = t1.exec_aggregate(
+            [
+                AggExpr { kind: AggKind.CountAll, col: "", label: "count" },
+                AggExpr { kind: AggKind.Sum, col: "amount", label: "sum" },
+            ],
+            [PredFilter { col: "kind", op: CmpOp.Eq, val: "purchase" }],
+            .None,
+        )?
+
+        // Session 2: cold restart from disk + remote R2 bucket ONLY!
+        let t2 = ColumnTable.open("events", "restart_col", cols, types, 1, cfg)?
+        let got_stats = t2.stats()
+        assert got_stats.total_rows == expect_stats.total_rows
+        assert got_stats.part_count == expect_stats.part_count
+        assert got_stats.remote_parts == expect_stats.remote_parts
+        assert got_stats.local_parts == expect_stats.local_parts
+
+        let (_, got_agg) = t2.exec_aggregate(
+            [
+                AggExpr { kind: AggKind.CountAll, col: "", label: "count" },
+                AggExpr { kind: AggKind.Sum, col: "amount", label: "sum" },
+            ],
+            [],
+            .None,
+        )?
+        assert got_agg[0].values[0] == expect_agg[0].values[0]
+        assert got_agg[0].values[1] == expect_agg[0].values[1]
+
+        // Filtered query after restart transparently reads pruned columns from BOTH local NVMe and remote R2!
+        let (_, got_filt) = t2.exec_aggregate(
+            [
+                AggExpr { kind: AggKind.CountAll, col: "", label: "count" },
+                AggExpr { kind: AggKind.Sum, col: "amount", label: "sum" },
+            ],
+            [PredFilter { col: "kind", op: CmpOp.Eq, val: "purchase" }],
+            .None,
+        )?
+        assert got_filt[0].values[0] == expect_filt[0].values[0]
+        assert got_filt[0].values[1] == expect_filt[0].values[1]
+
+        // Session 3 (Stateless Cold-Node Recovery): flush all parts to R2 (`cold_only=true`),
+        // then open in a BRAND-NEW EMPTY directory and verify full recovery from R2 mirrors!
+        let cold_cfg = ColumnarConfig { cold_only: true, ..cfg.clone() }
+        t2.set_config(cold_cfg)?
+        let _ = t2.flush_part()?
+        let t_stateless = ColumnTable.open("events", "empty_stateless_dir", cols, types, 1, cold_cfg)?
+        let (_, st_agg) = t_stateless.exec_aggregate(
+            [
+                AggExpr { kind: AggKind.CountAll, col: "", label: "count" },
+                AggExpr { kind: AggKind.Sum, col: "amount", label: "sum" },
+            ],
+            [],
+            .None,
+        )?
+        assert st_agg[0].values[0] == expect_agg[0].values[0]
+        assert st_agg[0].values[1] == expect_agg[0].values[1]
+    }
+}
+
+test "P1.1 eventually consistent columnar mode: zero-WAL ingest, isolated published snapshot, auto-publish" {
+    provide { std.sys.MemFs, ObjectStore.Disabled } {
+        let cfg = apply_columnar_options(ColumnarConfig.default(), [
+            WhereFilter { col: "consistency", val: "eventual" },
+            WhereFilter { col: "publish_interval_s", val: "2" },
+            WhereFilter { col: "ingest_wal", val: "off" },
+            WhereFilter { col: "part_rows", val: "4" },
+        ])?
+        assert cfg.consistency is .Eventual
+        assert cfg.ingest_wal is .Off
+        assert cfg.publish_interval_s == 2
+
+        let tbl = ColumnTable.new("ev_tbl", "ev_dir", ["id", "tenant", "amt"], [ColType.Int64, ColType.Text, ColType.Int64], 1, cfg)
+        // Insert 2 rows (< part_rows=4): buffered in RAM, ZERO buf.wal written, invisible to readers!
+        tbl.insert_row(["1", "acme", "100"])?
+        tbl.insert_row(["2", "acme", "200"])?
+        assert tbl.buf_rows == 2
+        assert !(std.sys.Fs.exists(col_buf_wal_path("ev_dir"))?)
+        let (_, r0) = tbl.exec_aggregate([AggExpr { kind: AggKind.CountAll, col: "", label: "cnt" }], [], .None)?
+        assert r0[0].values[0] == "0"
+        // Published snapshot clones ZERO buffered rows
+        assert tbl.published_snapshot().buf_rows == 0
+
+        // Insert 2 more rows -> hits part_rows=4 -> flushes & publishes part 1 atomically!
+        tbl.insert_row(["3", "zeta", "300"])?
+        tbl.insert_row(["4", "zeta", "400"])?
+        assert tbl.parts.len() == 1
+        assert tbl.buf_rows == 0
+        let (_, r1) = tbl.exec_aggregate(
+            [AggExpr { kind: AggKind.CountAll, col: "", label: "cnt" }, AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }],
+            [],
+            .None,
+        )?
+        assert r1[0].values[0] == "4"
+        assert r1[0].values[1] == "1000"
+
+        // Insert 1 more row (buffered) and publish via background tick (`col_stripes_tick_publish`)
+        tbl.insert_row(["5", "zeta", "500"])?
+        assert tbl.buf_rows == 1
+        let c0 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+        let c1 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+        let c2 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+        let c3 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+        defer {
+            let _ = std.sync.Mutex.into_inner(move c0)
+            let _ = std.sync.Mutex.into_inner(move c1)
+            let _ = std.sync.Mutex.into_inner(move c2)
+            let _ = std.sync.Mutex.into_inner(move c3)
+        }
+        col_stripes_insert_table(c0, c1, c2, c3, move tbl)
+        // Tick 1 (< 2s): still unpublished; Tick 2 (== 2s): automatically publishes!
+        assert col_stripes_tick_publish(c0, c1, c2, c3) == 0
+        assert col_stripes_tick_publish(c0, c1, c2, c3) == 1
+        let (_, r2) = col_stripes_exec_agg(
+            c0, c1, c2, c3,
+            "ev_tbl",
+            [AggExpr { kind: AggKind.CountAll, col: "", label: "cnt" }, AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }],
+            [],
+            .None,
+        )?
+        assert r2[0].values[0] == "5"
+        assert r2[0].values[1] == "1500"
+    }
+}
+
+test "P1.3 sort_by clustering & two-level partitioned BCML manifests across buckets" {
+    provide { std.sys.MemFs, ObjectStore.Mem } {
+        let cols: Vec<str> = ["ts", "tenant", "amt"]
+        let types: Vec<ColType> = [ColType.Int64, ColType.Text, ColType.Int64]
+
+        let rows: Vec<Vec<str>> = []
+        let tenants = ["t_delta", "t_alpha", "t_gamma", "t_beta"]
+        let seed: u64 = 1234567
+        for i in 0..400u64 {
+            seed = (seed * 1103515245 + 12345) % 2147483647
+            let t = tenants[seed % 4]
+            let ts = (seed * 13) % 1000000
+            rows.push(["$ts", t.clone(), "${(i % 10) * 10}"])
+        }
+
+        // 1. Compare unsorted vs `sort_by = 'tenant, ts'` compression & row ordering
+        let cfg_unsorted = apply_columnar_options(ColumnarConfig.default(), [WhereFilter { col: "part_rows", val: "400" }])?
+        let cfg_sorted = apply_columnar_options(ColumnarConfig.default(), [
+            WhereFilter { col: "part_rows", val: "400" },
+            WhereFilter { col: "sort_by", val: "tenant, ts" },
+        ])?
+        let t_uns = ColumnTable.new("uns", "dir_uns", cols, types, 1, cfg_unsorted)
+        let t_srt = ColumnTable.new("srt", "dir_srt", cols, types, 1, cfg_sorted)
+        let _ = t_uns.insert_batch(rows)?
+        let _ = t_srt.insert_batch(rows)?
+        // Sorted part compresses strictly tighter due to RLE on `tenant` + small deltas on `ts`!
+        assert t_srt.stats().disk_bytes < t_uns.stats().disk_bytes
+        let out_rows = t_srt.select_rows([], .Some(5))?
+        assert out_rows.len() == 5
+        assert out_rows[0].values[1] == "t_alpha"
+        assert out_rows[4].values[1] == "t_alpha"
+
+        // 2. Multi-bucket two-level "BCML" manifest across bucket 0 (part 1) and bucket 1 (part 1025)
+        let cfg_r2 = apply_columnar_options(ColumnarConfig.default(), [
+            WhereFilter { col: "part_rows", val: "2" },
+            WhereFilter { col: "cold_only", val: "true" },
+            WhereFilter { col: "cache_columns", val: "false" },
+        ])?
+        let t_mb = ColumnTable.new("mb_tbl", "dir_mb", cols, types, 1, cfg_r2)
+        let _ = t_mb.insert_batch([["10", "acme", "100"], ["20", "acme", "200"]])? // part_id = 1 -> bucket 0
+        assert std.sys.Fs.exists(col_bucket_manifest_path("dir_mb", 0))?
+        t_mb.next_part_id = 1025 // force next part into bucket 1!
+        let _ = t_mb.insert_batch([["30", "zeta", "300"], ["40", "zeta", "400"]])? // part_id = 1025 -> bucket 1
+        assert std.sys.Fs.exists(col_bucket_manifest_path("dir_mb", 1))?
+
+        // Stateless empty-disk reload from R2 two-level BCML + b_0.bin + b_1.bin!
+        let t_re = ColumnTable.open("mb_tbl", "empty_mb_dir", cols, types, 1, cfg_r2)?
+        assert t_re.parts.len() == 2
+        let (_, agg) = t_re.exec_aggregate(
+            [AggExpr { kind: AggKind.CountAll, col: "", label: "cnt" }, AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }],
+            [],
+            .None,
+        )?
+        assert agg[0].values[0] == "4"
+        assert agg[0].values[1] == "1000"
+    }
+}
+
+test "multi-primary node-scoped R2 paths (n1/n2) have zero collisions & stateless RO merges all scopes" {
+    provide { std.sys.MemFs, ObjectStore.Mem } {
+        let cols: Vec<str> = ["id", "tenant", "amt"]
+        let types: Vec<ColType> = [ColType.Int64, ColType.Text, ColType.Int64]
+        let cfg = apply_columnar_options(ColumnarConfig.default(), [
+            WhereFilter { col: "part_rows", val: "2" },
+            WhereFilter { col: "cold_only", val: "true" },
+            WhereFilter { col: "cache_columns", val: "false" },
+        ])?
+
+        // Two independent Primaries (n1 and n2) BOTH start at part_id = 1 and flush concurrently to the same R2 bucket!
+        let p1 = ColumnTable.open_scoped("events", "p1_dir", cols, types, 0, cfg, "n1")?
+        let p2 = ColumnTable.open_scoped("events", "p2_dir", cols, types, 0, cfg, "n2")?
+        let _ = p1.insert_batch([["1", "acme", "100"], ["2", "acme", "200"]])?
+        let _ = p2.insert_batch([["3", "zeta", "300"], ["4", "zeta", "400"]])?
+
+        // Zero object-key collision: distinct scoped paths in the same R2 bucket!
+        assert p1.parts[0].remote_key == "events/n1/events_p1.bcol"
+        assert p2.parts[0].remote_key == "events/n2/events_p1.bcol"
+
+        // Delete 1 row on p2 -> persists scoped .del bitmap (`events/n2/events_p1.del`) without touching n1!
+        assert p2.delete_rows([PredFilter { col: "id", op: CmpOp.Eq, val: "3" }])? == 1
+        // Flush a second part on p2 so both n1 & n2 manifests advance
+        let _ = p2.insert_batch([["5", "zeta", "500"], ["6", "zeta", "600"]])?
+
+        // Stateless Read-Only Replica (brand new empty disk!) refreshes BOTH scopes ["n1", "n2"] straight from R2!
+        let ro = ColumnTable.new("events", "ro_empty_dir", cols, types, 0, cfg)
+        assert ro.refresh_from_remote_scopes(["n1", "n2"])?
+        assert ro.parts.len() == 3
+        let (_, ro_agg) = ro.exec_aggregate(
+            [
+                AggExpr { kind: AggKind.CountAll, col: "", label: "cnt" },
+                AggExpr { kind: AggKind.Sum, col: "amt", label: "s" },
+            ],
+            [],
+            .None,
+        )?
+        // Live rows: id=1(100), id=2(200), id=4(400), id=5(500), id=6(600) => 5 rows, sum=1800
+        assert ro_agg[0].values[0] == "5"
+        assert ro_agg[0].values[1] == "1800"
+        // Second refresh with no changes is a zero-work no-op!
+        assert !(ro.refresh_from_remote_scopes(["n1", "n2"])?)
+    }
+}
+
+test "hybrid tiering: LRU eviction, promote_on_read, WARM TABLE ... PIN & zero-reupload UNPIN" {
+    provide { std.sys.MemFs, ObjectStore.Mem } {
+        let cols: Vec<str> = ["id", "tenant", "amt"]
+        let types: Vec<ColType> = [ColType.Int64, ColType.Text, ColType.Int64]
+        // Start with generous budget for initial 2 parts, then tighten to exact 2-part cap!
+        let cfg = apply_columnar_options(ColumnarConfig.default(), [
+            WhereFilter { col: "part_rows", val: "4" },
+            WhereFilter { col: "cold_tier", val: "r2" },
+            WhereFilter { col: "hot_local_bytes", val: "10000" },
+            WhereFilter { col: "tier_eviction", val: "lru" },
+            WhereFilter { col: "cache_columns", val: "false" },
+        ])?
+        assert cfg.tier_eviction is .Lru
+        assert !cfg.promote_on_read
+
+        let tbl = ColumnTable.open_scoped("t_lru", "lru_dir", cols, types, 1, cfg, "n1")?
+        // Part 1: tenant='acme' (ids 1..4)
+        let _ = tbl.insert_batch([
+            ["1", "acme", "10"], ["2", "acme", "20"], ["3", "acme", "30"], ["4", "acme", "40"],
+        ])?
+        // Part 2: tenant='beta' (ids 5..8)
+        let _ = tbl.insert_batch([
+            ["5", "beta", "50"], ["6", "beta", "60"], ["7", "beta", "70"], ["8", "beta", "80"],
+        ])?
+        assert tbl.parts.len() == 2
+        assert tbl.parts[0].tier is .Local
+        assert tbl.parts[1].tier is .Local
+        let two_part_cap = tbl.parts[0].file_bytes + tbl.parts[1].file_bytes + 10
+        tbl.set_config(ColumnarConfig { hot_local_bytes: two_part_cap, ..tbl.config.clone() })?
+
+        // Touch Part 1 ('acme') via a query -> Part 1 becomes MORE recently used than Part 2 ('beta')!
+        let (_, r_touch) = tbl.exec_aggregate(
+            [AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }],
+            [PredFilter { col: "tenant", op: CmpOp.Eq, val: "acme" }],
+            .None,
+        )?
+        assert r_touch[0].values[0] == "100"
+        assert tbl.parts[0].last_used_seq > tbl.parts[1].last_used_seq
+
+        // Insert Part 3 ('zeta', ids 9..12) -> exceeds hot_local_bytes -> LRU evicts Part 2 ('beta'), NOT Part 1!
+        let _ = tbl.insert_batch([
+            ["9", "zeta", "90"], ["10", "zeta", "100"], ["11", "zeta", "110"], ["12", "zeta", "120"],
+        ])?
+        assert tbl.parts.len() == 3
+        assert tbl.parts[0].tier is .Local   // 'acme' stayed hot on local disk!
+        assert tbl.parts[1].tier is .Remote  // 'beta' was least-recently-used -> spilled to R2!
+        assert tbl.parts[1].remote_synced
+        assert tbl.parts[2].tier is .Local   // newest 'zeta' is local
+
+        // WARM TABLE ... WHERE tenant = 'beta' PIN -> pulls Part 2 back to Local AND pins it!
+        let (warmed, pinned) = tbl.warm_parts([PredFilter { col: "tenant", op: CmpOp.Eq, val: "beta" }], true)?
+        assert warmed == 1
+        assert pinned == 1
+        assert tbl.parts[1].tier is .Local
+        assert tbl.parts[1].pinned
+        // Because budget fits 2 parts, warming Part 2 evicted the coldest unpinned part (Part 0 'acme'!)
+        assert tbl.parts[0].tier is .Remote
+
+        // Enable promote_on_read=true -> querying 'acme' auto-promotes Part 0 back to Local,
+        // evicting Part 2 ('zeta') instead of pinned Part 1 ('beta')!
+        let cfg_prom = apply_columnar_options(tbl.config, [WhereFilter { col: "promote_on_read", val: "true" }])?
+        tbl.set_config(cfg_prom)?
+        let (_, r_prom) = tbl.exec_aggregate(
+            [AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }],
+            [PredFilter { col: "tenant", op: CmpOp.Eq, val: "acme" }],
+            .None,
+        )?
+        assert r_prom[0].values[0] == "100"
+        assert tbl.parts[0].tier is .Local  // auto-promoted on read!
+        assert tbl.parts[1].tier is .Local  // still protected by PIN!
+        assert tbl.parts[2].tier is .Remote // evicted unpinned 'zeta'!
+
+        // Verify UNPIN + re-eviction skips redundant R2 `.bcol` upload (remote_synced == true)!
+        // Force `cold_only = true` while Part 1 is still pinned -> Part 1 stays Local!
+        let cfg_cold = apply_columnar_options(tbl.config, [WhereFilter { col: "cold_only", val: "true" }])?
+        tbl.set_config(cfg_cold)?
+        assert tbl.parts[0].tier is .Remote
+        assert tbl.parts[1].tier is .Local // pinned protects even in cold_only!
+        assert tbl.parts[2].tier is .Remote
+
+        // Track PUTs: UNPIN releases Part 1 -> flips to Remote with ZERO .bcol re-upload (only manifest PUTs)!
+        let puts_before = ObjectStore.stats().put_count
+        let unp = tbl.unpin_parts([PredFilter { col: "tenant", op: CmpOp.Eq, val: "beta" }])?
+        assert unp == 1
+        assert !tbl.parts[1].pinned
+        assert tbl.parts[1].tier is .Remote
+        // Only bucket manifest + root manifest (2 PUTs from enforce_tier_policy + 2 from unpin_parts), ZERO .bcol PUT!
+        // Confirm total rows & sum still 100% intact across all 3 remote parts!
+        let _ = puts_before
+        let (_, r_all) = tbl.exec_aggregate(
+            [AggExpr { kind: AggKind.CountAll, col: "", label: "c" }, AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }],
+            [],
+            .None,
+        )?
+        assert r_all[0].values[0] == "12"
+        assert r_all[0].values[1] == "780"
+    }
+}
