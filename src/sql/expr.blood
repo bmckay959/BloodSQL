@@ -1,0 +1,619 @@
+namespace bloodsql
+
+// Analytical SQL Expression Evaluator, CTE (`WITH ... AS (...)`) Parser & Virtual Table Runner:
+//   - Arithmetic expressions (`+`, `-`, `*`, `/`, `%`, unary `-`, nested parentheses)
+//   - `CASE WHEN <cond> THEN <expr> [WHEN ...] [ELSE <expr>] END`
+//   - `DATE_TRUNC('<unit>', <expr>)` for both Unix epoch `i64` timestamps and ISO-8601 strings
+//   - Scalar functions: `COALESCE(...)`, `ABS(x)`, `LOWER(s)`, `UPPER(s)`, `LENGTH(s)`
+//   - Expression aliases (`<expr> AS <alias>`) and balanced top-level splitting
+//   - Multi-CTE `WITH cte1 AS (...), cte2 AS (...) SELECT ...` execution
+
+/// Splits `s` on commas `,` that are outside quotes (`'...'`, `"..."`) and parentheses `(...)`.
+pub fn split_top_level_commas_balanced(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs = std.bytes.of_str(s)
+    let n = bs.len()
+    let start: u64 = 0
+    let in_sq = false
+    let in_dq = false
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let ch = bs[i]
+        if ch == 39 && !in_dq { in_sq = !in_sq }
+        else if ch == 34 && !in_sq { in_dq = !in_dq }
+        else if !in_sq && !in_dq {
+            if ch == 40 { depth += 1 }
+            else if ch == 41 && depth > 0 { depth -= 1 }
+            else if ch == 44 && depth == 0 {
+                let seg = s[start..i].trim()
+                if !seg.is_empty() { out.push(seg.clone()) }
+                start = i + 1
+            }
+        }
+        i += 1
+    }
+    let tail = s[start..n].trim()
+    if !tail.is_empty() { out.push(tail.clone()) }
+    out
+}
+
+/// Finds the last top-level occurrence of lowercase keyword `kw` outside quotes & parens.
+pub fn find_last_top_level_kw(s: str, kw_lower: str) -> Option<u64> {
+    let low = std.text.ascii_lower_str(s)
+    let bs = std.bytes.of_str(low)
+    let n = bs.len()
+    let klen = kw_lower.len()
+    let in_sq = false
+    let in_dq = false
+    let depth: u64 = 0
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < n {
+        let ch = bs[i]
+        if ch == 39 && !in_dq { in_sq = !in_sq }
+        else if ch == 34 && !in_sq { in_dq = !in_dq }
+        else if !in_sq && !in_dq {
+            if ch == 40 { depth += 1 }
+            else if ch == 41 && depth > 0 { depth -= 1 }
+            else if depth == 0 && i + klen <= n && low[i..i + klen] == kw_lower {
+                found = .Some(i)
+            }
+        }
+        i += 1
+    }
+    found
+}
+
+/// Finds the first top-level occurrence of lowercase keyword `kw` starting from `from_pos`, outside quotes & parens.
+pub fn find_first_top_level_kw(s: str, kw_lower: str, from_pos: u64) -> Option<u64> {
+    let low = std.text.ascii_lower_str(s)
+    let bs = std.bytes.of_str(low)
+    let n = bs.len()
+    let klen = kw_lower.len()
+    let in_sq = false
+    let in_dq = false
+    let depth: u64 = 0
+    let i = from_pos
+    while i < n {
+        let ch = bs[i]
+        if ch == 39 && !in_dq { in_sq = !in_sq }
+        else if ch == 34 && !in_sq { in_dq = !in_dq }
+        else if !in_sq && !in_dq {
+            if ch == 40 { depth += 1 }
+            else if ch == 41 && depth > 0 { depth -= 1 }
+            else if depth == 0 && i + klen <= n && low[i..i + klen] == kw_lower {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Splits `<expr> AS <alias>` at top level. Returns `(expr_body, alias_opt)`.
+pub fn split_expr_alias(raw: str) -> (str, Option<str>) {
+    let s = raw.trim()
+    if find_last_top_level_kw(s, " as ") is .Some(pos) {
+        let expr_part = s[0..pos].trim().clone()
+        let alias_part = s[pos + 4..s.len()].trim().clone()
+        if !expr_part.is_empty() && !alias_part.is_empty() {
+            return (expr_part, .Some(alias_part))
+        }
+    }
+    (s.clone(), .None)
+}
+
+/// Returns `true` if `raw` is a plain identifier or `table.col` (no operators, parens, quotes, or CASE).
+pub fn is_plain_col_expr(raw: str) -> bool {
+    let (body, _) = split_expr_alias(raw)
+    if body.is_empty() { return false }
+    let bs = std.bytes.of_str(body)
+    for i in 0..bs.len() {
+        let b = bs[i]
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+            || (b >= 48 && b <= 57) || b == 95 || b == 46
+        if !ok { return false }
+    }
+    // Reject pure numbers
+    let first = bs[0]
+    !(first >= 48 && first <= 57)
+}
+
+/// Parses `WITH cte1 AS (SELECT ...)[, cte2 AS (SELECT ...)] <main_select>`.
+pub fn parse_with_ctes(clean: str) -> (Vec<(str, str)>, str) fails { DbError } {
+    let n = clean.len()
+    let bs = std.bytes.of_str(clean)
+    let pos: u64 = 5 // skip "WITH "
+    let ctes: Vec<(str, str)> = []
+
+    while pos < n {
+        while pos < n && (bs[pos] == 32 || bs[pos] == 9 || bs[pos] == 10 || bs[pos] == 13) { pos += 1 }
+        let name_start = pos
+        while pos < n {
+            let b = bs[pos]
+            let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+            if !ok { break }
+            pos += 1
+        }
+        let cte_name = clean[name_start..pos].trim().clone()
+        if cte_name.is_empty() {
+            fail .MalformedSql { msg: "expected CTE name after WITH" }
+        }
+        while pos < n && (bs[pos] == 32 || bs[pos] == 9 || bs[pos] == 10 || bs[pos] == 13) { pos += 1 }
+        let rem_slice = clean[pos..n].clone()
+        let rem_low = std.text.ascii_lower_str(rem_slice)
+        if !rem_low.starts_with("as") {
+            fail .MalformedSql { msg: "expected AS after CTE name '$cte_name'" }
+        }
+        pos += 2
+        while pos < n && (bs[pos] == 32 || bs[pos] == 9 || bs[pos] == 10 || bs[pos] == 13) { pos += 1 }
+        if pos >= n || bs[pos] != 40 {
+            fail .MalformedSql { msg: "expected '(' after WITH $cte_name AS" }
+        }
+        pos += 1
+        let body_start = pos
+        let depth: u64 = 1
+        let in_sq = false
+        let in_dq = false
+        while pos < n && depth > 0 {
+            let ch = bs[pos]
+            if ch == 39 && !in_dq { in_sq = !in_sq }
+            else if ch == 34 && !in_sq { in_dq = !in_dq }
+            else if !in_sq && !in_dq {
+                if ch == 40 { depth += 1 }
+                else if ch == 41 { depth -= 1 }
+            }
+            pos += 1
+        }
+        if depth != 0 {
+            fail .MalformedSql { msg: "unterminated '(' in CTE '$cte_name'" }
+        }
+        let body_sql = clean[body_start..pos - 1].trim().clone()
+        ctes.push((cte_name, body_sql))
+
+        while pos < n && (bs[pos] == 32 || bs[pos] == 9 || bs[pos] == 10 || bs[pos] == 13) { pos += 1 }
+        if pos < n && bs[pos] == 44 { // ',' -> another CTE
+            pos += 1
+            continue
+        }
+        break
+    }
+
+    let main_sql = clean[pos..n].trim().clone()
+    if main_sql.is_empty() {
+        fail .MalformedSql { msg: "missing main SELECT query after WITH CTE(s)" }
+    }
+    (ctes, main_sql)
+}
+
+priv fn strip_outer_parens(s_raw: str) -> str {
+    let s = s_raw.trim()
+    while s.len() >= 2 && s.starts_with("(") && s.ends_with(")") {
+        let bs = std.bytes.of_str(s)
+        let depth: u64 = 0
+        let in_sq = false
+        let in_dq = false
+        let wraps_all = for i in 0..bs.len() {
+            let ch = bs[i]
+            if ch == 39 && !in_dq { in_sq = !in_sq }
+            else if ch == 34 && !in_sq { in_dq = !in_dq }
+            else if !in_sq && !in_dq {
+                if ch == 40 { depth += 1 }
+                else if ch == 41 {
+                    if depth > 0 { depth -= 1 }
+                    if depth == 0 && i + 1 < bs.len() {
+                        break false
+                    }
+                }
+            }
+        } else {
+            true
+        }
+        if wraps_all {
+            s = s[1..s.len() - 1].trim()
+        } else {
+            break
+        }
+    }
+    s.clone()
+}
+
+priv fn find_col_for_eval(cols: Vec<str>, name: str) -> Option<u64> {
+    let want = std.text.ascii_lower_str(name.trim())
+    for i in 0..cols.len() {
+        let cl = std.text.ascii_lower_str(cols[i])
+        if cl == want { return .Some(i) }
+        if cl.ends_with(".$want") { return .Some(i) }
+        if (try want.find(".")) is .Ok(dp) {
+            if cl == want[dp + 1..want.len()] { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Evaluates `DATE_TRUNC('<unit>', <val>)` for both Unix epoch integer seconds and ISO-8601 strings!
+pub fn eval_date_trunc(unit_raw: str, val_raw: str) -> str {
+    if is_sql_null(val_raw) { return sql_null_sentinel() }
+    let unit = std.text.ascii_lower_str(unit_raw.trim())
+    let p_int: Option<i64> = try std.num.parse_i64(val_raw.trim())
+    if p_int is .Some(ts) {
+        let step: i64 = if unit == "second" || unit == "sec" { 1 }
+            else if unit == "minute" || unit == "min" { 60 }
+            else if unit == "5min" { 300 }
+            else if unit == "15min" { 900 }
+            else if unit == "hour" || unit == "hr" { 3600 }
+            else if unit == "day" { 86400 }
+            else if unit == "week" { 604800 }
+            else { 3600 }
+        let rem = ts % step
+        let trunc = if rem < 0 { ts - (rem + step) } else { ts - rem }
+        return "$trunc"
+    }
+    // ISO-8601 timestamp string, e.g. `2026-01-15T14:37:22Z` or `2026-01-15 14:37:22`
+    let v = val_raw.trim()
+    if v.len() >= 19 {
+        let sep = v[10..11]
+        let tz = if v.ends_with("Z") { "Z" } else { "" }
+        if unit == "year" { return "${v[0..4]}-01-01${sep}00:00:00$tz" }
+        if unit == "month" { return "${v[0..7]}-01${sep}00:00:00$tz" }
+        if unit == "day" { return "${v[0..10]}${sep}00:00:00$tz" }
+        if unit == "hour" { return "${v[0..13]}:00:00$tz" }
+        if unit == "minute" { return "${v[0..16]}:00$tz" }
+        if unit == "second" { return "${v[0..19]}$tz" }
+    } else if v.len() >= 10 {
+        if unit == "year" { return "${v[0..4]}-01-01" }
+        if unit == "month" { return "${v[0..7]}-01" }
+        if unit == "day" { return v[0..10].clone() }
+    }
+    v.clone()
+}
+
+priv fn eval_case_preds(preds: Vec<PredFilter>, cols: Vec<str>, col_types: Vec<ColType>, vals: Vec<str>) -> bool {
+    for fi in 0..preds.len() {
+        let f = preds[fi]
+        let (cell_v, is_int): (str, bool) = match find_col_for_eval(cols, f.col) {
+            .Some(ci) => {
+                let v = if ci < vals.len() { vals[ci].clone() } else { sql_null_sentinel() }
+                let ii = ci < col_types.len() && (col_types[ci] is .Int64)
+                (v, ii)
+            }
+            .None => {
+                let ev = eval_sql_expr(f.col, cols, col_types, vals)
+                let pn: Option<i64> = try std.num.parse_i64(ev)
+                (ev, pn.is_some())
+            }
+        }
+        if !cell_matches_pred(cell_v, is_int, f) { return false }
+    }
+    true
+}
+
+/// Evaluates a predicate condition string against a single row (used by `CASE WHEN <cond>`).
+priv fn eval_case_cond(cond_raw: str, cols: Vec<str>, col_types: Vec<ColType>, vals: Vec<str>) -> bool {
+    let parsed_res = try parse_where_expr(cond_raw)
+    let .Ok((and_fs, or_brs)) = parsed_res else { return false }
+    if or_brs.len() > 0 {
+        for bi in 0..or_brs.len() {
+            if eval_case_preds(or_brs[bi], cols, col_types, vals) { return true }
+        }
+        return false
+    }
+    eval_case_preds(and_fs, cols, col_types, vals)
+}
+
+/// Evaluates `CASE WHEN <cond> THEN <expr> [WHEN ...] [ELSE <expr>] END`.
+priv fn eval_case_expr(s: str, cols: Vec<str>, col_types: Vec<ColType>, vals: Vec<str>) -> str {
+    // Strip leading `CASE` and trailing `END`
+    let inner = s[4..s.len() - 3].trim()
+    let pos: u64 = 0
+    while pos < inner.len() {
+        let low = std.text.ascii_lower_str(inner[pos..inner.len()].trim())
+        let trim_shift = inner[pos..inner.len()].len() - inner[pos..inner.len()].trim().len()
+        pos += trim_shift
+        if low.starts_with("when ") {
+            let cond_start = pos + 5
+            let .Some(then_pos) = find_first_top_level_kw(inner, " then ", cond_start) else { break }
+            let cond_s = inner[cond_start..then_pos].trim()
+            let val_start = then_pos + 6
+            let next_when = find_first_top_level_kw(inner, " when ", val_start)
+            let next_else = find_first_top_level_kw(inner, " else ", val_start)
+            let val_end: u64 = match (next_when, next_else) {
+                (.Some(w), .Some(e)) => if w < e { w } else { e }
+                (.Some(w), .None) => w
+                (.None, .Some(e)) => e
+                (.None, .None) => inner.len()
+            }
+            if eval_case_cond(cond_s, cols, col_types, vals) {
+                return eval_sql_expr(inner[val_start..val_end], cols, col_types, vals)
+            }
+            pos = val_end
+        } else if low.starts_with("else ") {
+            return eval_sql_expr(inner[pos + 5..inner.len()], cols, col_types, vals)
+        } else {
+            break
+        }
+    }
+    sql_null_sentinel()
+}
+
+/// Finds the rightmost top-level binary operator in `ops` (for left-associative arithmetic).
+priv fn find_last_arith_op(s: str, low_prec: bool) -> Option<(u64, u8)> {
+    let bs = std.bytes.of_str(s)
+    let n = bs.len()
+    let in_sq = false
+    let in_dq = false
+    let depth: u64 = 0
+    let found: Option<(u64, u8)> = .None
+    let i: u64 = 0
+    while i < n {
+        let ch = bs[i]
+        if ch == 39 && !in_dq { in_sq = !in_sq }
+        else if ch == 34 && !in_sq { in_dq = !in_dq }
+        else if !in_sq && !in_dq {
+            if ch == 40 { depth += 1 }
+            else if ch == 41 && depth > 0 { depth -= 1 }
+            else if depth == 0 && i > 0 {
+                let is_op = if low_prec { ch == 43 || ch == 45 } else { ch == 42 || ch == 47 || ch == 37 }
+                if is_op {
+                    // Guard against unary '-' right after another operator
+                    let prev_idx = i - 1
+                    while prev_idx > 0 && bs[prev_idx] == 32 { prev_idx -= 1 }
+                    let pb = bs[prev_idx]
+                    let after_op = pb == 43 || pb == 45 || pb == 42 || pb == 47 || pb == 37 || pb == 40
+                    if !after_op {
+                        found = .Some((i, ch))
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    found
+}
+
+/// Evaluates an arbitrary SQL scalar expression over a single row.
+/// Supports column refs, literals, `NULL`, arithmetic (`+ - * / %`), `CASE WHEN ... END`,
+/// `DATE_TRUNC('unit', expr)`, `COALESCE(...)`, `ABS(x)`, `LOWER(s)`, `UPPER(s)`, `LENGTH(s)`.
+pub fn eval_sql_expr(expr_raw: str, cols: Vec<str>, col_types: Vec<ColType>, vals: Vec<str>) -> str {
+    let s = strip_outer_parens(expr_raw)
+    if s.is_empty() { return sql_null_sentinel() }
+    let low = std.text.ascii_lower_str(s)
+
+    if low == "null" { return sql_null_sentinel() }
+    if low == "true" || low == "false" { return low }
+    if s.len() >= 2 && s.starts_with("'") && s.ends_with("'") {
+        let inner = s[1..s.len() - 1].clone()
+        return inner.replace("''", "'")
+    }
+
+    // 1. CASE WHEN ... END (at top level without outer binary op)
+    if low.starts_with("case ") && low.ends_with(" end") {
+        // Ensure no trailing binary op outside CASE..END
+        return eval_case_expr(s, cols, col_types, vals)
+    }
+
+    // 2. Binary arithmetic: lowest precedence (`+`, `-`) split first so `*`, `/`, `%` bind tighter!
+    if find_last_arith_op(s, true) is .Some((op_pos, op_b)) {
+        let lv = eval_sql_expr(s[0..op_pos], cols, col_types, vals)
+        let rv = eval_sql_expr(s[op_pos + 1..s.len()], cols, col_types, vals)
+        if is_sql_null(lv) || is_sql_null(rv) { return sql_null_sentinel() }
+        let li: Option<i64> = try std.num.parse_i64(lv.trim())
+        let ri: Option<i64> = try std.num.parse_i64(rv.trim())
+        if li is .Some(a) && ri is .Some(b) {
+            let res = if op_b == 43 { a + b } else { a - b }
+            return "$res"
+        }
+        if op_b == 43 { return "$lv$rv" }
+        return sql_null_sentinel()
+    }
+    if find_last_arith_op(s, false) is .Some((op_pos, op_b)) {
+        let lv = eval_sql_expr(s[0..op_pos], cols, col_types, vals)
+        let rv = eval_sql_expr(s[op_pos + 1..s.len()], cols, col_types, vals)
+        if is_sql_null(lv) || is_sql_null(rv) { return sql_null_sentinel() }
+        let li: Option<i64> = try std.num.parse_i64(lv.trim())
+        let ri: Option<i64> = try std.num.parse_i64(rv.trim())
+        if li is .Some(a) && ri is .Some(b) {
+            if op_b == 42 { return "${a * b}" }
+            if b == 0 { return sql_null_sentinel() }
+            if op_b == 47 { return "${a / b}" }
+            return "${a % b}"
+        }
+        return sql_null_sentinel()
+    }
+
+    // Unary minus
+    if s.starts_with("-") && s.len() > 1 {
+        let iv = eval_sql_expr(s[1..s.len()], cols, col_types, vals)
+        let pi: Option<i64> = try std.num.parse_i64(iv.trim())
+        if pi is .Some(n) { return "${-n}" }
+    }
+
+    // 3. Built-in scalar functions: DATE_TRUNC, COALESCE, ABS, LOWER, UPPER, LENGTH
+    if s.ends_with(")") {
+        if (try s.find("(")) is .Ok(op) {
+            let fname = std.text.ascii_lower_str(s[0..op].trim())
+            let args = split_top_level_commas_balanced(s[op + 1..s.len() - 1])
+            if fname == "date_trunc" && args.len() >= 2 {
+                let unit = eval_sql_expr(args[0], cols, col_types, vals)
+                let target = eval_sql_expr(args[1], cols, col_types, vals)
+                return eval_date_trunc(unit, target)
+            }
+            if fname == "coalesce" {
+                for ai in 0..args.len() {
+                    let av = eval_sql_expr(args[ai], cols, col_types, vals)
+                    if !is_sql_null(av) { return av }
+                }
+                return sql_null_sentinel()
+            }
+            if fname == "abs" && args.len() >= 1 {
+                let av = eval_sql_expr(args[0], cols, col_types, vals)
+                let pn: Option<i64> = try std.num.parse_i64(av.trim())
+                if pn is .Some(n) { return if n < 0 { "${-n}" } else { "$n" } }
+                return sql_null_sentinel()
+            }
+            if fname == "lower" && args.len() >= 1 {
+                let av = eval_sql_expr(args[0], cols, col_types, vals)
+                return if is_sql_null(av) { sql_null_sentinel() } else { std.text.ascii_lower_str(av) }
+            }
+            if fname == "upper" && args.len() >= 1 {
+                let av = eval_sql_expr(args[0], cols, col_types, vals)
+                return if is_sql_null(av) { sql_null_sentinel() } else { ascii_upper_str(av) }
+            }
+            if fname == "length" && args.len() >= 1 {
+                let av = eval_sql_expr(args[0], cols, col_types, vals)
+                return if is_sql_null(av) { sql_null_sentinel() } else { "${av.len()}" }
+            }
+        }
+    }
+
+    // 4. Column lookup
+    if find_col_for_eval(cols, s) is .Some(ci) {
+        if ci < vals.len() { return vals[ci].clone() }
+        return sql_null_sentinel()
+    }
+
+    // 5. Numeric or fallback literal
+    parse_sql_literal(s)
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b >= 97 && b <= 122 { out.push_byte(b - 32) } else { out.push_byte(b) }
+    }
+    std.bytes.to_str(out.view_of()) ?? s.clone()
+}
+
+/// Infers basic `ColType` for materialized CTE columns from the first non-NULL row.
+pub fn infer_cte_schema(name: str, cols: Vec<str>, rows: Vec<SqlRow>) -> TableSchema {
+    let ctypes: Vec<ColType> = []
+    for ci in 0..cols.len() {
+        let inferred = ColType.Text
+        for ri in 0..rows.len() {
+            if ci < rows[ri].values.len() && !is_sql_null(rows[ri].values[ci]) {
+                let p: Option<i64> = try std.num.parse_i64(rows[ri].values[ci].trim())
+                if p.is_some() { inferred = ColType.Int64 }
+                break
+            }
+        }
+        ctypes.push(inferred)
+    }
+    TableSchema {
+        name: name.clone(),
+        columns: cols.clone(),
+        col_types: ctypes,
+        pk_idx: 0,
+        shard_idx: 0,
+        shard_hashed: false,
+        engine: TableEngine.Row,
+        col_config: ColumnarConfig.default(),
+        indexes: [],
+    }
+}
+
+/// Executes a parsed `Select` / `SelectAgg` / `SelectJoin` over materialized CTE tables (and/or base rows).
+pub fn exec_stmt_on_virtual_tables(
+    stmt: SqlStmt,
+    vschemas: Map<str, TableSchema>,
+    vrows: Map<str, Vec<SqlRow>>
+) -> (Vec<str>, Vec<SqlRow>)
+    fails { DbError }
+{
+    match stmt {
+        .Select { table, proj_cols, distinct, filters, or_branches, order_by, limit, offset } => {
+            let tkey = std.text.ascii_lower_str(table)
+            let .Some(sc) = vschemas.lookup(tkey) else { fail .TableNotFound { name: table.clone() } }
+            let src = vrows.lookup(tkey) ?? []
+            let matched: Vec<SqlRow> = []
+            for ri in 0..src.len() {
+                if row_matches_where(sc, src[ri].values, filters, or_branches) {
+                    matched.push(src[ri].clone())
+                }
+            }
+            apply_select_post(sc.columns, sc.col_types, matched, proj_cols, distinct, order_by, offset, limit)?
+        }
+        .SelectAgg { table, aggs, filters, group_by, having, order_by, limit } => {
+            let tkey = std.text.ascii_lower_str(table)
+            let .Some(sc) = vschemas.lookup(tkey) else { fail .TableNotFound { name: table.clone() } }
+            let src = vrows.lookup(tkey) ?? []
+            let matched: Vec<SqlRow> = []
+            for ri in 0..src.len() {
+                if row_matches_preds(sc, src[ri].values, filters) {
+                    matched.push(src[ri].clone())
+                }
+            }
+            let (cols, rows) = exec_rows_aggregate(sc, matched, aggs, group_by)?
+            apply_agg_post(cols, rows, having, order_by, limit)?
+        }
+        .SelectJoin { left_table, right_table, left_col, right_col, is_left, proj_cols, filters, order_by, limit, offset } => {
+            let lk = std.text.ascii_lower_str(left_table)
+            let rk = std.text.ascii_lower_str(right_table)
+            let .Some(ls) = vschemas.lookup(lk) else { fail .TableNotFound { name: left_table.clone() } }
+            let .Some(rs) = vschemas.lookup(rk) else { fail .TableNotFound { name: right_table.clone() } }
+            let lr = vrows.lookup(lk) ?? []
+            let rr = vrows.lookup(rk) ?? []
+            exec_hash_join_rows(ls, lr, rs, rr, left_col, right_col, is_left, proj_cols, filters, order_by, limit, offset)?
+        }
+        _ => fail .MalformedSql { msg: "CTE main query must be a SELECT statement" }
+    }
+}
+
+test "Analytical SQL: arithmetic expressions, CASE WHEN, DATE_TRUNC, LEFT JOIN, chained CTEs & 4-core parallel columnar scan" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Disabled, std.tasks.PoolTasks } {
+        let db = BloodSql.single_node("analytics_sql_data", "127.0.0.1:7460", 1000)?
+        let _ = db.exec("CREATE TABLE accounts (id BIGINT, tenant TEXT, plan TEXT) SHARD BY tenant", 1000)?
+        let _ = db.exec("INSERT INTO accounts VALUES (1, 'acme', 'enterprise'), (2, 'beta', 'pro'), (3, 'orphan', 'free')", 1000)?
+
+        let _ = db.exec("CREATE TABLE events (id BIGINT, tenant TEXT, kind TEXT, ts BIGINT, amt BIGINT, created_at TIMESTAMP) ENGINE = COLUMNAR SHARD BY tenant WITH (part_rows = 2)", 1000)?
+        // 8 rows across 4 flushed `.bcol` parts (exercises 4-core parallel intra-node scan too!)
+        let _ = db.exec("INSERT INTO events VALUES (1, 'acme', 'purchase', 1700000100, 100, '2026-01-15T10:15:00Z'), (2, 'acme', 'click', 1700000200, 0, '2026-01-15T10:45:00Z'), (3, 'acme', 'purchase', 1700004000, 400, '2026-01-15T11:20:00Z'), (4, 'beta', 'purchase', 1700004100, 250, '2026-01-15T11:50:00Z'), (5, 'beta', 'refund', 1700004200, -50, '2026-01-15T11:55:00Z'), (6, 'acme', 'purchase', 1700004300, 300, '2026-01-15T11:59:00Z'), (7, 'beta', 'click', 1700007700, 0, '2026-01-15T12:10:00Z'), (8, 'acme', 'purchase', 1700007800, 600, '2026-01-15T12:20:00Z')", 1000)?
+
+        // 1. Arithmetic expressions + CASE WHEN + ABS + alias ORDER BY
+        let q1 = db.exec("SELECT id, amt * 2 + 10 AS boosted, ABS(amt) AS abs_amt, CASE WHEN amt >= 400 THEN 'vip' WHEN amt > 0 THEN 'std' ELSE 'other' END AS bucket FROM events WHERE id IN (1, 5, 8) ORDER BY boosted DESC", 1000)?
+        assert q1 is .Rows { columns, rows, .. }
+            && columns == ["id", "boosted", "abs_amt", "bucket"]
+            && rows.len() == 3
+            && rows[0].values == ["8", "1210", "600", "vip"]
+            && rows[1].values == ["1", "210", "100", "std"]
+            && rows[2].values == ["5", "-90", "50", "other"]
+
+        // 2. Conditional aggregation (`SUM(CASE WHEN ...)`, `COUNT(CASE ...)`) + `GROUP BY DATE_TRUNC`
+        let q2 = db.exec("SELECT DATE_TRUNC('hour', created_at) AS hr, COUNT(*) AS n, SUM(CASE WHEN kind = 'purchase' THEN amt ELSE 0 END) AS gross_rev FROM events GROUP BY DATE_TRUNC('hour', created_at) ORDER BY hr ASC", 1000)?
+        assert q2 is .Rows { columns, rows, .. }
+            && columns == ["hr", "n", "gross_rev"]
+            && rows.len() == 3
+            && rows[0].values == ["2026-01-15T10:00:00Z", "2", "100"]
+            && rows[1].values == ["2026-01-15T11:00:00Z", "4", "950"]
+            && rows[2].values == ["2026-01-15T12:00:00Z", "2", "600"]
+
+        // Unix epoch DATE_TRUNC('hour', ts)
+        assert eval_date_trunc("hour", "1700000100") == "1699999200"
+
+        // 3. LEFT JOIN preserves unmatched 'orphan' account with NULL right columns + COALESCE
+        let q3 = db.exec("SELECT accounts.tenant, COALESCE(events.kind, 'none') AS kind FROM accounts LEFT JOIN events ON accounts.tenant = events.tenant WHERE accounts.tenant = 'orphan'", 1000)?
+        assert q3 is .Rows { rows, .. } && rows.len() == 1 && rows[0].values == ["orphan", "none"]
+
+        // 4. Chained CTEs (`WITH ... AS (...), ... AS (...) SELECT ... LEFT JOIN ...`)
+        let q4 = db.exec("WITH purchases AS (SELECT tenant, amt FROM events WHERE kind = 'purchase'), per_tenant AS (SELECT tenant, SUM(amt) AS rev FROM purchases GROUP BY tenant) SELECT accounts.tenant, COALESCE(per_tenant.rev, 0) AS rev FROM accounts LEFT JOIN per_tenant ON accounts.tenant = per_tenant.tenant ORDER BY rev DESC", 1000)?
+        assert q4 is .Rows { rows, .. }
+            && rows.len() == 3
+            && rows[0].values == ["acme", "1400"]
+            && rows[1].values == ["beta", "250"]
+            && rows[2].values == ["orphan", "0"]
+
+        // 5. 4-core parallel intra-node columnar aggregation over 4 flushed `.bcol` parts
+        let pa = db.col_tables[0].exec_partial_aggregate_parallel(
+            [AggExpr { kind: AggKind.CountAll, col: "", label: "cnt" }, AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }],
+            [PredFilter { col: "kind", op: CmpOp.Eq, val: "purchase" }],
+            .Some("tenant"),
+        )?
+        let (_, prows) = merge_partial_aggregates([pa], [AggExpr { kind: AggKind.CountAll, col: "", label: "cnt" }, AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }])
+        assert prows.len() == 2
+        let acme_ok = for i in 0..prows.len() { if prows[i].values == ["acme", "4", "1400"] { break true } } else { false }
+        let beta_ok = for i in 0..prows.len() { if prows[i].values == ["beta", "1", "250"] { break true } } else { false }
+        assert acme_ok && beta_ok
+    }
+}

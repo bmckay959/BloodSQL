@@ -542,13 +542,22 @@ pub fn explain_sql_plan(sql_inner: str, schemas: Vec<TableSchema>, cat: CatalogS
             if order_by.len() > 0 { lines.push("  -> Sort: ${format_order_by_list(order_by)}") }
             if limit is .Some(l) { lines.push("  -> Limit: $l") }
         }
-        .SelectJoin { left_table, right_table, left_col, right_col, filters, order_by, limit, .. } => {
-            lines.push("HashJoin: $left_table JOIN $right_table ON $left_col = $right_col")
+        .SelectJoin { left_table, right_table, left_col, right_col, is_left, filters, order_by, limit, .. } => {
+            let jkind = if is_left { "LEFT JOIN" } else { "INNER JOIN" }
+            lines.push("HashJoin ($jkind): $left_table $jkind $right_table ON $left_col = $right_col")
             lines.push("  -> BuildHashTable: $right_table ($right_col)")
             lines.push("  -> ProbeStream: $left_table ($left_col)")
             if filters.len() > 0 { lines.push("  -> PostJoinFilter: ${filters.len()} predicate(s)") }
             if order_by.len() > 0 { lines.push("  -> Sort: ${format_order_by_list(order_by)}") }
             if limit is .Some(l) { lines.push("  -> Limit: $l") }
+        }
+        .WithCte { ctes, main_sql } => {
+            lines.push("CommonTableExpressions (${ctes.len()} CTE(s)):")
+            for ci in 0..ctes.len() {
+                let (cname, csql) = ctes[ci]
+                lines.push("  -> MaterializeCTE '$cname': $csql")
+            }
+            lines.push("  -> FinalQuery: $main_sql")
         }
         _ => {
             lines.push("DirectExecution: $sql_inner")

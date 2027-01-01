@@ -789,8 +789,7 @@ priv fn exec_sql_parallel(
         }
         .SelectAgg { table, aggs, filters, group_by, having, order_by, limit } => {
             let .Some(schema) = lookup_schema_cached(mut schema_cache, tables, table) else { fail .TableNotFound { name: table } }
-            let is_multi_gb = match group_by { .Some(g) => (try g.find(",")).is_ok(), .None => false }
-            if (schema.engine is .Columnar) && !is_multi_gb {
+            if (schema.engine is .Columnar) && !agg_needs_row_eval(aggs, group_by) {
                 let (cols, rows) = col_stripes_exec_agg(c0, c1, c2, c3, table, aggs, filters, group_by)?
                 let (fcols, frows) = apply_agg_post(cols, rows, having, order_by, limit)?
                 return QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
@@ -813,7 +812,7 @@ priv fn exec_sql_parallel(
             let (fcols, frows) = apply_agg_post(cols, rows, having, order_by, limit)?
             QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
         }
-        .SelectJoin { left_table, right_table, left_col, right_col, proj_cols, filters, order_by, limit, offset } => {
+        .SelectJoin { left_table, right_table, left_col, right_col, is_left, proj_cols, filters, order_by, limit, offset } => {
             let .Some(ls) = lookup_schema_cached(mut schema_cache, tables, left_table) else { fail .TableNotFound { name: left_table } }
             let .Some(rs) = lookup_schema_cached(mut schema_cache, tables, right_table) else { fail .TableNotFound { name: right_table } }
             let lrows = match exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, mut tx_seq, "SELECT * FROM ${ls.name}")? {
@@ -824,8 +823,48 @@ priv fn exec_sql_parallel(
                 .Rows { rows, .. } => rows
                 _ => []
             }
-            let (jcols, jrows) = exec_hash_join_rows(ls, lrows, rs, rrows, left_col, right_col, proj_cols, filters, order_by, limit, offset)?
+            let (jcols, jrows) = exec_hash_join_rows(ls, lrows, rs, rrows, left_col, right_col, is_left, proj_cols, filters, order_by, limit, offset)?
             QueryResult.Rows { columns: jcols, rows: jrows, served_by: [NodeId { raw: 1 }] }
+        }
+        .WithCte { ctes, main_sql } => {
+            let vschemas: Map<str, TableSchema> = Map.new()
+            let vrows: Map<str, Vec<SqlRow>> = Map.new()
+            for ci in 0..ctes.len() {
+                let (cname, csql) = ctes[ci]
+                let cstmt = parse_sql(csql)?
+                let (ccols, crows): (Vec<str>, Vec<SqlRow>) = match try exec_stmt_on_virtual_tables(cstmt, vschemas, vrows) {
+                    .Ok(res) => res
+                    .Err(_) => match exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, mut tx_seq, csql)? {
+                        .Rows { columns, rows, .. } => (columns, rows)
+                        _ => ([], [])
+                    }
+                }
+                let ck = std.text.ascii_lower_str(cname)
+                vschemas.insert(ck.clone(), infer_cte_schema(cname, ccols, crows))
+                vrows.insert(ck, crows)
+            }
+            let mstmt = parse_sql(main_sql)?
+            let needed_tbls: Vec<str> = match mstmt {
+                .Select { table, .. } => [table.clone()]
+                .SelectAgg { table, .. } => [table.clone()]
+                .SelectJoin { left_table, right_table, .. } => [left_table.clone(), right_table.clone()]
+                _ => []
+            }
+            for ni in 0..needed_tbls.len() {
+                let nk = std.text.ascii_lower_str(needed_tbls[ni])
+                if vschemas.lookup(nk).is_none() {
+                    if lookup_schema_cached(mut schema_cache, tables, needed_tbls[ni]) is .Some(sc) {
+                        let br = match exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, mut tx_seq, "SELECT * FROM ${sc.name}")? {
+                            .Rows { rows, .. } => rows
+                            _ => []
+                        }
+                        vschemas.insert(nk.clone(), sc)
+                        vrows.insert(nk, br)
+                    }
+                }
+            }
+            let (fcols, frows) = exec_stmt_on_virtual_tables(mstmt, vschemas, vrows)?
+            QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
         }
         .Update { table, sets, filters } => {
             let .Some(schema) = lookup_schema_cached(mut schema_cache, tables, table) else {

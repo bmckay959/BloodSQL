@@ -369,7 +369,27 @@ priv fn find_col_in_list(cols: Vec<str>, name: str) -> Option<u64> {
     .None
 }
 
-/// Applies multi-column `ORDER BY`, explicit column projection, `DISTINCT`, `OFFSET`, and `LIMIT`!
+/// Returns `true` when `SelectAgg` uses multi-column GROUP BY, computed GROUP BY expressions
+/// (e.g. `DATE_TRUNC`, `CASE`), or computed aggregate expressions (`SUM(amt * 2)`, `COUNT(expr)`).
+pub fn agg_needs_row_eval(aggs: Vec<AggExpr>, group_by: Option<str>) -> bool {
+    if group_by is .Some(gb) {
+        if (try gb.find("\u{001e}")).is_ok() || (try gb.find(",")).is_ok() { return true }
+        let (body, alias_opt) = split_expr_alias(gb)
+        if alias_opt.is_some() || !is_plain_col_expr(body) { return true }
+    }
+    for ai in 0..aggs.len() {
+        let a = aggs[ai]
+        if a.kind is .CountAll {
+            if !a.col.is_empty() { return true }
+        } else {
+            if !is_plain_col_expr(a.col) { return true }
+        }
+    }
+    false
+}
+
+/// Applies multi-column `ORDER BY`, explicit/computed column projection (`AS`, arithmetic, `CASE`, `DATE_TRUNC`),
+/// `DISTINCT`, `OFFSET`, and `LIMIT`!
 pub fn apply_select_post(
     cols: Vec<str>,
     col_types: Vec<ColType>,
@@ -383,8 +403,25 @@ pub fn apply_select_post(
     fails { DbError }
 {
     let rows = rows_in.clone()
-    // 1. Multi-column ORDER BY (before projection so ORDER BY works even on non-projected columns!)
-    if order_by.len() > 0 {
+
+    // Check if ORDER BY references an explicit alias (or computed column) defined in proj_cols; if so, project first then sort!
+    let order_needs_projected = if proj_cols.len() > 0 && order_by.len() > 0 {
+        for oi in 0..order_by.len() {
+            let (ocol, _) = order_by[oi]
+            let olow = std.text.ascii_lower_str(ocol.trim())
+            if find_col_in_list(cols, ocol).is_none() { break true }
+            let hits_alias = for pi in 0..proj_cols.len() {
+                let (_, al_opt) = split_expr_alias(proj_cols[pi])
+                if al_opt is .Some(al) && std.text.ascii_lower_str(al.trim()) == olow {
+                    break true
+                }
+            } else { false }
+            if hits_alias { break true }
+        } else { false }
+    } else { false }
+
+    // 1. Pre-projection ORDER BY when all order columns exist in source schema
+    if order_by.len() > 0 && !order_needs_projected {
         let skeys: Vec<(u64, u8)> = []
         for oi in 0..order_by.len() {
             let (ocol, desc) = order_by[oi]
@@ -398,30 +435,63 @@ pub fn apply_select_post(
         sort_sql_rows_multi(mut rows, skeys)
     }
 
-    // 2. Column projection
+    // 2. Column projection (plain column references AND computed expressions with optional `AS alias`)
     let (out_cols, projected): (Vec<str>, Vec<SqlRow>) = if proj_cols.len() == 0 {
         (cols.clone(), rows)
     } else {
-        let idxs: Vec<u64> = []
         let pcols: Vec<str> = []
+        let expr_bodies: Vec<str> = []
+        let plain_idxs: Vec<Option<u64>> = []
         for pi in 0..proj_cols.len() {
-            let .Some(ci) = find_col_in_list(cols, proj_cols[pi]) else {
-                fail .MalformedSql { msg: "unknown column '${proj_cols[pi]}' in SELECT list" }
+            let (body, alias_opt) = split_expr_alias(proj_cols[pi])
+            if is_plain_col_expr(body) {
+                let .Some(ci) = find_col_in_list(cols, body) else {
+                    fail .MalformedSql { msg: "unknown column '${proj_cols[pi]}' in SELECT list" }
+                }
+                plain_idxs.push(.Some(ci))
+                expr_bodies.push(body)
+                pcols.push(alias_opt ?? cols[ci].clone())
+            } else {
+                plain_idxs.push(.None)
+                expr_bodies.push(body.clone())
+                pcols.push(alias_opt ?? body)
             }
-            idxs.push(ci)
-            pcols.push(cols[ci].clone())
         }
         let prows: Vec<SqlRow> = Vec.with_capacity(rows.len())
         for ri in 0..rows.len() {
-            let rv: Vec<str> = Vec.with_capacity(idxs.len())
-            for ii in 0..idxs.len() {
-                let ci = idxs[ii]
-                if ci < rows[ri].values.len() { rv.push(rows[ri].values[ci].clone()) }
-                else { rv.push(sql_null_sentinel()) }
+            let rv: Vec<str> = Vec.with_capacity(expr_bodies.len())
+            for ii in 0..expr_bodies.len() {
+                match plain_idxs[ii] {
+                    .Some(ci) => {
+                        if ci < rows[ri].values.len() { rv.push(rows[ri].values[ci].clone()) }
+                        else { rv.push(sql_null_sentinel()) }
+                    }
+                    .None => {
+                        rv.push(eval_sql_expr(expr_bodies[ii], cols, col_types, rows[ri].values))
+                    }
+                }
             }
             prows.push(SqlRow { values: rv })
         }
         (pcols, prows)
+    }
+
+    // 2b. Post-projection ORDER BY when ordering by a computed expression alias
+    if order_by.len() > 0 && order_needs_projected {
+        let skeys: Vec<(u64, u8)> = []
+        for oi in 0..order_by.len() {
+            let (ocol, desc) = order_by[oi]
+            let .Some(oidx) = find_col_in_list(out_cols, ocol) else {
+                fail .MalformedSql { msg: "unknown column '$ocol' in ORDER BY" }
+            }
+            let is_int = if projected.len() > 0 {
+                let pn: Option<i64> = try std.num.parse_i64(projected[0].values[oidx])
+                pn.is_some()
+            } else { false }
+            let mode: u8 = (if desc { 1u8 } else { 0u8 }) | (if is_int { 2u8 } else { 0u8 })
+            skeys.push((oidx, mode))
+        }
+        sort_sql_rows_multi(mut projected, skeys)
     }
 
     // 3. DISTINCT
@@ -504,8 +574,9 @@ pub fn apply_agg_post(
     (cols.clone(), filtered)
 }
 
-/// Executes `COUNT`/`SUM`/`MIN`/`MAX`/`AVG` + single or multi-column `GROUP BY a, b`
-/// over any `Vec<SqlRow>` (enables full analytics on Row tables AND multi-col `GROUP BY` on Columnar!).
+/// Executes `COUNT`/`SUM`/`MIN`/`MAX`/`AVG` (including computed expressions like `SUM(amt * 2)`,
+/// `SUM(CASE WHEN ... END)`, `COUNT(expr)`) + single/multi-column or expression `GROUP BY`
+/// (e.g. `GROUP BY DATE_TRUNC('hour', ts) AS hr, tenant`) over any `Vec<SqlRow>`!
 pub fn exec_rows_aggregate(
     schema: TableSchema,
     rows: Vec<SqlRow>,
@@ -514,49 +585,84 @@ pub fn exec_rows_aggregate(
 ) -> (Vec<str>, Vec<SqlRow>)
     fails { DbError }
 {
-    let agg_col_idxs: Vec<u64> = []
+    let agg_col_idxs: Vec<Option<u64>> = []
     for ai in 0..aggs.len() {
         if aggs[ai].kind is .CountAll {
-            agg_col_idxs.push(0)
-        } else {
+            if aggs[ai].col.is_empty() {
+                agg_col_idxs.push(.Some(0))
+            } else if is_plain_col_expr(aggs[ai].col) {
+                let .Some(ci) = find_col_idx(schema, aggs[ai].col) else {
+                    fail .MalformedSql { msg: "unknown column '${aggs[ai].col}' in COUNT" }
+                }
+                agg_col_idxs.push(.Some(ci))
+            } else {
+                agg_col_idxs.push(.None)
+            }
+        } else if is_plain_col_expr(aggs[ai].col) {
             let .Some(ci) = find_col_idx(schema, aggs[ai].col) else {
                 fail .MalformedSql { msg: "unknown column '${aggs[ai].col}' in aggregate" }
             }
-            agg_col_idxs.push(ci)
+            agg_col_idxs.push(.Some(ci))
+        } else {
+            agg_col_idxs.push(.None)
         }
     }
 
-    let gb_cols: Vec<str> = []
-    let gb_idxs: Vec<u64> = []
+    let gb_labels: Vec<str> = []
+    let gb_exprs: Vec<str> = []
+    let gb_plain_idxs: Vec<Option<u64>> = []
     if group_by is .Some(gb_raw) {
-        let parts = gb_raw.split(",")
+        let parts = if (try gb_raw.find("\u{001e}")).is_ok() {
+            gb_raw.split("\u{001e}")
+        } else {
+            split_top_level_commas_balanced(gb_raw)
+        }
         for pi in 0..parts.len() {
-            let c = parts[pi].trim()
-            if c.is_empty() { continue }
-            let .Some(ci) = find_col_idx(schema, c) else {
-                fail .MalformedSql { msg: "unknown column '$c' in GROUP BY" }
+            let item = parts[pi].trim()
+            if item.is_empty() { continue }
+            let (body, alias_opt) = split_expr_alias(item)
+            if is_plain_col_expr(body) {
+                let .Some(ci) = find_col_idx(schema, body) else {
+                    fail .MalformedSql { msg: "unknown column '$body' in GROUP BY" }
+                }
+                gb_labels.push(alias_opt ?? schema.columns[ci].clone())
+                gb_exprs.push(body)
+                gb_plain_idxs.push(.Some(ci))
+            } else {
+                gb_labels.push(alias_opt ?? body.clone())
+                gb_exprs.push(body)
+                gb_plain_idxs.push(.None)
             }
-            gb_cols.push(schema.columns[ci].clone())
-            gb_idxs.push(ci)
         }
     }
 
     let out_cols: Vec<str> = []
-    for i in 0..gb_cols.len() { out_cols.push(gb_cols[i].clone()) }
+    for i in 0..gb_labels.len() { out_cols.push(gb_labels[i].clone()) }
     for i in 0..aggs.len() { out_cols.push(aggs[i].label.clone()) }
 
-    if gb_idxs.len() == 0 {
+    if gb_exprs.len() == 0 {
         let accs: Vec<AggAccum> = []
         for _ai in 0..aggs.len() { accs.push(AggAccum.empty()) }
         for ri in 0..rows.len() {
             let r = rows[ri]
             for ai in 0..aggs.len() {
                 if aggs[ai].kind is .CountAll {
-                    accs[ai].count += 1
+                    if aggs[ai].col.is_empty() {
+                        accs[ai].count += 1
+                    } else {
+                        let ev = match agg_col_idxs[ai] {
+                            .Some(ci) => if ci < r.values.len() { r.values[ci].clone() } else { sql_null_sentinel() }
+                            .None => eval_sql_expr(aggs[ai].col, schema.columns, schema.col_types, r.values)
+                        }
+                        if !is_sql_null(ev) { accs[ai].count += 1 }
+                    }
                 } else {
-                    let ci = agg_col_idxs[ai]
-                    if ci < r.values.len() && !is_sql_null(r.values[ci]) {
-                        let pv: Option<i64> = try std.num.parse_i64(r.values[ci])
+                    let ev = match agg_col_idxs[ai] {
+                        .Some(ci) => if ci < r.values.len() { r.values[ci].clone() } else { sql_null_sentinel() }
+                        .None => eval_sql_expr(aggs[ai].col, schema.columns, schema.col_types, r.values)
+                    }
+                    if !is_sql_null(ev) {
+                        let pv: Option<i64> = try std.num.parse_i64(ev.trim())
                         if pv is .Some(n) { accs[ai].add(n) }
                     }
                 }
@@ -574,10 +680,13 @@ pub fn exec_rows_aggregate(
 
     for ri in 0..rows.len() {
         let r = rows[ri]
-        let kv: Vec<str> = Vec.with_capacity(gb_idxs.len())
-        for gi in 0..gb_idxs.len() {
-            let ci = gb_idxs[gi]
-            kv.push(if ci < r.values.len() { r.values[ci].clone() } else { sql_null_sentinel() })
+        let kv: Vec<str> = Vec.with_capacity(gb_exprs.len())
+        for gi in 0..gb_exprs.len() {
+            let gv = match gb_plain_idxs[gi] {
+                .Some(ci) => if ci < r.values.len() { r.values[ci].clone() } else { sql_null_sentinel() }
+                .None => eval_sql_expr(gb_exprs[gi], schema.columns, schema.col_types, r.values)
+            }
+            kv.push(gv)
         }
         let gkey = std.text.join(kv, "\u{001f}")
         let gidx: u64 = match gmap.lookup(gkey) {
@@ -595,11 +704,22 @@ pub fn exec_rows_aggregate(
         }
         for ai in 0..aggs.len() {
             if aggs[ai].kind is .CountAll {
-                gaccs[gidx][ai].count += 1
+                if aggs[ai].col.is_empty() {
+                    gaccs[gidx][ai].count += 1
+                } else {
+                    let ev = match agg_col_idxs[ai] {
+                        .Some(ci) => if ci < r.values.len() { r.values[ci].clone() } else { sql_null_sentinel() }
+                        .None => eval_sql_expr(aggs[ai].col, schema.columns, schema.col_types, r.values)
+                    }
+                    if !is_sql_null(ev) { gaccs[gidx][ai].count += 1 }
+                }
             } else {
-                let ci = agg_col_idxs[ai]
-                if ci < r.values.len() && !is_sql_null(r.values[ci]) {
-                    let pv: Option<i64> = try std.num.parse_i64(r.values[ci])
+                let ev = match agg_col_idxs[ai] {
+                    .Some(ci) => if ci < r.values.len() { r.values[ci].clone() } else { sql_null_sentinel() }
+                    .None => eval_sql_expr(aggs[ai].col, schema.columns, schema.col_types, r.values)
+                }
+                if !is_sql_null(ev) {
+                    let pv: Option<i64> = try std.num.parse_i64(ev.trim())
                     if pv is .Some(n) { gaccs[gidx][ai].add(n) }
                 }
             }
@@ -823,8 +943,8 @@ pub fn idx_key_in_plan_range(key: [u8], plan: IndexScanPlan) -> bool {
     true
 }
 
-/// P3.3 In-memory Hash `JOIN` executor (`left_table JOIN right_table ON left_col = right_col`).
-/// Works uniformly across Row×Row, Row×Columnar, and Columnar×Columnar tables!
+/// P3.3 In-memory Hash `JOIN` / `LEFT [OUTER] JOIN` executor (`left_table [LEFT] JOIN right_table ON left_col = right_col`).
+/// Works uniformly across Row×Row, Row×Columnar, Columnar×Columnar, and CTE virtual tables!
 pub fn exec_hash_join_rows(
     left_schema: TableSchema,
     left_rows: Vec<SqlRow>,
@@ -832,6 +952,7 @@ pub fn exec_hash_join_rows(
     right_rows: Vec<SqlRow>,
     left_col: str,
     right_col: str,
+    is_left: bool,
     proj_cols: Vec<str>,
     filters: Vec<PredFilter>,
     order_by: Vec<(str, bool)>,
@@ -880,22 +1001,39 @@ pub fn exec_hash_join_rows(
     for li in 0..left_rows.len() {
         let lrow = left_rows[li]
         let lkey = lrow.values[lidx]
-        if is_sql_null(lkey) { continue }
-        if rmap.lookup(lkey) is .Some(rmatches) {
-            for mi in 0..rmatches.len() {
-                let rrow = right_rows[rmatches[mi]]
-                let vals: Vec<str> = Vec.with_capacity(lrow.values.len() + rrow.values.len())
-                for a in 0..lrow.values.len() { vals.push(lrow.values[a].clone()) }
-                for b in 0..rrow.values.len() { vals.push(rrow.values[b].clone()) }
-                let ok = for fi in 0..filters.len() {
-                    let f = filters[fi]
-                    let .Some(ci) = find_col_in_list(combined_cols, f.col) else { break false }
-                    let is_int = ci < combined_types.len() && (combined_types[ci] is .Int64)
-                    if !cell_matches_pred(vals[ci], is_int, f) { break false }
-                } else { true }
-                if ok {
-                    joined.push(SqlRow { values: vals })
+        let matched_any = false
+        if !is_sql_null(lkey) {
+            if rmap.lookup(lkey) is .Some(rmatches) {
+                for mi in 0..rmatches.len() {
+                    matched_any = true
+                    let rrow = right_rows[rmatches[mi]]
+                    let vals: Vec<str> = Vec.with_capacity(lrow.values.len() + rrow.values.len())
+                    for a in 0..lrow.values.len() { vals.push(lrow.values[a].clone()) }
+                    for b in 0..rrow.values.len() { vals.push(rrow.values[b].clone()) }
+                    let ok = for fi in 0..filters.len() {
+                        let f = filters[fi]
+                        let .Some(ci) = find_col_in_list(combined_cols, f.col) else { break false }
+                        let is_int = ci < combined_types.len() && (combined_types[ci] is .Int64)
+                        if !cell_matches_pred(vals[ci], is_int, f) { break false }
+                    } else { true }
+                    if ok {
+                        joined.push(SqlRow { values: vals })
+                    }
                 }
+            }
+        }
+        if is_left && !matched_any {
+            let vals: Vec<str> = Vec.with_capacity(lrow.values.len() + right_schema.columns.len())
+            for a in 0..lrow.values.len() { vals.push(lrow.values[a].clone()) }
+            for _b in 0..right_schema.columns.len() { vals.push(sql_null_sentinel()) }
+            let ok = for fi in 0..filters.len() {
+                let f = filters[fi]
+                let .Some(ci) = find_col_in_list(combined_cols, f.col) else { break false }
+                let is_int = ci < combined_types.len() && (combined_types[ci] is .Int64)
+                if !cell_matches_pred(vals[ci], is_int, f) { break false }
+            } else { true }
+            if ok {
+                joined.push(SqlRow { values: vals })
             }
         }
     }

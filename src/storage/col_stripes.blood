@@ -449,6 +449,57 @@ pub fn col_stripes_replace_table(
     }
 }
 
+/// Multi-core parallel lock-free MVCC snapshot partial aggregation (`parts >= 4` fanned across 4 cores!).
+pub fn col_stripes_exec_partial_agg_parallel(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    aggs: Vec<AggExpr>,
+    filters: Vec<PredFilter>,
+    group_by: Option<str>
+) -> PartialAggResult
+    needs { std.sys.Fs, ObjectStore, std.tasks.Tasks }
+    fails { DbError }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    let snap_opt = if slot == 0 {
+        stripe_take_snapshot(c0, want)
+    } else if slot == 1 {
+        stripe_take_snapshot(c1, want)
+    } else if slot == 2 {
+        stripe_take_snapshot(c2, want)
+    } else {
+        stripe_take_snapshot(c3, want)
+    }
+    let .Some(snap) = snap_opt else {
+        fail .MalformedSql { msg: "aggregate SELECT requires an ENGINE = COLUMNAR table" }
+    }
+    let res = snap.exec_partial_aggregate_parallel(aggs, filters, group_by)?
+    col_stripes_sync_read_touches(c0, c1, c2, c3, want, slot, snap)
+    res
+}
+
+/// Multi-core parallel lock-free MVCC snapshot global/grouped aggregation.
+pub fn col_stripes_exec_agg_parallel(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    aggs: Vec<AggExpr>,
+    filters: Vec<PredFilter>,
+    group_by: Option<str>
+) -> (Vec<str>, Vec<SqlRow>)
+    needs { std.sys.Fs, ObjectStore, std.tasks.Tasks }
+    fails { DbError }
+{
+    let pa = col_stripes_exec_partial_agg_parallel(c0, c1, c2, c3, table, aggs, filters, group_by)?
+    merge_partial_aggregates([pa], aggs)
+}
+
 /// Lock-free MVCC snapshot aggregation: copies point-in-time table state in µs, releases stripe mutex,
 /// and executes scans + Zstd decode + R2/S3 HTTP Range I/O completely concurrently!
 pub fn col_stripes_exec_agg(

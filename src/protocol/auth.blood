@@ -370,7 +370,7 @@ pub fn RbacState.authorize_sql(rbac: RbacState, username: str, sql_clean: str) f
     {
         return
     }
-    if low.starts_with("select ") {
+    if low.starts_with("select ") || low.starts_with("with ") {
         if (try low.find(" from ")) is .Ok(fpos) {
             let after = sql_clean[fpos + 6..sql_clean.len()].trim()
             let tname = after.split(" ")[0].trim()

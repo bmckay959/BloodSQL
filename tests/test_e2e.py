@@ -282,10 +282,11 @@ def test_cluster_auth_sql_split_metrics(tmp: str):
         ])
         assert err_cp is None and tag_cp == "COPY 2", (tag_cp, err_cp)
 
-        # NULL wire encoding + ORDER BY/LIMIT/OFFSET + LIKE + JOIN
+        # NULL wire encoding + ORDER BY/LIMIT/OFFSET + LIKE + JOIN + LEFT JOIN + CTE + CASE WHEN + expressions
         assert pg_query(c, "SELECT id, note FROM accounts WHERE note IS NULL")[1] == [["2", None]]
         assert pg_query(c, "SELECT id, score FROM accounts WHERE note LIKE 'vip%' ORDER BY score DESC LIMIT 1 OFFSET 0")[1] == [["3", "250"]]
         assert pg_query(c, "SELECT events.eid, accounts.id, events.amt FROM events JOIN accounts ON events.tenant = accounts.tenant WHERE accounts.active = true ORDER BY events.eid ASC")[1] == [["10", "1", "300"], ["11", "3", "700"]]
+        assert pg_query(c, "WITH big AS (SELECT tenant, amt * 2 AS doubled, CASE WHEN amt >= 500 THEN 'hi' ELSE 'lo' END AS tier FROM events) SELECT accounts.id, COALESCE(big.tier, 'none') AS tier, COALESCE(big.doubled, 0) AS doubled FROM accounts LEFT JOIN big ON accounts.tenant = big.tenant WHERE accounts.id = 3")[1] == [["3", "hi", "1400"]]
 
         # Secondary index update cleanup + Composite multi-column index + multi-col ORDER BY
         assert pg_query(c, "UPDATE accounts SET note = 'gold' WHERE tenant = 'acme' AND id = 1")[3] is None

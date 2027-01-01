@@ -367,7 +367,7 @@ priv fn handle_live_peer_req(
     b3: std.sync.Mutex<Vec<ShardEngine>>,
     raw_req: [u8]
 ) -> (Vec<u8>, bool)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Process, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
 {
     let .Some(req_vec) = peer_unwrap_auth(PeerAuth.secret(), raw_req) else {
         return ([0u8], false)
@@ -520,7 +520,7 @@ priv fn handle_live_peer_req(
         let st_res = try parse_sql(sql_raw)
         let .Ok(stmt) = st_res else { return ([0u8], false) }
         if stmt is .SelectAgg { table, aggs, filters, group_by, .. } {
-            let pa_res = try col_stripes_exec_partial_agg(c0, c1, c2, c3, table, aggs, filters, group_by)
+            let pa_res = try col_stripes_exec_partial_agg_parallel(c0, c1, c2, c3, table, aggs, filters, group_by)
             if pa_res is .Ok(pa) {
                 return (encode_partial_agg_result(pa), false)
             }
@@ -769,7 +769,7 @@ priv fn live_pg_conn(
     b2: std.sync.Mutex<Vec<ShardEngine>>,
     b3: std.sync.Mutex<Vec<ShardEngine>>
 )
-    needs { std.sys.Net, std.sys.Fs, std.sys.Process, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
     fails { DbError }
 {
     let rx = PgRxBuf.new()
@@ -1208,7 +1208,7 @@ priv fn live_pg_worker(
     b2: std.sync.Mutex<Vec<ShardEngine>>,
     b3: std.sync.Mutex<Vec<ShardEngine>>
 )
-    needs { std.sys.Net, std.sys.Fs, std.sys.Process, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
 {
     while true {
         let fd_res = try ch.recv()
@@ -1619,7 +1619,7 @@ priv fn live_peer_worker(
     b2: std.sync.Mutex<Vec<ShardEngine>>,
     b3: std.sync.Mutex<Vec<ShardEngine>>
 )
-    needs { std.sys.Net, std.sys.Fs, std.sys.Process, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
 {
     while true {
         let fd_res = try peer_ch.recv()

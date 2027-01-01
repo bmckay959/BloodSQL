@@ -1214,6 +1214,174 @@ pub fn ColumnTable.exec_partial_aggregate(
     PartialAggResult { headers: headers, has_group_by: true, groups: groups }
 }
 
+/// Combines multiple `PartialAggResult`s (e.g. from parallel intra-node part workers) into one `PartialAggResult`.
+pub fn combine_partial_agg_results(partials: Vec<PartialAggResult>, aggs: Vec<AggExpr>) -> PartialAggResult {
+    if partials.len() == 0 {
+        let headers: Vec<str> = []
+        for ai in 0..aggs.len() { headers.push(aggs[ai].label.clone()) }
+        return PartialAggResult { headers: headers, has_group_by: false, groups: [] }
+    }
+    if partials.len() == 1 {
+        return partials[0].clone()
+    }
+    let headers = partials[0].headers.clone()
+    let has_gb = partials[0].has_group_by
+    if !has_gb {
+        let merged: Vec<AggAccum> = []
+        for _ai in 0..aggs.len() { merged.push(AggAccum.empty()) }
+        for pi in 0..partials.len() {
+            if partials[pi].groups.len() > 0 {
+                let accs = partials[pi].groups[0].accs
+                for ai in 0..aggs.len() {
+                    if ai < accs.len() { merged[ai].merge(accs[ai]) }
+                }
+            }
+        }
+        return PartialAggResult {
+            headers: headers,
+            has_group_by: false,
+            groups: [PartialAggGroup { key: "", accs: merged }],
+        }
+    }
+    let gkeys: Vec<str> = []
+    let gmap: Map<str, u64> = Map.new()
+    let gaccs: Vec<Vec<AggAccum>> = []
+    for pi in 0..partials.len() {
+        let gs = partials[pi].groups
+        for gi in 0..gs.len() {
+            let g = gs[gi]
+            let slot = match gmap.lookup(g.key) {
+                .Some(s) => s
+                .None => {
+                    let s = gkeys.len()
+                    gkeys.push(g.key.clone())
+                    gmap.insert(g.key.clone(), s)
+                    let fresh: Vec<AggAccum> = []
+                    for _ai in 0..aggs.len() { fresh.push(AggAccum.empty()) }
+                    gaccs.push(fresh)
+                    s
+                }
+            }
+            for ai in 0..aggs.len() {
+                if ai < g.accs.len() { gaccs[slot][ai].merge(g.accs[ai]) }
+            }
+        }
+    }
+    let out_groups: Vec<PartialAggGroup> = []
+    for g in 0..gkeys.len() {
+        out_groups.push(PartialAggGroup { key: gkeys[g].clone(), accs: gaccs[g].clone() })
+    }
+    PartialAggResult { headers: headers, has_group_by: true, groups: out_groups }
+}
+
+priv fn slice_column_table_parts(tbl: ColumnTable, lo: u64, hi: u64, include_buf: bool) -> ColumnTable {
+    let sub_parts: Vec<ColumnPart> = []
+    for i in lo..hi {
+        if i < tbl.parts.len() {
+            sub_parts.push(tbl.parts[i].clone())
+        }
+    }
+    let empty_ints: Vec<Vec<i64>> = []
+    let empty_strs: Vec<Vec<str>> = []
+    for _c in 0..tbl.columns.len() {
+        empty_ints.push([])
+        empty_strs.push([])
+    }
+    ColumnTable {
+        name: tbl.name.clone(),
+        data_dir: tbl.data_dir.clone(),
+        remote_scope: tbl.remote_scope.clone(),
+        columns: tbl.columns.clone(),
+        col_types: tbl.col_types.clone(),
+        shard_idx: tbl.shard_idx,
+        config: tbl.config.clone(),
+        parts: sub_parts,
+        next_part_id: tbl.next_part_id,
+        rev: tbl.rev,
+        access_seq: tbl.access_seq,
+        buf_sync_mode: tbl.buf_sync_mode,
+        ticks_since_publish: tbl.ticks_since_publish,
+        buf_ints: if include_buf { tbl.buf_ints.clone() } else { empty_ints },
+        buf_strs: if include_buf { tbl.buf_strs.clone() } else { empty_strs },
+        buf_deleted: if include_buf { tbl.buf_deleted.clone() } else { [] },
+        buf_deleted_count: if include_buf { tbl.buf_deleted_count } else { 0 },
+        buf_rows: if include_buf { tbl.buf_rows } else { 0 },
+    }
+}
+
+priv fn run_partial_agg_worker(
+    sub: ColumnTable,
+    aggs: Vec<AggExpr>,
+    filters: Vec<PredFilter>,
+    group_by: Option<str>
+) -> Result<PartialAggResult, DbError>
+    needs { std.sys.Fs, ObjectStore }
+{
+    let local_tbl = sub.clone()
+    try local_tbl.exec_partial_aggregate(aggs, filters, group_by)
+}
+
+/// Multi-core parallel intra-node columnar aggregation: fans `.bcol` part decoding & filtering
+/// across 4 worker tasks via structured concurrency (`scope { fork ... }`) when `parts >= 4`!
+pub fn ColumnTable.exec_partial_aggregate_parallel(
+    mut tbl: ColumnTable,
+    aggs: Vec<AggExpr>,
+    filters: Vec<PredFilter>,
+    group_by: Option<str>
+) -> PartialAggResult
+    needs { std.sys.Fs, ObjectStore, std.tasks.Tasks }
+    fails { DbError }
+{
+    let n = tbl.parts.len()
+    if n < 4 || tbl.config.promote_on_read || (filters.len() == 0 && group_by.is_none()) {
+        return tbl.exec_partial_aggregate(aggs, filters, group_by)?
+    }
+    let q = n / 4
+    let m1 = q
+    let m2 = q * 2
+    let m3 = q * 3
+
+    let t0 = slice_column_table_parts(tbl, 0, m1, false)
+    let t1 = slice_column_table_parts(tbl, m1, m2, false)
+    let t2 = slice_column_table_parts(tbl, m2, m3, false)
+    let t3 = slice_column_table_parts(tbl, m3, n, true)
+
+    let a0 = aggs.clone(); let f0 = filters.clone(); let g0 = group_by.clone()
+    let a1 = aggs.clone(); let f1 = filters.clone(); let g1 = group_by.clone()
+    let a2 = aggs.clone(); let f2 = filters.clone(); let g2 = group_by.clone()
+    let a3 = aggs.clone(); let f3 = filters.clone(); let g3 = group_by.clone()
+
+    let (r0, r1, r2, r3): (
+        Result<PartialAggResult, DbError>,
+        Result<PartialAggResult, DbError>,
+        Result<PartialAggResult, DbError>,
+        Result<PartialAggResult, DbError>
+    ) = scope {
+        let w0 = fork { run_partial_agg_worker(t0, a0, f0, g0) }
+        let w1 = fork { run_partial_agg_worker(t1, a1, f1, g1) }
+        let w2 = fork { run_partial_agg_worker(t2, a2, f2, g2) }
+        let res3 = run_partial_agg_worker(t3, a3, f3, g3)
+        let res0 = std.tasks.Task.join_ok(move w0)
+        let res1 = std.tasks.Task.join_ok(move w1)
+        let res2 = std.tasks.Task.join_ok(move w2)
+        (res0, res1, res2, res3)
+    }
+
+    let p0 = match r0 { .Ok(v) => v, .Err(e) => fail e }
+    let p1 = match r1 { .Ok(v) => v, .Err(e) => fail e }
+    let p2 = match r2 { .Ok(v) => v, .Err(e) => fail e }
+    let p3 = match r3 { .Ok(v) => v, .Err(e) => fail e }
+
+    // Update LRU access sequence across scanned parts
+    if tbl.config.tier_eviction is .Lru {
+        tbl.access_seq += 1
+        for i in 0..tbl.parts.len() {
+            tbl.parts[i].last_used_seq = tbl.access_seq
+        }
+    }
+    combine_partial_agg_results([p0, p1, p2, p3], aggs)
+}
+
 /// Executes analytical aggregations (`COUNT(*)`, `SUM`, `MIN`, `MAX`, `AVG`) with optional
 /// `WHERE` predicates and optional `GROUP BY col` directly over compressed columnar parts!
 pub fn ColumnTable.exec_aggregate(

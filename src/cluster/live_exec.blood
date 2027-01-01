@@ -341,7 +341,7 @@ pub fn exec_sql_live(
     sql_clean: str,
     local_only: bool
 ) -> QueryResult
-    needs { std.sys.Fs, std.sys.Net, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
     fails { DbError }
 {
     let stmt = parse_sql(sql_clean)?
@@ -935,8 +935,7 @@ pub fn exec_sql_live(
                 (m.node_id, m.role, m.catalog.clone(), find_live_schema(m.schemas, table))
             }
             let .Some(schema) = schema_opt else { fail .TableNotFound { name: table } }
-            let is_multi_gb = match group_by { .Some(g) => (try g.find(",")).is_ok(), .None => false }
-            if !(schema.engine is .Columnar) || is_multi_gb {
+            if !(schema.engine is .Columnar) || agg_needs_row_eval(aggs, group_by) {
                 let src_rows = match exec_sql_live(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, mut tx, "SELECT * FROM ${schema.name}", local_only)? {
                     .Rows { rows, .. } => {
                         let matched: Vec<SqlRow> = []
@@ -951,16 +950,16 @@ pub fn exec_sql_live(
                 let (fcols, frows) = apply_agg_post(cols, rows, having, order_by, limit)?
                 return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
             }
-            // Fast path: local-only RPC OR Read-Only Replica (holds full replicated columnar table locally!)
+            // Fast path: local-only RPC OR Read-Only Replica (parallel 4-core intra-node part scan!)
             if local_only || (self_role is .ReadOnly) {
-                let (cols, rows) = col_stripes_exec_agg(c0, c1, c2, c3, table, aggs, filters, group_by)?
+                let (cols, rows) = col_stripes_exec_agg_parallel(c0, c1, c2, c3, table, aggs, filters, group_by)?
                 let (fcols, frows) = apply_agg_post(cols, rows, having, order_by, limit)?
                 return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
             }
-            // Distributed Partial Aggregation (P0.4): scatter partial aggs across all PrimaryCapable nodes & merge!
+            // Distributed Partial Aggregation (P0.4) + 4-core intra-node parallel part scanning!
             let partials: Vec<PartialAggResult> = []
             let served_by: Vec<NodeId> = [self_id]
-            partials.push(col_stripes_exec_partial_agg(c0, c1, c2, c3, table, aggs, filters, group_by)?)
+            partials.push(col_stripes_exec_partial_agg_parallel(c0, c1, c2, c3, table, aggs, filters, group_by)?)
             for ni in 0..cat.nodes.len() {
                 let n = cat.nodes[ni]
                 if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
@@ -977,7 +976,7 @@ pub fn exec_sql_live(
             let (fcols, frows) = apply_agg_post(cols, rows, having, order_by, limit)?
             QueryResult.Rows { columns: fcols, rows: frows, served_by: served_by }
         }
-        .SelectJoin { left_table, right_table, left_col, right_col, proj_cols, filters, order_by, limit, offset } => {
+        .SelectJoin { left_table, right_table, left_col, right_col, is_left, proj_cols, filters, order_by, limit, offset } => {
             let (self_id, ls_opt, rs_opt) = meta_lock.with { m =>
                 (m.node_id, find_live_schema(m.schemas, left_table), find_live_schema(m.schemas, right_table))
             }
@@ -991,8 +990,50 @@ pub fn exec_sql_live(
                 .Rows { rows, .. } => rows
                 _ => []
             }
-            let (jcols, jrows) = exec_hash_join_rows(ls, lrows, rs, rrows, left_col, right_col, proj_cols, filters, order_by, limit, offset)?
+            let (jcols, jrows) = exec_hash_join_rows(ls, lrows, rs, rrows, left_col, right_col, is_left, proj_cols, filters, order_by, limit, offset)?
             QueryResult.Rows { columns: jcols, rows: jrows, served_by: [self_id] }
+        }
+        .WithCte { ctes, main_sql } => {
+            let self_id = meta_lock.with { m => m.node_id }
+            let vschemas: Map<str, TableSchema> = Map.new()
+            let vrows: Map<str, Vec<SqlRow>> = Map.new()
+            for ci in 0..ctes.len() {
+                let (cname, csql) = ctes[ci]
+                let cstmt = parse_sql(csql)?
+                let (ccols, crows): (Vec<str>, Vec<SqlRow>) = match try exec_stmt_on_virtual_tables(cstmt, vschemas, vrows) {
+                    .Ok(res) => res
+                    .Err(_) => match exec_sql_live(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, mut tx, csql, local_only)? {
+                        .Rows { columns, rows, .. } => (columns, rows)
+                        _ => ([], [])
+                    }
+                }
+                let ck = std.text.ascii_lower_str(cname)
+                vschemas.insert(ck.clone(), infer_cte_schema(cname, ccols, crows))
+                vrows.insert(ck, crows)
+            }
+            let mstmt = parse_sql(main_sql)?
+            let needed_tbls: Vec<str> = match mstmt {
+                .Select { table, .. } => [table.clone()]
+                .SelectAgg { table, .. } => [table.clone()]
+                .SelectJoin { left_table, right_table, .. } => [left_table.clone(), right_table.clone()]
+                _ => []
+            }
+            for ni in 0..needed_tbls.len() {
+                let nk = std.text.ascii_lower_str(needed_tbls[ni])
+                if vschemas.lookup(nk).is_none() {
+                    let sc_opt = meta_lock.with { m => find_live_schema(m.schemas, needed_tbls[ni]) }
+                    if sc_opt is .Some(sc) {
+                        let br = match exec_sql_live(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, mut tx, "SELECT * FROM ${sc.name}", local_only)? {
+                            .Rows { rows, .. } => rows
+                            _ => []
+                        }
+                        vschemas.insert(nk.clone(), sc)
+                        vrows.insert(nk, br)
+                    }
+                }
+            }
+            let (fcols, frows) = exec_stmt_on_virtual_tables(mstmt, vschemas, vrows)?
+            QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
         }
         .Update { table, sets, filters } => {
             let (self_id, self_role, cat, schema_opt) = meta_lock.with { m =>
