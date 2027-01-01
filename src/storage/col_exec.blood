@@ -946,7 +946,8 @@ priv fn resolve_agg_col_indices(tbl: ColumnTable, aggs: Vec<AggExpr>) -> Vec<u64
 }
 
 /// Ensures that only the needed columns of a part are loaded:
-///   - Local part: `Fs.read_at` for exact column byte range.
+///   - Local part: `Fs.read_at` for exact column byte range (with transparent fallback to `ObjectStore.get_range`
+///     if the local `.bcol` was concurrently evicted to Remote by another reader's `promote_on_read`!).
 ///   - Remote R2/S3 part: HTTP `Range: bytes=offset-(offset+comp_len-1)` via `ObjectStore.get_range`!
 priv fn ensure_part_column_loaded(
     mut part: ColumnPart,
@@ -968,7 +969,18 @@ priv fn ensure_part_column_loaded(
                     let comp = ObjectStore.get_range(part.remote_key, meta.offset, meta.comp_len)?
                     part.int_cols[col_idx] = decode_int64_column(comp.view_of(), max_out, meta.codec)?
                 } else {
-                    part.int_cols[col_idx] = read_pruned_int64_column(part.path, meta)?
+                    match try read_pruned_int64_column(part.path, meta) {
+                        .Ok(vals) => { part.int_cols[col_idx] = vals }
+                        .Err(e) => {
+                            if part.remote_synced && ObjectStore.is_configured() {
+                                let comp = ObjectStore.get_range(part.remote_key, meta.offset, meta.comp_len)?
+                                part.int_cols[col_idx] = decode_int64_column(comp.view_of(), max_out, meta.codec)?
+                                part.tier = PartTier.Remote
+                            } else {
+                                fail e
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -978,11 +990,91 @@ priv fn ensure_part_column_loaded(
                     let comp = ObjectStore.get_range(part.remote_key, meta.offset, meta.comp_len)?
                     part.dict_cols[col_idx] = decode_text_column(comp.view_of(), max_out, meta.codec)?
                 } else {
-                    part.dict_cols[col_idx] = read_pruned_text_column(part.path, meta)?
+                    match try read_pruned_text_column(part.path, meta) {
+                        .Ok(dcol) => { part.dict_cols[col_idx] = dcol }
+                        .Err(e) => {
+                            if part.remote_synced && ObjectStore.is_configured() {
+                                let comp = ObjectStore.get_range(part.remote_key, meta.offset, meta.comp_len)?
+                                part.dict_cols[col_idx] = decode_text_column(comp.view_of(), max_out, meta.codec)?
+                                part.tier = PartTier.Remote
+                            } else {
+                                fail e
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+/// Returns `true` when Zone Maps guarantee that 100% of rows in a clean segment (`deleted_count == 0`)
+/// satisfy EVERY filter in `compiled`, allowing O(1) metadata-only aggregation with zero disk/R2 reads!
+priv fn part_all_rows_match_filters(part: ColumnPart, compiled: Vec<CompiledFilter>) -> bool {
+    if part.deleted_count > 0 || part.row_count == 0 {
+        return false
+    }
+    for fi in 0..compiled.len() {
+        let cf = compiled[fi]
+        if cf.col_idx >= part.zones.len() {
+            return false
+        }
+        let z = part.zones[cf.col_idx]
+        if cf.is_int {
+            if z.min_i64 == col_i64_null_sentinel() {
+                return false
+            }
+            let ok = match cf.op {
+                .Eq => z.min_i64 == cf.i64_val && z.max_i64 == cf.i64_val
+                .Ge => z.min_i64 >= cf.i64_val
+                .Gt => z.min_i64 > cf.i64_val
+                .Le => z.max_i64 <= cf.i64_val
+                .Lt => z.max_i64 < cf.i64_val
+                .Ne => z.max_i64 < cf.i64_val || z.min_i64 > cf.i64_val
+                _ => false
+            }
+            if !ok { return false }
+        } else {
+            if z.distinct_count == 0 {
+                return false
+            }
+            let min_b = std.bytes.of_str(z.min_str)
+            let max_b = std.bytes.of_str(z.max_str)
+            let val_b = std.bytes.of_str(cf.str_val)
+            let c_min = std.bytes.cmp(min_b.view_of(), val_b.view_of())
+            let c_max = std.bytes.cmp(max_b.view_of(), val_b.view_of())
+            let ok = match cf.op {
+                .Eq => z.distinct_count == 1 && (c_min is .Equal) && (c_max is .Equal)
+                .Ge => (c_min is .Equal) || (c_min is .Greater)
+                .Gt => c_min is .Greater
+                .Le => (c_max is .Equal) || (c_max is .Less)
+                .Lt => c_max is .Less
+                .Ne => (c_max is .Less) || (c_min is .Greater)
+                _ => false
+            }
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+/// Returns `.Some(single_group_key)` when a clean segment's Zone Map guarantees all rows share one
+/// exact GROUP BY value (e.g. `tenant: [acme..acme]`), enabling O(1) metadata-only GROUP BY!
+priv fn part_single_group_key(tbl: ColumnTable, part: ColumnPart, gb_idx: u64) -> Option<str> {
+    if part.deleted_count > 0 || part.row_count == 0 || gb_idx >= part.zones.len() {
+        return .None
+    }
+    let z = part.zones[gb_idx]
+    if tbl.col_types[gb_idx] is .Int64 {
+        if z.min_i64 != col_i64_null_sentinel() && z.min_i64 == z.max_i64 {
+            return .Some("${z.min_i64}")
+        }
+        return .None
+    }
+    if z.distinct_count == 1 && z.min_str == z.max_str {
+        return .Some(z.min_str.clone())
+    }
+    .None
 }
 
 /// Executes partial analytical aggregations (`COUNT(*)`, `SUM`, `MIN`, `MAX`, `AVG`) returning
@@ -1004,6 +1096,7 @@ pub fn ColumnTable.exec_partial_aggregate(
         let accs: Vec<AggAccum> = []
         for _a in 0..aggs.len() { accs.push(AggAccum.empty()) }
         let any_promoted = false
+        let promoted_bytes: u64 = 0
 
         // 1a. Scan immutable `.bcol` parts
         for pi in 0..tbl.parts.len() {
@@ -1011,14 +1104,30 @@ pub fn ColumnTable.exec_partial_aggregate(
             if part.deleted_count == part.row_count {
                 continue
             }
-            if compiled.len() == 0 && part.deleted_count == 0 {
-                // O(1) metadata-only aggregation directly from Zone Maps (clean parts only)!
+            if part_all_rows_match_filters(tbl.parts[pi], compiled) {
+                // O(1) whole-segment Zone-Map metadata pushdown (unfiltered OR exact-match filtered clean parts)!
+                let pfb_zm = tbl.parts[pi].file_bytes
+                if compiled.len() > 0 {
+                    let allow_prom = tbl.config.promote_on_read
+                        && (tbl.parts[pi].tier is .Remote)
+                        && (tbl.config.hot_local_bytes == 0 || promoted_bytes + pfb_zm <= tbl.config.hot_local_bytes)
+                    if allow_prom {
+                        if touch_and_maybe_promote_part(mut tbl, pi)? {
+                            any_promoted = true
+                            promoted_bytes += pfb_zm
+                        }
+                    } else {
+                        tbl.access_seq += 1
+                        tbl.parts[pi].last_used_seq = tbl.access_seq
+                    }
+                }
+                let p_zm = tbl.parts[pi]
                 for ai in 0..aggs.len() {
                     if aggs[ai].kind is .CountAll {
-                        accs[ai].count += part.row_count
+                        accs[ai].count += p_zm.row_count
                     } else {
-                        let z = part.zones[agg_cols[ai]]
-                        accs[ai].count += part.row_count
+                        let z = p_zm.zones[agg_cols[ai]]
+                        accs[ai].count += p_zm.row_count
                         accs[ai].sum += z.sum_i64
                         if z.min_i64 < accs[ai].min_v { accs[ai].min_v = z.min_i64 }
                         if z.max_i64 > accs[ai].max_v { accs[ai].max_v = z.max_i64 }
@@ -1027,12 +1136,22 @@ pub fn ColumnTable.exec_partial_aggregate(
                 continue
             }
 
-            if compiled.len() > 0 && !part_may_match_filters(tbl, part, filters)? {
+            if compiled.len() > 0 && !part_may_match_filters(tbl, tbl.parts[pi], filters)? {
                 continue
             }
 
-            if touch_and_maybe_promote_part(mut tbl, pi)? {
-                any_promoted = true
+            let pfb = tbl.parts[pi].file_bytes
+            let can_prom = tbl.config.promote_on_read
+                && (tbl.parts[pi].tier is .Remote)
+                && (tbl.config.hot_local_bytes == 0 || promoted_bytes + pfb <= tbl.config.hot_local_bytes)
+            if can_prom {
+                if touch_and_maybe_promote_part(mut tbl, pi)? {
+                    any_promoted = true
+                    promoted_bytes += pfb
+                }
+            } else {
+                tbl.access_seq += 1
+                tbl.parts[pi].last_used_seq = tbl.access_seq
             }
 
             // Lazy column-pruned load: only load filter & aggregate columns if cold on disk
@@ -1110,7 +1229,7 @@ pub fn ColumnTable.exec_partial_aggregate(
             }
         }
         if any_promoted {
-            enforce_tier_policy(mut tbl)?
+            let _ = enforce_tier_policy_collect(mut tbl)?
             save_col_manifest(tbl)?
         }
 
@@ -1169,8 +1288,9 @@ pub fn ColumnTable.exec_partial_aggregate(
     let group_map: Map<str, u64> = Map.new()
     let group_accs: Vec<Vec<AggAccum>> = []
 
-    // 2a. Aggregate each `.bcol` part using direct dict-ID array indexing (zero hash per row!)
+    // 2a. Aggregate each `.bcol` part using O(1) single-group Zone-Map pushdown or direct dict-ID indexing!
     let any_promoted_gb = false
+    let promoted_bytes_gb: u64 = 0
     for pi in 0..tbl.parts.len() {
         let part = tbl.parts[pi]
         if part.deleted_count == part.row_count {
@@ -1179,8 +1299,50 @@ pub fn ColumnTable.exec_partial_aggregate(
         if compiled.len() > 0 && !part_may_match_filters(tbl, part, filters)? {
             continue
         }
-        if touch_and_maybe_promote_part(mut tbl, pi)? {
-            any_promoted_gb = true
+        // O(1) whole-segment GROUP BY pushdown: if all rows match filters AND share 1 distinct group key!
+        if part_all_rows_match_filters(tbl.parts[pi], compiled) {
+            if part_single_group_key(tbl, tbl.parts[pi], gb_idx) is .Some(gkey) {
+                tbl.access_seq += 1
+                tbl.parts[pi].last_used_seq = tbl.access_seq
+                let p_gb = tbl.parts[pi]
+                let gslot = match group_map.lookup(gkey) {
+                    .Some(s) => s
+                    .None => {
+                        let s = group_keys.len()
+                        group_keys.push(gkey.clone())
+                        group_map.insert(gkey.clone(), s)
+                        let fresh: Vec<AggAccum> = []
+                        for _ai in 0..aggs.len() { fresh.push(AggAccum.empty()) }
+                        group_accs.push(fresh)
+                        s
+                    }
+                }
+                for ai in 0..aggs.len() {
+                    if aggs[ai].kind is .CountAll {
+                        group_accs[gslot][ai].count += p_gb.row_count
+                    } else {
+                        let z = p_gb.zones[agg_cols[ai]]
+                        group_accs[gslot][ai].count += p_gb.row_count
+                        group_accs[gslot][ai].sum += z.sum_i64
+                        if z.min_i64 < group_accs[gslot][ai].min_v { group_accs[gslot][ai].min_v = z.min_i64 }
+                        if z.max_i64 > group_accs[gslot][ai].max_v { group_accs[gslot][ai].max_v = z.max_i64 }
+                    }
+                }
+                continue
+            }
+        }
+        let pfb_gb = tbl.parts[pi].file_bytes
+        let can_prom_gb = tbl.config.promote_on_read
+            && (tbl.parts[pi].tier is .Remote)
+            && (tbl.config.hot_local_bytes == 0 || promoted_bytes_gb + pfb_gb <= tbl.config.hot_local_bytes)
+        if can_prom_gb {
+            if touch_and_maybe_promote_part(mut tbl, pi)? {
+                any_promoted_gb = true
+                promoted_bytes_gb += pfb_gb
+            }
+        } else {
+            tbl.access_seq += 1
+            tbl.parts[pi].last_used_seq = tbl.access_seq
         }
         ensure_part_column_loaded(mut tbl.parts[pi], gb_idx, tbl.col_types[gb_idx])?
         for fi in 0..compiled.len() {
@@ -1339,7 +1501,7 @@ pub fn ColumnTable.exec_partial_aggregate(
         }
     }
     if any_promoted_gb {
-        enforce_tier_policy(mut tbl)?
+        let _ = enforce_tier_policy_collect(mut tbl)?
         save_col_manifest(tbl)?
     }
 
@@ -1474,6 +1636,8 @@ priv fn slice_column_table_parts(tbl: ColumnTable, lo: u64, hi: u64, include_buf
         empty_ints.push([])
         empty_strs.push([])
     }
+    let worker_cfg = tbl.config.clone()
+    worker_cfg.promote_on_read = false
     ColumnTable {
         name: tbl.name.clone(),
         data_dir: tbl.data_dir.clone(),
@@ -1481,7 +1645,7 @@ priv fn slice_column_table_parts(tbl: ColumnTable, lo: u64, hi: u64, include_buf
         columns: tbl.columns.clone(),
         col_types: tbl.col_types.clone(),
         shard_idx: tbl.shard_idx,
-        config: tbl.config.clone(),
+        config: worker_cfg,
         parts: sub_parts,
         next_part_id: tbl.next_part_id,
         rev: tbl.rev,
@@ -1520,7 +1684,7 @@ pub fn ColumnTable.exec_partial_aggregate_parallel(
     fails { DbError }
 {
     let n = tbl.parts.len()
-    if n < 4 || tbl.config.promote_on_read || (filters.len() == 0 && group_by.is_none()) {
+    if n < 4 || (filters.len() == 0 && group_by.is_none()) {
         return tbl.exec_partial_aggregate(aggs, filters, group_by)?
     }
     let q = n / 4
@@ -1597,6 +1761,7 @@ pub fn ColumnTable.select_rows(
 
     let out: Vec<SqlRow> = []
     let any_promoted_sel = false
+    let promoted_bytes_sel: u64 = 0
     for pi in 0..tbl.parts.len() {
         if limit is .Some(lim) && out.len() >= lim { break }
         if tbl.parts[pi].deleted_count == tbl.parts[pi].row_count {
@@ -1605,8 +1770,18 @@ pub fn ColumnTable.select_rows(
         if compiled.len() > 0 && !part_may_match_filters(tbl, tbl.parts[pi], filters)? {
             continue
         }
-        if touch_and_maybe_promote_part(mut tbl, pi)? {
-            any_promoted_sel = true
+        let pfb = tbl.parts[pi].file_bytes
+        let can_prom_sel = tbl.config.promote_on_read
+            && (tbl.parts[pi].tier is .Remote)
+            && (tbl.config.hot_local_bytes == 0 || promoted_bytes_sel + pfb <= tbl.config.hot_local_bytes)
+        if can_prom_sel {
+            if touch_and_maybe_promote_part(mut tbl, pi)? {
+                any_promoted_sel = true
+                promoted_bytes_sel += pfb
+            }
+        } else {
+            tbl.access_seq += 1
+            tbl.parts[pi].last_used_seq = tbl.access_seq
         }
         for c in 0..tbl.columns.len() {
             ensure_part_column_loaded(mut tbl.parts[pi], c, tbl.col_types[c])?

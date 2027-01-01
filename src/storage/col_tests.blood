@@ -555,3 +555,53 @@ test "Manifest HAS_DELETES flag propagates DELETE to ReadOnly replica and lock-f
         assert lf_r[0].values[0] == "120"
     }
 }
+
+test "Whole-segment Zone-Map pushdown (0 Range GETs) and concurrent-eviction Remote fallback" {
+    provide { std.sys.MemFs, ObjectStore.Mem } {
+        let cfg = ColumnarConfig.default()
+        cfg.part_rows = 10
+        cfg.cache_columns = false
+        cfg.cold_tier = ColdTierMode.R2
+        cfg.cold_only = true
+        cfg.promote_on_read = false
+        let tbl = ColumnTable.new("zm_fast", "/mem_zm_fast", ["id", "tenant", "amt"], [ColType.Int64, ColType.Text, ColType.Int64], 0, cfg)
+        // 2 pure single-tenant remote parts ('acme' and 'stark') + 1 mixed remote part ('beta' + 'gamma')
+        let _ = tbl.insert_batch_and_flush([["1", "acme", "100"], ["2", "acme", "200"]])?
+        let _ = tbl.insert_batch_and_flush([["3", "stark", "300"], ["4", "stark", "400"]])?
+        let _ = tbl.insert_batch_and_flush([["5", "beta", "50"], ["6", "gamma", "60"]])?
+        assert tbl.parts.len() == 3
+
+        // 1) WHERE tenant = 'acme' hits O(1) whole-segment Zone-Map pushdown -> ZERO ObjectStore Range GETs!
+        let rgets0 = ObjectStore.stats().range_get_count
+        let (_, r_acme) = tbl.exec_aggregate(
+            [AggExpr { kind: AggKind.CountAll, col: "", label: "c" }, AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }],
+            [PredFilter { col: "tenant", op: CmpOp.Eq, val: "acme" }],
+            .None,
+        )?
+        assert r_acme[0].values == ["2", "300"]
+        assert ObjectStore.stats().range_get_count == rgets0
+
+        // 2) GROUP BY tenant answers pure 'acme' + 'stark' parts from Zone Maps (0 Range GETs for them!)
+        //    and only reads the 1 mixed part (2 columns = 2 Range GETs instead of 6!)
+        let rgets1 = ObjectStore.stats().range_get_count
+        let (_, r_gb) = tbl.exec_aggregate(
+            [AggExpr { kind: AggKind.CountAll, col: "", label: "c" }, AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }],
+            [],
+            .Some("tenant"),
+        )?
+        assert r_gb.len() == 4
+        assert ObjectStore.stats().range_get_count - rgets1 == 2
+
+        // 3) Simulate a concurrent eviction race: mark part 2 as Local even though its local file was deleted!
+        //    ensure_part_column_loaded must transparently fall back to ObjectStore.get_range with zero ENOENT!
+        tbl.parts[2].tier = PartTier.Local
+        tbl.parts[2].remote_synced = true
+        let (_, r_fb) = tbl.exec_aggregate(
+            [AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }],
+            [PredFilter { col: "tenant", op: CmpOp.Eq, val: "gamma" }],
+            .None,
+        )?
+        assert r_fb[0].values == ["60"]
+        assert tbl.parts[2].tier is .Remote
+    }
+}

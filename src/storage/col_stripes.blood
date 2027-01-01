@@ -284,7 +284,7 @@ priv fn stripe_sync_read_touches(bucket: std.sync.Mutex<Vec<ColumnTable>>, want:
                 if snap.access_seq > cts[i].access_seq {
                     cts[i].access_seq = snap.access_seq
                 }
-                let any_prom = false
+                let any_tier_change = false
                 for spi in 0..snap.parts.len() {
                     let sp = snap.parts[spi]
                     for lpi in 0..cts[i].parts.len() {
@@ -295,13 +295,18 @@ priv fn stripe_sync_read_touches(bucket: std.sync.Mutex<Vec<ColumnTable>>, want:
                             if (sp.tier is .Local) && (cts[i].parts[lpi].tier is .Remote) {
                                 cts[i].parts[lpi].tier = PartTier.Local
                                 cts[i].parts[lpi].remote_synced = true
-                                any_prom = true
+                                any_tier_change = true
+                            } else if (sp.tier is .Remote) && (cts[i].parts[lpi].tier is .Local) {
+                                cts[i].parts[lpi].tier = PartTier.Remote
+                                cts[i].parts[lpi].remote_synced = true
+                                evict_part_columns(mut cts[i].parts[lpi])
+                                any_tier_change = true
                             }
                             break
                         }
                     }
                 }
-                if any_prom {
+                if any_tier_change {
                     let er = try enforce_tier_policy_collect(mut cts[i])
                     if er is .Err(e) { let _ = e }
                     let mr = try save_col_manifest(cts[i])
