@@ -256,6 +256,122 @@ pub fn local_node_status_row(
     }
 }
 
+priv fn parse_u64_or0(s: str) -> u64 {
+    let p: Option<u64> = try std.num.parse_u64(s)
+    p ?? 0
+}
+
+priv fn parse_i64_or0(s: str) -> i64 {
+    let p: Option<i64> = try std.num.parse_i64(s)
+    p ?? 0
+}
+
+/// Merges `SHOW TABLES` rows returned from multiple Primary nodes into exact cluster-wide totals.
+pub fn merge_table_stat_rows(all_rows: Vec<SqlRow>) -> Vec<SqlRow> {
+    let out: Vec<SqlRow> = []
+    let idx_map: Map<str, u64> = Map.new()
+    for i in 0..all_rows.len() {
+        let r = all_rows[i]
+        if r.values.len() < 14 { continue }
+        let tkey = std.text.ascii_lower_str(r.values[0])
+        match idx_map.lookup(tkey) {
+            .None => {
+                idx_map.insert(tkey, out.len())
+                out.push(r.clone())
+            }
+            .Some(slot) => {
+                let cur = out[slot].values
+                let live_r = parse_u64_or0(cur[4]) + parse_u64_or0(r.values[4])
+                let dead_r = parse_u64_or0(cur[5]) + parse_u64_or0(r.values[5])
+                let segs = parse_u64_or0(cur[6]) + parse_u64_or0(r.values[6])
+                let loc_b = parse_u64_or0(cur[7]) + parse_u64_or0(r.values[7])
+                let rem_b = parse_u64_or0(cur[8]) + parse_u64_or0(r.values[8])
+                let disk_b = parse_u64_or0(cur[9]) + parse_u64_or0(r.values[9])
+                let raw_b = parse_u64_or0(cur[10]) + parse_u64_or0(r.values[10])
+                let (ratio_s, sav_s) = format_compression_stats(raw_b, disk_b)
+                out[slot].values[4] = "$live_r"
+                out[slot].values[5] = "$dead_r"
+                out[slot].values[6] = "$segs"
+                out[slot].values[7] = "$loc_b"
+                out[slot].values[8] = "$rem_b"
+                out[slot].values[9] = "$disk_b"
+                out[slot].values[10] = "$raw_b"
+                out[slot].values[11] = ratio_s
+                out[slot].values[12] = sav_s
+            }
+        }
+    }
+    out
+}
+
+/// Merges `SHOW COLUMNS` rows returned from multiple Primary nodes into exact cluster-wide column stats.
+pub fn merge_column_stat_rows(all_rows: Vec<SqlRow>) -> Vec<SqlRow> {
+    let out: Vec<SqlRow> = []
+    let idx_map: Map<str, u64> = Map.new()
+    for i in 0..all_rows.len() {
+        let r = all_rows[i]
+        if r.values.len() < 12 { continue }
+        let ckey = "${std.text.ascii_lower_str(r.values[0])}:${std.text.ascii_lower_str(r.values[1])}"
+        match idx_map.lookup(ckey) {
+            .None => {
+                idx_map.insert(ckey, out.len())
+                out.push(r.clone())
+            }
+            .Some(slot) => {
+                let cur = out[slot].values
+                let segs = parse_u64_or0(cur[4]) + parse_u64_or0(r.values[4])
+                let raw_b = parse_u64_or0(cur[5]) + parse_u64_or0(r.values[5])
+                let comp_b = parse_u64_or0(cur[6]) + parse_u64_or0(r.values[6])
+                let (ratio_s, sav_s) = format_compression_stats(raw_b, comp_b)
+                let d1 = parse_u64_or0(cur[9])
+                let d2 = parse_u64_or0(r.values[9])
+                let dmax = if d2 > d1 { d2 } else { d1 }
+                let dist_out = if dmax == 0 { "—" } else { "$dmax" }
+                let is_int = cur[2] == "BIGINT"
+                let min_v = if cur[10] == "—" {
+                    r.values[10].clone()
+                } else if r.values[10] == "—" {
+                    cur[10].clone()
+                } else if is_int {
+                    let a = parse_i64_or0(cur[10])
+                    let b = parse_i64_or0(r.values[10])
+                    if b < a { r.values[10].clone() } else { cur[10].clone() }
+                } else {
+                    if std.bytes.cmp(std.bytes.of_str(r.values[10]).view_of(), std.bytes.of_str(cur[10]).view_of()) is .Less {
+                        r.values[10].clone()
+                    } else {
+                        cur[10].clone()
+                    }
+                }
+                let max_v = if cur[11] == "—" {
+                    r.values[11].clone()
+                } else if r.values[11] == "—" {
+                    cur[11].clone()
+                } else if is_int {
+                    let a = parse_i64_or0(cur[11])
+                    let b = parse_i64_or0(r.values[11])
+                    if b > a { r.values[11].clone() } else { cur[11].clone() }
+                } else {
+                    if std.bytes.cmp(std.bytes.of_str(r.values[11]).view_of(), std.bytes.of_str(cur[11]).view_of()) is .Greater {
+                        r.values[11].clone()
+                    } else {
+                        cur[11].clone()
+                    }
+                }
+                out[slot].values[4] = "$segs"
+                out[slot].values[5] = "$raw_b"
+                out[slot].values[6] = "$comp_b"
+                out[slot].values[7] = ratio_s
+                out[slot].values[8] = sav_s
+                out[slot].values[9] = dist_out
+                out[slot].values[10] = min_v
+                out[slot].values[11] = max_v
+            }
+        }
+    }
+    out
+}
+
 /// Formats structured `SHOW CONFIG [FOR <table>]` rows covering node runtime settings and table configs.
 pub fn config_status_rows(m: LiveMeta, filter_table: Option<str>, obj_configured: bool) -> Vec<SqlRow> {
     let want_opt: Option<str> = match filter_table {

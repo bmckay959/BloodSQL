@@ -1829,6 +1829,118 @@ pub fn columnar_segment_rows(node_label: str, tables: Vec<ColumnTable>, filter_t
     out
 }
 
+/// Formats compression ratio (`"6.4x"`) and savings (`"84.3%"`) from raw vs compressed bytes.
+pub fn format_compression_stats(raw_b: u64, comp_b: u64) -> (str, str) {
+    if comp_b == 0 {
+        return ("—", "—")
+    }
+    let rx10 = (raw_b * 10) / comp_b
+    let ratio = "${rx10 / 10}.${rx10 % 10}x"
+    let sav = if raw_b > comp_b {
+        let sx10 = ((raw_b - comp_b) * 1000) / raw_b
+        "${sx10 / 10}.${sx10 % 10}%"
+    } else {
+        "0.0%"
+    }
+    (ratio, sav)
+}
+
+pub fn col_type_name(ct: ColType) -> str {
+    match ct {
+        .Int64 => "BIGINT"
+        .Text => "TEXT"
+        .Bool => "BOOL"
+        .Float64 => "FLOAT64"
+        .Timestamp => "TIMESTAMP"
+        .Uuid => "UUID"
+        .Jsonb => "JSONB"
+    }
+}
+
+/// Formats `SHOW COLUMNS [FOR <table>]` per-column storage, codec, compression ratio & Zone Map rows
+/// directly from in-memory `ColZoneMeta` (zero extra disk or R2 reads!).
+pub fn columnar_column_rows(tbl: ColumnTable) -> Vec<SqlRow> {
+    let out: Vec<SqlRow> = []
+    for ci in 0..tbl.columns.len() {
+        let raw_b: u64 = 0
+        let comp_b: u64 = 0
+        let segs: u64 = 0
+        let has_i64_mm = false
+        let min_i: i64 = 0
+        let max_i: i64 = 0
+        let has_str_mm = false
+        let min_s = ""
+        let max_s = ""
+        let dist_max: u64 = 0
+        let codec_s = if tbl.config.compression is .Zstd { "zstd" } else { "none" }
+        let is_int = tbl.col_types[ci] is .Int64
+        let enc_label = if is_int { "delta+zigzag+$codec_s" } else { "dict+rle+$codec_s" }
+
+        for pi in 0..tbl.parts.len() {
+            let p = tbl.parts[pi]
+            if ci < p.zones.len() {
+                let z = p.zones[ci]
+                segs += 1
+                raw_b += z.raw_len
+                comp_b += z.comp_len
+                if z.col_type is .Int64 {
+                    if !has_i64_mm {
+                        min_i = z.min_i64
+                        max_i = z.max_i64
+                        has_i64_mm = true
+                    } else {
+                        if z.min_i64 < min_i { min_i = z.min_i64 }
+                        if z.max_i64 > max_i { max_i = z.max_i64 }
+                    }
+                } else {
+                    if z.distinct_count > dist_max { dist_max = z.distinct_count }
+                    if !has_str_mm {
+                        min_s = z.min_str.clone()
+                        max_s = z.max_str.clone()
+                        has_str_mm = true
+                    } else {
+                        if std.bytes.cmp(std.bytes.of_str(z.min_str).view_of(), std.bytes.of_str(min_s).view_of()) is .Less {
+                            min_s = z.min_str.clone()
+                        }
+                        if std.bytes.cmp(std.bytes.of_str(z.max_str).view_of(), std.bytes.of_str(max_s).view_of()) is .Greater {
+                            max_s = z.max_str.clone()
+                        }
+                    }
+                }
+            }
+        }
+        let (ratio_s, sav_s) = format_compression_stats(raw_b, comp_b)
+        let min_out = if is_int {
+            if has_i64_mm { "$min_i" } else { "—" }
+        } else {
+            if has_str_mm { min_s } else { "—" }
+        }
+        let max_out = if is_int {
+            if has_i64_mm { "$max_i" } else { "—" }
+        } else {
+            if has_str_mm { max_s } else { "—" }
+        }
+        let dist_out = if is_int || dist_max == 0 { "—" } else { "$dist_max" }
+        out.push(SqlRow {
+            values: [
+                tbl.name.clone(),
+                tbl.columns[ci].clone(),
+                col_type_name(tbl.col_types[ci]),
+                enc_label,
+                "$segs",
+                "$raw_b",
+                "$comp_b",
+                ratio_s,
+                sav_s,
+                dist_out,
+                min_out,
+                max_out,
+            ],
+        })
+    }
+    out
+}
+
 /// P3.2: Truncates all parts and buffered rows from a columnar table (keeps schema & config).
 pub fn ColumnTable.truncate(mut tbl: ColumnTable)
     needs { std.sys.Fs, ObjectStore }

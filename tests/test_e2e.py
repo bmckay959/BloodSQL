@@ -530,6 +530,16 @@ def test_presplit_hash_sharding_multi_primary_r2_and_ro_replica(tmp: str):
         assert "node1" in seg_nodes and "node2" in seg_nodes, seg_rows
         _, cfg_rows, _, cerr = pg_query(c1, "SHOW CONFIG FOR hash_ev")
         assert cerr is None and any(r[1] == "shard_by" and r[2] == "HASH(id)" for r in cfg_rows), (cfg_rows, cerr)
+        _, tbl_rows, _, terr = pg_query(c1, "SHOW TABLES")
+        assert terr is None and len(tbl_rows) == 1, (tbl_rows, terr)
+        assert tbl_rows[0][0] == "hash_ev" and tbl_rows[0][1] == "COLUMNAR" and tbl_rows[0][4] == "24" and int(tbl_rows[0][6]) >= 2, tbl_rows
+        assert tbl_rows[0][11].endswith("x") and tbl_rows[0][12].endswith("%"), tbl_rows
+        _, col_rows, _, col_err = pg_query(c1, "SHOW COLUMNS FOR hash_ev")
+        assert col_err is None and len(col_rows) == 3, (col_rows, col_err)
+        col_map = {r[1]: r for r in col_rows}
+        assert col_map["id"][2] == "BIGINT" and col_map["id"][3] == "delta+zigzag+zstd" and col_map["id"][10] == "1" and col_map["id"][11] == "24", col_map
+        assert col_map["tenant"][2] == "TEXT" and col_map["tenant"][3] == "dict+rle+zstd", col_map
+        assert col_map["amt"][10] == "10" and col_map["amt"][11] == "240", col_map
         c1.close()
 
         # Stateless Read-Only Replica automatically refreshes BOTH n1 & n2 scopes directly from R2!

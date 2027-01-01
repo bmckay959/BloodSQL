@@ -99,6 +99,262 @@ priv fn gather_live_segment_rows(
     rows
 }
 
+priv fn gather_local_tables_rows(
+    self_id: NodeId,
+    cat: CatalogState,
+    schemas: Vec<TableSchema>,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>
+) -> Vec<SqlRow>
+    needs { std.sys.Fs }
+{
+    let out: Vec<SqlRow> = []
+    for i in 0..schemas.len() {
+        let sc = schemas[i]
+        let sby = if sc.shard_hashed { "HASH(${sc.columns[sc.shard_idx]})" } else { sc.columns[sc.shard_idx].clone() }
+        let idxs: Vec<str> = []
+        for ii in 0..sc.indexes.len() { idxs.push(sc.indexes[ii].name.clone()) }
+        let idx_s = if idxs.len() == 0 { "—" } else { std.text.join(idxs, ", ") }
+        if sc.engine is .Columnar {
+            let st = col_stripes_table_stats(c0, c1, c2, c3, sc.name) ?? ColumnStorageStats {
+                total_rows: 0, dead_rows: 0, part_count: 0, local_parts: 0, remote_parts: 0,
+                raw_bytes: 0, disk_bytes: 0, local_bytes: 0, remote_bytes: 0,
+            }
+            let (ratio_s, sav_s) = format_compression_stats(st.raw_bytes, st.disk_bytes)
+            out.push(SqlRow {
+                values: [
+                    sc.name.clone(),
+                    "COLUMNAR",
+                    sby,
+                    "${sc.columns.len()}",
+                    "${st.total_rows}",
+                    "${st.dead_rows}",
+                    "${st.part_count}",
+                    "${st.local_bytes}",
+                    "${st.remote_bytes}",
+                    "${st.disk_bytes}",
+                    "${st.raw_bytes}",
+                    ratio_s,
+                    sav_s,
+                    idx_s,
+                ],
+            })
+        } else {
+            let tp = encode_table_prefix(sc.name)
+            let row_cnt: u64 = 0
+            let raw_b: u64 = 0
+            let seg_cnt: u64 = 0
+            for si in 0..cat.shards.len() {
+                let r = cat.shards[si]
+                if r.primary == self_id && live_has_shard(b0, b1, b2, b3, r.id) {
+                    seg_cnt += 1
+                    let kvs_res = try live_shard_scan(b0, b1, b2, b3, r.id, tp.view_of())
+                    if kvs_res is .Ok(kvs) {
+                        row_cnt += kvs.len()
+                        for k in 0..kvs.len() {
+                            raw_b += kvs[k].key.len() + kvs[k].val.len()
+                        }
+                    }
+                }
+            }
+            let (ratio_s, sav_s) = format_compression_stats(raw_b, raw_b)
+            out.push(SqlRow {
+                values: [
+                    sc.name.clone(),
+                    "ROW",
+                    sby,
+                    "${sc.columns.len()}",
+                    "$row_cnt",
+                    "0",
+                    "$seg_cnt",
+                    "$raw_b",
+                    "0",
+                    "$raw_b",
+                    "$raw_b",
+                    ratio_s,
+                    sav_s,
+                    idx_s,
+                ],
+            })
+        }
+    }
+    out
+}
+
+priv fn gather_live_tables_rows(
+    meta_lock: std.sync.Mutex<LiveMeta>,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    local_only: bool
+) -> Vec<SqlRow>
+    needs { std.sys.Fs, std.sys.Net, PeerAuth }
+{
+    let (self_id, self_role, cat, schemas) = meta_lock.with { m => (m.node_id, m.role, m.catalog.clone(), m.schemas.clone()) }
+    let all_rows = gather_local_tables_rows(self_id, cat, schemas, c0, c1, c2, c3, b0, b1, b2, b3)
+    if local_only || (self_role is .ReadOnly) {
+        return all_rows
+    }
+    for ni in 0..cat.nodes.len() {
+        let n = cat.nodes[ni]
+        if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
+        let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+        if paddr_res is .Ok(paddr) {
+            let rep_res = try peer_exec_sql(paddr, "LOCAL SHOW TABLES")
+            if rep_res is .Ok(rep) && rep.ok {
+                for ri in 0..rep.rows.len() { all_rows.push(rep.rows[ri].clone()) }
+            }
+        }
+    }
+    merge_table_stat_rows(all_rows)
+}
+
+priv fn gather_local_columns_rows(
+    self_id: NodeId,
+    cat: CatalogState,
+    schemas: Vec<TableSchema>,
+    filter_table: Option<str>,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>
+) -> Vec<SqlRow>
+    needs { std.sys.Fs }
+{
+    let want_opt: Option<str> = match filter_table {
+        .Some(t) => .Some(std.text.ascii_lower_str(t.trim()))
+        .None => .None
+    }
+    let out: Vec<SqlRow> = []
+    for i in 0..schemas.len() {
+        let sc = schemas[i]
+        if want_opt is .Some(w) && std.text.ascii_lower_str(sc.name) != w { continue }
+        if sc.engine is .Columnar {
+            let crows = col_stripes_column_rows(c0, c1, c2, c3, sc.name)
+            for ci in 0..crows.len() { out.push(crows[ci].clone()) }
+        } else {
+            let tp = encode_table_prefix(sc.name)
+            let decoded: Vec<Vec<str>> = []
+            let segs: u64 = 0
+            for si in 0..cat.shards.len() {
+                let r = cat.shards[si]
+                if r.primary == self_id && live_has_shard(b0, b1, b2, b3, r.id) {
+                    segs += 1
+                    let kvs_res = try live_shard_scan(b0, b1, b2, b3, r.id, tp.view_of())
+                    if kvs_res is .Ok(kvs) {
+                        for k in 0..kvs.len() {
+                            if (try decode_row_values(kvs[k].val.view_of())) is .Ok(vs) {
+                                decoded.push(vs)
+                            }
+                        }
+                    }
+                }
+            }
+            for ci in 0..sc.columns.len() {
+                let raw_b: u64 = 0
+                let is_int = sc.col_types[ci] is .Int64
+                let seen: Map<str, bool> = Map.new()
+                let has_mm = false
+                let min_i: i64 = 0
+                let max_i: i64 = 0
+                let min_s = ""
+                let max_s = ""
+                for ri in 0..decoded.len() {
+                    if ci >= decoded[ri].len() { continue }
+                    let v = decoded[ri][ci]
+                    if is_sql_null(v) { continue }
+                    raw_b += if is_int { 8u64 } else { 4 + v.len() }
+                    seen.insert(v.clone(), true)
+                    if is_int {
+                        let iv_opt: Option<i64> = try std.num.parse_i64(v)
+                        if iv_opt is .Some(iv) {
+                            if !has_mm { min_i = iv; max_i = iv; has_mm = true }
+                            else { if iv < min_i { min_i = iv }; if iv > max_i { max_i = iv } }
+                        }
+                    } else {
+                        if !has_mm { min_s = v.clone(); max_s = v.clone(); has_mm = true }
+                        else {
+                            if std.bytes.cmp(std.bytes.of_str(v).view_of(), std.bytes.of_str(min_s).view_of()) is .Less { min_s = v.clone() }
+                            if std.bytes.cmp(std.bytes.of_str(v).view_of(), std.bytes.of_str(max_s).view_of()) is .Greater { max_s = v.clone() }
+                        }
+                    }
+                }
+                let (ratio_s, sav_s) = format_compression_stats(raw_b, raw_b)
+                let min_out = if !has_mm { "—" } else if is_int { "$min_i" } else { min_s }
+                let max_out = if !has_mm { "—" } else if is_int { "$max_i" } else { max_s }
+                let dist_out = if seen.len() == 0 { "—" } else { "${seen.len()}" }
+                out.push(SqlRow {
+                    values: [
+                        sc.name.clone(),
+                        sc.columns[ci].clone(),
+                        col_type_name(sc.col_types[ci]),
+                        "row (uncompressed)",
+                        "$segs",
+                        "$raw_b",
+                        "$raw_b",
+                        ratio_s,
+                        sav_s,
+                        dist_out,
+                        min_out,
+                        max_out,
+                    ],
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn gather_live_columns_rows(
+    meta_lock: std.sync.Mutex<LiveMeta>,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    sql_clean: str,
+    filter_table: Option<str>,
+    local_only: bool
+) -> Vec<SqlRow>
+    needs { std.sys.Fs, std.sys.Net, PeerAuth }
+{
+    let (self_id, self_role, cat, schemas) = meta_lock.with { m => (m.node_id, m.role, m.catalog.clone(), m.schemas.clone()) }
+    let all_rows = gather_local_columns_rows(self_id, cat, schemas, filter_table, c0, c1, c2, c3, b0, b1, b2, b3)
+    if local_only || (self_role is .ReadOnly) {
+        return all_rows
+    }
+    for ni in 0..cat.nodes.len() {
+        let n = cat.nodes[ni]
+        if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
+        let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+        if paddr_res is .Ok(paddr) {
+            let rep_res = try peer_exec_sql(paddr, "LOCAL $sql_clean")
+            if rep_res is .Ok(rep) && rep.ok {
+                for ri in 0..rep.rows.len() { all_rows.push(rep.rows[ri].clone()) }
+            }
+        }
+    }
+    merge_column_stat_rows(all_rows)
+}
+
 priv fn handle_live_peer_req(
     meta_lock: std.sync.Mutex<LiveMeta>,
     c0: std.sync.Mutex<Vec<ColumnTable>>,
@@ -449,6 +705,23 @@ priv fn handle_live_peer_req(
                     columns: ["scope", "key", "value"],
                     rows: rows,
                 }), false)
+            } else if lshow == "show tables" {
+                let rows = gather_live_tables_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, local_only)
+                return (encode_sql_reply(RemoteSqlReply {
+                    ok: true,
+                    message: "SELECT ${rows.len()}",
+                    columns: ["table", "engine", "shard_by", "columns", "live_rows", "dead_rows", "segments", "local_bytes", "remote_bytes", "disk_bytes", "raw_bytes", "ratio", "savings_pct", "indexes"],
+                    rows: rows,
+                }), false)
+            } else if lshow == "show columns" || lshow.starts_with("show columns ") {
+                let ft = parse_show_target_table(sql_clean, 12)
+                let rows = gather_live_columns_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, sql_clean, ft, local_only)
+                return (encode_sql_reply(RemoteSqlReply {
+                    ok: true,
+                    message: "SELECT ${rows.len()}",
+                    columns: ["table", "column", "type", "codec", "segments", "raw_bytes", "comp_bytes", "ratio", "savings_pct", "distinct_est", "min_val", "max_val"],
+                    rows: rows,
+                }), false)
             }
         }
         let rpc_tx = TxSession.idle()
@@ -683,6 +956,15 @@ priv fn live_pg_conn(
                 let ft = parse_show_target_table(sql_clean, 11)
                 let rows = meta_lock.with { m => config_status_rows(m, ft, ObjectStore.is_configured()) }
                 send_rows_and_ready(fd, ["scope", "key", "value"], rows)?
+                continue
+            } else if lower_show == "show tables" {
+                let rows = gather_live_tables_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, false)
+                send_rows_and_ready(fd, ["table", "engine", "shard_by", "columns", "live_rows", "dead_rows", "segments", "local_bytes", "remote_bytes", "disk_bytes", "raw_bytes", "ratio", "savings_pct", "indexes"], rows)?
+                continue
+            } else if lower_show == "show columns" || lower_show.starts_with("show columns ") {
+                let ft = parse_show_target_table(sql_clean, 12)
+                let rows = gather_live_columns_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, sql_clean, ft, false)
+                send_rows_and_ready(fd, ["table", "column", "type", "codec", "segments", "raw_bytes", "comp_bytes", "ratio", "savings_pct", "distinct_est", "min_val", "max_val"], rows)?
                 continue
             }
         } else if starts_with_ci(sql_clean, "explain ") {

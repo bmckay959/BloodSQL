@@ -122,6 +122,60 @@ pub fn col_stripes_totals(
     (p0 + p1 + p2 + p3, l0 + l1 + l2 + l3, r0 + r1 + r2 + r3)
 }
 
+priv fn stripe_table_stats(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str) -> Option<ColumnStorageStats> {
+    bucket.with { cts =>
+        for i in 0..cts.len() {
+            if std.text.ascii_lower_str(cts[i].name) == want {
+                break .Some(cts[i].stats())
+            }
+        } else {
+            .None
+        }
+    }
+}
+
+pub fn col_stripes_table_stats(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table_name: str
+) -> Option<ColumnStorageStats> {
+    let want = std.text.ascii_lower_str(table_name)
+    let slot = col_stripe_slot(table_name)
+    if slot == 0 { stripe_table_stats(c0, want) }
+    else if slot == 1 { stripe_table_stats(c1, want) }
+    else if slot == 2 { stripe_table_stats(c2, want) }
+    else { stripe_table_stats(c3, want) }
+}
+
+priv fn stripe_column_rows(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str) -> Vec<SqlRow> {
+    bucket.with { cts =>
+        for i in 0..cts.len() {
+            if std.text.ascii_lower_str(cts[i].name) == want {
+                break columnar_column_rows(cts[i])
+            }
+        } else {
+            []
+        }
+    }
+}
+
+pub fn col_stripes_column_rows(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table_name: str
+) -> Vec<SqlRow> {
+    let want = std.text.ascii_lower_str(table_name)
+    let slot = col_stripe_slot(table_name)
+    if slot == 0 { stripe_column_rows(c0, want) }
+    else if slot == 1 { stripe_column_rows(c1, want) }
+    else if slot == 2 { stripe_column_rows(c2, want) }
+    else { stripe_column_rows(c3, want) }
+}
+
 priv fn stripe_take_snapshot(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str) -> Option<ColumnTable> {
     bucket.with { cts =>
         for i in 0..cts.len() {
