@@ -410,8 +410,37 @@ priv fn parse_agg_item(item_raw: str) -> Option<AggExpr> fails { DbError } {
 ///   - `SELECT [col,] COUNT(*), SUM(c), MIN(c), MAX(c), AVG(c) FROM name [WHERE ...] [GROUP BY col]`
 ///   - `DELETE FROM name WHERE c1 = v1 [AND c2 = v2]`
 ///   - `FLUSH TABLE name`
+/// Collapses unquoted newlines, tabs, and repeated whitespace into single spaces while preserving
+/// exact characters inside `'single-quoted'` string literals (enables clean multi-line SQL queries!).
+priv fn normalize_sql_whitespace(input: str) -> str {
+    let bs = std.bytes.of_str(input)
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    let in_sq = false
+    let prev_ws = false
+    for i in 0..bs.len() {
+        let ch = bs[i]
+        if ch == 39 {
+            in_sq = !in_sq
+            prev_ws = false
+            out.push_byte(ch)
+        } else if in_sq {
+            out.push_byte(ch)
+        } else if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+            if !prev_ws {
+                out.push_byte(32)
+                prev_ws = true
+            }
+        } else {
+            prev_ws = false
+            out.push_byte(ch)
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? input.clone()
+}
+
 pub fn parse_sql(input: str) -> SqlStmt fails { DbError } {
-    let s = input.trim()
+    let norm = normalize_sql_whitespace(input)
+    let s = norm.trim()
     let clean = if s.ends_with(";") { s[0..s.len() - 1].trim() } else { s }
     let lower = std.text.ascii_lower_str(clean)
 
