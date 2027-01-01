@@ -349,6 +349,8 @@ priv fn handle_peer_request(mut db: BloodSql, req: [u8], now_ms: u64) -> (Vec<u8
                 .Truncated { table } => RemoteSqlReply { ok: true, message: "TRUNCATE TABLE $table", columns: [], rows: [] }
                 .IndexCreated { name, table, col } => RemoteSqlReply { ok: true, message: "CREATE INDEX $name ON $table ($col)", columns: [], rows: [] }
                 .Presplit { table, shards } => RemoteSqlReply { ok: true, message: "PRESPLIT $table ($shards shards)", columns: [], rows: [] }
+                .Warmed { table, warmed_parts, pinned_parts } => RemoteSqlReply { ok: true, message: "WARM $table warmed=$warmed_parts pinned=$pinned_parts", columns: [], rows: [] }
+                .Unpinned { table, unpinned_parts } => RemoteSqlReply { ok: true, message: "UNPIN $table unpinned=$unpinned_parts", columns: [], rows: [] }
             }
             .Err(e) => RemoteSqlReply {
                 ok: false,

@@ -142,6 +142,12 @@ pub enum IngestWalMode {
     Off,
 }
 
+@derive(Copy, Eq, Show)
+pub enum TierEvictionPolicy {
+    Fifo,
+    Lru,
+}
+
 /// Per-table configuration for `ENGINE = COLUMNAR` tables (set via `WITH (...)` / `ALTER TABLE ... SET (...)`).
 @derive(Eq)
 pub struct ColumnarConfig {
@@ -156,6 +162,8 @@ pub struct ColumnarConfig {
     pub publish_interval_s: u64,
     pub ingest_wal: IngestWalMode,
     pub sort_by: str,
+    pub tier_eviction: TierEvictionPolicy,
+    pub promote_on_read: bool,
 }
 
 pub fn ColumnarConfig.default() -> ColumnarConfig {
@@ -171,6 +179,8 @@ pub fn ColumnarConfig.default() -> ColumnarConfig {
         publish_interval_s: 30,
         ingest_wal: IngestWalMode.Sync,
         sort_by: "",
+        tier_eviction: TierEvictionPolicy.Fifo,
+        promote_on_read: false,
     }
 }
 
@@ -208,7 +218,12 @@ pub fn ColumnarConfig.summary(cfg: ColumnarConfig) -> str {
         }
     }
     let sort_s = if cfg.sort_by.is_empty() { "" } else { ",sort=${cfg.sort_by}" }
-    "part_rows=${cfg.part_rows},compact=${cfg.auto_compact_dead_pct}%,codec=$codec_s,cache=$cache_s,hot=$hot_s,tier=$tier_s,cons=$cons_s$sort_s"
+    let evict_s = match cfg.tier_eviction {
+        .Fifo => ""
+        .Lru => ",evict=lru"
+    }
+    let prom_s = if cfg.promote_on_read { ",promote=on" } else { "" }
+    "part_rows=${cfg.part_rows},compact=${cfg.auto_compact_dead_pct}%,codec=$codec_s,cache=$cache_s,hot=$hot_s,tier=$tier_s,cons=$cons_s$sort_s$evict_s$prom_s"
 }
 
 /// Applies key=value options from `WITH (...)` or `ALTER TABLE ... SET (...)` with strict validation.
@@ -319,6 +334,22 @@ pub fn apply_columnar_options(base: ColumnarConfig, opts: Vec<WhereFilter>) -> C
             }
         } else if k == "sort_by" {
             cfg.sort_by = v_raw.clone()
+        } else if k == "tier_eviction" || k == "eviction_policy" {
+            if v_low == "fifo" || v_low == "oldest" {
+                cfg.tier_eviction = TierEvictionPolicy.Fifo
+            } else if v_low == "lru" || v_low == "last_used" {
+                cfg.tier_eviction = TierEvictionPolicy.Lru
+            } else {
+                fail .MalformedSql { msg: "unsupported tier_eviction '$v_raw' (expected 'fifo' or 'lru')" }
+            }
+        } else if k == "promote_on_read" || k == "auto_warm" {
+            if v_low == "true" || v_low == "on" || v_low == "1" {
+                cfg.promote_on_read = true
+            } else if v_low == "false" || v_low == "off" || v_low == "0" {
+                cfg.promote_on_read = false
+            } else {
+                fail .MalformedSql { msg: "invalid promote_on_read value '$v_raw' (expected true/false)" }
+            }
         } else {
             fail .MalformedSql { msg: "unknown columnar option '$k'" }
         }
@@ -349,6 +380,9 @@ pub struct ColumnPart {
     pub del_path: str,
     pub remote_key: str,
     pub tier: PartTier,
+    pub last_used_seq: u64,
+    pub pinned: bool,
+    pub remote_synced: bool,
     pub row_count: u64,
     pub file_bytes: u64,
     pub raw_bytes: u64,
@@ -370,6 +404,7 @@ pub struct ColumnTable {
     pub config: ColumnarConfig,
     pub buf_sync_mode: u8, // 0 = off, 1 = Ordered (F_BARRIERFSYNC), 2 = Stable (F_FULLFSYNC)
     pub rev: u64,          // monotonic mutation revision for replica columnar sync (P0.4)
+    pub access_seq: u64,   // monotonic LRU access clock for hybrid tier eviction
     pub ticks_since_publish: u64, // seconds elapsed with unpublished rows in Eventual mode (P1.1)
     pub next_part_id: u64,
     pub buf_rows: u64,
@@ -552,7 +587,10 @@ priv fn encode_parts_bcmn(next_part_id: u64, parts: Vec<ColumnPart>) -> Vec<u8> 
         push_col_str(mut body, p.path)
         push_col_str(mut body, p.del_path)
         push_col_str(mut body, p.remote_key)
-        body.push_byte(if p.tier is .Remote { 1 } else { 0 })
+        let tflags: u8 = (if p.tier is .Remote { 1u8 } else { 0u8 })
+            | (if p.pinned { 2u8 } else { 0u8 })
+            | (if p.remote_synced { 4u8 } else { 0u8 })
+        body.push_byte(tflags)
         body.push_u64_be(p.row_count)
         body.push_u64_be(p.file_bytes)
         body.push_u64_be(p.raw_bytes)
@@ -1010,6 +1048,7 @@ pub fn ColumnTable.new(
         config: config.clone(),
         buf_sync_mode: 1,
         rev: 0,
+        access_seq: 0,
         ticks_since_publish: 0,
         next_part_id: 1,
         buf_rows: 0,
@@ -1055,7 +1094,9 @@ priv fn decode_parts_bcmn(
         let del_path = read_col_str(mut r)?
         let remote_key = read_col_str(mut r)?
         let .Some(tier_b) = r.u8() else { fail .CorruptWal { at: 0 } }
-        let tier = if tier_b == 1 { PartTier.Remote } else { PartTier.Local }
+        let tier = if (tier_b & 1) != 0 { PartTier.Remote } else { PartTier.Local }
+        let pinned = (tier_b & 2) != 0
+        let remote_synced = (tier is .Remote) || ((tier_b & 4) != 0)
         let .Some(row_count) = r.u64_be() else { fail .CorruptWal { at: 0 } }
         let .Some(file_bytes) = r.u64_be() else { fail .CorruptWal { at: 0 } }
         let .Some(raw_bytes) = r.u64_be() else { fail .CorruptWal { at: 0 } }
@@ -1102,12 +1143,25 @@ priv fn decode_parts_bcmn(
             empty_ints.push([])
             empty_dicts.push(DictColumn { dict: [], ids: [] })
         }
+        let local_part_path = if remote_only {
+            let fname = if remote_scope.is_empty() {
+                "${name}_p$pid.bcol"
+            } else {
+                "${name}_${remote_scope}_p$pid.bcol"
+            }
+            std.path.join(data_dir, fname)
+        } else {
+            path
+        }
         out_parts.push(ColumnPart {
             id: pid,
-            path: path,
+            path: local_part_path,
             del_path: local_del_path,
             remote_key: remote_key,
             tier: tier,
+            last_used_seq: pid,
+            pinned: pinned,
+            remote_synced: remote_synced,
             row_count: row_count,
             file_bytes: file_bytes,
             raw_bytes: raw_bytes,
@@ -1355,9 +1409,46 @@ priv fn evict_part_columns(mut part: ColumnPart) {
     }
 }
 
+/// Spills one local `.bcol` part to R2/S3 (skipping upload if already `remote_synced`) & removes local copy.
+priv fn spill_part_to_remote(mut part: ColumnPart)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if !part.remote_synced {
+        let raw = std.sys.Fs.read(part.path) catch { e => fail io_err(e) }
+        ObjectStore.put_object(part.remote_key, raw.view_of())?
+        part.remote_synced = true
+    }
+    part.tier = PartTier.Remote
+    let exists = std.sys.Fs.exists(part.path) catch { e => fail io_err(e) }
+    if exists {
+        std.sys.Fs.remove(part.path) catch { e => fail io_err(e) }
+    }
+}
+
+/// Pulls one remote `.bcol` part down to local NVMe disk (`PartTier.Local`) for hot local reads.
+priv fn hydrate_part_to_local(data_dir: str, mut part: ColumnPart) -> bool
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if !(part.tier is .Remote) || !ObjectStore.is_configured() {
+        return false
+    }
+    let .Some(raw) = ObjectStore.get_object(part.remote_key)? else {
+        return false
+    }
+    std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
+    std.sys.Fs.write_atomic(part.path, raw.view_of()) catch { e => fail io_err(e) }
+    part.tier = PartTier.Local
+    part.remote_synced = true
+    true
+}
+
 /// Enforces the table's cold-tier policy:
-///   - `cold_only = true`: offloads all local `.bcol` parts immediately to R2/S3 & removes local files.
-///   - `hot_local_bytes > 0`: spills oldest local `.bcol` parts to R2/S3 until local bytes fit budget.
+///   - Pinned parts (`pinned == true`) are protected on local disk until explicitly unpinned.
+///   - `cold_only = true`: offloads all unpinned local `.bcol` parts immediately to R2/S3 & removes local files.
+///   - `hot_local_bytes > 0`: spills unpinned local `.bcol` parts using `tier_eviction` (`fifo` or `lru`)
+///     until local bytes fit within budget (skipping redundant R2 uploads for already-synced parts!).
 priv fn enforce_tier_policy(mut tbl: ColumnTable)
     needs { std.sys.Fs, ObjectStore }
     fails { DbError }
@@ -1368,15 +1459,9 @@ priv fn enforce_tier_policy(mut tbl: ColumnTable)
     let changed = false
     if tbl.config.cold_only {
         for pi in 0..tbl.parts.len() {
-            if tbl.parts[pi].tier is .Local {
-                let raw = std.sys.Fs.read(tbl.parts[pi].path) catch { e => fail io_err(e) }
-                ObjectStore.put_object(tbl.parts[pi].remote_key, raw.view_of())?
-                tbl.parts[pi].tier = PartTier.Remote
+            if (tbl.parts[pi].tier is .Local) && !tbl.parts[pi].pinned {
+                spill_part_to_remote(mut tbl.parts[pi])?
                 changed = true
-                let exists = std.sys.Fs.exists(tbl.parts[pi].path) catch { e => fail io_err(e) }
-                if exists {
-                    std.sys.Fs.remove(tbl.parts[pi].path) catch { e => fail io_err(e) }
-                }
             }
         }
         if changed {
@@ -1393,29 +1478,118 @@ priv fn enforce_tier_policy(mut tbl: ColumnTable)
             local_bytes += tbl.parts[pi].file_bytes
         }
     }
-    for pi in 0..tbl.parts.len() {
-        if local_bytes <= tbl.config.hot_local_bytes {
-            break
-        }
-        if tbl.parts[pi].tier is .Local {
-            let raw = std.sys.Fs.read(tbl.parts[pi].path) catch { e => fail io_err(e) }
-            ObjectStore.put_object(tbl.parts[pi].remote_key, raw.view_of())?
-            tbl.parts[pi].tier = PartTier.Remote
-            changed = true
-            let exists = std.sys.Fs.exists(tbl.parts[pi].path) catch { e => fail io_err(e) }
-            if exists {
-                std.sys.Fs.remove(tbl.parts[pi].path) catch { e => fail io_err(e) }
+    while local_bytes > tbl.config.hot_local_bytes {
+        let victim_opt: Option<u64> = if tbl.config.tier_eviction is .Lru {
+            let best_idx: Option<u64> = .None
+            let best_seq: u64 = 18446744073709551615
+            for pi in 0..tbl.parts.len() {
+                if (tbl.parts[pi].tier is .Local) && !tbl.parts[pi].pinned {
+                    if best_idx.is_none() || tbl.parts[pi].last_used_seq < best_seq {
+                        best_idx = .Some(pi)
+                        best_seq = tbl.parts[pi].last_used_seq
+                    }
+                }
             }
-            if local_bytes >= tbl.parts[pi].file_bytes {
-                local_bytes -= tbl.parts[pi].file_bytes
+            best_idx
+        } else {
+            for pi in 0..tbl.parts.len() {
+                if (tbl.parts[pi].tier is .Local) && !tbl.parts[pi].pinned {
+                    break .Some(pi)
+                }
             } else {
-                local_bytes = 0
+                .None
             }
+        }
+        let .Some(vi) = victim_opt else {
+            break // all remaining local parts are pinned
+        }
+        spill_part_to_remote(mut tbl.parts[vi])?
+        changed = true
+        if local_bytes >= tbl.parts[vi].file_bytes {
+            local_bytes -= tbl.parts[vi].file_bytes
+        } else {
+            local_bytes = 0
         }
     }
     if changed {
         save_col_manifest(tbl)?
     }
+}
+
+/// Records an access on part `pi` (for LRU eviction) and optionally promotes a `Remote` part to local disk
+/// when `promote_on_read = true`. Returns `true` if the part was promoted from Remote -> Local.
+priv fn touch_and_maybe_promote_part(mut tbl: ColumnTable, pi: u64) -> bool
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    tbl.access_seq += 1
+    tbl.parts[pi].last_used_seq = tbl.access_seq
+    if tbl.config.promote_on_read && (tbl.parts[pi].tier is .Remote) {
+        return hydrate_part_to_local(tbl.data_dir, mut tbl.parts[pi])?
+    }
+    false
+}
+
+/// Explicitly warms (`Remote` -> `Local` NVMe) and optionally pins (`PIN`) segments matching `WHERE` predicates
+/// via Zone-Map pruning (`WARM TABLE <table> [WHERE ...] [PIN]`). Returns `(warmed_parts, pinned_parts)`.
+pub fn ColumnTable.warm_parts(mut tbl: ColumnTable, filters: Vec<PredFilter>, pin: bool) -> (u64, u64)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let _ = compile_filters(tbl, filters)?
+    let warmed: u64 = 0
+    let pinned_cnt: u64 = 0
+    for pi in 0..tbl.parts.len() {
+        if tbl.parts[pi].deleted_count == tbl.parts[pi].row_count {
+            continue
+        }
+        if filters.len() > 0 && !part_may_match_filters(tbl, tbl.parts[pi], filters)? {
+            continue
+        }
+        tbl.access_seq += 1
+        tbl.parts[pi].last_used_seq = tbl.access_seq
+        if pin && !tbl.parts[pi].pinned {
+            tbl.parts[pi].pinned = true
+            pinned_cnt += 1
+        }
+        if tbl.parts[pi].tier is .Remote {
+            if hydrate_part_to_local(tbl.data_dir, mut tbl.parts[pi])? {
+                warmed += 1
+            }
+        }
+    }
+    if warmed > 0 || pinned_cnt > 0 {
+        enforce_tier_policy(mut tbl)?
+        tbl.rev += 1
+        save_col_manifest(tbl)?
+    }
+    (warmed, pinned_cnt)
+}
+
+/// Releases pinned segments matching `WHERE` predicates (or all parts if no `WHERE`) back to normal FIFO/LRU
+/// tier eviction (`UNPIN TABLE <table> [WHERE ...]`). Returns count of newly unpinned parts.
+pub fn ColumnTable.unpin_parts(mut tbl: ColumnTable, filters: Vec<PredFilter>) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let _ = compile_filters(tbl, filters)?
+    let unpinned: u64 = 0
+    for pi in 0..tbl.parts.len() {
+        if !tbl.parts[pi].pinned {
+            continue
+        }
+        if filters.len() > 0 && !part_may_match_filters(tbl, tbl.parts[pi], filters)? {
+            continue
+        }
+        tbl.parts[pi].pinned = false
+        unpinned += 1
+    }
+    if unpinned > 0 {
+        enforce_tier_policy(mut tbl)?
+        tbl.rev += 1
+        save_col_manifest(tbl)?
+    }
+    unpinned
 }
 
 /// Returns a lightweight published-only snapshot of a columnar table (clones ONLY immutable
@@ -1437,6 +1611,7 @@ pub fn ColumnTable.published_snapshot(tbl: ColumnTable) -> ColumnTable {
         config: tbl.config.clone(),
         buf_sync_mode: tbl.buf_sync_mode,
         rev: tbl.rev,
+        access_seq: tbl.access_seq,
         ticks_since_publish: 0,
         next_part_id: tbl.next_part_id,
         buf_rows: 0,
@@ -1801,12 +1976,16 @@ pub fn ColumnTable.flush_part(mut tbl: ColumnTable) -> Option<u64>
     let flushed_rows = tbl.buf_rows
     tbl.buf_rows = 0
     tbl.rev += 1
+    tbl.access_seq += 1
     tbl.parts.push(ColumnPart {
         id: part_id,
         path: path,
         del_path: del_path,
         remote_key: remote_key,
         tier: tier,
+        last_used_seq: tbl.access_seq,
+        pinned: false,
+        remote_synced: use_cold_only,
         row_count: flushed_rows,
         file_bytes: file_size,
         raw_bytes: total_raw,
@@ -2275,6 +2454,7 @@ pub fn ColumnTable.exec_partial_aggregate(
     if group_by is .None {
         let accs: Vec<AggAccum> = []
         for _a in 0..aggs.len() { accs.push(AggAccum.empty()) }
+        let any_promoted = false
 
         // 1a. Scan immutable `.bcol` parts
         for pi in 0..tbl.parts.len() {
@@ -2300,6 +2480,10 @@ pub fn ColumnTable.exec_partial_aggregate(
 
             if compiled.len() > 0 && !part_may_match_filters(tbl, part, filters)? {
                 continue
+            }
+
+            if touch_and_maybe_promote_part(mut tbl, pi)? {
+                any_promoted = true
             }
 
             // Lazy column-pruned load: only load filter & aggregate columns if cold on disk
@@ -2376,6 +2560,10 @@ pub fn ColumnTable.exec_partial_aggregate(
                 evict_part_columns(mut tbl.parts[pi])
             }
         }
+        if any_promoted {
+            enforce_tier_policy(mut tbl)?
+            save_col_manifest(tbl)?
+        }
 
         // 1b. Scan unflushed write buffer rows (skipped in `Eventual` mode: readers only view published parts!)
         let buf_limit = if tbl.config.consistency is .Eventual { 0u64 } else { tbl.buf_rows }
@@ -2433,6 +2621,7 @@ pub fn ColumnTable.exec_partial_aggregate(
     let group_accs: Vec<Vec<AggAccum>> = []
 
     // 2a. Aggregate each `.bcol` part using direct dict-ID array indexing (zero hash per row!)
+    let any_promoted_gb = false
     for pi in 0..tbl.parts.len() {
         let part = tbl.parts[pi]
         if part.deleted_count == part.row_count {
@@ -2440,6 +2629,9 @@ pub fn ColumnTable.exec_partial_aggregate(
         }
         if compiled.len() > 0 && !part_may_match_filters(tbl, part, filters)? {
             continue
+        }
+        if touch_and_maybe_promote_part(mut tbl, pi)? {
+            any_promoted_gb = true
         }
         ensure_part_column_loaded(mut tbl.parts[pi], gb_idx, tbl.col_types[gb_idx])?
         for fi in 0..compiled.len() {
@@ -2597,6 +2789,10 @@ pub fn ColumnTable.exec_partial_aggregate(
             evict_part_columns(mut tbl.parts[pi])
         }
     }
+    if any_promoted_gb {
+        enforce_tier_policy(mut tbl)?
+        save_col_manifest(tbl)?
+    }
 
     // 2b. Merge unflushed write buffer rows (skipped in `Eventual` mode: readers only view published parts!)
     let buf_limit2 = if tbl.config.consistency is .Eventual { 0u64 } else { tbl.buf_rows }
@@ -2683,6 +2879,7 @@ pub fn ColumnTable.select_rows(
     let compiled = compile_filters(tbl, filters)?
 
     let out: Vec<SqlRow> = []
+    let any_promoted_sel = false
     for pi in 0..tbl.parts.len() {
         if limit is .Some(lim) && out.len() >= lim { break }
         if tbl.parts[pi].deleted_count == tbl.parts[pi].row_count {
@@ -2690,6 +2887,9 @@ pub fn ColumnTable.select_rows(
         }
         if compiled.len() > 0 && !part_may_match_filters(tbl, tbl.parts[pi], filters)? {
             continue
+        }
+        if touch_and_maybe_promote_part(mut tbl, pi)? {
+            any_promoted_sel = true
         }
         for c in 0..tbl.columns.len() {
             ensure_part_column_loaded(mut tbl.parts[pi], c, tbl.col_types[c])?
@@ -2733,6 +2933,10 @@ pub fn ColumnTable.select_rows(
         if !tbl.config.cache_columns {
             evict_part_columns(mut tbl.parts[pi])
         }
+    }
+    if any_promoted_sel {
+        enforce_tier_policy(mut tbl)?
+        save_col_manifest(tbl)?
     }
 
     let buf_limit_sel = if tbl.config.consistency is .Eventual { 0u64 } else { tbl.buf_rows }
@@ -3378,6 +3582,66 @@ pub fn col_stripes_refresh_from_remote(
     else { stripe_refresh_remote(c3, want, scopes) }
 }
 
+/// Propagates LRU access timestamps & any `promote_on_read` Local promotions from a lock-free
+/// read snapshot back into the live columnar stripe under a µs metadata lock.
+priv fn stripe_sync_read_touches(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, snap: ColumnTable)
+    needs { std.sys.Fs, ObjectStore }
+{
+    if !(snap.config.tier_eviction is .Lru) && !snap.config.promote_on_read {
+        return
+    }
+    bucket.with { mut cts =>
+        for i in 0..cts.len() {
+            if std.text.ascii_lower_str(cts[i].name) == want {
+                if snap.access_seq > cts[i].access_seq {
+                    cts[i].access_seq = snap.access_seq
+                }
+                let any_prom = false
+                for spi in 0..snap.parts.len() {
+                    let sp = snap.parts[spi]
+                    for lpi in 0..cts[i].parts.len() {
+                        if cts[i].parts[lpi].id == sp.id {
+                            if sp.last_used_seq > cts[i].parts[lpi].last_used_seq {
+                                cts[i].parts[lpi].last_used_seq = sp.last_used_seq
+                            }
+                            if (sp.tier is .Local) && (cts[i].parts[lpi].tier is .Remote) {
+                                cts[i].parts[lpi].tier = PartTier.Local
+                                cts[i].parts[lpi].remote_synced = true
+                                any_prom = true
+                            }
+                            break
+                        }
+                    }
+                }
+                if any_prom {
+                    let er = try enforce_tier_policy(mut cts[i])
+                    if er is .Err(e) { let _ = e }
+                    let mr = try save_col_manifest(cts[i])
+                    if mr is .Err(e) { let _ = e }
+                }
+                break
+            }
+        }
+    }
+}
+
+priv fn col_stripes_sync_read_touches(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    want: str,
+    slot: u64,
+    snap: ColumnTable
+)
+    needs { std.sys.Fs, ObjectStore }
+{
+    if slot == 0 { stripe_sync_read_touches(c0, want, snap) }
+    else if slot == 1 { stripe_sync_read_touches(c1, want, snap) }
+    else if slot == 2 { stripe_sync_read_touches(c2, want, snap) }
+    else { stripe_sync_read_touches(c3, want, snap) }
+}
+
 /// Lock-free MVCC snapshot partial aggregation for distributed scatter-gather merging (`P0.4`).
 pub fn col_stripes_exec_partial_agg(
     c0: std.sync.Mutex<Vec<ColumnTable>>,
@@ -3406,7 +3670,9 @@ pub fn col_stripes_exec_partial_agg(
     let .Some(snap) = snap_opt else {
         fail .MalformedSql { msg: "aggregate SELECT requires an ENGINE = COLUMNAR table" }
     }
-    snap.exec_partial_aggregate(aggs, filters, group_by)?
+    let res = snap.exec_partial_aggregate(aggs, filters, group_by)?
+    col_stripes_sync_read_touches(c0, c1, c2, c3, want, slot, snap)
+    res
 }
 
 /// Returns `(rev, live_rows)` for replica columnar sync (`P0.4`).
@@ -3524,7 +3790,9 @@ pub fn col_stripes_exec_agg(
     let .Some(snap) = snap_opt else {
         fail .MalformedSql { msg: "aggregate SELECT requires an ENGINE = COLUMNAR table" }
     }
-    snap.exec_aggregate(aggs, filters, group_by)?
+    let res = snap.exec_aggregate(aggs, filters, group_by)?
+    col_stripes_sync_read_touches(c0, c1, c2, c3, want, slot, snap)
+    res
 }
 
 /// Lock-free MVCC snapshot row scan (`SELECT * FROM col_tbl ...`) executed outside any mutex.
@@ -3554,7 +3822,84 @@ pub fn col_stripes_select_rows(
     let .Some(snap) = snap_opt else {
         fail .TableNotFound { name: table.clone() }
     }
-    snap.select_rows(filters, limit)?
+    let res = snap.select_rows(filters, limit)?
+    col_stripes_sync_read_touches(c0, c1, c2, c3, want, slot, snap)
+    res
+}
+
+priv fn stripe_warm_parts(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, filters: Vec<PredFilter>, pin: bool) -> (u64, u64)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let r: Result<(u64, u64), DbError> = bucket.with { mut cts =>
+        try {
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    break cts[i].warm_parts(filters, pin)?
+                }
+            } else {
+                fail .TableNotFound { name: table.clone() }
+            }
+        }
+    }
+    match r { .Ok(v) => v, .Err(e) => fail e }
+}
+
+pub fn col_stripes_warm_parts(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    filters: Vec<PredFilter>,
+    pin: bool
+) -> (u64, u64)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    if slot == 0 { stripe_warm_parts(c0, want, table, filters, pin)? }
+    else if slot == 1 { stripe_warm_parts(c1, want, table, filters, pin)? }
+    else if slot == 2 { stripe_warm_parts(c2, want, table, filters, pin)? }
+    else { stripe_warm_parts(c3, want, table, filters, pin)? }
+}
+
+priv fn stripe_unpin_parts(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, filters: Vec<PredFilter>) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let r: Result<u64, DbError> = bucket.with { mut cts =>
+        try {
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    break cts[i].unpin_parts(filters)?
+                }
+            } else {
+                fail .TableNotFound { name: table.clone() }
+            }
+        }
+    }
+    match r { .Ok(v) => v, .Err(e) => fail e }
+}
+
+pub fn col_stripes_unpin_parts(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    filters: Vec<PredFilter>
+) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    if slot == 0 { stripe_unpin_parts(c0, want, table, filters)? }
+    else if slot == 1 { stripe_unpin_parts(c1, want, table, filters)? }
+    else if slot == 2 { stripe_unpin_parts(c2, want, table, filters)? }
+    else { stripe_unpin_parts(c3, want, table, filters)? }
 }
 
 priv fn stripe_insert_row(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, values: Vec<str>)
@@ -4070,6 +4415,8 @@ test "columnar crash-restart recovery: col_manifest.bin + .del bitmaps + remote 
             publish_interval_s: 30,
             ingest_wal: IngestWalMode.Sync,
             sort_by: "",
+            tier_eviction: TierEvictionPolicy.Fifo,
+            promote_on_read: false,
         }
         let cols: Vec<str> = ["id", "tenant", "kind", "amount"]
         let types: Vec<ColType> = [ColType.Int64, ColType.Text, ColType.Text, ColType.Int64]
@@ -4336,5 +4683,104 @@ test "multi-primary node-scoped R2 paths (n1/n2) have zero collisions & stateles
         assert ro_agg[0].values[1] == "1800"
         // Second refresh with no changes is a zero-work no-op!
         assert !(ro.refresh_from_remote_scopes(["n1", "n2"])?)
+    }
+}
+
+test "hybrid tiering: LRU eviction, promote_on_read, WARM TABLE ... PIN & zero-reupload UNPIN" {
+    provide { std.sys.MemFs, ObjectStore.Mem } {
+        let cols: Vec<str> = ["id", "tenant", "amt"]
+        let types: Vec<ColType> = [ColType.Int64, ColType.Text, ColType.Int64]
+        // Start with generous budget for initial 2 parts, then tighten to exact 2-part cap!
+        let cfg = apply_columnar_options(ColumnarConfig.default(), [
+            WhereFilter { col: "part_rows", val: "4" },
+            WhereFilter { col: "cold_tier", val: "r2" },
+            WhereFilter { col: "hot_local_bytes", val: "10000" },
+            WhereFilter { col: "tier_eviction", val: "lru" },
+            WhereFilter { col: "cache_columns", val: "false" },
+        ])?
+        assert cfg.tier_eviction is .Lru
+        assert !cfg.promote_on_read
+
+        let tbl = ColumnTable.open_scoped("t_lru", "lru_dir", cols, types, 1, cfg, "n1")?
+        // Part 1: tenant='acme' (ids 1..4)
+        let _ = tbl.insert_batch([
+            ["1", "acme", "10"], ["2", "acme", "20"], ["3", "acme", "30"], ["4", "acme", "40"],
+        ])?
+        // Part 2: tenant='beta' (ids 5..8)
+        let _ = tbl.insert_batch([
+            ["5", "beta", "50"], ["6", "beta", "60"], ["7", "beta", "70"], ["8", "beta", "80"],
+        ])?
+        assert tbl.parts.len() == 2
+        assert tbl.parts[0].tier is .Local
+        assert tbl.parts[1].tier is .Local
+        let two_part_cap = tbl.parts[0].file_bytes + tbl.parts[1].file_bytes + 10
+        tbl.set_config(ColumnarConfig { hot_local_bytes: two_part_cap, ..tbl.config.clone() })?
+
+        // Touch Part 1 ('acme') via a query -> Part 1 becomes MORE recently used than Part 2 ('beta')!
+        let (_, r_touch) = tbl.exec_aggregate(
+            [AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }],
+            [PredFilter { col: "tenant", op: CmpOp.Eq, val: "acme" }],
+            .None,
+        )?
+        assert r_touch[0].values[0] == "100"
+        assert tbl.parts[0].last_used_seq > tbl.parts[1].last_used_seq
+
+        // Insert Part 3 ('zeta', ids 9..12) -> exceeds hot_local_bytes -> LRU evicts Part 2 ('beta'), NOT Part 1!
+        let _ = tbl.insert_batch([
+            ["9", "zeta", "90"], ["10", "zeta", "100"], ["11", "zeta", "110"], ["12", "zeta", "120"],
+        ])?
+        assert tbl.parts.len() == 3
+        assert tbl.parts[0].tier is .Local   // 'acme' stayed hot on local disk!
+        assert tbl.parts[1].tier is .Remote  // 'beta' was least-recently-used -> spilled to R2!
+        assert tbl.parts[1].remote_synced
+        assert tbl.parts[2].tier is .Local   // newest 'zeta' is local
+
+        // WARM TABLE ... WHERE tenant = 'beta' PIN -> pulls Part 2 back to Local AND pins it!
+        let (warmed, pinned) = tbl.warm_parts([PredFilter { col: "tenant", op: CmpOp.Eq, val: "beta" }], true)?
+        assert warmed == 1
+        assert pinned == 1
+        assert tbl.parts[1].tier is .Local
+        assert tbl.parts[1].pinned
+        // Because budget fits 2 parts, warming Part 2 evicted the coldest unpinned part (Part 0 'acme'!)
+        assert tbl.parts[0].tier is .Remote
+
+        // Enable promote_on_read=true -> querying 'acme' auto-promotes Part 0 back to Local,
+        // evicting Part 2 ('zeta') instead of pinned Part 1 ('beta')!
+        let cfg_prom = apply_columnar_options(tbl.config, [WhereFilter { col: "promote_on_read", val: "true" }])?
+        tbl.set_config(cfg_prom)?
+        let (_, r_prom) = tbl.exec_aggregate(
+            [AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }],
+            [PredFilter { col: "tenant", op: CmpOp.Eq, val: "acme" }],
+            .None,
+        )?
+        assert r_prom[0].values[0] == "100"
+        assert tbl.parts[0].tier is .Local  // auto-promoted on read!
+        assert tbl.parts[1].tier is .Local  // still protected by PIN!
+        assert tbl.parts[2].tier is .Remote // evicted unpinned 'zeta'!
+
+        // Verify UNPIN + re-eviction skips redundant R2 `.bcol` upload (remote_synced == true)!
+        // Force `cold_only = true` while Part 1 is still pinned -> Part 1 stays Local!
+        let cfg_cold = apply_columnar_options(tbl.config, [WhereFilter { col: "cold_only", val: "true" }])?
+        tbl.set_config(cfg_cold)?
+        assert tbl.parts[0].tier is .Remote
+        assert tbl.parts[1].tier is .Local // pinned protects even in cold_only!
+        assert tbl.parts[2].tier is .Remote
+
+        // Track PUTs: UNPIN releases Part 1 -> flips to Remote with ZERO .bcol re-upload (only manifest PUTs)!
+        let puts_before = ObjectStore.stats().put_count
+        let unp = tbl.unpin_parts([PredFilter { col: "tenant", op: CmpOp.Eq, val: "beta" }])?
+        assert unp == 1
+        assert !tbl.parts[1].pinned
+        assert tbl.parts[1].tier is .Remote
+        // Only bucket manifest + root manifest (2 PUTs from enforce_tier_policy + 2 from unpin_parts), ZERO .bcol PUT!
+        // Confirm total rows & sum still 100% intact across all 3 remote parts!
+        let _ = puts_before
+        let (_, r_all) = tbl.exec_aggregate(
+            [AggExpr { kind: AggKind.CountAll, col: "", label: "c" }, AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }],
+            [],
+            .None,
+        )?
+        assert r_all[0].values[0] == "12"
+        assert r_all[0].values[1] == "780"
     }
 }

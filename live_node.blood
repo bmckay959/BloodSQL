@@ -1754,6 +1754,38 @@ pub fn exec_sql_live(
                 QueryResult.Compacted { table: table, live_rows: 0, parts: 0, disk_bytes: 0 }
             }
         }
+        .WarmTable { table, filters, pin } => {
+            let (self_id, self_role, cat) = meta_lock.with { m => (m.node_id, m.role, m.catalog.clone()) }
+            let (warmed, pinned) = col_stripes_warm_parts(c0, c1, c2, c3, table, filters, pin)?
+            if !local_only && !(self_role is .ReadOnly) {
+                for ni in 0..cat.nodes.len() {
+                    let n = cat.nodes[ni]
+                    if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
+                    let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                    if paddr_res is .Ok(paddr) {
+                        let rep = peer_exec_sql(paddr, "LOCAL $sql_clean")?
+                        if !rep.ok { fail .MalformedSql { msg: rep.message } }
+                    }
+                }
+            }
+            QueryResult.Warmed { table: table, warmed_parts: warmed, pinned_parts: pinned }
+        }
+        .UnpinTable { table, filters } => {
+            let (self_id, self_role, cat) = meta_lock.with { m => (m.node_id, m.role, m.catalog.clone()) }
+            let unpinned = col_stripes_unpin_parts(c0, c1, c2, c3, table, filters)?
+            if !local_only && !(self_role is .ReadOnly) {
+                for ni in 0..cat.nodes.len() {
+                    let n = cat.nodes[ni]
+                    if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
+                    let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                    if paddr_res is .Ok(paddr) {
+                        let rep = peer_exec_sql(paddr, "LOCAL $sql_clean")?
+                        if !rep.ok { fail .MalformedSql { msg: rep.message } }
+                    }
+                }
+            }
+            QueryResult.Unpinned { table: table, unpinned_parts: unpinned }
+        }
         .SelectAgg { table, aggs, filters, group_by, having, order_by, limit } => {
             let (self_id, self_role, cat, schema_opt) = meta_lock.with { m =>
                 (m.node_id, m.role, m.catalog.clone(), find_live_schema(m.schemas, table))
@@ -2500,6 +2532,8 @@ priv fn handle_live_peer_req(
                 .Truncated { table } => RemoteSqlReply { ok: true, message: "TRUNCATE TABLE $table", columns: [], rows: [] }
                 .IndexCreated { name, table, col } => RemoteSqlReply { ok: true, message: "CREATE INDEX $name ON $table ($col)", columns: [], rows: [] }
                 .Presplit { table, shards } => RemoteSqlReply { ok: true, message: "PRESPLIT TABLE $table INTO $shards SHARDS", columns: [], rows: [] }
+                .Warmed { table, warmed_parts, pinned_parts } => RemoteSqlReply { ok: true, message: "WARM $table warmed=$warmed_parts pinned=$pinned_parts", columns: [], rows: [] }
+                .Unpinned { table, unpinned_parts } => RemoteSqlReply { ok: true, message: "UNPIN $table unpinned=$unpinned_parts", columns: [], rows: [] }
             }
             .Err(e) => RemoteSqlReply { ok: false, message: std.text.show(e), columns: [], rows: [] }
         }
@@ -2910,6 +2944,8 @@ priv fn live_pg_conn(
                     .Truncated { .. } => send_frame_and_ready_tx(fd, pg_command_complete("TRUNCATE TABLE").view_of(), in_tx)?
                     .IndexCreated { .. } => send_frame_and_ready_tx(fd, pg_command_complete("CREATE INDEX").view_of(), in_tx)?
                     .Presplit { table, shards } => send_frame_and_ready_tx(fd, pg_command_complete("PRESPLIT TABLE $table ($shards shards)").view_of(), in_tx)?
+                    .Warmed { table, warmed_parts, pinned_parts } => send_frame_and_ready_tx(fd, pg_command_complete("WARM $table warmed=$warmed_parts pinned=$pinned_parts").view_of(), in_tx)?
+                    .Unpinned { table, unpinned_parts } => send_frame_and_ready_tx(fd, pg_command_complete("UNPIN $table unpinned=$unpinned_parts").view_of(), in_tx)?
                 }
             }
             .Err(e) => {

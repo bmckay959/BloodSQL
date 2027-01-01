@@ -700,6 +700,8 @@ priv fn handle_pg_connection(
                 .ColDeleted { count } => send_frame_and_ready_tx(fd, pg_command_complete("DELETE $count").view_of(), in_tx)?
                 .Flushed { table, parts, disk_bytes, raw_bytes } => send_frame_and_ready_tx(fd, pg_command_complete("FLUSH $table parts=$parts disk=$disk_bytes raw=$raw_bytes").view_of(), in_tx)?
                 .Compacted { table, live_rows, parts, disk_bytes } => send_frame_and_ready_tx(fd, pg_command_complete("COMPACT $table live=$live_rows parts=$parts disk=$disk_bytes").view_of(), in_tx)?
+                .Warmed { table, warmed_parts, pinned_parts } => send_frame_and_ready_tx(fd, pg_command_complete("WARM $table warmed=$warmed_parts pinned=$pinned_parts").view_of(), in_tx)?
+                .Unpinned { table, unpinned_parts } => send_frame_and_ready_tx(fd, pg_command_complete("UNPIN $table unpinned=$unpinned_parts").view_of(), in_tx)?
                 .Rows { columns, rows, .. } => send_rows_and_ready_tx(fd, columns, rows, in_tx)?
                 .TxBegun => send_frame_and_ready_tx(fd, pg_command_complete("BEGIN").view_of(), in_tx)?
                 .TxCommitted { .. } => send_frame_and_ready_tx(fd, pg_command_complete("COMMIT").view_of(), in_tx)?
@@ -1517,6 +1519,14 @@ priv fn exec_sql_parallel(
         .CompactTable { table } => {
             col_stripes_compact(c0, c1, c2, c3, table)?
         }
+        .WarmTable { table, filters, pin } => {
+            let (warmed, pinned) = col_stripes_warm_parts(c0, c1, c2, c3, table, filters, pin)?
+            QueryResult.Warmed { table: table, warmed_parts: warmed, pinned_parts: pinned }
+        }
+        .UnpinTable { table, filters } => {
+            let unpinned = col_stripes_unpin_parts(c0, c1, c2, c3, table, filters)?
+            QueryResult.Unpinned { table: table, unpinned_parts: unpinned }
+        }
         .SelectAgg { table, aggs, filters, group_by, having, order_by, limit } => {
             let .Some(schema) = lookup_schema_cached(mut schema_cache, tables, table) else { fail .TableNotFound { name: table } }
             let is_multi_gb = match group_by { .Some(g) => (try g.find(",")).is_ok(), .None => false }
@@ -2070,6 +2080,8 @@ priv fn handle_pg_conn_parallel(
                 .ColDeleted { count } => send_frame_and_ready_tx(fd, pg_command_complete("DELETE $count").view_of(), in_tx)?
                 .Flushed { table, parts, disk_bytes, raw_bytes } => send_frame_and_ready_tx(fd, pg_command_complete("FLUSH $table parts=$parts disk=$disk_bytes raw=$raw_bytes").view_of(), in_tx)?
                 .Compacted { table, live_rows, parts, disk_bytes } => send_frame_and_ready_tx(fd, pg_command_complete("COMPACT $table live=$live_rows parts=$parts disk=$disk_bytes").view_of(), in_tx)?
+                .Warmed { table, warmed_parts, pinned_parts } => send_frame_and_ready_tx(fd, pg_command_complete("WARM $table warmed=$warmed_parts pinned=$pinned_parts").view_of(), in_tx)?
+                .Unpinned { table, unpinned_parts } => send_frame_and_ready_tx(fd, pg_command_complete("UNPIN $table unpinned=$unpinned_parts").view_of(), in_tx)?
                 .Rows { columns, rows, .. } => send_rows_and_ready_tx(fd, columns, rows, in_tx)?
                 .TxBegun => send_frame_and_ready_tx(fd, pg_command_complete("BEGIN").view_of(), in_tx)?
                 .TxCommitted { .. } => send_frame_and_ready_tx(fd, pg_command_complete("COMMIT").view_of(), in_tx)?

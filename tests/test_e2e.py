@@ -380,6 +380,18 @@ def test_real_http_s3_and_pitr_restore(tmp: str):
         assert pg_query(c, "SELECT COUNT(*), SUM(amt) FROM cold_ev WHERE tenant = 'acme'")[1] == [["2", "300"]]
         assert s3_state.range_gets == r1, f"expected LRU cache hit (0 new Range GETs), got {s3_state.range_gets} vs {r1}"
 
+        # WARM TABLE ... WHERE ... PIN pulls remote segment onto local disk (local_bytes > 0), UNPIN releases it back to R2!
+        assert pg_query(c, "ALTER TABLE cold_ev SET (tier_eviction = 'lru')")[3] is None
+        _, _, wtag, werr = pg_query(c, "WARM TABLE cold_ev WHERE tenant = 'acme' PIN")
+        assert werr is None and "warmed=1 pinned=1" in (wtag or ""), (wtag, werr)
+        st_warm = [r for r in pg_query(c, "SHOW STORAGE")[1] if r[0] == "cold_ev"][0]
+        assert int(st_warm[6]) > 0 and int(st_warm[7]) == 0, f"expected local_bytes>0 after WARM PIN, got {st_warm}"
+        assert pg_query(c, "SELECT COUNT(*), SUM(amt) FROM cold_ev WHERE tenant = 'acme'")[1] == [["2", "300"]]
+        _, _, utag, uerr = pg_query(c, "UNPIN TABLE cold_ev WHERE tenant = 'acme'")
+        assert uerr is None and "unpinned=1" in (utag or ""), (utag, uerr)
+        st_unpin = [r for r in pg_query(c, "SHOW STORAGE")[1] if r[0] == "cold_ev"][0]
+        assert int(st_unpin[6]) == 0 and int(st_unpin[7]) > 0, f"expected local_bytes==0 after UNPIN in cold_only, got {st_unpin}"
+
         # PITR Backup over HTTP S3 + CLI `bloodsql restore` into empty directory!
         _, _, btag, berr = pg_query(c, "BACKUP PITR")
         assert berr is None and "BACKUP PITR" in (btag or ""), (btag, berr)

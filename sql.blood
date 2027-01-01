@@ -74,6 +74,8 @@ pub enum SqlStmt {
     Delete { table: str, filters: Vec<PredFilter> },
     FlushTable { table: str },
     CompactTable { table: str },
+    WarmTable { table: str, filters: Vec<PredFilter>, pin: bool },
+    UnpinTable { table: str, filters: Vec<PredFilter> },
     Begin,
     Commit,
     Rollback,
@@ -94,6 +96,8 @@ pub enum QueryResult {
     ColDeleted { count: u64 },
     Flushed { table: str, parts: u64, disk_bytes: u64, raw_bytes: u64 },
     Compacted { table: str, live_rows: u64, parts: u64, disk_bytes: u64 },
+    Warmed { table: str, warmed_parts: u64, pinned_parts: u64 },
+    Unpinned { table: str, unpinned_parts: u64 },
     Rows { columns: Vec<str>, rows: Vec<SqlRow>, served_by: Vec<NodeId> },
     TxBegun,
     TxCommitted { writes: u64 },
@@ -471,6 +475,46 @@ pub fn parse_sql(input: str) -> SqlStmt fails { DbError } {
             fail .MalformedSql { msg: "missing table name in COMPACT TABLE" }
         }
         return SqlStmt.CompactTable { table: table }
+    }
+
+    if lower.starts_with("warm table ") {
+        let rest_raw = clean[11..clean.len()].trim()
+        let rl_raw = std.text.ascii_lower_str(rest_raw)
+        let (pin, rest) = if rl_raw.ends_with(" pin") {
+            (true, rest_raw[0..rest_raw.len() - 4].trim())
+        } else {
+            (false, rest_raw)
+        }
+        let rl = std.text.ascii_lower_str(rest)
+        let (tname, filters): (str, Vec<PredFilter>) = if (try rl.find(" where ")) is .Ok(wpos) {
+            let tn = rest[0..wpos].trim().clone()
+            let wclause = rest[wpos + 7..rest.len()].trim()
+            let fs = parse_and_preds(wclause)?
+            (tn, fs)
+        } else {
+            (rest.clone(), [])
+        }
+        if tname.is_empty() {
+            fail .MalformedSql { msg: "missing table name in WARM TABLE" }
+        }
+        return SqlStmt.WarmTable { table: tname, filters: filters, pin: pin }
+    }
+
+    if lower.starts_with("unpin table ") {
+        let rest = clean[12..clean.len()].trim()
+        let rl = std.text.ascii_lower_str(rest)
+        let (tname, filters): (str, Vec<PredFilter>) = if (try rl.find(" where ")) is .Ok(wpos) {
+            let tn = rest[0..wpos].trim().clone()
+            let wclause = rest[wpos + 7..rest.len()].trim()
+            let fs = parse_and_preds(wclause)?
+            (tn, fs)
+        } else {
+            (rest.clone(), [])
+        }
+        if tname.is_empty() {
+            fail .MalformedSql { msg: "missing table name in UNPIN TABLE" }
+        }
+        return SqlStmt.UnpinTable { table: tname, filters: filters }
     }
 
     if lower.starts_with("drop table ") {
@@ -1242,6 +1286,33 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                         live_rows: st.total_rows,
                         parts: st.part_count,
                         disk_bytes: st.disk_bytes,
+                    }
+                }
+            }
+            fail .TableNotFound { name: table }
+        }
+        .WarmTable { table, filters, pin } => {
+            let want = std.text.ascii_lower_str(table)
+            for i in 0..db.col_tables.len() {
+                if std.text.ascii_lower_str(db.col_tables[i].name) == want {
+                    let (warmed, pinned) = db.col_tables[i].warm_parts(filters, pin)?
+                    return QueryResult.Warmed {
+                        table: db.col_tables[i].name.clone(),
+                        warmed_parts: warmed,
+                        pinned_parts: pinned,
+                    }
+                }
+            }
+            fail .TableNotFound { name: table }
+        }
+        .UnpinTable { table, filters } => {
+            let want = std.text.ascii_lower_str(table)
+            for i in 0..db.col_tables.len() {
+                if std.text.ascii_lower_str(db.col_tables[i].name) == want {
+                    let unpinned = db.col_tables[i].unpin_parts(filters)?
+                    return QueryResult.Unpinned {
+                        table: db.col_tables[i].name.clone(),
+                        unpinned_parts: unpinned,
                     }
                 }
             }

@@ -173,7 +173,10 @@ pub fn encode_schemas_into(mut b: std.bytes.Bytes, schemas: Vec<TableSchema>) {
             .S3 => 2
         }
         b.push_byte(tier_b)
-        b.push_byte(if s.col_config.cold_only { 1 } else { 0 })
+        let cf_b: u8 = (if s.col_config.cold_only { 1u8 } else { 0u8 })
+            | (if s.col_config.tier_eviction is .Lru { 2u8 } else { 0u8 })
+            | (if s.col_config.promote_on_read { 4u8 } else { 0u8 })
+        b.push_byte(cf_b)
         b.push_byte(if s.col_config.consistency is .Eventual { 1 } else { 0 })
         b.push_u64_be(s.col_config.publish_interval_s)
         let iw_b: u8 = match s.col_config.ingest_wal {
@@ -238,11 +241,13 @@ pub fn decode_schemas_from(mut r: std.bytes.Reader) -> Vec<TableSchema> fails { 
             cache_columns: cache_b != 0,
             hot_local_bytes: hot_bytes,
             cold_tier: if tier_b == 1 { ColdTierMode.R2 } else if tier_b == 2 { ColdTierMode.S3 } else { ColdTierMode.None },
-            cold_only: cold_only_b != 0,
+            cold_only: (cold_only_b & 1) != 0,
             consistency: if cons_b == 1 { ColumnConsistency.Eventual } else { ColumnConsistency.Strong },
             publish_interval_s: pub_s,
             ingest_wal: if iw_b == 1 { IngestWalMode.Batched } else if iw_b == 2 { IngestWalMode.Off } else { IngestWalMode.Sync },
             sort_by: sort_by,
+            tier_eviction: if (cold_only_b & 2) != 0 { TierEvictionPolicy.Lru } else { TierEvictionPolicy.Fifo },
+            promote_on_read: (cold_only_b & 4) != 0,
         }
         let .Some(ccount) = r.u32_be() else { fail .CorruptWal { at: 0 } }
         let cols: Vec<str> = []
@@ -628,6 +633,8 @@ test "schemas.bin atomic persistence survives restart" {
             publish_interval_s: 45,
             ingest_wal: IngestWalMode.Batched,
             sort_by: "tenant,id",
+            tier_eviction: TierEvictionPolicy.Lru,
+            promote_on_read: true,
         }
         let schemas: Vec<TableSchema> = [
             TableSchema {
