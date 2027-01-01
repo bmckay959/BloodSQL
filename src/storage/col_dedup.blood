@@ -66,7 +66,7 @@ pub fn ColumnTable.has_dirty_dedup_parts(tbl: ColumnTable) -> bool {
         return true
     }
     for pi in 0..tbl.parts.len() {
-        if !tbl.parts[pi].dedup_clean && tbl.parts[pi].deleted_count < tbl.parts[pi].row_count {
+        if !tbl.parts[pi].dedup_clean && tbl.parts[pi].live_count > 0 {
             return true
         }
     }
@@ -370,7 +370,7 @@ pub fn compute_part_dedup_suspects(
     let suspects: Vec<u64> = []
     for pi in 0..tbl.parts.len() {
         let old_p = tbl.parts[pi]
-        if old_p.id == new_part.id || old_p.deleted_count == old_p.row_count {
+        if old_p.id == new_part.id || old_p.live_count == 0 {
             continue
         }
         // Layer 1: Multi-column Zone-Map range intersection (O(1), zero I/O!)
@@ -411,12 +411,12 @@ pub fn compute_dirty_shadow_masks(mut tbl: ColumnTable) -> Map<u64, Vec<bool>>
         pid_to_pi.insert(tbl.parts[pi].id, pi)
     }
     for pi in 0..tbl.parts.len() {
-        if !tbl.parts[pi].dedup_clean && tbl.parts[pi].deleted_count < tbl.parts[pi].row_count {
+        if !tbl.parts[pi].dedup_clean && tbl.parts[pi].live_count > 0 {
             if !active_pis.contains(pi) { active_pis.push(pi) }
             for si in 0..tbl.parts[pi].dedup_suspects.len() {
                 let spid = tbl.parts[pi].dedup_suspects[si]
                 if pid_to_pi.lookup(spid) is .Some(spi) {
-                    if tbl.parts[spi].deleted_count < tbl.parts[spi].row_count && !active_pis.contains(spi) {
+                    if tbl.parts[spi].live_count > 0 && !active_pis.contains(spi) {
                         active_pis.push(spi)
                     }
                 }
@@ -434,7 +434,7 @@ pub fn compute_dirty_shadow_masks(mut tbl: ColumnTable) -> Map<u64, Vec<bool>>
         // Any flushed part whose Bloom hits (or that has no Bloom) may overlap the hot write buffer
         for pi in 0..tbl.parts.len() {
             let p = tbl.parts[pi]
-            if p.deleted_count == p.row_count { continue }
+            if p.live_count == 0 { continue }
             if tbl.config.dedup_bloom && p.dedup_bloom_bits.len() > 0 && buf_hashes.len() > 0 {
                 if !bloom_any_hash_hits(buf_hashes, p.dedup_bloom_bits) {
                     continue
@@ -480,7 +480,7 @@ pub fn compute_dirty_shadow_masks(mut tbl: ColumnTable) -> Map<u64, Vec<bool>>
         let pi = active_pis[ai]
         let part = tbl.parts[pi]
         let has_del = part.deleted_count > 0
-        for row in 0..part.row_count {
+        for row in 0..part.total_rows() {
             if has_del && part.deleted[row] { continue }
             let k = dedup_part_key(part, tbl.col_types, key_idxs, row)
             let v = dedup_part_version(part, tbl.col_types, ver_opt, row)
@@ -497,7 +497,7 @@ pub fn compute_dirty_shadow_masks(mut tbl: ColumnTable) -> Map<u64, Vec<bool>>
                     }
                     let mask = match shadows.lookup(lose_pi) {
                         .Some(m) => m
-                        .None => Vec.filled(tbl.parts[lose_pi].row_count, false)
+                        .None => Vec.filled(tbl.parts[lose_pi].total_rows(), false)
                     }
                     mask[lose_row] = true
                     shadows.insert(lose_pi, mask)
@@ -522,7 +522,7 @@ pub fn compute_dirty_shadow_masks(mut tbl: ColumnTable) -> Map<u64, Vec<bool>>
                     } else {
                         (buf_slot, row)
                     }
-                    let mask_len = if lose_pi == buf_slot { tbl.buf_rows } else { tbl.parts[lose_pi].row_count }
+                    let mask_len = if lose_pi == buf_slot { tbl.buf_rows } else { tbl.parts[lose_pi].total_rows() }
                     let mask = match shadows.lookup(lose_pi) {
                         .Some(m) => m
                         .None => Vec.filled(mask_len, false)
@@ -564,13 +564,13 @@ pub fn ColumnTable.deduplicate_parts(mut tbl: ColumnTable, force_full: bool) -> 
     if force_full {
         // Include any dirty parts + any pair of live parts whose dedup_key Zone Maps overlap (or any single part for intra-check)
         for pi in 0..tbl.parts.len() {
-            if tbl.parts[pi].deleted_count == tbl.parts[pi].row_count { continue }
+            if tbl.parts[pi].live_count == 0 { continue }
             if !tbl.parts[pi].dedup_clean {
                 dirty_pis.push(pi)
                 if !active_pis.contains(pi) { active_pis.push(pi) }
             }
             for pj in (pi + 1)..tbl.parts.len() {
-                if tbl.parts[pj].deleted_count == tbl.parts[pj].row_count { continue }
+                if tbl.parts[pj].live_count == 0 { continue }
                 if parts_overlap_on_dedup_zones(tbl.parts[pi], tbl.parts[pj], key_idxs, tbl.col_types) {
                     if !active_pis.contains(pi) { active_pis.push(pi) }
                     if !active_pis.contains(pj) { active_pis.push(pj) }
@@ -579,13 +579,13 @@ pub fn ColumnTable.deduplicate_parts(mut tbl: ColumnTable, force_full: bool) -> 
         }
     } else {
         for pi in 0..tbl.parts.len() {
-            if !tbl.parts[pi].dedup_clean && tbl.parts[pi].deleted_count < tbl.parts[pi].row_count {
+            if !tbl.parts[pi].dedup_clean && tbl.parts[pi].live_count > 0 {
                 dirty_pis.push(pi)
                 if !active_pis.contains(pi) { active_pis.push(pi) }
                 for si in 0..tbl.parts[pi].dedup_suspects.len() {
                     let spid = tbl.parts[pi].dedup_suspects[si]
                     if pid_to_pi.lookup(spid) is .Some(spi) {
-                        if tbl.parts[spi].deleted_count < tbl.parts[spi].row_count && !active_pis.contains(spi) {
+                        if tbl.parts[spi].live_count > 0 && !active_pis.contains(spi) {
                             active_pis.push(spi)
                         }
                     }
@@ -630,7 +630,7 @@ pub fn ColumnTable.deduplicate_parts(mut tbl: ColumnTable, force_full: bool) -> 
         let pi = active_pis[ai]
         let part = tbl.parts[pi]
         let has_del = part.deleted_count > 0
-        for row in 0..part.row_count {
+        for row in 0..part.total_rows() {
             if has_del && part.deleted[row] { continue }
             let k = dedup_part_key(part, tbl.col_types, key_idxs, row)
             let v = dedup_part_version(part, tbl.col_types, ver_opt, row)
@@ -654,17 +654,17 @@ pub fn ColumnTable.deduplicate_parts(mut tbl: ColumnTable, force_full: bool) -> 
         }
     }
 
-    // 3. Apply `.del` bits + update exact `zone.deleted_sum_i64` for every modified part!
+    // 3. Apply `.del` bits + balance-transfer `live_count`/`live_sum_i64` -> `deleted_count`/`deleted_sum_i64`!
     let dirty_buckets: Vec<u64> = []
     let mirror = !(tbl.config.cold_tier is .None)
     for ai in 0..active_pis.len() {
         let pi = active_pis[ai]
         if losers_by_part.lookup(pi) is .Some(lrows) && lrows.len() > 0 {
-            let rc = tbl.parts[pi].row_count
+            let rc = tbl.parts[pi].total_rows()
             if tbl.parts[pi].deleted.len() == 0 {
                 tbl.parts[pi].deleted = Vec.filled(rc, false)
             }
-            // Load Int64 columns for this part to keep `deleted_sum_i64` 100% exact!
+            // Load Int64 columns for this part to transfer values cleanly from `live_sum_i64` -> `deleted_sum_i64`!
             for c in 0..tbl.columns.len() {
                 if tbl.col_types[c] is .Int64 {
                     ensure_part_column_loaded(mut tbl.parts[pi], c, ColType.Int64)?
@@ -674,11 +674,13 @@ pub fn ColumnTable.deduplicate_parts(mut tbl: ColumnTable, force_full: bool) -> 
                 let row = lrows[li]
                 if !tbl.parts[pi].deleted[row] {
                     tbl.parts[pi].deleted[row] = true
+                    if tbl.parts[pi].live_count > 0 { tbl.parts[pi].live_count -= 1 }
                     tbl.parts[pi].deleted_count += 1
                     for c in 0..tbl.columns.len() {
                         if tbl.col_types[c] is .Int64 {
                             let iv = tbl.parts[pi].int_cols[c][row]
                             if iv != col_i64_null_sentinel() {
+                                tbl.parts[pi].zones[c].live_sum_i64 -= iv
                                 tbl.parts[pi].zones[c].deleted_sum_i64 += iv
                             }
                         }
@@ -757,7 +759,7 @@ pub fn ColumnTable.purge_soft_deletes(mut tbl: ColumnTable, filters: Vec<PredFil
         let kept_rows: Vec<Vec<str>> = []
         let kept_is_soft_del: Vec<bool> = []
         let part_purged: u64 = 0
-        for row in 0..part.row_count {
+        for row in 0..part.total_rows() {
             let is_del = part.deleted[row]
             let should_purge = if !is_del {
                 false
@@ -853,6 +855,7 @@ pub fn ColumnTable.purge_soft_deletes(mut tbl: ColumnTable, filters: Vec<PredFil
                         if tbl.col_types[c] is .Int64 {
                             let parsed: Option<i64> = try std.num.parse_i64(kept_rows[kr][c].trim())
                             if parsed is .Some(iv) {
+                                repl_part.zones[c].live_sum_i64 -= iv
                                 repl_part.zones[c].deleted_sum_i64 += iv
                             }
                         }
@@ -860,6 +863,7 @@ pub fn ColumnTable.purge_soft_deletes(mut tbl: ColumnTable, filters: Vec<PredFil
                 }
             }
             repl_part.deleted = kept_is_soft_del
+            repl_part.live_count = kept_rows.len() - del_cnt
             repl_part.deleted_count = del_cnt
             save_delete_mask(
                 repl_part.del_path,

@@ -430,6 +430,9 @@ pub fn apply_columnar_options(base: ColumnarConfig, opts: Vec<WhereFilter>) -> C
 }
 
 /// Per-column zone map + file offset inside one `.bcol` part.
+/// `live_sum_i64` and `deleted_sum_i64` are tracked independently:
+///   - Normal live queries read `live_sum_i64` directly (zero math, safe by default!).
+///   - Audit `WITH SOFT_DELETES` queries join them (`z.total_sum_i64() == live_sum_i64 + deleted_sum_i64`).
 @derive(Eq)
 pub struct ColZoneMeta {
     pub col_type: ColType,
@@ -439,14 +442,19 @@ pub struct ColZoneMeta {
     pub raw_len: u64,
     pub min_i64: i64,
     pub max_i64: i64,
-    pub sum_i64: i64,
+    pub live_sum_i64: i64,
     pub deleted_sum_i64: i64,
     pub min_str: str,
     pub max_str: str,
     pub distinct_count: u64,
 }
 
+pub fn ColZoneMeta.total_sum_i64(z: ColZoneMeta) -> i64 {
+    z.live_sum_i64 + z.deleted_sum_i64
+}
+
 /// One immutable columnar part (local NVMe or remote R2/S3) + cached decoded columns + positional delete mask.
+/// `live_count` and `deleted_count` are tracked independently; physical `.bcol` row length is `part.total_rows()`.
 pub struct ColumnPart {
     pub id: u64,
     pub path: str,
@@ -456,7 +464,7 @@ pub struct ColumnPart {
     pub last_used_seq: u64,
     pub pinned: bool,
     pub remote_synced: bool,
-    pub row_count: u64,
+    pub live_count: u64,
     pub file_bytes: u64,
     pub raw_bytes: u64,
     pub zones: Vec<ColZoneMeta>,
@@ -467,6 +475,10 @@ pub struct ColumnPart {
     pub dedup_clean: bool,            // true when guaranteed dedup-clean vs all prior parts
     pub dedup_suspects: Vec<u64>,     // part IDs overlapping this part's Zone Maps & Bloom filter at flush
     pub dedup_bloom_bits: Vec<u8>,    // optional composite-key Bloom filter (~10 bits/row)
+}
+
+pub fn ColumnPart.total_rows(p: ColumnPart) -> u64 {
+    p.live_count + p.deleted_count
 }
 
 /// Mutable write buffer + immutable compressed `.bcol` parts for one `ENGINE = COLUMNAR` table.

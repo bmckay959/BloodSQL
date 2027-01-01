@@ -650,8 +650,10 @@ test "Composite auto-dedup, Bloom suspect pruning, soft-delete audit retention, 
         // Part 2 overlaps Part 0 ONLY (Part 1 'beta' pruned by Zone Maps + Bloom!)
         assert !db.col_tables[0].parts[2].dedup_clean
         assert db.col_tables[0].parts[2].dedup_suspects == [db.col_tables[0].parts[0].id]
-        // Intra-batch loser (ts=200, amt=100) was preserved in Part 2 as a soft delete!
+        // Intra-batch loser (ts=200, amt=100) was preserved in Part 2 as a soft delete; live & deleted tracked independently!
+        assert db.col_tables[0].parts[2].live_count == 1
         assert db.col_tables[0].parts[2].deleted_count == 1
+        assert db.col_tables[0].parts[2].zones[3].live_sum_i64 == 150
         assert db.col_tables[0].parts[2].zones[3].deleted_sum_i64 == 100
 
         // 3. Transparent Merge-on-Read BEFORE running DEDUPLICATE TABLE:
@@ -672,11 +674,13 @@ test "Composite auto-dedup, Bloom suspect pruning, soft-delete audit retention, 
             && rows[1].values == ["200", "100"]
             && rows[2].values == ["300", "150"]
 
-        // 5. Run DEDUPLICATE TABLE: flips `.del` on Part 0's superseded (acme,1,ts=100,amt=10), updates `deleted_sum_i64`!
+        // 5. Run DEDUPLICATE TABLE: balance-transfers Part 0's superseded (acme,1,ts=100,amt=10) from live -> deleted!
         let d_res = db.exec("DEDUPLICATE TABLE orders", 1000)?
         assert d_res is .Deduplicated { parts_cleaned, rows_deleted, .. } && parts_cleaned == 1 && rows_deleted == 1
         assert db.col_tables[0].parts[2].dedup_clean
+        assert db.col_tables[0].parts[0].live_count == 1
         assert db.col_tables[0].parts[0].deleted_count == 1
+        assert db.col_tables[0].parts[0].zones[3].live_sum_i64 == 20
         assert db.col_tables[0].parts[0].zones[3].deleted_sum_i64 == 10
 
         // 6. O(1) Metadata-Only Zone-Map Fast Path EVEN WITH SOFT DELETES!
@@ -714,7 +718,7 @@ test "Composite auto-dedup, Bloom suspect pruning, soft-delete audit retention, 
         )?
         let _ = db.exec("INSERT INTO hard_t VALUES (1, 'acme', 100, 10), (1, 'acme', 200, 50)", 1000)?
         // Intra-batch loser physically stripped at flush!
-        assert db.col_tables[1].parts[0].row_count == 1
+        assert db.col_tables[1].parts[0].live_count == 1 && db.col_tables[1].parts[0].deleted_count == 0
         let _ = db.exec("INSERT INTO hard_t VALUES (1, 'acme', 300, 99), (2, 'acme', 100, 1)", 1000)?
         let _ = db.exec("DEDUPLICATE TABLE hard_t", 1000)?
         let _ = db.exec("COMPACT TABLE hard_t", 1000)?

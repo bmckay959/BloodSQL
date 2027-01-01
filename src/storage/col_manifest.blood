@@ -190,7 +190,8 @@ priv fn encode_bucket_bcmn(next_part_id: u64, parts: Vec<ColumnPart>, target_bid
             | 16u8
             | (if p.dedup_clean { 32u8 } else { 0u8 })
         body.push_byte(tflags)
-        body.push_u64_be(p.row_count)
+        body.push_u64_be(p.live_count)
+        body.push_u64_be(p.deleted_count)
         body.push_u64_be(p.file_bytes)
         body.push_u64_be(p.raw_bytes)
         body.push_u32_be(p.zones.len().to_u32())
@@ -203,7 +204,7 @@ priv fn encode_bucket_bcmn(next_part_id: u64, parts: Vec<ColumnPart>, target_bid
             body.push_u64_be(z.raw_len)
             body.push_u64_be(z.min_i64.to_u64())
             body.push_u64_be(z.max_i64.to_u64())
-            body.push_u64_be(z.sum_i64.to_u64())
+            body.push_u64_be(z.live_sum_i64.to_u64())
             body.push_u64_be(z.deleted_sum_i64.to_u64())
             push_col_str(mut body, z.min_str)
             push_col_str(mut body, z.max_str)
@@ -218,7 +219,7 @@ priv fn encode_bucket_bcmn(next_part_id: u64, parts: Vec<ColumnPart>, target_bid
     let out = std.bytes.Bytes.with_capacity(14 + body.len())
     let magic = bcmn_magic()
     for i in 0..4 { out.push_byte(magic[i]) }
-    out.push_u16_be(2)
+    out.push_u16_be(3)
     out.push_u32_be(crc)
     out.push_u32_be(body.len().to_u32())
     out.push_bytes(body.view_of())
@@ -478,7 +479,12 @@ priv fn decode_parts_bcmn(
         let has_deletes = (tier_b & 8) != 0
         let del_flag_known = (tier_b & 16) != 0
         let dedup_clean = if ver >= 2 { (tier_b & 32) != 0 } else { true }
-        let .Some(row_count) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+        let .Some(count_field) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+        let hdr_del_cnt: u64 = if ver >= 3 {
+            let .Some(dc) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+            dc
+        } else { 0u64 }
+        let phys_row_count: u64 = if ver >= 3 { count_field + hdr_del_cnt } else { count_field }
         let .Some(file_bytes) = r.u64_be() else { fail .CorruptWal { at: 0 } }
         let .Some(raw_bytes) = r.u64_be() else { fail .CorruptWal { at: 0 } }
         let .Some(zcount) = r.u32_be() else { fail .CorruptWal { at: 0 } }
@@ -499,6 +505,8 @@ priv fn decode_parts_bcmn(
             let min_s = read_col_str(mut r)?
             let max_s = read_col_str(mut r)?
             let .Some(distinct_c) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+            let del_sum_i = del_sum_u.to_i64()
+            let live_sum_i = if ver >= 3 { sum_u.to_i64() } else { sum_u.to_i64() - del_sum_i }
             zones.push(ColZoneMeta {
                 col_type: if ct_b == 0 { ColType.Int64 } else { ColType.Text },
                 codec: if cd_b == 0 { CompressionCodec.Zstd } else { CompressionCodec.None },
@@ -507,8 +515,8 @@ priv fn decode_parts_bcmn(
                 raw_len: raw_len,
                 min_i64: min_u.to_i64(),
                 max_i64: max_u.to_i64(),
-                sum_i64: sum_u.to_i64(),
-                deleted_sum_i64: del_sum_u.to_i64(),
+                live_sum_i64: live_sum_i,
+                deleted_sum_i64: del_sum_i,
                 min_str: min_s,
                 max_str: max_s,
                 distinct_count: distinct_c,
@@ -529,11 +537,19 @@ priv fn decode_parts_bcmn(
                 col_del_remote_key(name, remote_scope, pid),
                 try_remote,
                 remote_only,
-                row_count,
+                phys_row_count,
             )?
         } else {
             let empty_del: Vec<bool> = []
             (empty_del, 0)
+        }
+        let eff_del_cnt = if del_cnt > 0 { del_cnt } else { hdr_del_cnt }
+        let live_cnt = if ver >= 3 {
+            count_field
+        } else if phys_row_count >= eff_del_cnt {
+            phys_row_count - eff_del_cnt
+        } else {
+            0u64
         }
         let _ = del_path
         let empty_ints: Vec<Vec<i64>> = []
@@ -561,14 +577,14 @@ priv fn decode_parts_bcmn(
             last_used_seq: pid,
             pinned: pinned,
             remote_synced: remote_synced,
-            row_count: row_count,
+            live_count: live_cnt,
             file_bytes: file_bytes,
             raw_bytes: raw_bytes,
             zones: zones,
             int_cols: empty_ints,
             dict_cols: empty_dicts,
             deleted: del_mask,
-            deleted_count: del_cnt,
+            deleted_count: eff_del_cnt,
             dedup_clean: dedup_clean,
             dedup_suspects: dedup_suspects,
             dedup_bloom_bits: load_part_bloom_opt(data_dir, name, remote_scope, pid, try_remote, remote_only),
@@ -986,7 +1002,7 @@ pub fn ColumnTable.warm_parts(mut tbl: ColumnTable, filters: Vec<PredFilter>, pi
     let warmed: u64 = 0
     let pinned_cnt: u64 = 0
     for pi in 0..tbl.parts.len() {
-        if tbl.parts[pi].deleted_count == tbl.parts[pi].row_count {
+        if tbl.parts[pi].live_count == 0 {
             continue
         }
         if filters.len() > 0 && !part_may_match_filters(tbl, tbl.parts[pi], filters)? {
