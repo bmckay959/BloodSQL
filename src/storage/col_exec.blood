@@ -80,7 +80,7 @@ pub fn ColumnTable.insert_batch(mut tbl: ColumnTable, batch: Vec<Vec<str>>) -> u
     count
 }
 
-/// Direct bulk-ingest + flush path (used by Transfusions): inserts rows into the write buffer,
+/// Direct bulk-ingest + flush path (used by Pipes): inserts rows into the write buffer,
 /// auto-flushing full `.bcol` parts and flushing the remaining tail directly to `.bcol` with ZERO
 /// intermediate `buf.wal` cloning, serialization, or `fsync` (durability comes from atomic `.bcol` + manifest!).
 pub fn ColumnTable.insert_batch_and_flush(mut tbl: ColumnTable, batch: Vec<Vec<str>>) -> u64
@@ -491,7 +491,7 @@ pub fn ColumnTable.flush_part(mut tbl: ColumnTable) -> Option<u64>
     .Some(file_size)
 }
 
-/// Direct Transfusion (`FORMAT = 'bcol'`): validates a pre-built `.bcol` file's magic, CRC32C,
+/// Direct Pipe (`FORMAT = 'bcol'`): validates a pre-built `.bcol` file's magic, CRC32C,
 /// and schema column count, writes/uploads it atomically, and attaches it directly to `tbl.parts`
 /// with ZERO row parsing or Zstd decompression/re-encoding!
 pub fn ColumnTable.attach_raw_bcol(mut tbl: ColumnTable, raw: [u8]) -> u64

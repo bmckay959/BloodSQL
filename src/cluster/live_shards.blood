@@ -23,7 +23,7 @@ pub struct LiveMeta {
     pub metrics_port: u16,
     pub auto_split_bytes: u64,
     pub max_local_disk_pct: u64,
-    pub transfusions: TransfusionState,
+    pub pipes: PipeState,
 }
 
 pub linear struct LiveNode {
@@ -622,7 +622,7 @@ pub fn LiveNode.boot(
         let raft_st = RaftState.new_follower(joined.assigned_id, NodeId { raw: 1 }, joined.catalog, joined.schemas)
         save_raft_state(data_dir, raft_st)?
         let rbac_st = load_rbac_file(data_dir)? ?? RbacState.open_trust()
-        let tf_st = load_transfusion_state(data_dir)?
+        let tf_st = load_pipe_state(data_dir)?
         let meta = LiveMeta {
             node_id: joined.assigned_id,
             role: role,
@@ -639,7 +639,7 @@ pub fn LiveNode.boot(
             metrics_port: 0,
             auto_split_bytes: 0,
             max_local_disk_pct: 70,
-            transfusions: tf_st,
+            pipes: tf_st,
         }
         return LiveNode {
             meta: std.sync.Mutex.new(move meta),
@@ -719,7 +719,7 @@ pub fn LiveNode.boot(
         }
     }
     let rbac_seed = load_rbac_file(data_dir)? ?? RbacState.open_trust()
-    let tf_seed = load_transfusion_state(data_dir)?
+    let tf_seed = load_pipe_state(data_dir)?
     let meta = LiveMeta {
         node_id: n1,
         role: NodeRole.PrimaryCapable,
@@ -736,7 +736,7 @@ pub fn LiveNode.boot(
         metrics_port: 0,
         auto_split_bytes: 0,
         max_local_disk_pct: 70,
-        transfusions: tf_seed,
+        pipes: tf_seed,
     }
     LiveNode {
         meta: std.sync.Mutex.new(move meta),

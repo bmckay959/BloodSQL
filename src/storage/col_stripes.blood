@@ -660,7 +660,7 @@ priv fn stripe_attach_bcol(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, 
     match res { .Ok(v) => v, .Err(e) => fail e }
 }
 
-/// Direct Transfusion: attaches a pre-encoded `.bcol` file directly to a columnar table with zero re-encoding!
+/// Direct Pipe: attaches a pre-encoded `.bcol` file directly to a columnar table with zero re-encoding!
 pub fn col_stripes_attach_bcol(
     c0: std.sync.Mutex<Vec<ColumnTable>>,
     c1: std.sync.Mutex<Vec<ColumnTable>>,
@@ -897,7 +897,7 @@ priv fn stripe_insert_batch_and_flush(bucket: std.sync.Mutex<Vec<ColumnTable>>, 
     match r { .Ok(v) => v, .Err(e) => fail e }
 }
 
-/// Zero-WAL bulk ingest + immediate `.bcol` flush in a single stripe lock acquisition (used by Transfusions).
+/// Zero-WAL bulk ingest + immediate `.bcol` flush in a single stripe lock acquisition (used by Pipes).
 pub fn col_stripes_insert_batch_and_flush(
     c0: std.sync.Mutex<Vec<ColumnTable>>,
     c1: std.sync.Mutex<Vec<ColumnTable>>,

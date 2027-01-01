@@ -607,8 +607,8 @@ def test_presplit_hash_sharding_multi_primary_r2_and_ro_replica(tmp: str):
         srv.shutdown()
 
 
-def test_transfusions_separate_intake_bucket_and_preshard(tmp: str):
-    # Completely separate mock S3 servers: one for DB cold-tier storage, one for external Transfusion intake!
+def test_pipes_separate_intake_bucket_and_preshard(tmp: str):
+    # Completely separate mock S3 servers: one for DB cold-tier storage, one for external Pipe intake!
     data_srv, data_s3_port, _data_s3 = start_mock_s3()
     intake_srv, intake_s3_port, intake_s3 = start_mock_s3()
     pg1, peer1 = free_port(), free_port()
@@ -675,9 +675,9 @@ def test_transfusions_separate_intake_bucket_and_preshard(tmp: str):
                 uploaded += 1
         assert uploaded == 4
 
-        # Create Transfusion pointing to the separate intake bucket + credentials!
+        # Create Pipe pointing to the separate intake bucket + credentials!
         create_tf = (
-            f"CREATE TRANSFUSION ev_pipe INTO tf_ev WITH ("
+            f"CREATE PIPE ev_pipe INTO tf_ev WITH ("
             f"endpoint = 'http://127.0.0.1:{intake_s3_port}', "
             f"bucket = 'intake-bkt', prefix = 'events', region = 'auto', "
             f"access_key = 'intake_ak', secret_key = 'super_secret_intake_key', "
@@ -685,10 +685,10 @@ def test_transfusions_separate_intake_bucket_and_preshard(tmp: str):
             f"poll_interval_s = 60, on_complete = 'delete')"
         )
         _, _, ctag, cerr = pg_query(c1, create_tf)
-        assert cerr is None and "CREATE TRANSFUSION ev_pipe" in (ctag or ""), (ctag, cerr)
+        assert cerr is None and "CREATE PIPE ev_pipe" in (ctag or ""), (ctag, cerr)
 
-        # Trigger immediate zero-hop cluster-wide Transfusion across both node1 and node2!
-        _, _, rtag, rerr = pg_query(c1, "RUN TRANSFUSION ev_pipe")
+        # Trigger immediate zero-hop cluster-wide Pipe across both node1 and node2!
+        _, _, rtag, rerr = pg_query(c1, "RUN PIPE ev_pipe")
         assert rerr is None and "files=4 rows=40" in (rtag or ""), (rtag, rerr)
 
         # Verify exact distributed totals across both Primary nodes
@@ -705,20 +705,20 @@ def test_transfusions_separate_intake_bucket_and_preshard(tmp: str):
                 f"http://127.0.0.1:{intake_s3_port}/intake-bkt/events/shard_0/batch_0001.csv",
                 data=f.read(), method="PUT",
             ), timeout=3).read()
-        _, _, rtag2, rerr2 = pg_query(c1, "RUN TRANSFUSION ev_pipe")
+        _, _, rtag2, rerr2 = pg_query(c1, "RUN PIPE ev_pipe")
         assert rerr2 is None and "files=0 rows=0" in (rtag2 or ""), (rtag2, rerr2)
         assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM tf_ev")[1] == [["40", "8200"]]
 
-        # SHOW TRANSFUSIONS merges stats across node1+node2 and NEVER exposes secret_key!
-        _, tf_rows, _, tf_err = pg_query(c1, "SHOW TRANSFUSIONS")
+        # SHOW PIPES merges stats across node1+node2 and NEVER exposes secret_key!
+        _, tf_rows, _, tf_err = pg_query(c1, "SHOW PIPES")
         assert tf_err is None and len(tf_rows) == 1, (tf_rows, tf_err)
         row_flat = " ".join(str(x) for x in tf_rows[0])
         assert "super_secret_intake_key" not in row_flat, row_flat
         assert tf_rows[0][0] == "ev_pipe" and tf_rows[0][1] == "tf_ev" and tf_rows[0][2] == "intake-bkt", tf_rows[0]
         assert tf_rows[0][6] == "active" and tf_rows[0][9] == "4" and tf_rows[0][11] == "40", tf_rows[0]
 
-        # SHOW TRANSFUSION BATCHES merges per-file batch history across both Primaries!
-        _, b_rows, _, b_err = pg_query(c1, "SHOW TRANSFUSION BATCHES FOR ev_pipe")
+        # SHOW PIPE BATCHES merges per-file batch history across both Primaries!
+        _, b_rows, _, b_err = pg_query(c1, "SHOW PIPE BATCHES FOR ev_pipe")
         assert b_err is None and len(b_rows) == 4, (b_rows, b_err)
         assert sum(int(r[6]) for r in b_rows) == 40 and all(r[5] == "ok" for r in b_rows), b_rows
         assert {r[2] for r in b_rows} == {"node1", "node2"}, b_rows
@@ -731,7 +731,7 @@ def test_transfusions_separate_intake_bucket_and_preshard(tmp: str):
         _, cfg_m = pg_query(c1, "SHOW CONFIG")[0:2]
         assert any(r[1] == "max_local_disk_pct" and r[2] == "99" for r in cfg_m), cfg_m
 
-        # Also verify transparent .csv.zst compressed Transfusion ingest!
+        # Also verify transparent .csv.zst compressed Pipe ingest!
         zst_dir = os.path.join(tmp, "staged_zst")
         zst_csv = os.path.join(tmp, "extra_zst.csv")
         with open(zst_csv, "w") as f:
@@ -749,11 +749,11 @@ def test_transfusions_separate_intake_bucket_and_preshard(tmp: str):
                         f"http://127.0.0.1:{intake_s3_port}/intake-bkt/events/shard_{s_idx}/batch_zst.csv.zst",
                         data=f.read(), method="PUT",
                     ), timeout=3).read()
-        _, _, ztag, zerr = pg_query(c1, "RUN TRANSFUSION ev_pipe")
+        _, _, ztag, zerr = pg_query(c1, "RUN PIPE ev_pipe")
         assert zerr is None and "rows=2" in (ztag or ""), (ztag, zerr)
         assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM tf_ev")[1] == [["42", "11200"]]
 
-        # Direct .bcol Transfusion: grab a real .bcol file produced on disk by node1 and attach it to a fresh table!
+        # Direct .bcol Pipe: grab a real .bcol file produced on disk by node1 and attach it to a fresh table!
         bcol_files = []
         for root, _dirs, files in os.walk(os.path.join(tmp, "tf_n1")):
             for fn in files:
@@ -769,12 +769,12 @@ def test_transfusions_separate_intake_bucket_and_preshard(tmp: str):
         ), timeout=3).read()
         assert pg_query(
             c1,
-            f"CREATE TRANSFUSION bcol_pipe INTO tf_direct WITH ("
+            f"CREATE PIPE bcol_pipe INTO tf_direct WITH ("
             f"endpoint = 'http://127.0.0.1:{intake_s3_port}', bucket = 'intake-bkt', prefix = 'bcol_drop', "
             f"access_key = 'intake_ak', secret_key = 'bcol_sk', format = 'bcol', sharded = 'by_node', "
             f"poll_interval_s = 60, on_complete = 'keep')",
         )[3] is None
-        _, _, btag, berr = pg_query(c1, "RUN TRANSFUSION bcol_pipe")
+        _, _, btag, berr = pg_query(c1, "RUN PIPE bcol_pipe")
         assert berr is None and "files=1" in (btag or ""), (btag, berr)
         direct_cnt = int(pg_query(c1, "SELECT COUNT(*) FROM tf_direct")[1][0][0])
         assert direct_cnt > 0, f"expected rows from direct .bcol attach, got {direct_cnt}"
@@ -790,12 +790,12 @@ def test_transfusions_separate_intake_bucket_and_preshard(tmp: str):
         ), timeout=3).read()
         assert pg_query(
             c1,
-            f"CREATE TRANSFUSION vs_strict_tf INTO tf_vs WITH ("
+            f"CREATE PIPE vs_strict_tf INTO tf_vs WITH ("
             f"endpoint = 'http://127.0.0.1:{intake_s3_port}', bucket = 'intake-bkt', prefix = 'vs_strict', "
             f"format = 'csv', header = true, sharded = 'by_shard', verify_shard = 'strict', poll_interval_s = 60)",
         )[3] is None
-        _, _, _, _ = pg_query(c1, "RUN TRANSFUSION vs_strict_tf")
-        tfs_vs = {r[0]: r for r in pg_query(c1, "SHOW TRANSFUSIONS")[1]}
+        _, _, _, _ = pg_query(c1, "RUN PIPE vs_strict_tf")
+        tfs_vs = {r[0]: r for r in pg_query(c1, "SHOW PIPES")[1]}
         assert tfs_vs["vs_strict_tf"][10] == "1" and "verify_shard=strict" in tfs_vs["vs_strict_tf"][13], tfs_vs["vs_strict_tf"]
         assert tfs_vs["vs_strict_tf"][14] == "strict", tfs_vs["vs_strict_tf"]
         assert pg_query(c1, "SELECT COUNT(*) FROM tf_vs")[1] == [["0"]]
@@ -807,13 +807,13 @@ def test_transfusions_separate_intake_bucket_and_preshard(tmp: str):
         ), timeout=3).read()
         assert pg_query(
             c1,
-            f"CREATE TRANSFUSION vs_reroute_tf INTO tf_vs WITH ("
+            f"CREATE PIPE vs_reroute_tf INTO tf_vs WITH ("
             f"endpoint = 'http://127.0.0.1:{intake_s3_port}', bucket = 'intake-bkt', prefix = 'vs_reroute', "
             f"format = 'csv', header = true, sharded = 'by_shard', poll_interval_s = 60)",
         )[3] is None
-        _, _, rr_tag, rr_err = pg_query(c1, "RUN TRANSFUSION vs_reroute_tf")
+        _, _, rr_tag, rr_err = pg_query(c1, "RUN PIPE vs_reroute_tf")
         assert rr_err is None and "rows=20" in (rr_tag or ""), (rr_tag, rr_err)
-        tfs_rr = {r[0]: r for r in pg_query(c1, "SHOW TRANSFUSIONS")[1]}
+        tfs_rr = {r[0]: r for r in pg_query(c1, "SHOW PIPES")[1]}
         assert tfs_rr["vs_reroute_tf"][14] == "reroute", tfs_rr["vs_reroute_tf"]
         rerouted_n = int(tfs_rr["vs_reroute_tf"][15])
         assert 0 < rerouted_n < 20, f"expected partial auto-reroute to node2, got {rerouted_n}"
@@ -842,8 +842,8 @@ def test_transfusions_separate_intake_bucket_and_preshard(tmp: str):
         assert win_rows[2][0] == "t1" and win_rows[2][2] == "190" and win_rows[2][3] == "1" and win_rows[2][4] == "1000", win_rows
         assert win_rows[3][0] == "t1" and win_rows[3][2] == "170" and win_rows[3][3] == "2", win_rows
 
-        assert pg_query(c1, "DROP TRANSFUSION vs_strict_tf")[3] is None
-        assert pg_query(c1, "DROP TRANSFUSION vs_reroute_tf")[3] is None
+        assert pg_query(c1, "DROP PIPE vs_strict_tf")[3] is None
+        assert pg_query(c1, "DROP PIPE vs_reroute_tf")[3] is None
 
         # Composite Auto-Deduplication + Soft-Delete Audit Retention + PURGE SOFT DELETES across 2 Primaries!
         _, _, _, bad_dd_err = pg_query(
@@ -920,17 +920,17 @@ def test_transfusions_separate_intake_bucket_and_preshard(tmp: str):
         assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM dedup_ev")[1] == [["4", "510"]]
 
         # PAUSE / RESUME / DROP lifecycle
-        assert pg_query(c1, "PAUSE TRANSFUSION ev_pipe")[3] is None
-        tfs_p = {r[0]: r for r in pg_query(c1, "SHOW TRANSFUSIONS")[1]}
+        assert pg_query(c1, "PAUSE PIPE ev_pipe")[3] is None
+        tfs_p = {r[0]: r for r in pg_query(c1, "SHOW PIPES")[1]}
         assert tfs_p["ev_pipe"][6] == "paused", tfs_p
-        assert pg_query(c1, "RESUME TRANSFUSION ev_pipe")[3] is None
-        tfs_r = {r[0]: r for r in pg_query(c1, "SHOW TRANSFUSIONS")[1]}
+        assert pg_query(c1, "RESUME PIPE ev_pipe")[3] is None
+        tfs_r = {r[0]: r for r in pg_query(c1, "SHOW PIPES")[1]}
         assert tfs_r["ev_pipe"][6] == "active", tfs_r
-        assert pg_query(c1, "DROP TRANSFUSION ev_pipe")[3] is None
-        assert pg_query(c1, "DROP TRANSFUSION bcol_pipe")[3] is None
-        assert pg_query(c1, "SHOW TRANSFUSIONS")[1] == []
+        assert pg_query(c1, "DROP PIPE ev_pipe")[3] is None
+        assert pg_query(c1, "DROP PIPE bcol_pipe")[3] is None
+        assert pg_query(c1, "SHOW PIPES")[1] == []
         c1.close()
-        print("[PASS] E2E Suite 5: BloodSQL Transfusions (Separate Intake Bucket, preshard CLI, Zero-Hop 2-Primary CSV, Exactly-Once Ledger, Direct .bcol Attach, Lifecycle)")
+        print("[PASS] E2E Suite 5: BloodSQL Pipes (Separate Intake Bucket, preshard CLI, Zero-Hop 2-Primary CSV, Exactly-Once Ledger, Direct .bcol Attach, Lifecycle)")
     finally:
         for p in procs:
             p.terminate()
@@ -951,7 +951,7 @@ def main():
         test_real_http_s3_and_pitr_restore(tmp)
         test_parallel_node_shards4(tmp)
         test_presplit_hash_sharding_multi_primary_r2_and_ro_replica(tmp)
-        test_transfusions_separate_intake_bucket_and_preshard(tmp)
+        test_pipes_separate_intake_bucket_and_preshard(tmp)
         print("\nALL PERMANENT E2E & MOCK-S3 REGRESSION SUITES PASSED!")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
