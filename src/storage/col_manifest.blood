@@ -164,11 +164,20 @@ priv fn read_col_str(mut r: std.bytes.Reader) -> str fails { DbError } {
     std.bytes.to_str(slice) catch { _ => fail .CorruptWal { at: 0 } }
 }
 
-priv fn encode_parts_bcmn(next_part_id: u64, parts: Vec<ColumnPart>) -> Vec<u8> {
+priv fn encode_bucket_bcmn(next_part_id: u64, parts: Vec<ColumnPart>, target_bid: u64) -> Vec<u8> {
+    let count: u32 = 0
+    for i in 0..parts.len() {
+        if part_manifest_bucket(parts[i].id) == target_bid {
+            count += 1
+        }
+    }
     let body = std.bytes.Bytes.new()
     body.push_u64_be(next_part_id)
-    body.push_u32_be(parts.len().to_u32())
+    body.push_u32_be(count)
     for i in 0..parts.len() {
+        if part_manifest_bucket(parts[i].id) != target_bid {
+            continue
+        }
         let p = parts[i]
         body.push_u64_be(p.id)
         push_col_str(mut body, p.path)
@@ -209,9 +218,8 @@ priv fn encode_parts_bcmn(next_part_id: u64, parts: Vec<ColumnPart>) -> Vec<u8> 
 }
 
 /// P1.3: Two-Level Iceberg-Style Partitioned Manifest Persistence (`"BCML"` root + `manifests/b_<k>.bin`).
-/// When `only_bucket` is `.Some(bid)`, writes ONLY that single 1024-part bucket + tiny root list
-/// for strict `O(1)` publish cost even at 300,000+ parts!
-priv fn save_col_manifest_buckets(tbl: ColumnTable, only_bucket: Option<u64>)
+/// Serializes dirty buckets directly from `tbl.parts` with ZERO `ColumnPart` cloning!
+priv fn save_col_manifest_dirty(tbl: ColumnTable, dirty_buckets: Option<Vec<u64>>)
     needs { std.sys.Fs, ObjectStore }
     fails { DbError }
 {
@@ -228,19 +236,13 @@ priv fn save_col_manifest_buckets(tbl: ColumnTable, only_bucket: Option<u64>)
         }
     }
 
-    // Write only the dirty bucket(s)
+    // Write only the dirty bucket(s) — zero-clone directly from `tbl.parts`!
     for bi in 0..bucket_ids.len() {
         let bid = bucket_ids[bi]
-        if only_bucket is .Some(target_bid) && target_bid != bid {
+        if dirty_buckets is .Some(targets) && !targets.contains(bid) {
             continue
         }
-        let bparts: Vec<ColumnPart> = []
-        for pi in 0..tbl.parts.len() {
-            if part_manifest_bucket(tbl.parts[pi].id) == bid {
-                bparts.push(tbl.parts[pi].clone())
-            }
-        }
-        let bbytes = encode_parts_bcmn(tbl.next_part_id, bparts)
+        let bbytes = encode_bucket_bcmn(tbl.next_part_id, tbl.parts, bid)
         std.sys.Fs.write_atomic(col_bucket_manifest_path(tbl.data_dir, bid), bbytes.view_of()) catch {
             e => fail io_err(e)
         }
@@ -268,6 +270,16 @@ priv fn save_col_manifest_buckets(tbl: ColumnTable, only_bucket: Option<u64>)
     std.sys.Fs.write_atomic(col_manifest_path(tbl.data_dir), out.view_of()) catch { e => fail io_err(e) }
     if mirror_remote {
         ObjectStore.put_object(col_manifest_remote_key(tbl.name, tbl.remote_scope), out.view_of())?
+    }
+}
+
+priv fn save_col_manifest_buckets(tbl: ColumnTable, only_bucket: Option<u64>)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    match only_bucket {
+        .Some(bid) => save_col_manifest_dirty(tbl, .Some([bid]))?
+        .None => save_col_manifest_dirty(tbl, .None)?
     }
 }
 
@@ -755,18 +767,55 @@ pub fn ColumnTable.open(
     ColumnTable.open_scoped(name, data_dir, columns, col_types, shard_idx, config, "")?
 }
 
-/// Drops cached decoded column arrays from one part (keeps compact Zone Maps & `.bcol` offsets in RAM).
+/// Drops cached decoded column arrays from one part and releases heap backing buffers immediately
+/// (keeps compact Zone Maps & `.bcol` offsets in RAM).
 priv fn evict_part_columns(mut part: ColumnPart) {
     for c in 0..part.int_cols.len() {
-        part.int_cols[c].clear()
+        part.int_cols[c] = []
     }
     for c in 0..part.dict_cols.len() {
-        part.dict_cols[c].dict.clear()
-        part.dict_cols[c].ids.clear()
+        part.dict_cols[c] = DictColumn { dict: [], ids: [] }
     }
 }
 
-/// Spills one local `.bcol` part to R2/S3 (skipping upload if already `remote_synced`) & removes local copy.
+priv fn part_cached_col_bytes(part: ColumnPart) -> u64 {
+    let total: u64 = 0
+    for c in 0..part.int_cols.len() {
+        total += part.int_cols[c].len() * 8
+    }
+    for c in 0..part.dict_cols.len() {
+        total += part.dict_cols[c].ids.len() * 4
+    }
+    total
+}
+
+/// Bounds in-memory decoded column arrays across all parts in a table so RSS stays flat even with
+/// thousands of large segments (evicts least-recently-used decoded RAM buffers; `.bcol` files stay Local!).
+priv fn enforce_col_ram_cache_budget(mut tbl: ColumnTable, max_cache_bytes: u64) {
+    let total: u64 = 0
+    for pi in 0..tbl.parts.len() {
+        total += part_cached_col_bytes(tbl.parts[pi])
+    }
+    while total > max_cache_bytes {
+        let best_idx: Option<u64> = .None
+        let best_seq: u64 = 18446744073709551615
+        let best_b: u64 = 0
+        for pi in 0..tbl.parts.len() {
+            let pb = part_cached_col_bytes(tbl.parts[pi])
+            if pb > 0 && (best_idx.is_none() || tbl.parts[pi].last_used_seq < best_seq) {
+                best_idx = .Some(pi)
+                best_seq = tbl.parts[pi].last_used_seq
+                best_b = pb
+            }
+        }
+        let .Some(vi) = best_idx else { break }
+        evict_part_columns(mut tbl.parts[vi])
+        if total >= best_b { total -= best_b } else { total = 0 }
+    }
+}
+
+/// Spills one local `.bcol` part to R2/S3 (skipping upload if already `remote_synced`),
+/// releases its decoded in-memory column cache, and removes the local `.bcol` copy.
 priv fn spill_part_to_remote(mut part: ColumnPart)
     needs { std.sys.Fs, ObjectStore }
     fails { DbError }
@@ -777,6 +826,7 @@ priv fn spill_part_to_remote(mut part: ColumnPart)
         part.remote_synced = true
     }
     part.tier = PartTier.Remote
+    evict_part_columns(mut part)
     let exists = std.sys.Fs.exists(part.path) catch { e => fail io_err(e) }
     if exists {
         std.sys.Fs.remove(part.path) catch { e => fail io_err(e) }
@@ -801,33 +851,28 @@ priv fn hydrate_part_to_local(data_dir: str, mut part: ColumnPart) -> bool
     true
 }
 
-/// Enforces the table's cold-tier policy:
-///   - Pinned parts (`pinned == true`) are protected on local disk until explicitly unpinned.
-///   - `cold_only = true`: offloads all unpinned local `.bcol` parts immediately to R2/S3 & removes local files.
-///   - `hot_local_bytes > 0`: spills unpinned local `.bcol` parts using `tier_eviction` (`fifo` or `lru`)
-///     until local bytes fit within budget (skipping redundant R2 uploads for already-synced parts!).
-priv fn enforce_tier_policy(mut tbl: ColumnTable)
+/// Enforces the table's cold-tier policy and returns the distinct manifest bucket IDs modified
+/// (without writing manifests yet so callers like `flush_part` can coalesce into a single manifest save!).
+priv fn enforce_tier_policy_collect(mut tbl: ColumnTable) -> Vec<u64>
     needs { std.sys.Fs, ObjectStore }
     fails { DbError }
 {
+    let dirty: Vec<u64> = []
     if tbl.config.cold_tier is .None {
-        return
+        return dirty
     }
-    let changed = false
     if tbl.config.cold_only {
         for pi in 0..tbl.parts.len() {
             if (tbl.parts[pi].tier is .Local) && !tbl.parts[pi].pinned {
                 spill_part_to_remote(mut tbl.parts[pi])?
-                changed = true
+                let bid = part_manifest_bucket(tbl.parts[pi].id)
+                if !dirty.contains(bid) { dirty.push(bid) }
             }
         }
-        if changed {
-            save_col_manifest(tbl)?
-        }
-        return
+        return dirty
     }
     if tbl.config.hot_local_bytes == 0 {
-        return
+        return dirty
     }
     let local_bytes: u64 = 0
     for pi in 0..tbl.parts.len() {
@@ -861,15 +906,25 @@ priv fn enforce_tier_policy(mut tbl: ColumnTable)
             break // all remaining local parts are pinned
         }
         spill_part_to_remote(mut tbl.parts[vi])?
-        changed = true
+        let bid = part_manifest_bucket(tbl.parts[vi].id)
+        if !dirty.contains(bid) { dirty.push(bid) }
         if local_bytes >= tbl.parts[vi].file_bytes {
             local_bytes -= tbl.parts[vi].file_bytes
         } else {
             local_bytes = 0
         }
     }
-    if changed {
-        save_col_manifest(tbl)?
+    dirty
+}
+
+/// Enforces the table's cold-tier policy and persists only the dirty manifest bucket(s).
+priv fn enforce_tier_policy(mut tbl: ColumnTable)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let dirty = enforce_tier_policy_collect(mut tbl)?
+    if dirty.len() > 0 {
+        save_col_manifest_dirty(tbl, .Some(dirty))?
     }
 }
 
@@ -916,7 +971,7 @@ pub fn ColumnTable.warm_parts(mut tbl: ColumnTable, filters: Vec<PredFilter>, pi
         }
     }
     if warmed > 0 || pinned_cnt > 0 {
-        enforce_tier_policy(mut tbl)?
+        let _ = enforce_tier_policy_collect(mut tbl)?
         tbl.rev += 1
         save_col_manifest(tbl)?
     }
@@ -942,7 +997,7 @@ pub fn ColumnTable.unpin_parts(mut tbl: ColumnTable, filters: Vec<PredFilter>) -
         unpinned += 1
     }
     if unpinned > 0 {
-        enforce_tier_policy(mut tbl)?
+        let _ = enforce_tier_policy_collect(mut tbl)?
         tbl.rev += 1
         save_col_manifest(tbl)?
     }

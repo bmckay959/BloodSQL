@@ -239,16 +239,18 @@ pub fn load_transfusions_file(data_dir: str) -> Vec<TransfusionSpec>
 }
 
 pub fn append_transfusion_ledger(data_dir: str, ledger_key: str) needs { std.sys.Fs } {
+    let mk = try std.sys.Fs.make_dir_all(data_dir)
+    if mk is .Err(e) { let _ = e }
     let path = std.path.join(data_dir, "transfusions_ledger.log")
-    let existing: Vec<u8> = match try std.sys.Fs.read(path) {
-        .Ok(raw) => raw
-        .Err(_) => []
+    match try std.sys.Fs.open(path, std.sys.OpenHow.Append) {
+        .Ok(fd) => {
+            defer { std.sys.Fs.close_quiet(move fd) }
+            let line = "$ledger_key\n"
+            let wr = try std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())
+            if wr is .Err(e) { let _ = e }
+        }
+        .Err(e) => { let _ = e }
     }
-    let b = std.bytes.Bytes.with_capacity(existing.len() + ledger_key.len() + 2)
-    b.push_bytes(existing.view_of())
-    b.push_str("$ledger_key\n")
-    let wr = try std.sys.Fs.write_atomic(path, b.view_of())
-    if wr is .Err(e) { let _ = e }
 }
 
 pub fn load_transfusion_ledger(data_dir: str) -> Map<str, bool> needs { std.sys.Fs } {
@@ -272,17 +274,18 @@ priv fn sanitize_tsv_cell(s: str) -> str {
 }
 
 pub fn append_transfusion_batch(data_dir: str, b: TransfusionBatch) needs { std.sys.Fs } {
+    let mk = try std.sys.Fs.make_dir_all(data_dir)
+    if mk is .Err(e) { let _ = e }
     let path = std.path.join(data_dir, "transfusions_batches.log")
-    let existing: Vec<u8> = match try std.sys.Fs.read(path) {
-        .Ok(raw) => raw
-        .Err(_) => []
+    match try std.sys.Fs.open(path, std.sys.OpenHow.Append) {
+        .Ok(fd) => {
+            defer { std.sys.Fs.close_quiet(move fd) }
+            let line = "${b.ran_at_ms}\t${sanitize_tsv_cell(b.name)}\t${sanitize_tsv_cell(b.node)}\t${sanitize_tsv_cell(b.object_key)}\t${sanitize_tsv_cell(b.etag)}\t${sanitize_tsv_cell(b.status)}\t${b.rows}\t${b.bytes}\t${b.duration_ms}\t${sanitize_tsv_cell(b.error)}\n"
+            let wr = try std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())
+            if wr is .Err(e) { let _ = e }
+        }
+        .Err(e) => { let _ = e }
     }
-    let line = "${b.ran_at_ms}\t${sanitize_tsv_cell(b.name)}\t${sanitize_tsv_cell(b.node)}\t${sanitize_tsv_cell(b.object_key)}\t${sanitize_tsv_cell(b.etag)}\t${sanitize_tsv_cell(b.status)}\t${b.rows}\t${b.bytes}\t${b.duration_ms}\t${sanitize_tsv_cell(b.error)}\n"
-    let out = std.bytes.Bytes.with_capacity(existing.len() + line.len())
-    out.push_bytes(existing.view_of())
-    out.push_str(line)
-    let wr = try std.sys.Fs.write_atomic(path, out.view_of())
-    if wr is .Err(e) { let _ = e }
 }
 
 pub fn load_transfusion_batches(data_dir: str) -> Vec<TransfusionBatch> needs { std.sys.Fs } {
@@ -745,10 +748,8 @@ pub fn run_transfusion_local(
                         0
                     } else if schema.engine is .Columnar {
                         if !(spec.shard_mode is .Auto) {
-                            // Zero-hop direct-to-local columnar ingest!
-                            let n = col_stripes_insert_batch(c0, c1, c2, c3, schema.name, rows)?
-                            let _ = col_stripes_flush(c0, c1, c2, c3, schema.name)?
-                            n
+                            // Zero-hop direct-to-local columnar ingest + direct `.bcol` flush (zero redundant buf.wal)!
+                            col_stripes_insert_batch_and_flush(c0, c1, c2, c3, schema.name, rows)?
                         } else {
                             // Auto mode: route rows by shard key across Primaries
                             let local_rows: Vec<Vec<str>> = []
@@ -775,8 +776,7 @@ pub fn run_transfusion_local(
                             }
                             let cnt: u64 = 0
                             if local_rows.len() > 0 {
-                                cnt += col_stripes_insert_batch(c0, c1, c2, c3, schema.name, local_rows)?
-                                let _ = col_stripes_flush(c0, c1, c2, c3, schema.name)?
+                                cnt += col_stripes_insert_batch_and_flush(c0, c1, c2, c3, schema.name, local_rows)?
                             }
                             for j in 0..remote_ids.len() {
                                 let .Some(pinfo) = cat.find_node(remote_ids[j]) else {

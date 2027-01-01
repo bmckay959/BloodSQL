@@ -80,6 +80,32 @@ pub fn ColumnTable.insert_batch(mut tbl: ColumnTable, batch: Vec<Vec<str>>) -> u
     count
 }
 
+/// Direct bulk-ingest + flush path (used by Transfusions): inserts rows into the write buffer,
+/// auto-flushing full `.bcol` parts and flushing the remaining tail directly to `.bcol` with ZERO
+/// intermediate `buf.wal` cloning, serialization, or `fsync` (durability comes from atomic `.bcol` + manifest!).
+pub fn ColumnTable.insert_batch_and_flush(mut tbl: ColumnTable, batch: Vec<Vec<str>>) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let count: u64 = 0
+    for i in 0..batch.len() {
+        insert_row_into_buf(mut tbl, batch[i])?
+        count += 1
+        if tbl.buf_rows >= tbl.config.part_rows {
+            let _ = tbl.flush_part()?
+            tbl.ticks_since_publish = 0
+        }
+    }
+    if tbl.buf_rows > 0 {
+        let _ = tbl.flush_part()?
+        tbl.ticks_since_publish = 0
+    }
+    if count > 0 {
+        tbl.rev += 1
+    }
+    count
+}
+
 priv fn buf_row_le(tbl: ColumnTable, sort_cols: Vec<(u64, bool)>, a: u64, b: u64) -> bool {
     for si in 0..sort_cols.len() {
         let (ci, desc) = sort_cols[si]
@@ -233,6 +259,8 @@ pub fn ColumnTable.flush_part(mut tbl: ColumnTable) -> Option<u64>
     let total_raw: u64 = 0
 
     let codec = tbl.config.compression
+    let use_cold_only = !(tbl.config.cold_tier is .None) && tbl.config.cold_only
+    let eager_cache = tbl.config.cache_columns && !use_cold_only && tbl.buf_rows <= 131072
     for c in 0..tbl.columns.len() {
         match tbl.col_types[c] {
             .Int64 => {
@@ -252,7 +280,7 @@ pub fn ColumnTable.flush_part(mut tbl: ColumnTable) -> Option<u64>
                     distinct_count: 0,
                 })
                 col_blobs.push(comp)
-                if tbl.config.cache_columns {
+                if eager_cache {
                     cached_ints.push(tbl.buf_ints[c].clone())
                 } else {
                     cached_ints.push([])
@@ -278,7 +306,7 @@ pub fn ColumnTable.flush_part(mut tbl: ColumnTable) -> Option<u64>
                 })
                 col_blobs.push(comp)
                 cached_ints.push([])
-                if tbl.config.cache_columns {
+                if eager_cache {
                     cached_dicts.push(dcol)
                 } else {
                     cached_dicts.push(DictColumn { dict: [], ids: [] })
@@ -326,7 +354,6 @@ pub fn ColumnTable.flush_part(mut tbl: ColumnTable) -> Option<u64>
 
     let file_size = file.len()
     let remote_key = col_part_remote_key(tbl.name, tbl.remote_scope, part_id)
-    let use_cold_only = !(tbl.config.cold_tier is .None) && tbl.config.cold_only
     let tier = if use_cold_only {
         ObjectStore.put_object(remote_key, file.view_of())?
         PartTier.Remote
@@ -357,10 +384,19 @@ pub fn ColumnTable.flush_part(mut tbl: ColumnTable) -> Option<u64>
         deleted: [],
         deleted_count: 0,
     })
-    if !use_cold_only {
-        enforce_tier_policy(mut tbl)?
+    let dirty_buckets: Vec<u64> = if !use_cold_only {
+        enforce_tier_policy_collect(mut tbl)?
+    } else {
+        []
     }
-    save_col_manifest_buckets(tbl, .Some(part_manifest_bucket(part_id)))?
+    if eager_cache {
+        enforce_col_ram_cache_budget(mut tbl, 33554432)
+    }
+    let new_bid = part_manifest_bucket(part_id)
+    if !dirty_buckets.contains(new_bid) {
+        dirty_buckets.push(new_bid)
+    }
+    save_col_manifest_dirty(tbl, .Some(dirty_buckets))?
     clear_buf_wal(tbl.data_dir)?
     .Some(file_size)
 }
@@ -465,10 +501,16 @@ pub fn ColumnTable.attach_raw_bcol(mut tbl: ColumnTable, raw: [u8]) -> u64
         deleted: [],
         deleted_count: 0,
     })
-    if !use_cold_only {
-        enforce_tier_policy(mut tbl)?
+    let dirty_buckets: Vec<u64> = if !use_cold_only {
+        enforce_tier_policy_collect(mut tbl)?
+    } else {
+        []
     }
-    save_col_manifest_buckets(tbl, .Some(part_manifest_bucket(part_id)))?
+    let new_bid = part_manifest_bucket(part_id)
+    if !dirty_buckets.contains(new_bid) {
+        dirty_buckets.push(new_bid)
+    }
+    save_col_manifest_dirty(tbl, .Some(dirty_buckets))?
     row_count
 }
 

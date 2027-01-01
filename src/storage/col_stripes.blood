@@ -302,7 +302,7 @@ priv fn stripe_sync_read_touches(bucket: std.sync.Mutex<Vec<ColumnTable>>, want:
                     }
                 }
                 if any_prom {
-                    let er = try enforce_tier_policy(mut cts[i])
+                    let er = try enforce_tier_policy_collect(mut cts[i])
                     if er is .Err(e) { let _ = e }
                     let mr = try save_col_manifest(cts[i])
                     if mr is .Err(e) { let _ = e }
@@ -752,6 +752,44 @@ pub fn col_stripes_insert_batch(
     else if slot == 1 { stripe_insert_batch(c1, want, table, rows)? }
     else if slot == 2 { stripe_insert_batch(c2, want, table, rows)? }
     else { stripe_insert_batch(c3, want, table, rows)? }
+}
+
+priv fn stripe_insert_batch_and_flush(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, rows: Vec<Vec<str>>) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let r: Result<u64, DbError> = bucket.with { mut cts =>
+        try {
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    break cts[i].insert_batch_and_flush(rows)?
+                }
+            } else {
+                fail .TableNotFound { name: table.clone() }
+            }
+        }
+    }
+    match r { .Ok(v) => v, .Err(e) => fail e }
+}
+
+/// Zero-WAL bulk ingest + immediate `.bcol` flush in a single stripe lock acquisition (used by Transfusions).
+pub fn col_stripes_insert_batch_and_flush(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    rows: Vec<Vec<str>>
+) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    if slot == 0 { stripe_insert_batch_and_flush(c0, want, table, rows)? }
+    else if slot == 1 { stripe_insert_batch_and_flush(c1, want, table, rows)? }
+    else if slot == 2 { stripe_insert_batch_and_flush(c2, want, table, rows)? }
+    else { stripe_insert_batch_and_flush(c3, want, table, rows)? }
 }
 
 priv fn stripe_update_rows(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, sets: Vec<WhereFilter>, filters: Vec<PredFilter>) -> u64

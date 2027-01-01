@@ -458,3 +458,53 @@ test "hybrid tiering: LRU eviction, promote_on_read, WARM TABLE ... PIN & zero-r
         assert r_all[0].values[1] == "780"
     }
 }
+
+test "Remote spill evicts RAM column cache, coalesces manifest saves, and insert_batch_and_flush skips buf.wal" {
+    provide { std.sys.MemFs, ObjectStore.Mem } {
+        let cfg = ColumnarConfig.default()
+        cfg.part_rows = 10
+        cfg.cache_columns = true
+        cfg.cold_tier = ColdTierMode.R2
+        cfg.tier_eviction = TierEvictionPolicy.Lru
+        let tbl = ColumnTable.new("spill_evict", "/mem_spill_evict", ["id", "tenant", "amt"], [ColType.Int64, ColType.Text, ColType.Int64], 0, cfg)
+
+        // insert_batch_and_flush with rows < part_rows must flush directly to .bcol with ZERO buf.wal left behind
+        let n1 = tbl.insert_batch_and_flush([["1", "acme", "10"], ["2", "acme", "20"], ["3", "acme", "30"]])?
+        assert n1 == 3
+        assert tbl.parts.len() == 1
+        assert tbl.buf_rows == 0
+        assert !(std.sys.Fs.exists("/mem_spill_evict/buf.wal") catch { _ => true })
+        // Local small part eagerly caches columns in RAM
+        assert tbl.parts[0].int_cols[0].len() == 3
+        assert tbl.parts[0].dict_cols[1].ids.len() == 3
+
+        // Cap hot_local_bytes to 1 part so flushing Part 2 spills Part 1 to Remote
+        let one_part_cap = tbl.parts[0].file_bytes
+        tbl.set_config(ColumnarConfig { hot_local_bytes: one_part_cap, ..tbl.config.clone() })?
+        let puts_before = ObjectStore.stats().put_count
+        let n2 = tbl.insert_batch_and_flush([["4", "beta", "40"], ["5", "beta", "50"], ["6", "beta", "60"]])?
+        assert n2 == 3
+        assert tbl.parts.len() == 2
+        assert tbl.parts[0].tier is .Remote
+        assert tbl.parts[1].tier is .Local
+
+        // 1) Spilled Remote part MUST have its decoded RAM column cache evicted (0 leaked heap vectors!)
+        assert tbl.parts[0].int_cols[0].len() == 0
+        assert tbl.parts[0].int_cols[2].len() == 0
+        assert tbl.parts[0].dict_cols[1].ids.len() == 0
+        assert tbl.parts[0].dict_cols[1].dict.len() == 0
+
+        // 2) Coalesced manifest save: exactly 1 .bcol spill PUT + 1 bucket manifest PUT + 1 root manifest PUT = 3 PUTs!
+        let puts_delta = ObjectStore.stats().put_count - puts_before
+        assert puts_delta == 3
+
+        // 3) All 6 rows across Remote + Local parts remain 100% queryable!
+        let (_, r_all) = tbl.exec_aggregate(
+            [AggExpr { kind: AggKind.CountAll, col: "", label: "c" }, AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }],
+            [],
+            .None,
+        )?
+        assert r_all[0].values[0] == "6"
+        assert r_all[0].values[1] == "210"
+    }
+}
