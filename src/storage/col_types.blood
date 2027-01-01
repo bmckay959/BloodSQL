@@ -148,6 +148,19 @@ pub enum TierEvictionPolicy {
     Lru,
 }
 
+@derive(Copy, Eq, Show)
+pub enum DedupMode {
+    Off,
+    Auto,
+    Manual,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DedupRetention {
+    Hard,
+    Soft,
+}
+
 /// Per-table configuration for `ENGINE = COLUMNAR` tables (set via `WITH (...)` / `ALTER TABLE ... SET (...)`).
 @derive(Eq)
 pub struct ColumnarConfig {
@@ -164,6 +177,11 @@ pub struct ColumnarConfig {
     pub sort_by: str,
     pub tier_eviction: TierEvictionPolicy,
     pub promote_on_read: bool,
+    pub dedup_key: str,
+    pub dedup_version: str,
+    pub dedup_mode: DedupMode,
+    pub dedup_retention: DedupRetention,
+    pub dedup_bloom: bool,
 }
 
 pub fn ColumnarConfig.default() -> ColumnarConfig {
@@ -181,6 +199,11 @@ pub fn ColumnarConfig.default() -> ColumnarConfig {
         sort_by: "",
         tier_eviction: TierEvictionPolicy.Fifo,
         promote_on_read: false,
+        dedup_key: "",
+        dedup_version: "",
+        dedup_mode: DedupMode.Off,
+        dedup_retention: DedupRetention.Hard,
+        dedup_bloom: false,
     }
 }
 
@@ -223,13 +246,23 @@ pub fn ColumnarConfig.summary(cfg: ColumnarConfig) -> str {
         .Lru => ",evict=lru"
     }
     let prom_s = if cfg.promote_on_read { ",promote=on" } else { "" }
-    "part_rows=${cfg.part_rows},compact=${cfg.auto_compact_dead_pct}%,codec=$codec_s,cache=$cache_s,hot=$hot_s,tier=$tier_s,cons=$cons_s$sort_s$evict_s$prom_s"
+    let dedup_s = if cfg.dedup_key.is_empty() || (cfg.dedup_mode is .Off) {
+        ""
+    } else {
+        let dm = if cfg.dedup_mode is .Auto { "auto" } else { "manual" }
+        let dr = if cfg.dedup_retention is .Soft { "soft" } else { "hard" }
+        let dv = if cfg.dedup_version.is_empty() { "" } else { ",ver=${cfg.dedup_version}" }
+        ",dedup=${cfg.dedup_key}($dm,$dr$dv)"
+    }
+    "part_rows=${cfg.part_rows},compact=${cfg.auto_compact_dead_pct}%,codec=$codec_s,cache=$cache_s,hot=$hot_s,tier=$tier_s,cons=$cons_s$sort_s$evict_s$prom_s$dedup_s"
 }
 
 /// Applies key=value options from `WITH (...)` or `ALTER TABLE ... SET (...)` with strict validation.
 pub fn apply_columnar_options(base: ColumnarConfig, opts: Vec<WhereFilter>) -> ColumnarConfig fails { DbError } {
     let cfg = base.clone()
     let wal_explicit = false
+    let dedup_mode_explicit = false
+    let dedup_bloom_explicit = false
     for i in 0..opts.len() {
         let k = std.text.ascii_lower_str(opts[i].col.trim())
         let v_raw = opts[i].val.trim()
@@ -350,6 +383,45 @@ pub fn apply_columnar_options(base: ColumnarConfig, opts: Vec<WhereFilter>) -> C
             } else {
                 fail .MalformedSql { msg: "invalid promote_on_read value '$v_raw' (expected true/false)" }
             }
+        } else if k == "dedup_key" || k == "unique_key" {
+            cfg.dedup_key = v_raw.clone()
+            if !cfg.dedup_key.is_empty() {
+                if !dedup_mode_explicit { cfg.dedup_mode = DedupMode.Auto }
+                if !dedup_bloom_explicit { cfg.dedup_bloom = true }
+            } else {
+                cfg.dedup_mode = DedupMode.Off
+                cfg.dedup_bloom = false
+            }
+        } else if k == "dedup_version" || k == "version_col" {
+            cfg.dedup_version = v_raw.clone()
+        } else if k == "dedup_mode" {
+            dedup_mode_explicit = true
+            if v_low == "auto" || v_low == "on" || v_low == "true" {
+                cfg.dedup_mode = DedupMode.Auto
+            } else if v_low == "manual" {
+                cfg.dedup_mode = DedupMode.Manual
+            } else if v_low == "off" || v_low == "none" || v_low == "false" {
+                cfg.dedup_mode = DedupMode.Off
+            } else {
+                fail .MalformedSql { msg: "unsupported dedup_mode '$v_raw' (expected 'auto', 'manual', or 'off')" }
+            }
+        } else if k == "dedup_retention" || k == "soft_deletes" {
+            if v_low == "soft" || v_low == "true" || v_low == "on" || v_low == "audit" {
+                cfg.dedup_retention = DedupRetention.Soft
+            } else if v_low == "hard" || v_low == "false" || v_low == "off" {
+                cfg.dedup_retention = DedupRetention.Hard
+            } else {
+                fail .MalformedSql { msg: "unsupported dedup_retention '$v_raw' (expected 'hard' or 'soft')" }
+            }
+        } else if k == "dedup_bloom" {
+            dedup_bloom_explicit = true
+            if v_low == "true" || v_low == "on" || v_low == "1" {
+                cfg.dedup_bloom = true
+            } else if v_low == "false" || v_low == "off" || v_low == "0" {
+                cfg.dedup_bloom = false
+            } else {
+                fail .MalformedSql { msg: "invalid dedup_bloom value '$v_raw' (expected true/false)" }
+            }
         } else {
             fail .MalformedSql { msg: "unknown columnar option '$k'" }
         }
@@ -368,6 +440,7 @@ pub struct ColZoneMeta {
     pub min_i64: i64,
     pub max_i64: i64,
     pub sum_i64: i64,
+    pub deleted_sum_i64: i64,
     pub min_str: str,
     pub max_str: str,
     pub distinct_count: u64,
@@ -391,6 +464,9 @@ pub struct ColumnPart {
     pub dict_cols: Vec<DictColumn>,   // aligned with table columns; empty for Int64 columns
     pub deleted: Vec<bool>,           // empty when deleted_count == 0 (zero overhead for clean parts)
     pub deleted_count: u64,
+    pub dedup_clean: bool,            // true when guaranteed dedup-clean vs all prior parts
+    pub dedup_suspects: Vec<u64>,     // part IDs overlapping this part's Zone Maps & Bloom filter at flush
+    pub dedup_bloom_bits: Vec<u8>,    // optional composite-key Bloom filter (~10 bits/row)
 }
 
 /// Mutable write buffer + immutable compressed `.bcol` parts for one `ENGINE = COLUMNAR` table.

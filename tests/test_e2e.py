@@ -845,6 +845,80 @@ def test_transfusions_separate_intake_bucket_and_preshard(tmp: str):
         assert pg_query(c1, "DROP TRANSFUSION vs_strict_tf")[3] is None
         assert pg_query(c1, "DROP TRANSFUSION vs_reroute_tf")[3] is None
 
+        # Composite Auto-Deduplication + Soft-Delete Audit Retention + PURGE SOFT DELETES across 2 Primaries!
+        _, _, _, bad_dd_err = pg_query(
+            c1,
+            "CREATE TABLE bad_dd (id BIGINT, tenant TEXT, ts BIGINT, amt BIGINT) "
+            "ENGINE = COLUMNAR SHARD BY HASH(tenant) WITH (dedup_key = 'id', dedup_version = 'ts')",
+        )
+        assert bad_dd_err is not None and "shard key" in bad_dd_err.lower(), bad_dd_err
+
+        assert pg_query(
+            c1,
+            "CREATE TABLE dedup_ev (id BIGINT, tenant TEXT, ts BIGINT, amt BIGINT) "
+            "ENGINE = COLUMNAR SHARD BY HASH(tenant) "
+            "WITH (part_rows = 2, dedup_key = 'tenant, id', dedup_version = 'ts', dedup_retention = 'soft', dedup_bloom = true)",
+        )[3] is None
+        assert pg_query(c1, "PRESPLIT TABLE dedup_ev INTO 4 SHARDS")[3] is None
+
+        # SHOW CONFIG exposes all 5 dedup_* policy rows
+        _, dd_cfg, _, dd_cfg_err = pg_query(c1, "SHOW CONFIG FOR dedup_ev")
+        assert dd_cfg_err is None
+        dd_cfg_map = {r[1]: r[2] for r in dd_cfg}
+        assert dd_cfg_map.get("dedup_key") == "tenant, id", dd_cfg_map
+        assert dd_cfg_map.get("dedup_version") == "ts", dd_cfg_map
+        assert dd_cfg_map.get("dedup_mode") == "auto", dd_cfg_map
+        assert dd_cfg_map.get("dedup_retention") == "soft", dd_cfg_map
+        assert dd_cfg_map.get("dedup_bloom") == "true", dd_cfg_map
+
+        # Insert initial versions across tenants (distributed across node1 & node2!)
+        assert pg_query(
+            c1,
+            "INSERT INTO dedup_ev VALUES "
+            "(1, 'acme', 100, 10), (2, 'acme', 100, 20), "
+            "(1, 'beta', 100, 30), (2, 'beta', 100, 40)",
+        )[3] is None
+        # Overwrite (acme, 1) twice (ts=200 amt=100, ts=300 amt=150) & (beta, 1) once (ts=250 amt=300)
+        assert pg_query(
+            c1,
+            "INSERT INTO dedup_ev VALUES "
+            "(1, 'acme', 200, 100), (1, 'acme', 300, 150), (1, 'beta', 250, 300)",
+        )[3] is None
+        assert pg_query(c1, "FLUSH TABLE dedup_ev")[3] is None
+
+        # Live queries transparently hide duplicates BEFORE DEDUPLICATE TABLE:
+        # Live: (acme,1)=150, (acme,2)=20, (beta,1)=300, (beta,2)=40 -> COUNT=4, SUM=510
+        assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM dedup_ev")[1] == [["4", "510"]]
+        # Audit query WITH SOFT_DELETES returns all 7 historical versions (10+20+30+40+100+150+300 = 650)
+        assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM dedup_ev WITH SOFT_DELETES")[1] == [["7", "650"]]
+        _, hist_rows, _, hist_err = pg_query(
+            c1,
+            "SELECT ts, amt FROM dedup_ev WITH SOFT_DELETES WHERE tenant = 'acme' AND id = 1 ORDER BY ts ASC",
+        )
+        assert hist_err is None and hist_rows == [["100", "10"], ["200", "100"], ["300", "150"]], (hist_rows, hist_err)
+
+        # Explicit cluster-wide DEDUPLICATE TABLE across both Primaries
+        _, _, dd_tag, dd_err = pg_query(c1, "DEDUPLICATE TABLE dedup_ev")
+        assert dd_err is None and "DEDUPLICATE dedup_ev" in (dd_tag or ""), (dd_tag, dd_err)
+        assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM dedup_ev")[1] == [["4", "510"]]
+        assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM dedup_ev WITH SOFT_DELETES")[1] == [["7", "650"]]
+
+        # COMPACT TABLE MUST preserve soft-deleted audit history!
+        assert pg_query(c1, "COMPACT TABLE dedup_ev")[3] is None
+        assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM dedup_ev WITH SOFT_DELETES")[1] == [["7", "650"]]
+
+        # Explicit PURGE SOFT DELETES with WHERE ts < 150 purges only ts=100 losers ((acme,1,100,10) & (beta,1,100,30))!
+        _, _, p1_tag, p1_err = pg_query(c1, "PURGE SOFT DELETES FROM dedup_ev WHERE ts < 150")
+        assert p1_err is None and "purged=2" in (p1_tag or ""), (p1_tag, p1_err)
+        assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM dedup_ev WITH SOFT_DELETES")[1] == [["5", "610"]]
+        assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM dedup_ev")[1] == [["4", "510"]]
+
+        # Explicit PURGE SOFT DELETES without WHERE purges remaining soft delete ((acme,1,200,100))!
+        _, _, p2_tag, p2_err = pg_query(c1, "PURGE SOFT DELETES FROM dedup_ev")
+        assert p2_err is None and "purged=1" in (p2_tag or ""), (p2_tag, p2_err)
+        assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM dedup_ev WITH SOFT_DELETES")[1] == [["4", "510"]]
+        assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM dedup_ev")[1] == [["4", "510"]]
+
         # PAUSE / RESUME / DROP lifecycle
         assert pg_query(c1, "PAUSE TRANSFUSION ev_pipe")[3] is None
         tfs_p = {r[0]: r for r in pg_query(c1, "SHOW TRANSFUSIONS")[1]}

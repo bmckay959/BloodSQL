@@ -806,8 +806,8 @@ priv fn handle_live_peer_req(
         let .Ok(sql_raw) = s_res else { return ([0u8], false) }
         let st_res = try parse_sql(sql_raw)
         let .Ok(stmt) = st_res else { return ([0u8], false) }
-        if stmt is .SelectAgg { table, aggs, filters, group_by, .. } {
-            let pa_res = try col_stripes_exec_partial_agg_parallel(c0, c1, c2, c3, table, aggs, filters, group_by)
+        if stmt is .SelectAgg { table, aggs, filters, group_by, include_soft_deletes, .. } {
+            let pa_res = try col_stripes_exec_partial_agg_parallel_opts(c0, c1, c2, c3, table, aggs, filters, group_by, include_soft_deletes)
             if pa_res is .Ok(pa) {
                 return (encode_partial_agg_result(pa), false)
             }
@@ -1096,6 +1096,8 @@ priv fn handle_live_peer_req(
                 .ColDeleted { count } => RemoteSqlReply { ok: true, message: "DELETE $count", columns: [], rows: [] }
                 .Flushed { table, parts, disk_bytes, raw_bytes } => RemoteSqlReply { ok: true, message: "FLUSH $table parts=$parts disk=$disk_bytes raw=$raw_bytes", columns: [], rows: [] }
                 .Compacted { table, live_rows, parts, disk_bytes } => RemoteSqlReply { ok: true, message: "COMPACT $table live=$live_rows parts=$parts disk=$disk_bytes", columns: [], rows: [] }
+                .Deduplicated { table, parts_cleaned, rows_deleted } => RemoteSqlReply { ok: true, message: "DEDUPLICATE $table parts=$parts_cleaned deleted=$rows_deleted", columns: [], rows: [] }
+                .PurgedSoftDeletes { table, rows_purged } => RemoteSqlReply { ok: true, message: "PURGE SOFT DELETES $table purged=$rows_purged", columns: [], rows: [] }
                 .Rows { columns, rows, .. } => RemoteSqlReply { ok: true, message: "SELECT ${rows.len()}", columns: columns, rows: rows }
                 .TxBegun => RemoteSqlReply { ok: true, message: "BEGIN", columns: [], rows: [] }
                 .TxCommitted { writes } => RemoteSqlReply { ok: true, message: "COMMIT ($writes)", columns: [], rows: [] }
@@ -1596,6 +1598,8 @@ priv fn live_pg_conn(
                     .ColDeleted { count } => send_frame_and_ready_tx(fd, pg_command_complete("DELETE $count").view_of(), in_tx)?
                     .Flushed { table, parts, disk_bytes, raw_bytes } => send_frame_and_ready_tx(fd, pg_command_complete("FLUSH $table parts=$parts disk=$disk_bytes raw=$raw_bytes").view_of(), in_tx)?
                     .Compacted { table, live_rows, parts, disk_bytes } => send_frame_and_ready_tx(fd, pg_command_complete("COMPACT $table live=$live_rows parts=$parts disk=$disk_bytes").view_of(), in_tx)?
+                    .Deduplicated { table, parts_cleaned, rows_deleted } => send_frame_and_ready_tx(fd, pg_command_complete("DEDUPLICATE $table parts=$parts_cleaned deleted=$rows_deleted").view_of(), in_tx)?
+                    .PurgedSoftDeletes { table, rows_purged } => send_frame_and_ready_tx(fd, pg_command_complete("PURGE SOFT DELETES $table purged=$rows_purged").view_of(), in_tx)?
                     .Rows { columns, rows, .. } => send_rows_and_ready_tx(fd, columns, rows, in_tx)?
                     .TxBegun => send_frame_and_ready_tx(fd, pg_command_complete("BEGIN").view_of(), in_tx)?
                     .TxCommitted { .. } => send_frame_and_ready_tx(fd, pg_command_complete("COMMIT").view_of(), in_tx)?
@@ -1679,10 +1683,13 @@ priv fn live_wal_tailer(
             if disk_sec_ticks >= 5 {
                 disk_sec_ticks = 0
                 let (role_dp, max_dp) = meta_lock.with { m => (m.role, m.max_local_disk_pct) }
-                if !(role_dp is .ReadOnly) && max_dp > 0 {
-                    let unp = col_stripes_enforce_disk_pressure(c0, c1, c2, c3, max_dp)
-                    if unp > 0 {
-                        meta_lock.with { mut m => m.metrics.auto_unpinned_parts += unp }
+                if !(role_dp is .ReadOnly) {
+                    let _ = col_stripes_dedup_idle_tick(c0, c1, c2, c3)
+                    if max_dp > 0 {
+                        let unp = col_stripes_enforce_disk_pressure(c0, c1, c2, c3, max_dp)
+                        if unp > 0 {
+                            meta_lock.with { mut m => m.metrics.auto_unpinned_parts += unp }
+                        }
                     }
                 }
             }

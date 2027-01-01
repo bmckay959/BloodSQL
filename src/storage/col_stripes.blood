@@ -454,8 +454,8 @@ pub fn col_stripes_replace_table(
     }
 }
 
-/// Multi-core parallel lock-free MVCC snapshot partial aggregation (`parts >= 4` fanned across 4 cores!).
-pub fn col_stripes_exec_partial_agg_parallel(
+/// Multi-core parallel lock-free MVCC snapshot partial aggregation with optional `include_soft_deletes`.
+pub fn col_stripes_exec_partial_agg_parallel_opts(
     c0: std.sync.Mutex<Vec<ColumnTable>>,
     c1: std.sync.Mutex<Vec<ColumnTable>>,
     c2: std.sync.Mutex<Vec<ColumnTable>>,
@@ -463,7 +463,8 @@ pub fn col_stripes_exec_partial_agg_parallel(
     table: str,
     aggs: Vec<AggExpr>,
     filters: Vec<PredFilter>,
-    group_by: Option<str>
+    group_by: Option<str>,
+    include_soft_deletes: bool
 ) -> PartialAggResult
     needs { std.sys.Fs, ObjectStore, std.tasks.Tasks }
     fails { DbError }
@@ -482,9 +483,45 @@ pub fn col_stripes_exec_partial_agg_parallel(
     let .Some(snap) = snap_opt else {
         fail .MalformedSql { msg: "aggregate SELECT requires an ENGINE = COLUMNAR table" }
     }
-    let res = snap.exec_partial_aggregate_parallel(aggs, filters, group_by)?
+    let res = snap.exec_partial_aggregate_parallel_opts(aggs, filters, group_by, include_soft_deletes)?
     col_stripes_sync_read_touches(c0, c1, c2, c3, want, slot, snap)
     res
+}
+
+/// Multi-core parallel lock-free MVCC snapshot partial aggregation (`parts >= 4` fanned across 4 cores!).
+pub fn col_stripes_exec_partial_agg_parallel(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    aggs: Vec<AggExpr>,
+    filters: Vec<PredFilter>,
+    group_by: Option<str>
+) -> PartialAggResult
+    needs { std.sys.Fs, ObjectStore, std.tasks.Tasks }
+    fails { DbError }
+{
+    col_stripes_exec_partial_agg_parallel_opts(c0, c1, c2, c3, table, aggs, filters, group_by, false)?
+}
+
+/// Multi-core parallel lock-free MVCC snapshot global/grouped aggregation with optional `include_soft_deletes`.
+pub fn col_stripes_exec_agg_parallel_opts(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    aggs: Vec<AggExpr>,
+    filters: Vec<PredFilter>,
+    group_by: Option<str>,
+    include_soft_deletes: bool
+) -> (Vec<str>, Vec<SqlRow>)
+    needs { std.sys.Fs, ObjectStore, std.tasks.Tasks }
+    fails { DbError }
+{
+    let pa = col_stripes_exec_partial_agg_parallel_opts(c0, c1, c2, c3, table, aggs, filters, group_by, include_soft_deletes)?
+    merge_partial_aggregates([pa], aggs)
 }
 
 /// Multi-core parallel lock-free MVCC snapshot global/grouped aggregation.
@@ -501,13 +538,11 @@ pub fn col_stripes_exec_agg_parallel(
     needs { std.sys.Fs, ObjectStore, std.tasks.Tasks }
     fails { DbError }
 {
-    let pa = col_stripes_exec_partial_agg_parallel(c0, c1, c2, c3, table, aggs, filters, group_by)?
-    merge_partial_aggregates([pa], aggs)
+    col_stripes_exec_agg_parallel_opts(c0, c1, c2, c3, table, aggs, filters, group_by, false)?
 }
 
-/// Lock-free MVCC snapshot aggregation: copies point-in-time table state in µs, releases stripe mutex,
-/// and executes scans + Zstd decode + R2/S3 HTTP Range I/O completely concurrently!
-pub fn col_stripes_exec_agg(
+/// Lock-free MVCC snapshot aggregation with optional `include_soft_deletes`.
+pub fn col_stripes_exec_agg_opts(
     c0: std.sync.Mutex<Vec<ColumnTable>>,
     c1: std.sync.Mutex<Vec<ColumnTable>>,
     c2: std.sync.Mutex<Vec<ColumnTable>>,
@@ -515,7 +550,8 @@ pub fn col_stripes_exec_agg(
     table: str,
     aggs: Vec<AggExpr>,
     filters: Vec<PredFilter>,
-    group_by: Option<str>
+    group_by: Option<str>,
+    include_soft_deletes: bool
 ) -> (Vec<str>, Vec<SqlRow>)
     needs { std.sys.Fs, ObjectStore }
     fails { DbError }
@@ -534,20 +570,39 @@ pub fn col_stripes_exec_agg(
     let .Some(snap) = snap_opt else {
         fail .MalformedSql { msg: "aggregate SELECT requires an ENGINE = COLUMNAR table" }
     }
-    let res = snap.exec_aggregate(aggs, filters, group_by)?
+    let res = snap.exec_aggregate_opts(aggs, filters, group_by, include_soft_deletes)?
     col_stripes_sync_read_touches(c0, c1, c2, c3, want, slot, snap)
     res
 }
 
-/// Lock-free MVCC snapshot row scan (`SELECT * FROM col_tbl ...`) executed outside any mutex.
-pub fn col_stripes_select_rows(
+/// Lock-free MVCC snapshot aggregation: copies point-in-time table state in µs, releases stripe mutex,
+/// and executes scans + Zstd decode + R2/S3 HTTP Range I/O completely concurrently!
+pub fn col_stripes_exec_agg(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    aggs: Vec<AggExpr>,
+    filters: Vec<PredFilter>,
+    group_by: Option<str>
+) -> (Vec<str>, Vec<SqlRow>)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    col_stripes_exec_agg_opts(c0, c1, c2, c3, table, aggs, filters, group_by, false)?
+}
+
+/// Lock-free MVCC snapshot row scan with optional `include_soft_deletes` audit mode.
+pub fn col_stripes_select_rows_opts(
     c0: std.sync.Mutex<Vec<ColumnTable>>,
     c1: std.sync.Mutex<Vec<ColumnTable>>,
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>,
     table: str,
     filters: Vec<PredFilter>,
-    limit: Option<u64>
+    limit: Option<u64>,
+    include_soft_deletes: bool
 ) -> Vec<SqlRow>
     needs { std.sys.Fs, ObjectStore }
     fails { DbError }
@@ -566,9 +621,25 @@ pub fn col_stripes_select_rows(
     let .Some(snap) = snap_opt else {
         fail .TableNotFound { name: table.clone() }
     }
-    let res = snap.select_rows(filters, limit)?
+    let res = snap.select_rows_opts(filters, limit, include_soft_deletes)?
     col_stripes_sync_read_touches(c0, c1, c2, c3, want, slot, snap)
     res
+}
+
+/// Lock-free MVCC snapshot row scan (`SELECT * FROM col_tbl ...`) executed outside any mutex.
+pub fn col_stripes_select_rows(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    filters: Vec<PredFilter>,
+    limit: Option<u64>
+) -> Vec<SqlRow>
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    col_stripes_select_rows_opts(c0, c1, c2, c3, table, filters, limit, false)?
 }
 
 priv fn stripe_attach_bcol(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, raw: [u8]) -> u64
@@ -796,12 +867,12 @@ priv fn stripe_insert_batch_and_flush(bucket: std.sync.Mutex<Vec<ColumnTable>>, 
     let prep = match prep_res { .Ok(v) => v, .Err(e) => fail e }
     if prep is .Some((scratch, pid)) {
         let row_cnt = rows.len()
-        let (built_part, eager_cache) = build_part_from_batch_off_lock(mut scratch, pid, rows)?
+        let (built_part, eager_cache, key_hashes) = build_part_from_batch_off_lock(mut scratch, pid, rows)?
         let att_res: Result<u64, DbError> = bucket.with { mut cts =>
             try {
                 for i in 0..cts.len() {
                     if std.text.ascii_lower_str(cts[i].name) == want {
-                        let _ = cts[i].attach_built_part(move built_part, eager_cache)?
+                        let _ = cts[i].attach_built_part(move built_part, eager_cache, key_hashes)?
                         break row_cnt
                     }
                 } else {
@@ -1171,4 +1242,116 @@ pub fn col_stripes_enforce_disk_pressure(
         + stripe_enforce_disk_pressure(c1, max_disk_pct)
         + stripe_enforce_disk_pressure(c2, max_disk_pct)
         + stripe_enforce_disk_pressure(c3, max_disk_pct)
+}
+
+priv fn stripe_deduplicate_table(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, force_full: bool) -> (u64, u64)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let r: Result<(u64, u64), DbError> = bucket.with { mut cts =>
+        try {
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    let _ = cts[i].flush_part()?
+                    break cts[i].deduplicate_parts(force_full)?
+                }
+            } else {
+                fail .TableNotFound { name: table.clone() }
+            }
+        }
+    }
+    match r { .Ok(v) => v, .Err(e) => fail e }
+}
+
+/// Runs explicit or targeted deduplication on a columnar table, returning `(parts_cleaned, rows_deleted)`.
+pub fn col_stripes_deduplicate_table(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    force_full: bool
+) -> (u64, u64)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    if slot == 0 { stripe_deduplicate_table(c0, want, table, force_full)? }
+    else if slot == 1 { stripe_deduplicate_table(c1, want, table, force_full)? }
+    else if slot == 2 { stripe_deduplicate_table(c2, want, table, force_full)? }
+    else { stripe_deduplicate_table(c3, want, table, force_full)? }
+}
+
+priv fn stripe_purge_soft_deletes(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, filters: Vec<PredFilter>) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let r: Result<u64, DbError> = bucket.with { mut cts =>
+        try {
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    break cts[i].purge_soft_deletes(filters)?
+                }
+            } else {
+                fail .TableNotFound { name: table.clone() }
+            }
+        }
+    }
+    match r { .Ok(v) => v, .Err(e) => fail e }
+}
+
+/// Explicitly hard-deletes soft-deleted rows matching optional `filters` (preserving live & unmatched audit rows).
+pub fn col_stripes_purge_soft_deletes(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    filters: Vec<PredFilter>
+) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    if slot == 0 { stripe_purge_soft_deletes(c0, want, table, filters)? }
+    else if slot == 1 { stripe_purge_soft_deletes(c1, want, table, filters)? }
+    else if slot == 2 { stripe_purge_soft_deletes(c2, want, table, filters)? }
+    else { stripe_purge_soft_deletes(c3, want, table, filters)? }
+}
+
+priv fn stripe_dedup_idle_tick(bucket: std.sync.Mutex<Vec<ColumnTable>>) -> (u64, u64)
+    needs { std.sys.Fs, ObjectStore }
+{
+    bucket.with { mut cts =>
+        let cleaned: u64 = 0
+        let deleted: u64 = 0
+        for i in 0..cts.len() {
+            if (cts[i].config.dedup_mode is .Auto) && cts[i].has_dirty_dedup_parts() {
+                let r = try cts[i].deduplicate_parts(false)
+                if r is .Ok((pc, rd)) {
+                    cleaned += pc
+                    deleted += rd
+                }
+            }
+        }
+        (cleaned, deleted)
+    }
+}
+
+/// Idle background deduplication tick across all 4 stripes for tables with `dedup_mode = 'auto'`.
+pub fn col_stripes_dedup_idle_tick(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>
+) -> (u64, u64)
+    needs { std.sys.Fs, ObjectStore }
+{
+    let (p0, d0) = stripe_dedup_idle_tick(c0)
+    let (p1, d1) = stripe_dedup_idle_tick(c1)
+    let (p2, d2) = stripe_dedup_idle_tick(c2)
+    let (p3, d3) = stripe_dedup_idle_tick(c3)
+    (p0 + p1 + p2 + p3, d0 + d1 + d2 + d3)
 }

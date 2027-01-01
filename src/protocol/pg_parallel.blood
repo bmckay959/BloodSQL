@@ -787,15 +787,23 @@ priv fn exec_sql_parallel(
             let unpinned = col_stripes_unpin_parts(c0, c1, c2, c3, table, filters)?
             QueryResult.Unpinned { table: table, unpinned_parts: unpinned }
         }
-        .SelectAgg { table, aggs, filters, group_by, having, order_by, limit } => {
+        .DeduplicateTable { table } => {
+            let (parts_cleaned, rows_deleted) = col_stripes_deduplicate_table(c0, c1, c2, c3, table, true)?
+            QueryResult.Deduplicated { table: table, parts_cleaned: parts_cleaned, rows_deleted: rows_deleted }
+        }
+        .PurgeSoftDeletes { table, filters } => {
+            let purged = col_stripes_purge_soft_deletes(c0, c1, c2, c3, table, filters)?
+            QueryResult.PurgedSoftDeletes { table: table, rows_purged: purged }
+        }
+        .SelectAgg { table, aggs, filters, group_by, having, order_by, limit, include_soft_deletes } => {
             let .Some(schema) = lookup_schema_cached(mut schema_cache, tables, table) else { fail .TableNotFound { name: table } }
             if (schema.engine is .Columnar) && !agg_needs_row_eval(aggs, group_by) {
-                let (cols, rows) = col_stripes_exec_agg(c0, c1, c2, c3, table, aggs, filters, group_by)?
+                let (cols, rows) = col_stripes_exec_agg_opts(c0, c1, c2, c3, table, aggs, filters, group_by, include_soft_deletes)?
                 let (fcols, frows) = apply_agg_post(cols, rows, having, order_by, limit)?
                 return QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
             }
             let src_rows: Vec<SqlRow> = if schema.engine is .Columnar {
-                col_stripes_select_rows(c0, c1, c2, c3, schema.name, filters, .None)?
+                col_stripes_select_rows_opts(c0, c1, c2, c3, schema.name, filters, .None, include_soft_deletes)?
             } else {
                 let tp = encode_table_prefix(schema.name)
                 let out: Vec<SqlRow> = []
@@ -955,7 +963,7 @@ priv fn exec_sql_parallel(
             let lsn = slot_delete(s0, s1, s2, s3, s4, s5, s6, s7, slot, key)?
             QueryResult.Deleted { shard: ShardId { raw: slot }, primary: NodeId { raw: 1 }, lsn: lsn }
         }
-        .Select { table, proj_cols, distinct, filters, or_branches, order_by, limit, offset } => {
+        .Select { table, proj_cols, distinct, filters, or_branches, order_by, limit, offset, include_soft_deletes } => {
             let .Some(schema) = lookup_schema_cached(mut schema_cache, tables, table) else {
                 fail .TableNotFound { name: table }
             }
@@ -963,14 +971,14 @@ priv fn exec_sql_parallel(
             let scan_limit: Option<u64> = if needs_full_post { .None } else { limit }
             if schema.engine is .Columnar {
                 let raw_rows = if or_branches.len() > 0 {
-                    let all_r = col_stripes_select_rows(c0, c1, c2, c3, schema.name, [], .None)?
+                    let all_r = col_stripes_select_rows_opts(c0, c1, c2, c3, schema.name, [], .None, include_soft_deletes)?
                     let matched: Vec<SqlRow> = []
                     for ri in 0..all_r.len() {
                         if row_matches_where(schema, all_r[ri].values, filters, or_branches) { matched.push(all_r[ri].clone()) }
                     }
                     matched
                 } else {
-                    col_stripes_select_rows(c0, c1, c2, c3, schema.name, filters, scan_limit)?
+                    col_stripes_select_rows_opts(c0, c1, c2, c3, schema.name, filters, scan_limit, include_soft_deletes)?
                 }
                 let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, raw_rows, proj_cols, distinct, order_by, offset, limit)?
                 return QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
@@ -1381,6 +1389,8 @@ priv fn handle_pg_conn_parallel(
                 .Compacted { table, live_rows, parts, disk_bytes } => send_frame_and_ready_tx(fd, pg_command_complete("COMPACT $table live=$live_rows parts=$parts disk=$disk_bytes").view_of(), in_tx)?
                 .Warmed { table, warmed_parts, pinned_parts } => send_frame_and_ready_tx(fd, pg_command_complete("WARM $table warmed=$warmed_parts pinned=$pinned_parts").view_of(), in_tx)?
                 .Unpinned { table, unpinned_parts } => send_frame_and_ready_tx(fd, pg_command_complete("UNPIN $table unpinned=$unpinned_parts").view_of(), in_tx)?
+                .Deduplicated { table, parts_cleaned, rows_deleted } => send_frame_and_ready_tx(fd, pg_command_complete("DEDUPLICATE $table parts=$parts_cleaned deleted=$rows_deleted").view_of(), in_tx)?
+                .PurgedSoftDeletes { table, rows_purged } => send_frame_and_ready_tx(fd, pg_command_complete("PURGE SOFT DELETES $table purged=$rows_purged").view_of(), in_tx)?
                 .Rows { columns, rows, .. } => send_rows_and_ready_tx(fd, columns, rows, in_tx)?
                 .TxBegun => send_frame_and_ready_tx(fd, pg_command_complete("BEGIN").view_of(), in_tx)?
                 .TxCommitted { .. } => send_frame_and_ready_tx(fd, pg_command_complete("COMMIT").view_of(), in_tx)?

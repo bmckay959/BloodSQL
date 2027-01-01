@@ -188,6 +188,7 @@ priv fn encode_bucket_bcmn(next_part_id: u64, parts: Vec<ColumnPart>, target_bid
             | (if p.remote_synced { 4u8 } else { 0u8 })
             | (if p.deleted_count > 0 { 8u8 } else { 0u8 })
             | 16u8
+            | (if p.dedup_clean { 32u8 } else { 0u8 })
         body.push_byte(tflags)
         body.push_u64_be(p.row_count)
         body.push_u64_be(p.file_bytes)
@@ -203,16 +204,21 @@ priv fn encode_bucket_bcmn(next_part_id: u64, parts: Vec<ColumnPart>, target_bid
             body.push_u64_be(z.min_i64.to_u64())
             body.push_u64_be(z.max_i64.to_u64())
             body.push_u64_be(z.sum_i64.to_u64())
+            body.push_u64_be(z.deleted_sum_i64.to_u64())
             push_col_str(mut body, z.min_str)
             push_col_str(mut body, z.max_str)
             body.push_u64_be(z.distinct_count)
+        }
+        body.push_u32_be(p.dedup_suspects.len().to_u32())
+        for si in 0..p.dedup_suspects.len() {
+            body.push_u64_be(p.dedup_suspects[si])
         }
     }
     let crc = std.hash.crc32c(body.view_of())
     let out = std.bytes.Bytes.with_capacity(14 + body.len())
     let magic = bcmn_magic()
     for i in 0..4 { out.push_byte(magic[i]) }
-    out.push_u16_be(1)
+    out.push_u16_be(2)
     out.push_u32_be(crc)
     out.push_u32_be(body.len().to_u32())
     out.push_bytes(body.view_of())
@@ -448,6 +454,7 @@ priv fn decode_parts_bcmn(
     for i in 0..4 {
         if raw[i] != magic[i] { fail .CorruptWal { at: i } }
     }
+    let ver = std.bytes.load_u16_be(raw, 4)
     let want_crc = std.bytes.load_u32_be(raw, 6)
     let blen = std.bytes.load_u32_be(raw, 10).to_u64()
     if raw.len() != 14 + blen { fail .CorruptWal { at: 10 } }
@@ -470,6 +477,7 @@ priv fn decode_parts_bcmn(
         let remote_synced = (tier is .Remote) || ((tier_b & 4) != 0)
         let has_deletes = (tier_b & 8) != 0
         let del_flag_known = (tier_b & 16) != 0
+        let dedup_clean = if ver >= 2 { (tier_b & 32) != 0 } else { true }
         let .Some(row_count) = r.u64_be() else { fail .CorruptWal { at: 0 } }
         let .Some(file_bytes) = r.u64_be() else { fail .CorruptWal { at: 0 } }
         let .Some(raw_bytes) = r.u64_be() else { fail .CorruptWal { at: 0 } }
@@ -484,6 +492,10 @@ priv fn decode_parts_bcmn(
             let .Some(min_u) = r.u64_be() else { fail .CorruptWal { at: 0 } }
             let .Some(max_u) = r.u64_be() else { fail .CorruptWal { at: 0 } }
             let .Some(sum_u) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+            let del_sum_u: u64 = if ver >= 2 {
+                let .Some(dsu) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+                dsu
+            } else { 0u64 }
             let min_s = read_col_str(mut r)?
             let max_s = read_col_str(mut r)?
             let .Some(distinct_c) = r.u64_be() else { fail .CorruptWal { at: 0 } }
@@ -496,10 +508,19 @@ priv fn decode_parts_bcmn(
                 min_i64: min_u.to_i64(),
                 max_i64: max_u.to_i64(),
                 sum_i64: sum_u.to_i64(),
+                deleted_sum_i64: del_sum_u.to_i64(),
                 min_str: min_s,
                 max_str: max_s,
                 distinct_count: distinct_c,
             })
+        }
+        let dedup_suspects: Vec<u64> = []
+        if ver >= 2 {
+            let .Some(scnt) = r.u32_be() else { fail .CorruptWal { at: 0 } }
+            for _si in 0..scnt.to_u64() {
+                let .Some(spid) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+                dedup_suspects.push(spid)
+            }
         }
         let local_del_path = std.path.join(data_dir, "${name}_p$pid.del")
         let (del_mask, del_cnt): (Vec<bool>, u64) = if !del_flag_known || has_deletes {
@@ -548,6 +569,9 @@ priv fn decode_parts_bcmn(
             dict_cols: empty_dicts,
             deleted: del_mask,
             deleted_count: del_cnt,
+            dedup_clean: dedup_clean,
+            dedup_suspects: dedup_suspects,
+            dedup_bloom_bits: load_part_bloom_opt(data_dir, name, remote_scope, pid, try_remote, remote_only),
         })
     }
     (next_pid, out_parts)
@@ -573,6 +597,7 @@ priv fn load_parts_from_manifest_raw(
         return (0, next_pid, parts)
     }
     // v2 Two-Level Manifest List ("BCML")
+    let ver = std.bytes.load_u16_be(raw, 4)
     let want_crc = std.bytes.load_u32_be(raw, 6)
     let blen = std.bytes.load_u32_be(raw, 10).to_u64()
     if raw.len() != 14 + blen { fail .CorruptWal { at: 10 } }

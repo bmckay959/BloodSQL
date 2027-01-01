@@ -485,6 +485,13 @@ pub fn config_status_rows(m: LiveMeta, filter_table: Option<str>, obj_configured
             out.push(SqlRow { values: [scope.clone(), "publish_interval_s", "${cfg.publish_interval_s}"] })
             out.push(SqlRow { values: [scope.clone(), "ingest_wal", wal_s] })
             out.push(SqlRow { values: [scope.clone(), "sort_by", cfg.sort_by.clone()] })
+            let dmode_s = match cfg.dedup_mode { .Off => "off", .Auto => "auto", .Manual => "manual" }
+            let dret_s = if cfg.dedup_retention is .Soft { "soft" } else { "hard" }
+            out.push(SqlRow { values: [scope.clone(), "dedup_key", cfg.dedup_key.clone()] })
+            out.push(SqlRow { values: [scope.clone(), "dedup_version", cfg.dedup_version.clone()] })
+            out.push(SqlRow { values: [scope.clone(), "dedup_mode", dmode_s] })
+            out.push(SqlRow { values: [scope.clone(), "dedup_retention", dret_s] })
+            out.push(SqlRow { values: [scope.clone(), "dedup_bloom", if cfg.dedup_bloom { "true" } else { "false" }] })
         }
     }
     out
@@ -541,11 +548,14 @@ pub fn explain_sql_plan(sql_inner: str, schemas: Vec<TableSchema>, cat: CatalogS
     let stmt = parse_sql(sql_inner)?
     let lines: Vec<str> = []
     match stmt {
-        .Select { table, proj_cols, distinct, filters, or_branches, order_by, limit, offset } => {
+        .Select { table, proj_cols, distinct, filters, or_branches, order_by, limit, offset, include_soft_deletes } => {
             let .Some(sc) = find_schema_ci(schemas, table) else { fail .TableNotFound { name: table } }
             let eng = if sc.engine is .Columnar { "COLUMNAR" } else { "ROW" }
             let smode = if sc.shard_hashed { "HASH(${sc.columns[sc.shard_idx]})" } else { sc.columns[sc.shard_idx].clone() }
             lines.push("Table: ${sc.name} (ENGINE=$eng, SHARD BY=$smode)")
+            if include_soft_deletes {
+                lines.push("  -> AuditMode: WITH SOFT_DELETES (including superseded history)")
+            }
             if sc.engine is .Columnar {
                 lines.push("  -> ColumnarZoneMapScan (parts pruned by min/max Zone Maps, column pruning enabled)")
                 if !sc.col_config.sort_by.is_empty() {
@@ -582,10 +592,13 @@ pub fn explain_sql_plan(sql_inner: str, schemas: Vec<TableSchema>, cat: CatalogS
                 lines.push("  -> LimitOffset: LIMIT $ls OFFSET $offset")
             }
         }
-        .SelectAgg { table, aggs, filters, group_by, having, order_by, limit } => {
+        .SelectAgg { table, aggs, filters, group_by, having, order_by, limit, include_soft_deletes } => {
             let .Some(sc) = find_schema_ci(schemas, table) else { fail .TableNotFound { name: table } }
             let eng = if sc.engine is .Columnar { "COLUMNAR" } else { "ROW" }
             lines.push("Table: ${sc.name} (ENGINE=$eng)")
+            if include_soft_deletes {
+                lines.push("  -> AuditMode: WITH SOFT_DELETES (including superseded history)")
+            }
             if sc.engine is .Columnar {
                 lines.push("  -> DistributedPartialAggregate (${aggs.len()} agg(s), Zone Map + Dict-ID pushdown)")
             } else {

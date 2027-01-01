@@ -523,7 +523,7 @@ pub fn exec_stmt_on_virtual_tables(
     fails { DbError }
 {
     match stmt {
-        .Select { table, proj_cols, distinct, filters, or_branches, order_by, limit, offset } => {
+        .Select { table, proj_cols, distinct, filters, or_branches, order_by, limit, offset, .. } => {
             let tkey = std.text.ascii_lower_str(table)
             let .Some(sc) = vschemas.lookup(tkey) else { fail .TableNotFound { name: table.clone() } }
             let src = vrows.lookup(tkey) ?? []
@@ -535,7 +535,7 @@ pub fn exec_stmt_on_virtual_tables(
             }
             apply_select_post(sc.columns, sc.col_types, matched, proj_cols, distinct, order_by, offset, limit)?
         }
-        .SelectAgg { table, aggs, filters, group_by, having, order_by, limit } => {
+        .SelectAgg { table, aggs, filters, group_by, having, order_by, limit, .. } => {
             let tkey = std.text.ascii_lower_str(table)
             let .Some(sc) = vschemas.lookup(tkey) else { fail .TableNotFound { name: table.clone() } }
             let src = vrows.lookup(tkey) ?? []

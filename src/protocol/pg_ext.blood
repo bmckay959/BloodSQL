@@ -543,6 +543,8 @@ pub fn pg_ext_push_query_result(mut ext: PgExtSession, qr: QueryResult, already_
         .Presplit { table, shards } => pg_ext_push_cmd_complete(mut ext, "PRESPLIT $table ($shards shards)")
         .Warmed { table, warmed_parts, pinned_parts } => pg_ext_push_cmd_complete(mut ext, "WARM $table warmed=$warmed_parts pinned=$pinned_parts")
         .Unpinned { table, unpinned_parts } => pg_ext_push_cmd_complete(mut ext, "UNPIN $table unpinned=$unpinned_parts")
+        .Deduplicated { table, parts_cleaned, rows_deleted } => pg_ext_push_cmd_complete(mut ext, "DEDUPLICATE $table parts=$parts_cleaned deleted=$rows_deleted")
+        .PurgedSoftDeletes { table, rows_purged } => pg_ext_push_cmd_complete(mut ext, "PURGE SOFT DELETES $table purged=$rows_purged")
     }
 }
 

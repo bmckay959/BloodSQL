@@ -351,6 +351,8 @@ priv fn handle_peer_request(mut db: BloodSql, req: [u8], now_ms: u64) -> (Vec<u8
                 .Presplit { table, shards } => RemoteSqlReply { ok: true, message: "PRESPLIT $table ($shards shards)", columns: [], rows: [] }
                 .Warmed { table, warmed_parts, pinned_parts } => RemoteSqlReply { ok: true, message: "WARM $table warmed=$warmed_parts pinned=$pinned_parts", columns: [], rows: [] }
                 .Unpinned { table, unpinned_parts } => RemoteSqlReply { ok: true, message: "UNPIN $table unpinned=$unpinned_parts", columns: [], rows: [] }
+                .Deduplicated { table, parts_cleaned, rows_deleted } => RemoteSqlReply { ok: true, message: "DEDUPLICATE $table parts=$parts_cleaned deleted=$rows_deleted", columns: [], rows: [] }
+                .PurgedSoftDeletes { table, rows_purged } => RemoteSqlReply { ok: true, message: "PURGE SOFT DELETES $table purged=$rows_purged", columns: [], rows: [] }
             }
             .Err(e) => RemoteSqlReply {
                 ok: false,

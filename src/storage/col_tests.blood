@@ -91,6 +91,11 @@ test "columnar crash-restart recovery: col_manifest.bin + .del bitmaps + remote 
             sort_by: "",
             tier_eviction: TierEvictionPolicy.Fifo,
             promote_on_read: false,
+            dedup_key: "",
+            dedup_version: "",
+            dedup_mode: DedupMode.Off,
+            dedup_retention: DedupRetention.Hard,
+            dedup_bloom: false,
         }
         let cols: Vec<str> = ["id", "tenant", "kind", "amount"]
         let types: Vec<ColType> = [ColType.Int64, ColType.Text, ColType.Text, ColType.Int64]
@@ -603,5 +608,117 @@ test "Whole-segment Zone-Map pushdown (0 Range GETs) and concurrent-eviction Rem
         )?
         assert r_fb[0].values == ["60"]
         assert tbl.parts[2].tier is .Remote
+    }
+}
+
+test "Composite auto-dedup, Bloom suspect pruning, soft-delete audit retention, O(1) deleted_sum_i64 Zone Maps & PURGE SOFT DELETES" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Mem } {
+        let db = BloodSql.single_node("dedup_unit_data", "127.0.0.1:7465", 1000)?
+
+        // 1. Validation: dedup_key MUST include the shard key column so duplicates co-locate on one Primary!
+        let bad_res = try db.exec(
+            "CREATE TABLE bad_dedup (id BIGINT, tenant TEXT, ts BIGINT, amt BIGINT) ENGINE = COLUMNAR SHARD BY tenant WITH (dedup_key = 'id', dedup_version = 'ts')",
+            1000,
+        )
+        assert bad_res.is_err()
+
+        // 2. Valid composite dedup_key = 'tenant, id', dedup_version = 'ts', dedup_retention = 'soft', cold_only = true!
+        let _ = db.exec(
+            "CREATE TABLE orders (id BIGINT, tenant TEXT, ts BIGINT, amt BIGINT) ENGINE = COLUMNAR SHARD BY tenant WITH (part_rows = 2, dedup_key = 'tenant, id', dedup_version = 'ts', dedup_retention = 'soft', dedup_bloom = true, cold_tier = 'r2', cold_only = true, cache_columns = false)",
+            1000,
+        )?
+
+        // Part 0 (non-overlapping): (acme, 1, ts=100, amt=10), (acme, 2, ts=100, amt=20)
+        let _ = db.exec("INSERT INTO orders VALUES (1, 'acme', 100, 10), (2, 'acme', 100, 20)", 1000)?
+        assert db.col_tables[0].parts.len() == 1
+        assert db.col_tables[0].parts[0].dedup_clean
+
+        // Part 1 (disjoint tenant 'beta'): Zone-Map + Bloom -> immediately marked CLEAN with 0 suspects!
+        let _ = db.exec("INSERT INTO orders VALUES (1, 'beta', 100, 30), (2, 'beta', 100, 40)", 1000)?
+        assert db.col_tables[0].parts.len() == 2
+        assert db.col_tables[0].parts[1].dedup_clean && db.col_tables[0].parts[1].dedup_suspects.len() == 0
+
+        // Unflushed buffer update BEFORE flush: (acme, 1) updated at ts=200 -> amt=100!
+        let _ = db.exec("INSERT INTO orders VALUES (1, 'acme', 200, 100)", 1000)?
+        assert db.col_tables[0].buf_rows == 1
+        let q_buf = db.exec("SELECT COUNT(*), SUM(amt) FROM orders", 1000)?
+        assert q_buf is .Rows { rows, .. } && rows[0].values == ["4", "190"] // 100 + 20 + 30 + 40!
+
+        // Complete Part 2 with another update: (acme, 1, ts=300, amt=150) — intra-batch loser (ts=200) is soft-deleted in Part 2!
+        let _ = db.exec("INSERT INTO orders VALUES (1, 'acme', 300, 150)", 1000)?
+        assert db.col_tables[0].parts.len() == 3
+        // Part 2 overlaps Part 0 ONLY (Part 1 'beta' pruned by Zone Maps + Bloom!)
+        assert !db.col_tables[0].parts[2].dedup_clean
+        assert db.col_tables[0].parts[2].dedup_suspects == [db.col_tables[0].parts[0].id]
+        // Intra-batch loser (ts=200, amt=100) was preserved in Part 2 as a soft delete!
+        assert db.col_tables[0].parts[2].deleted_count == 1
+        assert db.col_tables[0].parts[2].zones[3].deleted_sum_i64 == 100
+
+        // 3. Transparent Merge-on-Read BEFORE running DEDUPLICATE TABLE:
+        //    Live rows: (acme,1,300,150), (acme,2,100,20), (beta,1,100,30), (beta,2,100,40) -> COUNT=4, SUM=240, AVG=60.00!
+        let q_live = db.exec("SELECT COUNT(*), SUM(amt), AVG(amt) FROM orders", 1000)?
+        assert q_live is .Rows { rows, .. } && rows[0].values == ["4", "240", "60.00"]
+        let q_sel = db.exec("SELECT id, ts, amt FROM orders WHERE tenant = 'acme' ORDER BY id ASC", 1000)?
+        assert q_sel is .Rows { rows, .. } && rows.len() == 2
+            && rows[0].values == ["1", "300", "150"]
+            && rows[1].values == ["2", "100", "20"]
+
+        // 4. Audit query WITH SOFT_DELETES sees ALL 6 historical versions (10 + 20 + 30 + 40 + 100 + 150 = 350)!
+        let q_hist = db.exec("SELECT COUNT(*), SUM(amt) FROM orders WITH SOFT_DELETES", 1000)?
+        assert q_hist is .Rows { rows, .. } && rows[0].values == ["6", "350"]
+        let q_hist_a1 = db.exec("SELECT ts, amt FROM orders WITH SOFT_DELETES WHERE tenant = 'acme' AND id = 1 ORDER BY ts ASC", 1000)?
+        assert q_hist_a1 is .Rows { rows, .. } && rows.len() == 3
+            && rows[0].values == ["100", "10"]
+            && rows[1].values == ["200", "100"]
+            && rows[2].values == ["300", "150"]
+
+        // 5. Run DEDUPLICATE TABLE: flips `.del` on Part 0's superseded (acme,1,ts=100,amt=10), updates `deleted_sum_i64`!
+        let d_res = db.exec("DEDUPLICATE TABLE orders", 1000)?
+        assert d_res is .Deduplicated { parts_cleaned, rows_deleted, .. } && parts_cleaned == 1 && rows_deleted == 1
+        assert db.col_tables[0].parts[2].dedup_clean
+        assert db.col_tables[0].parts[0].deleted_count == 1
+        assert db.col_tables[0].parts[0].zones[3].deleted_sum_i64 == 10
+
+        // 6. O(1) Metadata-Only Zone-Map Fast Path EVEN WITH SOFT DELETES!
+        //    COUNT(*), SUM(amt), AVG(amt) must answer with ZERO ObjectStore Range GETs!
+        let rg_before = ObjectStore.stats().range_get_count
+        let q_zm = db.exec("SELECT COUNT(*), SUM(amt), AVG(amt) FROM orders", 1000)?
+        assert q_zm is .Rows { rows, .. } && rows[0].values == ["4", "240", "60.00"]
+        assert ObjectStore.stats().range_get_count == rg_before
+
+        // 7. COMPACT TABLE MUST NEVER purge soft-deleted rows when dedup_retention = 'soft'!
+        let _ = db.exec("COMPACT TABLE orders", 1000)?
+        let q_after_cmp_hist = db.exec("SELECT COUNT(*), SUM(amt) FROM orders WITH SOFT_DELETES", 1000)?
+        assert q_after_cmp_hist is .Rows { rows, .. } && rows[0].values == ["6", "350"]
+        let q_after_cmp_live = db.exec("SELECT COUNT(*), SUM(amt) FROM orders", 1000)?
+        assert q_after_cmp_live is .Rows { rows, .. } && rows[0].values == ["4", "240"]
+
+        // 8. Explicit PURGE SOFT DELETES FROM orders WHERE ts < 150 -> purges ONLY (acme,1,ts=100,amt=10)!
+        let p1 = db.exec("PURGE SOFT DELETES FROM orders WHERE ts < 150", 1000)?
+        assert p1 is .PurgedSoftDeletes { rows_purged, .. } && rows_purged == 1
+        let q_p1_hist = db.exec("SELECT COUNT(*), SUM(amt) FROM orders WITH SOFT_DELETES", 1000)?
+        assert q_p1_hist is .Rows { rows, .. } && rows[0].values == ["5", "340"]
+        let q_p1_live = db.exec("SELECT COUNT(*), SUM(amt) FROM orders", 1000)?
+        assert q_p1_live is .Rows { rows, .. } && rows[0].values == ["4", "240"]
+
+        // 9. Explicit PURGE SOFT DELETES FROM orders (no WHERE) -> purges remaining soft delete (ts=200, amt=100)!
+        let p2 = db.exec("PURGE SOFT DELETES FROM orders", 1000)?
+        assert p2 is .PurgedSoftDeletes { rows_purged, .. } && rows_purged == 1
+        let q_p2_hist = db.exec("SELECT COUNT(*), SUM(amt) FROM orders WITH SOFT_DELETES", 1000)?
+        assert q_p2_hist is .Rows { rows, .. } && rows[0].values == ["4", "240"]
+
+        // 10. Hard retention mode: strips intra-batch losers at flush and COMPACT physically reclaims dead rows!
+        let _ = db.exec(
+            "CREATE TABLE hard_t (id BIGINT, tenant TEXT, ts BIGINT, amt BIGINT) ENGINE = COLUMNAR SHARD BY tenant WITH (part_rows = 2, dedup_key = 'tenant, id', dedup_version = 'ts', dedup_retention = 'hard')",
+            1000,
+        )?
+        let _ = db.exec("INSERT INTO hard_t VALUES (1, 'acme', 100, 10), (1, 'acme', 200, 50)", 1000)?
+        // Intra-batch loser physically stripped at flush!
+        assert db.col_tables[1].parts[0].row_count == 1
+        let _ = db.exec("INSERT INTO hard_t VALUES (1, 'acme', 300, 99), (2, 'acme', 100, 1)", 1000)?
+        let _ = db.exec("DEDUPLICATE TABLE hard_t", 1000)?
+        let _ = db.exec("COMPACT TABLE hard_t", 1000)?
+        let q_hard = db.exec("SELECT COUNT(*), SUM(amt) FROM hard_t WITH SOFT_DELETES", 1000)?
+        assert q_hard is .Rows { rows, .. } && rows[0].values == ["2", "100"]
     }
 }

@@ -1,0 +1,906 @@
+namespace bloodsql
+
+// Composite Auto-Deduplication & Soft-Delete Audit Engine for `ENGINE = COLUMNAR`:
+//   - Flush-time intra-batch dedup + multi-column Zone-Map intersection + compact composite Bloom filter
+//     (~10 bits/row) -> marks non-overlapping segments CLEAN immediately with 0 background work!
+//   - Transparent Dirty-Delta Merge-on-Read: clean non-overlapping segments run at full speed (0.9 ms
+//     Zone Maps); only dirty segments + their exact `dedup_suspects` run an O(N) hash merge-on-read!
+//   - Idle background & manual `DEDUPLICATE TABLE`: reads ONLY (dedup_key, dedup_version) columns, flips
+//     `.del` bits on losers, updates exact `zone.deleted_sum_i64` (preserving 0.9 ms live SUM/COUNT/AVG!),
+//     and respects `dedup_retention = 'hard' | 'soft'` (COMPACT never deletes soft-delete audit history!).
+//   - Explicit `PURGE SOFT DELETES FROM <table> [WHERE ...]`: permanently reclaims storage for old
+//     soft-deleted rows while keeping all live rows and any newer audit history intact!
+
+priv fn col_bloom_path(data_dir: str, name: str, part_id: u64) -> str {
+    std.path.join(data_dir, "${name}_p$part_id.bf")
+}
+
+priv fn col_bloom_remote_key(name: str, remote_scope: str, part_id: u64) -> str {
+    "${col_remote_prefix(name, remote_scope)}/${name}_p$part_id.bf"
+}
+
+/// Validates `dedup_key` & `dedup_version` against table columns and ensures the shard key is part of
+/// `dedup_key` so all duplicates of a composite key are guaranteed to live on the same Primary node!
+pub fn validate_dedup_config(columns: Vec<str>, shard_idx: u64, cfg: ColumnarConfig) fails { DbError } {
+    let raw_key = cfg.dedup_key.trim()
+    if raw_key.is_empty() {
+        return
+    }
+    let parts = raw_key.split(",")
+    let key_idxs: Vec<u64> = []
+    for i in 0..parts.len() {
+        let cname = parts[i].trim()
+        if cname.is_empty() { continue }
+        let .Some(cidx) = col_idx_by_name(columns, cname) else {
+            fail .MalformedSql { msg: "unknown dedup_key column '$cname'" }
+        }
+        if !key_idxs.contains(cidx) {
+            key_idxs.push(cidx)
+        }
+    }
+    if key_idxs.len() == 0 {
+        fail .MalformedSql { msg: "dedup_key must list at least one column" }
+    }
+    if shard_idx < columns.len() && !key_idxs.contains(shard_idx) {
+        fail .MalformedSql {
+            msg: "dedup_key '${cfg.dedup_key}' must include shard key column '${columns[shard_idx]}' so duplicates route to the same Primary",
+        }
+    }
+    let raw_ver = cfg.dedup_version.trim()
+    if !raw_ver.is_empty() {
+        if col_idx_by_name(columns, raw_ver).is_none() {
+            fail .MalformedSql { msg: "unknown dedup_version column '$raw_ver'" }
+        }
+    }
+}
+
+pub fn ColumnTable.dedup_enabled(tbl: ColumnTable) -> bool {
+    !tbl.config.dedup_key.trim().is_empty() && !(tbl.config.dedup_mode is .Off)
+}
+
+pub fn ColumnTable.has_dirty_dedup_parts(tbl: ColumnTable) -> bool {
+    if !tbl.dedup_enabled() {
+        return false
+    }
+    if tbl.buf_rows > 0 && !(tbl.config.consistency is .Eventual) && (tbl.config.dedup_mode is .Auto) {
+        return true
+    }
+    for pi in 0..tbl.parts.len() {
+        if !tbl.parts[pi].dedup_clean && tbl.parts[pi].deleted_count < tbl.parts[pi].row_count {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_dedup_cols(tbl: ColumnTable) -> (Vec<u64>, Option<u64>) {
+    let key_idxs: Vec<u64> = []
+    let raw_key = tbl.config.dedup_key.trim()
+    if !raw_key.is_empty() {
+        let parts = raw_key.split(",")
+        for i in 0..parts.len() {
+            let cname = parts[i].trim()
+            if cname.is_empty() { continue }
+            if col_idx_by_name(tbl.columns, cname) is .Some(ci) && !key_idxs.contains(ci) {
+                key_idxs.push(ci)
+            }
+        }
+    }
+    let ver_opt: Option<u64> = if tbl.config.dedup_version.trim().is_empty() {
+        .None
+    } else {
+        col_idx_by_name(tbl.columns, tbl.config.dedup_version.trim())
+    }
+    (key_idxs, ver_opt)
+}
+
+priv fn dedup_buf_key(tbl: ColumnTable, key_idxs: Vec<u64>, row: u64) -> str {
+    if key_idxs.len() == 1 {
+        let ci = key_idxs[0]
+        if tbl.col_types[ci] is .Int64 { return "${tbl.buf_ints[ci][row]}" }
+        return tbl.buf_strs[ci][row].clone()
+    }
+    let items: Vec<str> = Vec.with_capacity(key_idxs.len())
+    for ki in 0..key_idxs.len() {
+        let ci = key_idxs[ki]
+        if tbl.col_types[ci] is .Int64 { items.push("${tbl.buf_ints[ci][row]}") }
+        else { items.push(tbl.buf_strs[ci][row].clone()) }
+    }
+    std.text.join(items, "\u{001f}")
+}
+
+priv fn dedup_buf_version(tbl: ColumnTable, ver_opt: Option<u64>, row: u64) -> i64 {
+    let .Some(vi) = ver_opt else { return 0i64 }
+    if tbl.col_types[vi] is .Int64 {
+        return tbl.buf_ints[vi][row]
+    }
+    let parsed: Option<i64> = try std.num.parse_i64(tbl.buf_strs[vi][row].trim())
+    parsed ?? 0i64
+}
+
+priv fn dedup_part_key(part: ColumnPart, col_types: Vec<ColType>, key_idxs: Vec<u64>, row: u64) -> str {
+    if key_idxs.len() == 1 {
+        let ci = key_idxs[0]
+        if col_types[ci] is .Int64 { return "${part.int_cols[ci][row]}" }
+        let did = part.dict_cols[ci].ids[row].to_u64()
+        return part.dict_cols[ci].dict[did].clone()
+    }
+    let items: Vec<str> = Vec.with_capacity(key_idxs.len())
+    for ki in 0..key_idxs.len() {
+        let ci = key_idxs[ki]
+        if col_types[ci] is .Int64 {
+            items.push("${part.int_cols[ci][row]}")
+        } else {
+            let did = part.dict_cols[ci].ids[row].to_u64()
+            items.push(part.dict_cols[ci].dict[did].clone())
+        }
+    }
+    std.text.join(items, "\u{001f}")
+}
+
+priv fn dedup_part_version(part: ColumnPart, col_types: Vec<ColType>, ver_opt: Option<u64>, row: u64) -> i64 {
+    let .Some(vi) = ver_opt else { return 0i64 }
+    if col_types[vi] is .Int64 {
+        return part.int_cols[vi][row]
+    }
+    let did = part.dict_cols[vi].ids[row].to_u64()
+    let parsed: Option<i64> = try std.num.parse_i64(part.dict_cols[vi].dict[did].trim())
+    parsed ?? 0i64
+}
+
+// --- Compact Composite-Key Bloom Filter (~10 bits/row, 5 double-hash probes, ~1% FP rate) ---
+
+priv fn composite_key_hashes(key: str) -> (u32, u32) {
+    let b1 = std.bytes.of_str(key)
+    let h1 = std.hash.crc32c(b1.view_of())
+    let b2 = std.bytes.Bytes.with_capacity(b1.len() + 1)
+    b2.push_bytes(b1.view_of())
+    b2.push_byte(1)
+    let h2 = std.hash.crc32c(b2.view_of()) | 1u32
+    (h1, h2)
+}
+
+pub fn build_bloom_from_hashes(hashes: Vec<(u32, u32)>) -> Vec<u8> {
+    if hashes.len() == 0 {
+        return []
+    }
+    let raw_bytes = (hashes.len() * 10 + 7) / 8
+    let n_bytes = if raw_bytes < 8 { 8u64 } else { raw_bytes }
+    let n_bits = n_bytes * 8
+    let bits: Vec<u8> = Vec.filled(n_bytes, 0u8)
+    for i in 0..hashes.len() {
+        let (h1, h2) = hashes[i]
+        let base = h1.to_u64()
+        let step = h2.to_u64()
+        for k in 0..5u64 {
+            let bit_pos = (base + k * step) % n_bits
+            let byte_i = bit_pos / 8
+            let bit_i = (bit_pos % 8).to_u8()
+            bits[byte_i] = bits[byte_i] | (1u8 << bit_i)
+        }
+    }
+    bits
+}
+
+priv fn bloom_may_contain_hash(bits: Vec<u8>, h1: u32, h2: u32) -> bool {
+    if bits.len() == 0 { return true }
+    let n_bits = bits.len() * 8
+    let base = h1.to_u64()
+    let step = h2.to_u64()
+    for k in 0..5u64 {
+        let bit_pos = (base + k * step) % n_bits
+        let byte_i = bit_pos / 8
+        let bit_i = (bit_pos % 8).to_u8()
+        if (bits[byte_i] & (1u8 << bit_i)) == 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bloom_any_hash_hits(hashes: Vec<(u32, u32)>, bits: Vec<u8>) -> bool {
+    if bits.len() == 0 || hashes.len() == 0 { return true }
+    for i in 0..hashes.len() {
+        let (h1, h2) = hashes[i]
+        if bloom_may_contain_hash(bits, h1, h2) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn save_part_bloom(
+    data_dir: str,
+    name: str,
+    remote_scope: str,
+    part_id: u64,
+    mirror_remote: bool,
+    bits: Vec<u8>
+)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if bits.len() == 0 { return }
+    let path = col_bloom_path(data_dir, name, part_id)
+    std.sys.Fs.write_atomic(path, bits.view_of()) catch { e => fail io_err(e) }
+    if mirror_remote && ObjectStore.is_configured() {
+        ObjectStore.put_object(col_bloom_remote_key(name, remote_scope, part_id), bits.view_of())?
+    }
+}
+
+/// Loads a persisted `.bf` Bloom filter on Primary startup (skipped on ReadOnly replicas where `remote_only == true`
+/// so RO replicas NEVER incur extra R2 GETs for Bloom filters!).
+pub fn load_part_bloom_opt(
+    data_dir: str,
+    name: str,
+    remote_scope: str,
+    part_id: u64,
+    try_remote: bool,
+    remote_only: bool
+) -> Vec<u8>
+    needs { std.sys.Fs, ObjectStore }
+{
+    if remote_only {
+        return []
+    }
+    let path = col_bloom_path(data_dir, name, part_id)
+    if (try std.sys.Fs.exists(path)) is .Ok(true) {
+        if (try std.sys.Fs.read(path)) is .Ok(raw) {
+            return raw
+        }
+    }
+    if try_remote && ObjectStore.is_configured() {
+        if (try ObjectStore.get_object(col_bloom_remote_key(name, remote_scope, part_id))) is .Ok(.Some(raw)) {
+            return raw
+        }
+    }
+    []
+}
+
+/// Deduplicates intra-batch duplicates right in `tbl.buf_*` before writing `.bcol` (only when `dedup_retention`
+/// is `Hard`; in `Soft` mode, marks intra-batch losers in `intra_losers` so audit history stays intact!)
+/// and returns `(composite_key_hashes, intra_loser_rows)`.
+pub fn prepare_buf_dedup_before_flush(mut tbl: ColumnTable) -> (Vec<(u32, u32)>, Vec<bool>) {
+    if !tbl.dedup_enabled() || tbl.buf_rows == 0 {
+        return ([], [])
+    }
+    let (key_idxs, ver_opt) = resolve_dedup_cols(tbl)
+    if key_idxs.len() == 0 {
+        return ([], [])
+    }
+    let n = tbl.buf_rows
+    let winners: Map<str, (i64, u64)> = Map.new()
+    let losers: Vec<bool> = Vec.filled(n, false)
+    let loser_cnt: u64 = 0
+    for r in 0..n {
+        let k = dedup_buf_key(tbl, key_idxs, r)
+        let v = dedup_buf_version(tbl, ver_opt, r)
+        match winners.lookup(k) {
+            .None => {
+                winners.insert(k, (v, r))
+            }
+            .Some((prev_v, prev_r)) => {
+                if v >= prev_v {
+                    losers[prev_r] = true
+                    loser_cnt += 1
+                    winners.insert(k, (v, r))
+                } else {
+                    losers[r] = true
+                    loser_cnt += 1
+                }
+            }
+        }
+    }
+    // In Hard retention mode, physically strip intra-batch losers BEFORE encoding `.bcol`!
+    if loser_cnt > 0 && (tbl.config.dedup_retention is .Hard) {
+        let live_cnt = n - loser_cnt
+        for c in 0..tbl.columns.len() {
+            match tbl.col_types[c] {
+                .Int64 => {
+                    let kept: Vec<i64> = Vec.with_capacity(live_cnt)
+                    for r in 0..n {
+                        if !losers[r] { kept.push(tbl.buf_ints[c][r]) }
+                    }
+                    tbl.buf_ints[c] = kept
+                }
+                _ => {
+                    let kept: Vec<str> = Vec.with_capacity(live_cnt)
+                    for r in 0..n {
+                        if !losers[r] { kept.push(tbl.buf_strs[c][r].clone()) }
+                    }
+                    tbl.buf_strs[c] = kept
+                }
+            }
+        }
+        tbl.buf_rows = live_cnt
+        losers = []
+        loser_cnt = 0
+    }
+    let hashes: Vec<(u32, u32)> = Vec.with_capacity(tbl.buf_rows)
+    for r in 0..tbl.buf_rows {
+        if loser_cnt > 0 && losers[r] { continue }
+        let k = dedup_buf_key(tbl, key_idxs, r)
+        hashes.push(composite_key_hashes(k))
+    }
+    let out_losers = if loser_cnt > 0 { losers } else { [] }
+    (hashes, out_losers)
+}
+
+/// Multi-column Zone-Map intersection across EVERY column in `dedup_key`:
+/// returns `true` ONLY when every key column's `[min..max]` overlaps between `a` and `b`!
+priv fn parts_overlap_on_dedup_zones(a: ColumnPart, b: ColumnPart, key_idxs: Vec<u64>, col_types: Vec<ColType>) -> bool {
+    for ki in 0..key_idxs.len() {
+        let ci = key_idxs[ki]
+        if ci >= a.zones.len() || ci >= b.zones.len() {
+            return true
+        }
+        let za = a.zones[ci]
+        let zb = b.zones[ci]
+        if col_types[ci] is .Int64 {
+            if za.max_i64 < zb.min_i64 || zb.max_i64 < za.min_i64 {
+                return false
+            }
+        } else {
+            if za.distinct_count > 0 && zb.distinct_count > 0 {
+                let c1 = std.bytes.cmp(std.bytes.of_str(za.max_str).view_of(), std.bytes.of_str(zb.min_str).view_of())
+                let c2 = std.bytes.cmp(std.bytes.of_str(zb.max_str).view_of(), std.bytes.of_str(za.min_str).view_of())
+                if (c1 is .Less) || (c2 is .Less) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Flush-time overlap check: returns the exact list of existing `part_id`s that could contain a duplicate
+/// of any key in `new_part` (Zone-Map intersection first, then Bloom filter check to prune ~99% of false hits!).
+pub fn compute_part_dedup_suspects(
+    tbl: ColumnTable,
+    new_part: ColumnPart,
+    new_key_hashes: Vec<(u32, u32)>
+) -> Vec<u64> {
+    if !tbl.dedup_enabled() {
+        return []
+    }
+    let (key_idxs, _) = resolve_dedup_cols(tbl)
+    if key_idxs.len() == 0 {
+        return []
+    }
+    let suspects: Vec<u64> = []
+    for pi in 0..tbl.parts.len() {
+        let old_p = tbl.parts[pi]
+        if old_p.id == new_part.id || old_p.deleted_count == old_p.row_count {
+            continue
+        }
+        // Layer 1: Multi-column Zone-Map range intersection (O(1), zero I/O!)
+        if !parts_overlap_on_dedup_zones(new_part, old_p, key_idxs, tbl.col_types) {
+            continue
+        }
+        // Layer 2: Composite Bloom filter pruning (eliminates ~99% of false range overlaps!)
+        if tbl.config.dedup_bloom && old_p.dedup_bloom_bits.len() > 0 && new_key_hashes.len() > 0 {
+            if !bloom_any_hash_hits(new_key_hashes, old_p.dedup_bloom_bits) {
+                continue
+            }
+        }
+        suspects.push(old_p.id)
+    }
+    suspects
+}
+
+/// Computes temporary read-time shadow delete masks ONLY for dirty parts + their `dedup_suspects`
+/// so queries NEVER see stale duplicates even before the idle background dedup worker runs!
+/// Clean non-overlapping parts are NOT touched at all (keeping full 0.9 ms Zone-Map pushdown!).
+pub fn compute_dirty_shadow_masks(mut tbl: ColumnTable) -> Map<u64, Vec<bool>>
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let shadows: Map<u64, Vec<bool>> = Map.new()
+    if !tbl.dedup_enabled() || !(tbl.config.dedup_mode is .Auto) {
+        return shadows
+    }
+    let (key_idxs, ver_opt) = resolve_dedup_cols(tbl)
+    if key_idxs.len() == 0 {
+        return shadows
+    }
+
+    // Collect minimal active set: dirty parts + all their suspect parts
+    let active_pis: Vec<u64> = []
+    let pid_to_pi: Map<u64, u64> = Map.new()
+    for pi in 0..tbl.parts.len() {
+        pid_to_pi.insert(tbl.parts[pi].id, pi)
+    }
+    for pi in 0..tbl.parts.len() {
+        if !tbl.parts[pi].dedup_clean && tbl.parts[pi].deleted_count < tbl.parts[pi].row_count {
+            if !active_pis.contains(pi) { active_pis.push(pi) }
+            for si in 0..tbl.parts[pi].dedup_suspects.len() {
+                let spid = tbl.parts[pi].dedup_suspects[si]
+                if pid_to_pi.lookup(spid) is .Some(spi) {
+                    if tbl.parts[spi].deleted_count < tbl.parts[spi].row_count && !active_pis.contains(spi) {
+                        active_pis.push(spi)
+                    }
+                }
+            }
+        }
+    }
+    let buf_active = tbl.buf_rows > 0 && !(tbl.config.consistency is .Eventual)
+    let buf_hashes: Vec<(u32, u32)> = []
+    if buf_active {
+        let bdel = tbl.buf_deleted_count > 0
+        for row in 0..tbl.buf_rows {
+            if bdel && tbl.buf_deleted[row] { continue }
+            buf_hashes.push(composite_key_hashes(dedup_buf_key(tbl, key_idxs, row)))
+        }
+        // Any flushed part whose Bloom hits (or that has no Bloom) may overlap the hot write buffer
+        for pi in 0..tbl.parts.len() {
+            let p = tbl.parts[pi]
+            if p.deleted_count == p.row_count { continue }
+            if tbl.config.dedup_bloom && p.dedup_bloom_bits.len() > 0 && buf_hashes.len() > 0 {
+                if !bloom_any_hash_hits(buf_hashes, p.dedup_bloom_bits) {
+                    continue
+                }
+            }
+            if !active_pis.contains(pi) {
+                active_pis.push(pi)
+            }
+        }
+    }
+    if active_pis.len() == 0 && !buf_active {
+        return shadows
+    }
+
+    // Sort active_pis in ascending part_id order so tie-breaking (last write wins) is deterministic!
+    for i in 1..active_pis.len() {
+        let cur = active_pis[i]
+        let cur_id = tbl.parts[cur].id
+        let j = i
+        while j > 0 && tbl.parts[active_pis[j - 1]].id > cur_id {
+            active_pis[j] = active_pis[j - 1]
+            j -= 1
+        }
+        active_pis[j] = cur
+    }
+
+    // Load ONLY (dedup_key, dedup_version) columns for active parts (column pruning!)
+    for ai in 0..active_pis.len() {
+        let pi = active_pis[ai]
+        for ki in 0..key_idxs.len() {
+            let ci = key_idxs[ki]
+            ensure_part_column_loaded(mut tbl.parts[pi], ci, tbl.col_types[ci])?
+        }
+        if ver_opt is .Some(vi) {
+            ensure_part_column_loaded(mut tbl.parts[pi], vi, tbl.col_types[vi])?
+        }
+    }
+
+    // Fast O(N) hash-table merge: composite_key -> (best_version, best_pi, best_row)
+    let winners: Map<str, (i64, u64, u64)> = Map.new()
+    let buf_slot = tbl.parts.len()
+    for ai in 0..active_pis.len() {
+        let pi = active_pis[ai]
+        let part = tbl.parts[pi]
+        let has_del = part.deleted_count > 0
+        for row in 0..part.row_count {
+            if has_del && part.deleted[row] { continue }
+            let k = dedup_part_key(part, tbl.col_types, key_idxs, row)
+            let v = dedup_part_version(part, tbl.col_types, ver_opt, row)
+            match winners.lookup(k) {
+                .None => {
+                    winners.insert(k, (v, pi, row))
+                }
+                .Some((prev_v, prev_pi, prev_row)) => {
+                    let (lose_pi, lose_row) = if v >= prev_v {
+                        winners.insert(k, (v, pi, row))
+                        (prev_pi, prev_row)
+                    } else {
+                        (pi, row)
+                    }
+                    let mask = match shadows.lookup(lose_pi) {
+                        .Some(m) => m
+                        .None => Vec.filled(tbl.parts[lose_pi].row_count, false)
+                    }
+                    mask[lose_row] = true
+                    shadows.insert(lose_pi, mask)
+                }
+            }
+        }
+    }
+    if buf_active {
+        let bdel = tbl.buf_deleted_count > 0
+        for row in 0..tbl.buf_rows {
+            if bdel && tbl.buf_deleted[row] { continue }
+            let k = dedup_buf_key(tbl, key_idxs, row)
+            let v = dedup_buf_version(tbl, ver_opt, row)
+            match winners.lookup(k) {
+                .None => {
+                    winners.insert(k, (v, buf_slot, row))
+                }
+                .Some((prev_v, prev_pi, prev_row)) => {
+                    let (lose_pi, lose_row) = if v >= prev_v {
+                        winners.insert(k, (v, buf_slot, row))
+                        (prev_pi, prev_row)
+                    } else {
+                        (buf_slot, row)
+                    }
+                    let mask_len = if lose_pi == buf_slot { tbl.buf_rows } else { tbl.parts[lose_pi].row_count }
+                    let mask = match shadows.lookup(lose_pi) {
+                        .Some(m) => m
+                        .None => Vec.filled(mask_len, false)
+                    }
+                    mask[lose_row] = true
+                    shadows.insert(lose_pi, mask)
+                }
+            }
+        }
+    }
+    shadows
+}
+
+/// Resolves dirty dedup segments (or all pairwise-overlapping segments when `force_full == true`) by:
+///   1. Reading ONLY `(dedup_key, dedup_version)` columns across dirty + suspect parts (column pruning!),
+///   2. Flipping `.del` bits on superseded losers (ZERO `.bcol` rewrites!),
+///   3. Updating exact `zone.deleted_sum_i64` for every Int64 column (preserving 0.9 ms live SUM/COUNT/AVG!),
+///   4. Marking resolved segments `dedup_clean = true` and persisting dirty manifest buckets once!
+/// Returns `(parts_cleaned, rows_soft_deleted)`.
+pub fn ColumnTable.deduplicate_parts(mut tbl: ColumnTable, force_full: bool) -> (u64, u64)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if tbl.config.dedup_key.trim().is_empty() {
+        return (0, 0)
+    }
+    let (key_idxs, ver_opt) = resolve_dedup_cols(tbl)
+    if key_idxs.len() == 0 {
+        return (0, 0)
+    }
+
+    let pid_to_pi: Map<u64, u64> = Map.new()
+    for pi in 0..tbl.parts.len() {
+        pid_to_pi.insert(tbl.parts[pi].id, pi)
+    }
+
+    let active_pis: Vec<u64> = []
+    let dirty_pis: Vec<u64> = []
+    if force_full {
+        // Include any dirty parts + any pair of live parts whose dedup_key Zone Maps overlap (or any single part for intra-check)
+        for pi in 0..tbl.parts.len() {
+            if tbl.parts[pi].deleted_count == tbl.parts[pi].row_count { continue }
+            if !tbl.parts[pi].dedup_clean {
+                dirty_pis.push(pi)
+                if !active_pis.contains(pi) { active_pis.push(pi) }
+            }
+            for pj in (pi + 1)..tbl.parts.len() {
+                if tbl.parts[pj].deleted_count == tbl.parts[pj].row_count { continue }
+                if parts_overlap_on_dedup_zones(tbl.parts[pi], tbl.parts[pj], key_idxs, tbl.col_types) {
+                    if !active_pis.contains(pi) { active_pis.push(pi) }
+                    if !active_pis.contains(pj) { active_pis.push(pj) }
+                }
+            }
+        }
+    } else {
+        for pi in 0..tbl.parts.len() {
+            if !tbl.parts[pi].dedup_clean && tbl.parts[pi].deleted_count < tbl.parts[pi].row_count {
+                dirty_pis.push(pi)
+                if !active_pis.contains(pi) { active_pis.push(pi) }
+                for si in 0..tbl.parts[pi].dedup_suspects.len() {
+                    let spid = tbl.parts[pi].dedup_suspects[si]
+                    if pid_to_pi.lookup(spid) is .Some(spi) {
+                        if tbl.parts[spi].deleted_count < tbl.parts[spi].row_count && !active_pis.contains(spi) {
+                            active_pis.push(spi)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if active_pis.len() == 0 && dirty_pis.len() == 0 {
+        return (0, 0)
+    }
+
+    // Sort active_pis in ascending part_id order
+    for i in 1..active_pis.len() {
+        let cur = active_pis[i]
+        let cur_id = tbl.parts[cur].id
+        let j = i
+        while j > 0 && tbl.parts[active_pis[j - 1]].id > cur_id {
+            active_pis[j] = active_pis[j - 1]
+            j -= 1
+        }
+        active_pis[j] = cur
+    }
+
+    // 1. Load ONLY dedup_key + dedup_version columns across active parts
+    for ai in 0..active_pis.len() {
+        let pi = active_pis[ai]
+        for ki in 0..key_idxs.len() {
+            let ci = key_idxs[ki]
+            ensure_part_column_loaded(mut tbl.parts[pi], ci, tbl.col_types[ci])?
+        }
+        if ver_opt is .Some(vi) {
+            ensure_part_column_loaded(mut tbl.parts[pi], vi, tbl.col_types[vi])?
+        }
+    }
+
+    // 2. O(N) hash-table pass: find all superseded (loser_pi, loser_row) pairs
+    let winners: Map<str, (i64, u64, u64)> = Map.new()
+    let losers_by_part: Map<u64, Vec<u64>> = Map.new()
+    let total_losers: u64 = 0
+    for ai in 0..active_pis.len() {
+        let pi = active_pis[ai]
+        let part = tbl.parts[pi]
+        let has_del = part.deleted_count > 0
+        for row in 0..part.row_count {
+            if has_del && part.deleted[row] { continue }
+            let k = dedup_part_key(part, tbl.col_types, key_idxs, row)
+            let v = dedup_part_version(part, tbl.col_types, ver_opt, row)
+            match winners.lookup(k) {
+                .None => {
+                    winners.insert(k, (v, pi, row))
+                }
+                .Some((prev_v, prev_pi, prev_row)) => {
+                    let (lose_pi, lose_row) = if v >= prev_v {
+                        winners.insert(k, (v, pi, row))
+                        (prev_pi, prev_row)
+                    } else {
+                        (pi, row)
+                    }
+                    let lst = losers_by_part.lookup(lose_pi) ?? []
+                    lst.push(lose_row)
+                    losers_by_part.insert(lose_pi, lst)
+                    total_losers += 1
+                }
+            }
+        }
+    }
+
+    // 3. Apply `.del` bits + update exact `zone.deleted_sum_i64` for every modified part!
+    let dirty_buckets: Vec<u64> = []
+    let mirror = !(tbl.config.cold_tier is .None)
+    for ai in 0..active_pis.len() {
+        let pi = active_pis[ai]
+        if losers_by_part.lookup(pi) is .Some(lrows) && lrows.len() > 0 {
+            let rc = tbl.parts[pi].row_count
+            if tbl.parts[pi].deleted.len() == 0 {
+                tbl.parts[pi].deleted = Vec.filled(rc, false)
+            }
+            // Load Int64 columns for this part to keep `deleted_sum_i64` 100% exact!
+            for c in 0..tbl.columns.len() {
+                if tbl.col_types[c] is .Int64 {
+                    ensure_part_column_loaded(mut tbl.parts[pi], c, ColType.Int64)?
+                }
+            }
+            for li in 0..lrows.len() {
+                let row = lrows[li]
+                if !tbl.parts[pi].deleted[row] {
+                    tbl.parts[pi].deleted[row] = true
+                    tbl.parts[pi].deleted_count += 1
+                    for c in 0..tbl.columns.len() {
+                        if tbl.col_types[c] is .Int64 {
+                            let iv = tbl.parts[pi].int_cols[c][row]
+                            if iv != col_i64_null_sentinel() {
+                                tbl.parts[pi].zones[c].deleted_sum_i64 += iv
+                            }
+                        }
+                    }
+                }
+            }
+            save_delete_mask(
+                tbl.parts[pi].del_path,
+                col_del_remote_key(tbl.name, tbl.remote_scope, tbl.parts[pi].id),
+                mirror,
+                tbl.parts[pi].deleted,
+                tbl.parts[pi].deleted_count,
+            )?
+            let bid = part_manifest_bucket(tbl.parts[pi].id)
+            if !dirty_buckets.contains(bid) { dirty_buckets.push(bid) }
+        }
+        if !tbl.config.cache_columns || (tbl.parts[pi].tier is .Remote) {
+            evict_part_columns(mut tbl.parts[pi])
+        }
+    }
+
+    // 4. Mark all dirty parts CLEAN and clear suspects!
+    let cleaned_cnt: u64 = 0
+    for di in 0..dirty_pis.len() {
+        let pi = dirty_pis[di]
+        if !tbl.parts[pi].dedup_clean || tbl.parts[pi].dedup_suspects.len() > 0 {
+            tbl.parts[pi].dedup_clean = true
+            tbl.parts[pi].dedup_suspects = []
+            cleaned_cnt += 1
+            let bid = part_manifest_bucket(tbl.parts[pi].id)
+            if !dirty_buckets.contains(bid) { dirty_buckets.push(bid) }
+        }
+    }
+
+    if dirty_buckets.len() > 0 {
+        tbl.rev += 1
+        save_col_manifest_dirty(tbl, .Some(dirty_buckets))?
+    }
+    // Only auto-compact in Hard retention mode; Soft retention preserves audit history until explicit PURGE!
+    if total_losers > 0 && (tbl.config.dedup_retention is .Hard) {
+        maybe_auto_compact(mut tbl)?
+    }
+    (cleaned_cnt, total_losers)
+}
+
+/// Explicit `PURGE SOFT DELETES FROM <table> [WHERE ...]`: permanently rewrites segments containing
+/// soft-deleted rows (all soft-deleted rows if `filters` is empty, or only soft-deleted rows matching
+/// `filters` e.g. `WHERE ts < ...`), preserving ALL live rows and any non-matching audit history!
+/// Returns total number of soft-deleted rows physically purged.
+pub fn ColumnTable.purge_soft_deletes(mut tbl: ColumnTable, filters: Vec<PredFilter>) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let compiled = compile_filters(tbl, filters)?
+    let total_purged: u64 = 0
+    let new_parts: Vec<ColumnPart> = []
+    let dead_local_files: Vec<str> = []
+    let dead_remote_keys: Vec<str> = []
+    let any_changed = false
+    let mirror = !(tbl.config.cold_tier is .None)
+
+    for pi in 0..tbl.parts.len() {
+        if tbl.parts[pi].deleted_count == 0 {
+            new_parts.push(tbl.parts[pi].clone())
+            continue
+        }
+        if compiled.len() > 0 && !part_may_match_filters(tbl, tbl.parts[pi], filters)? {
+            new_parts.push(tbl.parts[pi].clone())
+            continue
+        }
+        // Load all columns of this part to decide which soft-deleted rows match `filters`
+        for c in 0..tbl.columns.len() {
+            ensure_part_column_loaded(mut tbl.parts[pi], c, tbl.col_types[c])?
+        }
+        let part = tbl.parts[pi]
+        let kept_rows: Vec<Vec<str>> = []
+        let kept_is_soft_del: Vec<bool> = []
+        let part_purged: u64 = 0
+        for row in 0..part.row_count {
+            let is_del = part.deleted[row]
+            let should_purge = if !is_del {
+                false
+            } else if compiled.len() == 0 {
+                true
+            } else {
+                for fi in 0..compiled.len() {
+                    let cf = compiled[fi]
+                    if cf.is_int {
+                        if !cmp_i64_op(part.int_cols[cf.col_idx][row], cf.op, cf.i64_val, cf.str_val) {
+                            break false
+                        }
+                    } else {
+                        let did = part.dict_cols[cf.col_idx].ids[row].to_u64()
+                        if !cmp_str_op(part.dict_cols[cf.col_idx].dict[did], cf.op, cf.str_val) {
+                            break false
+                        }
+                    }
+                } else { true }
+            }
+            if should_purge {
+                part_purged += 1
+            } else {
+                let vals: Vec<str> = Vec.with_capacity(tbl.columns.len())
+                for c in 0..tbl.columns.len() {
+                    if tbl.col_types[c] is .Int64 {
+                        let iv = part.int_cols[c][row]
+                        vals.push(if iv == col_i64_null_sentinel() { sql_null_sentinel() } else { "$iv" })
+                    } else {
+                        let did = part.dict_cols[c].ids[row].to_u64()
+                        vals.push(part.dict_cols[c].dict[did].clone())
+                    }
+                }
+                kept_rows.push(vals)
+                kept_is_soft_del.push(is_del)
+            }
+        }
+        if part_purged == 0 {
+            if !tbl.config.cache_columns || (tbl.parts[pi].tier is .Remote) {
+                evict_part_columns(mut tbl.parts[pi])
+            }
+            new_parts.push(tbl.parts[pi].clone())
+            continue
+        }
+        total_purged += part_purged
+        any_changed = true
+        // Schedule old part files (.bcol, .del, .bf) for cleanup
+        dead_local_files.push(part.del_path.clone())
+        dead_local_files.push(col_bloom_path(tbl.data_dir, tbl.name, part.id))
+        if mirror && ObjectStore.is_configured() {
+            dead_remote_keys.push(col_del_remote_key(tbl.name, tbl.remote_scope, part.id))
+            dead_remote_keys.push(col_bloom_remote_key(tbl.name, tbl.remote_scope, part.id))
+        }
+        if part.tier is .Remote {
+            dead_remote_keys.push(part.remote_key.clone())
+        } else {
+            dead_local_files.push(part.path.clone())
+        }
+        if kept_rows.len() == 0 {
+            continue
+        }
+        // Build clean replacement `.bcol` preserving any remaining live & non-purged soft-deleted rows!
+        let new_pid = tbl.next_part_id
+        tbl.next_part_id += 1
+        let scratch = ColumnTable.new(
+            tbl.name.clone(),
+            tbl.data_dir.clone(),
+            tbl.columns.clone(),
+            tbl.col_types.clone(),
+            tbl.shard_idx,
+            tbl.config.clone(),
+        )
+        scratch.remote_scope = tbl.remote_scope.clone()
+        // Disable intra-batch dedup + sort_by on rewrite if retaining mixed live/soft-del mask alignment!
+        scratch.config.dedup_mode = DedupMode.Off
+        let any_kept_del = for kdi in 0..kept_is_soft_del.len() { if kept_is_soft_del[kdi] { break true } } else { false }
+        if any_kept_del {
+            scratch.config.sort_by = ""
+        }
+        for kr in 0..kept_rows.len() {
+            insert_row_into_buf(mut scratch, kept_rows[kr])?
+        }
+        let (repl_part, _, _) = encode_and_write_buf_part(mut scratch, new_pid)?
+        repl_part.dedup_clean = part.dedup_clean
+        repl_part.pinned = part.pinned
+        repl_part.last_used_seq = part.last_used_seq
+        if any_kept_del {
+            let del_cnt: u64 = 0
+            for kr in 0..kept_is_soft_del.len() {
+                if kept_is_soft_del[kr] {
+                    del_cnt += 1
+                    for c in 0..tbl.columns.len() {
+                        if tbl.col_types[c] is .Int64 {
+                            let parsed: Option<i64> = try std.num.parse_i64(kept_rows[kr][c].trim())
+                            if parsed is .Some(iv) {
+                                repl_part.zones[c].deleted_sum_i64 += iv
+                            }
+                        }
+                    }
+                }
+            }
+            repl_part.deleted = kept_is_soft_del
+            repl_part.deleted_count = del_cnt
+            save_delete_mask(
+                repl_part.del_path,
+                col_del_remote_key(tbl.name, tbl.remote_scope, new_pid),
+                mirror,
+                repl_part.deleted,
+                repl_part.deleted_count,
+            )?
+        }
+        // Rebuild Bloom filter for live keys if dedup_bloom is enabled
+        if tbl.dedup_enabled() && tbl.config.dedup_bloom {
+            let (kidxs, _) = resolve_dedup_cols(tbl)
+            let khs: Vec<(u32, u32)> = []
+            for kr in 0..kept_rows.len() {
+                if any_kept_del && repl_part.deleted[kr] { continue }
+                let kparts: Vec<str> = []
+                for ki in 0..kidxs.len() { kparts.push(kept_rows[kr][kidxs[ki]].clone()) }
+                khs.push(composite_key_hashes(std.text.join(kparts, "\u{001f}")))
+            }
+            let bbits = build_bloom_from_hashes(khs)
+            save_part_bloom(tbl.data_dir, tbl.name, tbl.remote_scope, new_pid, mirror, bbits.clone())?
+            repl_part.dedup_bloom_bits = bbits
+        }
+        new_parts.push(move repl_part)
+    }
+
+    if !any_changed {
+        return 0
+    }
+    tbl.parts = new_parts
+    tbl.rev += 1
+    let _ = enforce_tier_policy_collect(mut tbl)?
+    save_col_manifest(tbl)?
+    for i in 0..dead_local_files.len() {
+        let ex = std.sys.Fs.exists(dead_local_files[i]) catch { _ => false }
+        if ex { let _ = try std.sys.Fs.remove(dead_local_files[i]) }
+    }
+    if ObjectStore.is_configured() {
+        for i in 0..dead_remote_keys.len() {
+            let _ = try ObjectStore.delete_object(dead_remote_keys[i])
+        }
+    }
+    total_purged
+}

@@ -176,6 +176,7 @@ pub fn encode_schemas_into(mut b: std.bytes.Bytes, schemas: Vec<TableSchema>) {
         let cf_b: u8 = (if s.col_config.cold_only { 1u8 } else { 0u8 })
             | (if s.col_config.tier_eviction is .Lru { 2u8 } else { 0u8 })
             | (if s.col_config.promote_on_read { 4u8 } else { 0u8 })
+            | 8u8 // dedup extension present
         b.push_byte(cf_b)
         b.push_byte(if s.col_config.consistency is .Eventual { 1 } else { 0 })
         b.push_u64_be(s.col_config.publish_interval_s)
@@ -186,6 +187,12 @@ pub fn encode_schemas_into(mut b: std.bytes.Bytes, schemas: Vec<TableSchema>) {
         }
         b.push_byte(iw_b)
         push_str_lp(mut b, s.col_config.sort_by)
+        push_str_lp(mut b, s.col_config.dedup_key)
+        push_str_lp(mut b, s.col_config.dedup_version)
+        let dd_b: u8 = (match s.col_config.dedup_mode { .Off => 0u8, .Auto => 1u8, .Manual => 2u8 })
+            | (if s.col_config.dedup_retention is .Soft { 4u8 } else { 0u8 })
+            | (if s.col_config.dedup_bloom { 8u8 } else { 0u8 })
+        b.push_byte(dd_b)
         b.push_u32_be(s.columns.len().to_u32())
         for j in 0..s.columns.len() {
             push_str_lp(mut b, s.columns[j])
@@ -234,6 +241,17 @@ pub fn decode_schemas_from(mut r: std.bytes.Reader) -> Vec<TableSchema> fails { 
         let .Some(pub_s) = r.u64_be() else { fail .CorruptWal { at: 0 } }
         let .Some(iw_b) = r.u8() else { fail .CorruptWal { at: 0 } }
         let sort_by = read_str_lp(mut r)?
+        let (dedup_key, dedup_version, dedup_mode, dedup_retention, dedup_bloom) = if (cold_only_b & 8) != 0 {
+            let dk = read_str_lp(mut r)?
+            let dv = read_str_lp(mut r)?
+            let .Some(dd_b) = r.u8() else { fail .CorruptWal { at: 0 } }
+            let dm = if (dd_b & 3) == 1 { DedupMode.Auto } else if (dd_b & 3) == 2 { DedupMode.Manual } else { DedupMode.Off }
+            let dr = if (dd_b & 4) != 0 { DedupRetention.Soft } else { DedupRetention.Hard }
+            let db = (dd_b & 8) != 0
+            (dk, dv, dm, dr, db)
+        } else {
+            ("", "", DedupMode.Off, DedupRetention.Hard, false)
+        }
         let col_config = ColumnarConfig {
             part_rows: part_rows,
             auto_compact_dead_pct: compact_pct,
@@ -248,6 +266,11 @@ pub fn decode_schemas_from(mut r: std.bytes.Reader) -> Vec<TableSchema> fails { 
             sort_by: sort_by,
             tier_eviction: if (cold_only_b & 2) != 0 { TierEvictionPolicy.Lru } else { TierEvictionPolicy.Fifo },
             promote_on_read: (cold_only_b & 4) != 0,
+            dedup_key: dedup_key,
+            dedup_version: dedup_version,
+            dedup_mode: dedup_mode,
+            dedup_retention: dedup_retention,
+            dedup_bloom: dedup_bloom,
         }
         let .Some(ccount) = r.u32_be() else { fail .CorruptWal { at: 0 } }
         let cols: Vec<str> = []
@@ -661,6 +684,11 @@ test "schemas.bin atomic persistence survives restart" {
             sort_by: "tenant,id",
             tier_eviction: TierEvictionPolicy.Lru,
             promote_on_read: true,
+            dedup_key: "tenant, id",
+            dedup_version: "id",
+            dedup_mode: DedupMode.Auto,
+            dedup_retention: DedupRetention.Soft,
+            dedup_bloom: true,
         }
         let schemas: Vec<TableSchema> = [
             TableSchema {

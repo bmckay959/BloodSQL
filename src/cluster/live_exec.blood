@@ -300,6 +300,19 @@ priv fn parse_dml_count_msg(msg: str) -> u64 {
     0
 }
 
+priv fn parse_kv_u64_msg(msg: str, key: str) -> u64 {
+    let prefix = "$key="
+    let parts = msg.trim().split(" ")
+    for i in 0..parts.len() {
+        if parts[i].starts_with(prefix) {
+            let val_s = parts[i][prefix.len()..parts[i].len()]
+            let r: Option<u64> = try std.num.parse_u64(val_s)
+            if r is .Some(n) { return n }
+        }
+    }
+    0
+}
+
 /// Resolves the current Raft Leader's peer `SocketAddr` when this node is a Read-Only Replica
 /// or a Raft Follower — returns `.None` if this node IS the leader (or single-node).
 pub fn find_raft_leader_addr(meta_lock: std.sync.Mutex<LiveMeta>) -> Option<std.sys.SocketAddr> {
@@ -550,6 +563,9 @@ pub fn exec_sql_live(
             let .Some(shard_idx) = shard_idx_opt else {
                 fail .MalformedSql { msg: "SHARD BY column '$shard_col' not in table columns" }
             }
+            if engine is .Columnar {
+                validate_dedup_config(columns, shard_idx, config)?
+            }
             let schema = TableSchema {
                 name: name.clone(),
                 columns: columns.clone(),
@@ -654,6 +670,7 @@ pub fn exec_sql_live(
                                 fail .MalformedSql { msg: "ALTER TABLE SET (...) is supported on ENGINE = COLUMNAR tables" }
                             }
                             let next_cfg = apply_columnar_options(m.schemas[i].col_config, opts)?
+                            validate_dedup_config(m.schemas[i].columns, m.schemas[i].shard_idx, next_cfg)?
                             m.schemas[i].col_config = next_cfg.clone()
                             break (m.schemas[i].name.clone(), next_cfg)
                         }
@@ -1052,6 +1069,50 @@ pub fn exec_sql_live(
                 QueryResult.Compacted { table: table, live_rows: 0, parts: 0, disk_bytes: 0 }
             }
         }
+        .DeduplicateTable { table } => {
+            let (self_id, self_role, cat) = meta_lock.with { m => (m.node_id, m.role, m.catalog.clone()) }
+            let total_parts: u64 = 0
+            let total_deleted: u64 = 0
+            if !(self_role is .ReadOnly) || local_only {
+                let (lp, ld) = col_stripes_deduplicate_table(c0, c1, c2, c3, table, true)?
+                total_parts += lp
+                total_deleted += ld
+            }
+            if !local_only {
+                for ni in 0..cat.nodes.len() {
+                    let n = cat.nodes[ni]
+                    if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
+                    let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                    if paddr_res is .Ok(paddr) {
+                        let rep = peer_exec_sql(paddr, "LOCAL $sql_clean")?
+                        if !rep.ok { fail .MalformedSql { msg: rep.message } }
+                        total_parts += parse_kv_u64_msg(rep.message, "parts")
+                        total_deleted += parse_kv_u64_msg(rep.message, "deleted")
+                    }
+                }
+            }
+            QueryResult.Deduplicated { table: table, parts_cleaned: total_parts, rows_deleted: total_deleted }
+        }
+        .PurgeSoftDeletes { table, filters } => {
+            let (self_id, self_role, cat) = meta_lock.with { m => (m.node_id, m.role, m.catalog.clone()) }
+            let total_purged: u64 = 0
+            if !(self_role is .ReadOnly) || local_only {
+                total_purged += col_stripes_purge_soft_deletes(c0, c1, c2, c3, table, filters)?
+            }
+            if !local_only {
+                for ni in 0..cat.nodes.len() {
+                    let n = cat.nodes[ni]
+                    if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
+                    let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                    if paddr_res is .Ok(paddr) {
+                        let rep = peer_exec_sql(paddr, "LOCAL $sql_clean")?
+                        if !rep.ok { fail .MalformedSql { msg: rep.message } }
+                        total_purged += parse_kv_u64_msg(rep.message, "purged")
+                    }
+                }
+            }
+            QueryResult.PurgedSoftDeletes { table: table, rows_purged: total_purged }
+        }
         .WarmTable { table, filters, pin } => {
             let (self_id, self_role, cat) = meta_lock.with { m => (m.node_id, m.role, m.catalog.clone()) }
             let (warmed, pinned) = col_stripes_warm_parts(c0, c1, c2, c3, table, filters, pin)?
@@ -1084,13 +1145,14 @@ pub fn exec_sql_live(
             }
             QueryResult.Unpinned { table: table, unpinned_parts: unpinned }
         }
-        .SelectAgg { table, aggs, filters, group_by, having, order_by, limit } => {
+        .SelectAgg { table, aggs, filters, group_by, having, order_by, limit, include_soft_deletes } => {
             let (self_id, self_role, cat, schema_opt) = meta_lock.with { m =>
                 (m.node_id, m.role, m.catalog.clone(), find_live_schema(m.schemas, table))
             }
             let .Some(schema) = schema_opt else { fail .TableNotFound { name: table } }
             if !(schema.engine is .Columnar) || agg_needs_row_eval(aggs, group_by) {
-                let src_rows = match exec_sql_live(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, mut tx, "SELECT * FROM ${schema.name}", local_only)? {
+                let sd_mod = if include_soft_deletes { " WITH SOFT_DELETES" } else { "" }
+                let src_rows = match exec_sql_live(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, mut tx, "SELECT * FROM ${schema.name}$sd_mod", local_only)? {
                     .Rows { rows, .. } => {
                         let matched: Vec<SqlRow> = []
                         for ri in 0..rows.len() {
@@ -1106,14 +1168,14 @@ pub fn exec_sql_live(
             }
             // Fast path: local-only RPC OR Read-Only Replica (parallel 4-core intra-node part scan!)
             if local_only || (self_role is .ReadOnly) {
-                let (cols, rows) = col_stripes_exec_agg_parallel(c0, c1, c2, c3, table, aggs, filters, group_by)?
+                let (cols, rows) = col_stripes_exec_agg_parallel_opts(c0, c1, c2, c3, table, aggs, filters, group_by, include_soft_deletes)?
                 let (fcols, frows) = apply_agg_post(cols, rows, having, order_by, limit)?
                 return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
             }
             // Distributed Partial Aggregation (P0.4) + 4-core intra-node + parallel cross-node peer fan-out!
             let partials: Vec<PartialAggResult> = []
             let served_by: Vec<NodeId> = [self_id]
-            partials.push(col_stripes_exec_partial_agg_parallel(c0, c1, c2, c3, table, aggs, filters, group_by)?)
+            partials.push(col_stripes_exec_partial_agg_parallel_opts(c0, c1, c2, c3, table, aggs, filters, group_by, include_soft_deletes)?)
             let remote_peers: Vec<(NodeId, std.sys.SocketAddr)> = []
             for ni in 0..cat.nodes.len() {
                 let n = cat.nodes[ni]
@@ -1354,7 +1416,7 @@ pub fn exec_sql_live(
             }
             QueryResult.Deleted { shard: route.id, primary: route.primary, lsn: Lsn { raw: 0 } }
         }
-        .Select { table, proj_cols, distinct, filters, or_branches, order_by, limit, offset } => {
+        .Select { table, proj_cols, distinct, filters, or_branches, order_by, limit, offset, include_soft_deletes } => {
             let (self_id, self_role, cat, schema_opt) = meta_lock.with { m =>
                 (m.node_id, m.role, m.catalog.clone(), find_live_schema(m.schemas, table))
             }
@@ -1363,14 +1425,14 @@ pub fn exec_sql_live(
             let scan_limit: Option<u64> = if needs_full_post { .None } else { limit }
             if schema.engine is .Columnar {
                 let local_rows = if or_branches.len() > 0 {
-                    let all_r = col_stripes_select_rows(c0, c1, c2, c3, schema.name, [], .None)?
+                    let all_r = col_stripes_select_rows_opts(c0, c1, c2, c3, schema.name, [], .None, include_soft_deletes)?
                     let matched: Vec<SqlRow> = []
                     for ri in 0..all_r.len() {
                         if row_matches_where(schema, all_r[ri].values, filters, or_branches) { matched.push(all_r[ri].clone()) }
                     }
                     matched
                 } else {
-                    col_stripes_select_rows(c0, c1, c2, c3, schema.name, filters, scan_limit)?
+                    col_stripes_select_rows_opts(c0, c1, c2, c3, schema.name, filters, scan_limit, include_soft_deletes)?
                 }
                 if local_only || (self_role is .ReadOnly) {
                     if local_only {
@@ -1381,6 +1443,7 @@ pub fn exec_sql_live(
                 }
                 let all_rows = local_rows
                 let served: Vec<NodeId> = [self_id]
+                let sd_mod = if include_soft_deletes { " WITH SOFT_DELETES" } else { "" }
                 for ni in 0..cat.nodes.len() {
                     if scan_limit is .Some(lim) && all_rows.len() >= lim { break }
                     let n = cat.nodes[ni]
@@ -1407,12 +1470,12 @@ pub fn exec_sql_live(
                                 }
                             }
                             if can_push && wparts.len() > 0 {
-                                "LOCAL SELECT * FROM ${schema.name} WHERE ${std.text.join(wparts, " AND ")}"
+                                "LOCAL SELECT * FROM ${schema.name}$sd_mod WHERE ${std.text.join(wparts, " AND ")}"
                             } else {
-                                "LOCAL SELECT * FROM ${schema.name}"
+                                "LOCAL SELECT * FROM ${schema.name}$sd_mod"
                             }
                         } else {
-                            "LOCAL SELECT * FROM ${schema.name}"
+                            "LOCAL SELECT * FROM ${schema.name}$sd_mod"
                         }
                         let rep_res = try peer_exec_sql(paddr, remote_sql)
                         if rep_res is .Ok(rep) && rep.ok {

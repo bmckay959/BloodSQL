@@ -52,6 +52,7 @@ pub enum SqlStmt {
         order_by: Vec<(str, bool)>,
         limit: Option<u64>,
         offset: u64,
+        include_soft_deletes: bool,
     },
     SelectAgg {
         table: str,
@@ -61,6 +62,7 @@ pub enum SqlStmt {
         having: Option<PredFilter>,
         order_by: Vec<(str, bool)>,
         limit: Option<u64>,
+        include_soft_deletes: bool,
     },
     SelectJoin {
         left_table: str,
@@ -81,6 +83,8 @@ pub enum SqlStmt {
     Delete { table: str, filters: Vec<PredFilter> },
     FlushTable { table: str },
     CompactTable { table: str },
+    DeduplicateTable { table: str },
+    PurgeSoftDeletes { table: str, filters: Vec<PredFilter> },
     WarmTable { table: str, filters: Vec<PredFilter>, pin: bool },
     UnpinTable { table: str, filters: Vec<PredFilter> },
     Begin,
@@ -103,6 +107,8 @@ pub enum QueryResult {
     ColDeleted { count: u64 },
     Flushed { table: str, parts: u64, disk_bytes: u64, raw_bytes: u64 },
     Compacted { table: str, live_rows: u64, parts: u64, disk_bytes: u64 },
+    Deduplicated { table: str, parts_cleaned: u64, rows_deleted: u64 },
+    PurgedSoftDeletes { table: str, rows_purged: u64 },
     Warmed { table: str, warmed_parts: u64, pinned_parts: u64 },
     Unpinned { table: str, unpinned_parts: u64 },
     Rows { columns: Vec<str>, rows: Vec<SqlRow>, served_by: Vec<NodeId> },
@@ -475,6 +481,31 @@ pub fn parse_sql(input: str) -> SqlStmt fails { DbError } {
         return SqlStmt.CompactTable { table: table }
     }
 
+    if lower.starts_with("deduplicate table ") {
+        let table = clean[18..clean.len()].trim().clone()
+        if table.is_empty() {
+            fail .MalformedSql { msg: "missing table name in DEDUPLICATE TABLE" }
+        }
+        return SqlStmt.DeduplicateTable { table: table }
+    }
+
+    if lower.starts_with("purge soft deletes from ") {
+        let rest = clean[24..clean.len()].trim()
+        let rl = std.text.ascii_lower_str(rest)
+        let (tname, filters): (str, Vec<PredFilter>) = if (try rl.find(" where ")) is .Ok(wpos) {
+            let tn = rest[0..wpos].trim().clone()
+            let wclause = rest[wpos + 7..rest.len()].trim()
+            let fs = parse_and_preds(wclause)?
+            (tn, fs)
+        } else {
+            (rest.clone(), [])
+        }
+        if tname.is_empty() {
+            fail .MalformedSql { msg: "missing table name in PURGE SOFT DELETES FROM" }
+        }
+        return SqlStmt.PurgeSoftDeletes { table: tname, filters: filters }
+    }
+
     if lower.starts_with("warm table ") {
         let rest_raw = clean[11..clean.len()].trim()
         let rl_raw = std.text.ascii_lower_str(rest_raw)
@@ -783,7 +814,7 @@ pub fn parse_sql(input: str) -> SqlStmt fails { DbError } {
         }
 
         // Split WHERE from table / JOIN clause
-        let (from_part, filters, or_branches): (str, Vec<PredFilter>, Vec<Vec<PredFilter>>) =
+        let (from_part_raw, filters, or_branches): (str, Vec<PredFilter>, Vec<Vec<PredFilter>>) =
             match find_first_top_level_kw(tail, " where ", 0) {
                 .Some(wpos) => {
                     let (fs, obs) = parse_where_expr(tail[wpos + 7..tail.len()])?
@@ -791,6 +822,16 @@ pub fn parse_sql(input: str) -> SqlStmt fails { DbError } {
                 }
                 .None => (tail.trim().clone(), [], [])
             }
+
+        // Optional audit modifier: `SELECT ... FROM <table> WITH SOFT_DELETES` (or `WITH HISTORY`)
+        let fp_trim_low = std.text.ascii_lower_str(from_part_raw)
+        let (from_part, include_soft_deletes): (str, bool) = if fp_trim_low.ends_with(" with soft_deletes") {
+            (from_part_raw[0..from_part_raw.len() - 18].trim().clone(), true)
+        } else if fp_trim_low.ends_with(" with history") {
+            (from_part_raw[0..from_part_raw.len() - 13].trim().clone(), true)
+        } else {
+            (from_part_raw, false)
+        }
 
         // Check for JOIN (`t1 [INNER | LEFT [OUTER]] JOIN t2 ON t1.c1 = t2.c2`)
         let fp_low = std.text.ascii_lower_str(from_part)
@@ -850,6 +891,7 @@ pub fn parse_sql(input: str) -> SqlStmt fails { DbError } {
                 order_by: order_by_opt,
                 limit: limit_opt,
                 offset: offset_val,
+                include_soft_deletes: include_soft_deletes,
             }
         }
         let proj_items = split_top_level_commas_balanced(proj_raw)
@@ -879,6 +921,7 @@ pub fn parse_sql(input: str) -> SqlStmt fails { DbError } {
                 having: having_opt,
                 order_by: order_by_opt,
                 limit: limit_opt,
+                include_soft_deletes: include_soft_deletes,
             }
         }
         return SqlStmt.Select {
@@ -890,6 +933,7 @@ pub fn parse_sql(input: str) -> SqlStmt fails { DbError } {
             order_by: order_by_opt,
             limit: limit_opt,
             offset: offset_val,
+            include_soft_deletes: include_soft_deletes,
         }
     }
 

@@ -196,6 +196,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                 fail .MalformedSql { msg: "SHARD BY column '$shard_col' not in table columns" }
             }
             if engine is .Columnar {
+                validate_dedup_config(columns, shard_idx, config)?
                 let col_dir = std.path.join(db.data_dir, "col_$name")
                 db.col_tables.push(ColumnTable.new(name, col_dir, columns, col_types, shard_idx, config))
             }
@@ -338,6 +339,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                         fail .MalformedSql { msg: "ALTER TABLE SET (...) is supported on ENGINE = COLUMNAR tables" }
                     }
                     let next_cfg = apply_columnar_options(db.tables[i].col_config, opts)?
+                    validate_dedup_config(db.tables[i].columns, db.tables[i].shard_idx, next_cfg)?
                     db.tables[i].col_config = next_cfg.clone()
                     for ci in 0..db.col_tables.len() {
                         if std.text.ascii_lower_str(db.col_tables[ci].name) == want {
@@ -462,6 +464,34 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
             }
             fail .TableNotFound { name: table }
         }
+        .DeduplicateTable { table } => {
+            let want = std.text.ascii_lower_str(table)
+            for i in 0..db.col_tables.len() {
+                if std.text.ascii_lower_str(db.col_tables[i].name) == want {
+                    let _ = db.col_tables[i].flush_part()?
+                    let (parts_cleaned, rows_deleted) = db.col_tables[i].deduplicate_parts(true)?
+                    return QueryResult.Deduplicated {
+                        table: db.col_tables[i].name.clone(),
+                        parts_cleaned: parts_cleaned,
+                        rows_deleted: rows_deleted,
+                    }
+                }
+            }
+            fail .TableNotFound { name: table }
+        }
+        .PurgeSoftDeletes { table, filters } => {
+            let want = std.text.ascii_lower_str(table)
+            for i in 0..db.col_tables.len() {
+                if std.text.ascii_lower_str(db.col_tables[i].name) == want {
+                    let purged = db.col_tables[i].purge_soft_deletes(filters)?
+                    return QueryResult.PurgedSoftDeletes {
+                        table: db.col_tables[i].name.clone(),
+                        rows_purged: purged,
+                    }
+                }
+            }
+            fail .TableNotFound { name: table }
+        }
         .WarmTable { table, filters, pin } => {
             let want = std.text.ascii_lower_str(table)
             for i in 0..db.col_tables.len() {
@@ -489,13 +519,13 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
             }
             fail .TableNotFound { name: table }
         }
-        .SelectAgg { table, aggs, filters, group_by, having, order_by, limit } => {
+        .SelectAgg { table, aggs, filters, group_by, having, order_by, limit, include_soft_deletes } => {
             let .Some(schema) = db.find_table(table) else { fail .TableNotFound { name: table } }
             let want = std.text.ascii_lower_str(schema.name)
             if (schema.engine is .Columnar) && !agg_needs_row_eval(aggs, group_by) {
                 for i in 0..db.col_tables.len() {
                     if std.text.ascii_lower_str(db.col_tables[i].name) == want {
-                        let (cols, rows) = db.col_tables[i].exec_aggregate(aggs, filters, group_by)?
+                        let (cols, rows) = db.col_tables[i].exec_aggregate_opts(aggs, filters, group_by, include_soft_deletes)?
                         let (fcols, frows) = apply_agg_post(cols, rows, having, order_by, limit)?
                         return QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
                     }
@@ -505,7 +535,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
             let src_rows: Vec<SqlRow> = if schema.engine is .Columnar {
                 for i in 0..db.col_tables.len() {
                     if std.text.ascii_lower_str(db.col_tables[i].name) == want {
-                        break db.col_tables[i].select_rows(filters, .None)?
+                        break db.col_tables[i].select_rows_opts(filters, .None, include_soft_deletes)?
                     }
                 } else { fail .TableNotFound { name: table } }
             } else {
@@ -717,7 +747,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                 lsn: receipt.lsn,
             }
         }
-        .Select { table, proj_cols, distinct, filters, or_branches, order_by, limit, offset } => {
+        .Select { table, proj_cols, distinct, filters, or_branches, order_by, limit, offset, include_soft_deletes } => {
             let .Some(schema) = db.find_table(table) else {
                 fail .TableNotFound { name: table }
             }
@@ -728,7 +758,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                 for i in 0..db.col_tables.len() {
                     if std.text.ascii_lower_str(db.col_tables[i].name) == want {
                         let raw_rows = if or_branches.len() > 0 {
-                            let all_r = db.col_tables[i].select_rows([], .None)?
+                            let all_r = db.col_tables[i].select_rows_opts([], .None, include_soft_deletes)?
                             let matched: Vec<SqlRow> = []
                             for ri in 0..all_r.len() {
                                 if row_matches_where(schema, all_r[ri].values, filters, or_branches) {
@@ -737,7 +767,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                             }
                             matched
                         } else {
-                            db.col_tables[i].select_rows(filters, scan_limit)?
+                            db.col_tables[i].select_rows_opts(filters, scan_limit, include_soft_deletes)?
                         }
                         let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, raw_rows, proj_cols, distinct, order_by, offset, limit)?
                         return QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
