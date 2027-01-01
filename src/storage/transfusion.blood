@@ -553,14 +553,12 @@ pub fn transfusion_owned_prefixes(spec: TransfusionSpec, self_id: NodeId, cat: C
     match spec.shard_mode {
         .ByNode => ["${spec.prefix}n${self_id.raw}/"]
         .ByShard => {
+            let tbl_shards = cat.shards_for_prefix(encode_table_prefix(spec.table).view_of())
             let out: Vec<str> = []
-            for i in 0..cat.shards.len() {
-                let r = cat.shards[i]
-                if r.primary == self_id {
+            for i in 0..tbl_shards.len() {
+                if tbl_shards[i].primary == self_id {
                     let p_pos = "${spec.prefix}shard_$i/"
                     if !out.contains(p_pos) { out.push(p_pos) }
-                    let p_id = "${spec.prefix}shard_${r.id.raw}/"
-                    if !out.contains(p_id) { out.push(p_id) }
                 }
             }
             out
