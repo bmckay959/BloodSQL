@@ -417,7 +417,7 @@ pub fn transfusion_list_objects(spec: TransfusionSpec, full_prefix: str) -> Vec<
     let query: Vec<(str, str)> = [("list-type", "2"), ("prefix", full_prefix.clone())]
     let empty: [u8; 0] = []
     let url = "${s3_base_url(cfg.endpoint)}$path?list-type=2&prefix=$full_prefix"
-    let req0 = http.ClientRequest.get(url)
+    let req0 = http.ClientRequest.get(url).with_max_response_bytes(67108864)
     let req_final = if !cfg.access_key.is_empty() && !cfg.secret_key.is_empty() {
         let signed = s3_sign_request_with_query(cfg, "GET", path, query, host, [], empty)?
         let r1 = req0.with_header("x-amz-date", signed.amz_date) catch { _ => fail .Io { msg: "bad header" } }
@@ -446,7 +446,7 @@ pub fn transfusion_get_object(spec: TransfusionSpec, key: str) -> Vec<u8>
     let path = "/${cfg.bucket}/$clean_key"
     let url = "${s3_base_url(cfg.endpoint)}$path"
     let empty: [u8; 0] = []
-    let req0 = http.ClientRequest.get(url)
+    let req0 = http.ClientRequest.get(url).with_max_response_bytes(536870912)
     let req_final = if !cfg.access_key.is_empty() && !cfg.secret_key.is_empty() {
         let signed = s3_sign_request_with_query(cfg, "GET", path, [], host, [], empty)?
         let r1 = req0.with_header("x-amz-date", signed.amz_date) catch { _ => fail .Io { msg: "bad header" } }

@@ -443,7 +443,7 @@ pub layer ObjectStore.S3(cfg: S3Config): ObjectStore
         let url = "${s3_base_url(cfg.endpoint)}$path"
         let empty: [u8; 0] = []
         let signed = s3_sign_request(cfg, "GET", path, host, [], empty)?
-        let req0 = http.ClientRequest.get(url)
+        let req0 = http.ClientRequest.get(url).with_max_response_bytes(536870912)
         let req1 = req0.with_header("x-amz-date", signed.amz_date) catch {
             _ => fail .Io { msg: "invalid x-amz-date header" }
         }
@@ -481,7 +481,7 @@ pub layer ObjectStore.S3(cfg: S3Config): ObjectStore
         let range_val = "bytes=$offset-$end_byte"
         let empty: [u8; 0] = []
         let signed = s3_sign_request(cfg, "GET", path, host, [("range", range_val.clone())], empty)?
-        let req0 = http.ClientRequest.get(url)
+        let req0 = http.ClientRequest.get(url).with_max_response_bytes(536870912)
         let req1 = req0.with_header("range", range_val) catch {
             _ => fail .Io { msg: "invalid range header" }
         }
