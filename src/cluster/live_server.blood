@@ -1022,7 +1022,7 @@ priv fn handle_live_peer_req(
                 return (encode_sql_reply(RemoteSqlReply {
                     ok: true,
                     message: "SELECT ${rows.len()}",
-                    columns: ["name", "table", "bucket", "prefix", "format", "sharded", "status", "poll_s", "on_complete", "files_ok", "files_err", "rows_ingested", "bytes_ingested", "last_error"],
+                    columns: ["name", "table", "bucket", "prefix", "format", "sharded", "status", "poll_s", "on_complete", "files_ok", "files_err", "rows_ingested", "bytes_ingested", "last_error", "verify_shard", "rows_rerouted"],
                     rows: rows,
                 }), false)
             } else if lshow == "show transfusion batches" || lshow.starts_with("show transfusion batches ") {
@@ -1358,7 +1358,7 @@ priv fn live_pg_conn(
                 continue
             } else if lower_show == "show transfusions" {
                 let rows = gather_live_transfusions_rows(meta_lock, false)
-                send_rows_and_ready(fd, ["name", "table", "bucket", "prefix", "format", "sharded", "status", "poll_s", "on_complete", "files_ok", "files_err", "rows_ingested", "bytes_ingested", "last_error"], rows)?
+                send_rows_and_ready(fd, ["name", "table", "bucket", "prefix", "format", "sharded", "status", "poll_s", "on_complete", "files_ok", "files_err", "rows_ingested", "bytes_ingested", "last_error", "verify_shard", "rows_rerouted"], rows)?
                 continue
             } else if lower_show == "show transfusion batches" || lower_show.starts_with("show transfusion batches ") {
                 let fnm = parse_show_target_table(sql_clean, 24)

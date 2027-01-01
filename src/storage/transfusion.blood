@@ -29,6 +29,13 @@ pub enum TransfusionComplete {
     Delete,
 }
 
+@derive(Copy, Eq)
+pub enum TransfusionVerifyShard {
+    Reroute,
+    Strict,
+    Off,
+}
+
 @derive(Eq)
 pub struct TransfusionSpec {
     pub name: str,
@@ -42,6 +49,7 @@ pub struct TransfusionSpec {
     pub format: TransfusionFormat,
     pub has_header: bool,
     pub shard_mode: TransfusionShardMode,
+    pub verify_shard: TransfusionVerifyShard,
     pub poll_interval_s: u64,
     pub on_complete: TransfusionComplete,
     pub paused: bool,
@@ -52,6 +60,7 @@ pub struct TransfusionStats {
     pub files_ok: u64,
     pub files_err: u64,
     pub rows_ingested: u64,
+    pub rows_rerouted: u64,
     pub bytes_ingested: u64,
     pub ticks_since_poll: u64,
     pub last_error: str,
@@ -62,6 +71,7 @@ pub fn TransfusionStats.zero() -> TransfusionStats {
         files_ok: 0,
         files_err: 0,
         rows_ingested: 0,
+        rows_rerouted: 0,
         bytes_ingested: 0,
         ticks_since_poll: 0,
         last_error: "",
@@ -122,6 +132,14 @@ pub fn transfusion_complete_name(c: TransfusionComplete) -> str {
     }
 }
 
+pub fn transfusion_verify_shard_name(v: TransfusionVerifyShard) -> str {
+    match v {
+        .Reroute => "reroute"
+        .Strict => "strict"
+        .Off => "off"
+    }
+}
+
 priv fn tf_push_str(mut b: std.bytes.Bytes, s: str) {
     b.push_u32_be(s.len().to_u32())
     b.push_str(s)
@@ -155,6 +173,8 @@ pub fn encode_transfusions_bytes(specs: Vec<TransfusionSpec>) -> Vec<u8> {
         b.push_u64_be(s.poll_interval_s)
         b.push_byte(if s.on_complete is .Delete { 1 } else { 0 })
         b.push_byte(if s.paused { 1 } else { 0 })
+        let vb: u8 = match s.verify_shard { .Reroute => 0, .Strict => 1, .Off => 2 }
+        b.push_byte(vb)
     }
     let crc = std.hash.crc32c(b.view_of())
     let out = std.bytes.Bytes.with_capacity(8 + b.len())
@@ -191,6 +211,7 @@ pub fn decode_transfusions_bytes(raw: [u8]) -> Option<Vec<TransfusionSpec>> fail
         let .Some(poll_s) = r.u64_be() else { return .None }
         let .Some(cb) = r.u8() else { return .None }
         let .Some(pb) = r.u8() else { return .None }
+        let vb = r.u8() ?? 0u8
         let fmt = if fb == 1 { TransfusionFormat.Tsv }
             else if fb == 2 { TransfusionFormat.Ndjson }
             else if fb == 3 { TransfusionFormat.Bcol }
@@ -198,6 +219,9 @@ pub fn decode_transfusions_bytes(raw: [u8]) -> Option<Vec<TransfusionSpec>> fail
         let sm = if sb == 1 { TransfusionShardMode.ByNode }
             else if sb == 2 { TransfusionShardMode.Auto }
             else { TransfusionShardMode.ByShard }
+        let vs = if vb == 1 { TransfusionVerifyShard.Strict }
+            else if vb == 2 { TransfusionVerifyShard.Off }
+            else { TransfusionVerifyShard.Reroute }
         out.push(TransfusionSpec {
             name: name,
             table: table,
@@ -210,6 +234,7 @@ pub fn decode_transfusions_bytes(raw: [u8]) -> Option<Vec<TransfusionSpec>> fail
             format: fmt,
             has_header: hb != 0,
             shard_mode: sm,
+            verify_shard: vs,
             poll_interval_s: poll_s,
             on_complete: if cb == 1 { TransfusionComplete.Delete } else { TransfusionComplete.Keep },
             paused: pb != 0,
@@ -361,6 +386,7 @@ pub fn parse_create_transfusion_sql(sql_clean: str) -> TransfusionSpec fails { D
     let fmt = TransfusionFormat.Csv
     let has_header = false
     let shard_mode = TransfusionShardMode.ByShard
+    let verify_shard = TransfusionVerifyShard.Reroute
     let poll_s: u64 = 15
     let on_complete = TransfusionComplete.Keep
 
@@ -390,6 +416,16 @@ pub fn parse_create_transfusion_sql(sql_clean: str) -> TransfusionSpec fails { D
             else if vl == "by_node" || vl == "node" { shard_mode = TransfusionShardMode.ByNode }
             else if vl == "auto" || vl == "false" || vl == "none" { shard_mode = TransfusionShardMode.Auto }
             else { fail .MalformedSql { msg: "unsupported sharded mode '$v' (expected by_shard, by_node, auto)" } }
+        } else if k == "verify_shard" || k == "verify_shards" {
+            if vl == "reroute" || vl == "true" || vl == "1" || vl == "yes" || vl == "on" {
+                verify_shard = TransfusionVerifyShard.Reroute
+            } else if vl == "strict" || vl == "reject" || vl == "error" {
+                verify_shard = TransfusionVerifyShard.Strict
+            } else if vl == "off" || vl == "false" || vl == "0" || vl == "no" || vl == "none" {
+                verify_shard = TransfusionVerifyShard.Off
+            } else {
+                fail .MalformedSql { msg: "unsupported verify_shard '$v' (expected reroute, strict, or off)" }
+            }
         } else if k == "poll_interval_s" || k == "poll_s" {
             let p: Option<u64> = try std.num.parse_u64(v)
             let pv = p ?? 15
@@ -424,6 +460,7 @@ pub fn parse_create_transfusion_sql(sql_clean: str) -> TransfusionSpec fails { D
         format: fmt,
         has_header: has_header,
         shard_mode: shard_mode,
+        verify_shard: verify_shard,
         poll_interval_s: poll_s,
         on_complete: on_complete,
         paused: false,
@@ -734,25 +771,49 @@ pub fn run_transfusion_local(
             if already { continue }
 
             let t0_ns = std.time.wall_ns()
-            let ing_res: Result<(u64, u64), DbError> = try {
+            let ing_res: Result<(u64, u64, u64), DbError> = try {
                 let raw = transfusion_get_object(spec, obj_key)?
                 let byte_len = raw.len()
-                let ingested_rows: u64 = if spec.format is .Bcol {
+                let (ingested_rows, rerouted_rows): (u64, u64) = if spec.format is .Bcol {
                     if !(schema.engine is .Columnar) {
                         fail DbError.MalformedSql { msg: "bcol direct transfusion requires ENGINE = COLUMNAR table" }
                     }
-                    col_stripes_attach_bcol(c0, c1, c2, c3, schema.name, raw.view_of())?
+                    let n = col_stripes_attach_bcol(c0, c1, c2, c3, schema.name, raw.view_of())?
+                    (n, 0u64)
                 } else {
                     let plain = decompress_transfusion_payload(raw.view_of(), obj_key)?
                     let rows = parse_transfusion_rows(plain.view_of(), spec, schema)?
                     if rows.len() == 0 {
-                        0
+                        (0u64, 0u64)
                     } else if schema.engine is .Columnar {
-                        if !(spec.shard_mode is .Auto) {
-                            // Zero-hop direct-to-local columnar ingest + direct `.bcol` flush (zero redundant buf.wal)!
-                            col_stripes_insert_batch_and_flush(c0, c1, c2, c3, schema.name, rows)?
+                        let do_route_split = if spec.shard_mode is .Auto {
+                            true
+                        } else if spec.verify_shard is .Off {
+                            false
                         } else {
-                            // Auto mode: route rows by shard key across Primaries
+                            // Zero-copy verification pass: check every row's shard key against `self_id`
+                            let any_foreign = false
+                            for ri in 0..rows.len() {
+                                let sp = encode_shard_prefix(schema.name, shard_key_token(schema, rows[ri][schema.shard_idx]))
+                                let route = cat.locate(sp.view_of())?
+                                if route.primary != self_id {
+                                    if spec.verify_shard is .Strict {
+                                        fail DbError.MalformedSql {
+                                            msg: "verify_shard=strict failed in '$obj_key': row #${ri + 1} shard key '${rows[ri][schema.shard_idx]}' belongs to node${route.primary.raw}, not node${self_id.raw}",
+                                        }
+                                    }
+                                    any_foreign = true
+                                    break
+                                }
+                            }
+                            any_foreign
+                        }
+                        if !do_route_split {
+                            // Zero-hop, zero-copy direct-to-local columnar ingest + direct `.bcol` flush!
+                            let n = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, schema.name, rows)?
+                            (n, 0u64)
+                        } else {
+                            // Auto mode or verify_shard='reroute' with stragglers: keep local rows zero-hop & forward stragglers!
                             let local_rows: Vec<Vec<str>> = []
                             let remote_ids: Vec<NodeId> = []
                             let remote_batches: Vec<Vec<Vec<str>>> = []
@@ -776,6 +837,7 @@ pub fn run_transfusion_local(
                                 }
                             }
                             let cnt: u64 = 0
+                            let rerouted: u64 = 0
                             if local_rows.len() > 0 {
                                 cnt += col_stripes_insert_batch_and_flush(c0, c1, c2, c3, schema.name, local_rows)?
                             }
@@ -784,15 +846,28 @@ pub fn run_transfusion_local(
                                     fail DbError.NodeNotFound { node_id: remote_ids[j].raw }
                                 }
                                 let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail DbError.Io { msg: "bad primary addr" } }
-                                let bsql = format_col_insert_sql(schema, remote_batches[j])
-                                let rep = peer_exec_sql(paddr, bsql)?
-                                if !rep.ok { fail DbError.MalformedSql { msg: rep.message } }
-                                cnt += remote_batches[j].len()
+                                let rbatch = remote_batches[j]
+                                // Forward in bounded chunks (<= 2,000 rows per peer SQL RPC)
+                                let off: u64 = 0
+                                while off < rbatch.len() {
+                                    let end = if off + 2000 < rbatch.len() { off + 2000 } else { rbatch.len() }
+                                    let chunk: Vec<Vec<str>> = []
+                                    for ci in off..end { chunk.push(rbatch[ci].clone()) }
+                                    let bsql = format_col_insert_sql(schema, chunk)
+                                    let rep = peer_exec_sql(paddr, bsql)?
+                                    if !rep.ok { fail DbError.MalformedSql { msg: rep.message } }
+                                    off = end
+                                }
+                                cnt += rbatch.len()
+                                if !(spec.shard_mode is .Auto) {
+                                    rerouted += rbatch.len()
+                                }
                             }
-                            cnt
+                            (cnt, rerouted)
                         }
                     } else {
                         // Row-store table
+                        let rerouted_r: u64 = 0
                         for ri in 0..rows.len() {
                             let vs = rows[ri]
                             let k = encode_row_key(schema.name, shard_key_token(schema, vs[schema.shard_idx]), vs[schema.pk_idx])
@@ -801,20 +876,26 @@ pub fn run_transfusion_local(
                             if route.primary == self_id {
                                 let _ = live_shard_put(b0, b1, b2, b3, route.id, k, enc)?
                             } else {
+                                if !(spec.shard_mode is .Auto) && (spec.verify_shard is .Strict) {
+                                    fail DbError.MalformedSql {
+                                        msg: "verify_shard=strict failed in '$obj_key': row #${ri + 1} shard key '${vs[schema.shard_idx]}' belongs to node${route.primary.raw}, not node${self_id.raw}",
+                                    }
+                                }
                                 let .Some(pinfo) = cat.find_node(route.primary) else {
                                     fail DbError.NodeNotFound { node_id: route.primary.raw }
                                 }
                                 let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail DbError.Io { msg: "bad primary addr" } }
                                 rpc_apply_kv(paddr, ApplyKvReq { shard_id: route.id, key: k, val: enc, is_delete: false })?
+                                if !(spec.shard_mode is .Auto) { rerouted_r += 1 }
                             }
                         }
-                        rows.len()
+                        (rows.len(), rerouted_r)
                     }
                 }
                 if spec.on_complete is .Delete {
                     transfusion_delete_object(spec, obj_key)?
                 }
-                (ingested_rows, byte_len)
+                (ingested_rows, byte_len, rerouted_rows)
             }
 
             let t1_ns = std.time.wall_ns()
@@ -823,7 +904,7 @@ pub fn run_transfusion_local(
             let node_lbl = "node${self_id.raw}"
 
             match ing_res {
-                .Ok((rcnt, blen)) => {
+                .Ok((rcnt, blen, rrerouted)) => {
                     let brec = TransfusionBatch {
                         ran_at_ms: ran_at_ms,
                         name: spec.name.clone(),
@@ -851,6 +932,7 @@ pub fn run_transfusion_local(
                         let st = m.transfusions.stats.lookup(spec.name) ?? TransfusionStats.zero()
                         st.files_ok += 1
                         st.rows_ingested += rcnt
+                        st.rows_rerouted += rrerouted
                         st.bytes_ingested += blen
                         st.last_error = ""
                         m.transfusions.stats.insert(spec.name.clone(), st)
@@ -953,6 +1035,8 @@ pub fn local_transfusions_rows(tf: TransfusionState) -> Vec<SqlRow> {
                 "${st.rows_ingested}",
                 "${st.bytes_ingested}",
                 err_s,
+                transfusion_verify_shard_name(sp.verify_shard),
+                "${st.rows_rerouted}",
             ],
         })
     }
@@ -965,7 +1049,7 @@ pub fn merge_transfusion_rows(all_rows: Vec<SqlRow>) -> Vec<SqlRow> {
     let idx_map: Map<str, u64> = Map.new()
     for i in 0..all_rows.len() {
         let r = all_rows[i]
-        if r.values.len() < 14 { continue }
+        if r.values.len() < 16 { continue }
         let key = std.text.ascii_lower_str(r.values[0])
         match idx_map.lookup(key) {
             .None => {
@@ -979,11 +1063,13 @@ pub fn merge_transfusion_rows(all_rows: Vec<SqlRow>) -> Vec<SqlRow> {
                 let rows = tf_parse_u64(cur[11]) + tf_parse_u64(r.values[11])
                 let bytes = tf_parse_u64(cur[12]) + tf_parse_u64(r.values[12])
                 let err_s = if cur[13] != "—" { cur[13].clone() } else { r.values[13].clone() }
+                let rerouted = tf_parse_u64(cur[15]) + tf_parse_u64(r.values[15])
                 out[slot].values[9] = "$fok"
                 out[slot].values[10] = "$ferr"
                 out[slot].values[11] = "$rows"
                 out[slot].values[12] = "$bytes"
                 out[slot].values[13] = err_s
+                out[slot].values[15] = "$rerouted"
             }
         }
     }
@@ -1140,13 +1226,23 @@ test "Transfusion: SQL parser, S3 ListObjectsV2 XML parser, codec roundtrip, Dir
         assert spec.format is .Csv
         assert spec.has_header
         assert spec.shard_mode is .ByShard
+        assert spec.verify_shard is .Reroute
         assert spec.poll_interval_s == 10
         assert spec.on_complete is .Delete
 
+        let spec_strict = parse_create_transfusion_sql(
+            "CREATE TRANSFUSION ev_s INTO events WITH (endpoint = 'http://127.0.0.1:9999', bucket = 'intake-bkt', verify_shard = 'strict')",
+        )?
+        assert spec_strict.verify_shard is .Strict
+        let spec_off = parse_create_transfusion_sql(
+            "CREATE TRANSFUSION ev_o INTO events WITH (endpoint = 'http://127.0.0.1:9999', bucket = 'intake-bkt', verify_shard = false)",
+        )?
+        assert spec_off.verify_shard is .Off
+
         // 2. Binary persistence roundtrip
-        let enc = encode_transfusions_bytes([spec.clone()])
+        let enc = encode_transfusions_bytes([spec.clone(), spec_strict.clone(), spec_off.clone()])
         let dec = (decode_transfusions_bytes(enc.view_of())?) ?? []
-        assert dec.len() == 1 && dec[0] == spec
+        assert dec.len() == 3 && dec[0] == spec && dec[1] == spec_strict && dec[2] == spec_off
 
         // 3. S3 ListObjectsV2 XML parsing
         let xml = "<ListBucketResult><Contents><Key>events/shard_0/b1.csv</Key><ETag>\"abc123\"</ETag></Contents><Contents><Key>events/shard_0/</Key><ETag>\"dir\"</ETag></Contents><Contents><Key>events/shard_0/b2.csv</Key><ETag>&quot;def456&quot;</ETag></Contents></ListBucketResult>"

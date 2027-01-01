@@ -779,6 +779,53 @@ def test_transfusions_separate_intake_bucket_and_preshard(tmp: str):
         direct_cnt = int(pg_query(c1, "SELECT COUNT(*) FROM tf_direct")[1][0][0])
         assert direct_cnt > 0, f"expected rows from direct .bcol attach, got {direct_cnt}"
 
+        # verify_shard='strict' vs default 'reroute': place ALL 4 shard rows (both node1 & node2 keys)
+        # deliberately inside shard_0/ (owned by node1) to test misplaced-row detection & auto-reroute!
+        assert pg_query(c1, "CREATE TABLE tf_vs (id BIGINT, tenant TEXT, amt BIGINT) ENGINE = COLUMNAR SHARD BY HASH(id) WITH (part_rows = 10)")[3] is None
+        assert pg_query(c1, "PRESPLIT TABLE tf_vs INTO 4 SHARDS")[3] is None
+        mixed_csv = b"id,tenant,amt\n" + b"".join(f"{i},t{i % 2},{i * 10}\n".encode() for i in range(1, 21))
+        urllib.request.urlopen(urllib.request.Request(
+            f"http://127.0.0.1:{intake_s3_port}/intake-bkt/vs_strict/shard_0/bad_mix.csv",
+            data=mixed_csv, method="PUT",
+        ), timeout=3).read()
+        assert pg_query(
+            c1,
+            f"CREATE TRANSFUSION vs_strict_tf INTO tf_vs WITH ("
+            f"endpoint = 'http://127.0.0.1:{intake_s3_port}', bucket = 'intake-bkt', prefix = 'vs_strict', "
+            f"format = 'csv', header = true, sharded = 'by_shard', verify_shard = 'strict', poll_interval_s = 60)",
+        )[3] is None
+        _, _, _, _ = pg_query(c1, "RUN TRANSFUSION vs_strict_tf")
+        tfs_vs = {r[0]: r for r in pg_query(c1, "SHOW TRANSFUSIONS")[1]}
+        assert tfs_vs["vs_strict_tf"][10] == "1" and "verify_shard=strict" in tfs_vs["vs_strict_tf"][13], tfs_vs["vs_strict_tf"]
+        assert tfs_vs["vs_strict_tf"][14] == "strict", tfs_vs["vs_strict_tf"]
+        assert pg_query(c1, "SELECT COUNT(*) FROM tf_vs")[1] == [["0"]]
+
+        # Default verify_shard='reroute': local rows stay zero-hop on node1, misplaced rows auto-reroute to node2!
+        urllib.request.urlopen(urllib.request.Request(
+            f"http://127.0.0.1:{intake_s3_port}/intake-bkt/vs_reroute/shard_0/bad_mix.csv",
+            data=mixed_csv, method="PUT",
+        ), timeout=3).read()
+        assert pg_query(
+            c1,
+            f"CREATE TRANSFUSION vs_reroute_tf INTO tf_vs WITH ("
+            f"endpoint = 'http://127.0.0.1:{intake_s3_port}', bucket = 'intake-bkt', prefix = 'vs_reroute', "
+            f"format = 'csv', header = true, sharded = 'by_shard', poll_interval_s = 60)",
+        )[3] is None
+        _, _, rr_tag, rr_err = pg_query(c1, "RUN TRANSFUSION vs_reroute_tf")
+        assert rr_err is None and "rows=20" in (rr_tag or ""), (rr_tag, rr_err)
+        tfs_rr = {r[0]: r for r in pg_query(c1, "SHOW TRANSFUSIONS")[1]}
+        assert tfs_rr["vs_reroute_tf"][14] == "reroute", tfs_rr["vs_reroute_tf"]
+        rerouted_n = int(tfs_rr["vs_reroute_tf"][15])
+        assert 0 < rerouted_n < 20, f"expected partial auto-reroute to node2, got {rerouted_n}"
+        assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM tf_vs")[1] == [["20", "2100"]]
+        n1_cli = subprocess.run([BIN, "sql", "--addr", f"127.0.0.1:{peer1}", "LOCAL SELECT COUNT(*) FROM tf_vs"], capture_output=True, text=True, check=True).stdout
+        n2_cli = subprocess.run([BIN, "sql", "--addr", f"127.0.0.1:{peer2}", "LOCAL SELECT COUNT(*) FROM tf_vs"], capture_output=True, text=True, check=True).stdout
+        n1_loc = int([ln.strip() for ln in n1_cli.splitlines() if ln.strip().isdigit()][0])
+        n2_loc = int([ln.strip() for ln in n2_cli.splitlines() if ln.strip().isdigit()][0])
+        assert rerouted_n in (n1_loc, n2_loc) and n1_loc + n2_loc == 20, (n1_loc, n2_loc, rerouted_n)
+        assert pg_query(c1, "DROP TRANSFUSION vs_strict_tf")[3] is None
+        assert pg_query(c1, "DROP TRANSFUSION vs_reroute_tf")[3] is None
+
         # PAUSE / RESUME / DROP lifecycle
         assert pg_query(c1, "PAUSE TRANSFUSION ev_pipe")[3] is None
         tfs_p = {r[0]: r for r in pg_query(c1, "SHOW TRANSFUSIONS")[1]}
