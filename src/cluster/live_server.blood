@@ -23,7 +23,7 @@ priv fn gather_live_nodes_rows(
     c3: std.sync.Mutex<Vec<ColumnTable>>,
     local_only: bool
 ) -> Vec<SqlRow>
-    needs { std.sys.Fs, std.sys.Net, ObjectStore, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, ObjectStore, PeerAuth }
 {
     let (self_id, cat, ddir, m_snap) = meta_lock.with { m =>
         let snap = LiveMeta {
@@ -37,7 +37,8 @@ priv fn gather_live_nodes_rows(
     }
     let (cparts, cloc, crem) = col_stripes_totals(c0, c1, c2, c3)
     let dbytes = local_data_dir_bytes(ddir)
-    let rows: Vec<SqlRow> = [local_node_status_row(m_snap, cparts, cloc, crem, dbytes, ObjectStore.stats())]
+    let hres = sample_host_resources(ddir)
+    let rows: Vec<SqlRow> = [local_node_status_row(m_snap, hres, cparts, cloc, crem, dbytes, ObjectStore.stats())]
     if local_only {
         return rows
     }
@@ -60,7 +61,7 @@ priv fn gather_live_nodes_rows(
                 if cat.shards[si].primary == n.id || cat.shards[si].replicas.contains(n.id) { owned += 1 }
             }
             rows.push(SqlRow {
-                values: ["node${n.id.raw}", r_s, n.addr.clone(), "unreachable", "unknown", "$owned", "0", "0", "0", "0", "0", "0", "0", "0"],
+                values: ["node${n.id.raw}", r_s, n.addr.clone(), "unreachable", "unknown", "0.0", "0.0", "0.0", "0%", "0.0", "$owned", "0", "0", "0", "0", "0", "0", "0", "0"],
             })
         }
     }
@@ -110,7 +111,7 @@ priv fn handle_live_peer_req(
     b3: std.sync.Mutex<Vec<ShardEngine>>,
     raw_req: [u8]
 ) -> (Vec<u8>, bool)
-    needs { std.sys.Fs, std.sys.Net, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, WalSink, ObjectStore, PeerAuth }
 {
     let .Some(req_vec) = peer_unwrap_auth(PeerAuth.secret(), raw_req) else {
         return ([0u8], false)
@@ -427,7 +428,7 @@ priv fn handle_live_peer_req(
                 return (encode_sql_reply(RemoteSqlReply {
                     ok: true,
                     message: "SELECT ${rows.len()}",
-                    columns: ["node", "role", "addr", "status", "raft_role", "shards", "col_parts", "local_bytes", "remote_bytes", "disk_bytes", "queries", "writes", "errors", "cache_hits"],
+                    columns: ["node", "role", "addr", "status", "raft_role", "cpu_pct", "mem_pct", "rss_mb", "disk_pct", "disk_free_gb", "shards", "col_parts", "local_bytes", "remote_bytes", "disk_bytes", "queries", "writes", "errors", "cache_hits"],
                     rows: rows,
                 }), false)
             } else if lshow == "show segments" || lshow.starts_with("show segments ") {
@@ -495,7 +496,7 @@ priv fn live_pg_conn(
     b2: std.sync.Mutex<Vec<ShardEngine>>,
     b3: std.sync.Mutex<Vec<ShardEngine>>
 )
-    needs { std.sys.Net, std.sys.Fs, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, WalSink, ObjectStore, PeerAuth }
     fails { DbError }
 {
     let rx = PgRxBuf.new()
@@ -671,7 +672,7 @@ priv fn live_pg_conn(
                 continue
             } else if lower_show == "show nodes" {
                 let rows = gather_live_nodes_rows(meta_lock, c0, c1, c2, c3, false)
-                send_rows_and_ready(fd, ["node", "role", "addr", "status", "raft_role", "shards", "col_parts", "local_bytes", "remote_bytes", "disk_bytes", "queries", "writes", "errors", "cache_hits"], rows)?
+                send_rows_and_ready(fd, ["node", "role", "addr", "status", "raft_role", "cpu_pct", "mem_pct", "rss_mb", "disk_pct", "disk_free_gb", "shards", "col_parts", "local_bytes", "remote_bytes", "disk_bytes", "queries", "writes", "errors", "cache_hits"], rows)?
                 continue
             } else if lower_show == "show segments" || lower_show.starts_with("show segments ") {
                 let ft = parse_show_target_table(sql_clean, 13)
@@ -925,7 +926,7 @@ priv fn live_pg_worker(
     b2: std.sync.Mutex<Vec<ShardEngine>>,
     b3: std.sync.Mutex<Vec<ShardEngine>>
 )
-    needs { std.sys.Net, std.sys.Fs, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, WalSink, ObjectStore, PeerAuth }
 {
     while true {
         let fd_res = try ch.recv()
@@ -1281,7 +1282,7 @@ priv fn run_peer_pool_and_wait(
     b2: std.sync.Mutex<Vec<ShardEngine>>,
     b3: std.sync.Mutex<Vec<ShardEngine>>
 )
-    needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
 {
     scope {
         let peer_workers = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -1336,7 +1337,7 @@ priv fn live_peer_worker(
     b2: std.sync.Mutex<Vec<ShardEngine>>,
     b3: std.sync.Mutex<Vec<ShardEngine>>
 )
-    needs { std.sys.Net, std.sys.Fs, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, WalSink, ObjectStore, PeerAuth }
 {
     while true {
         let fd_res = try peer_ch.recv()
@@ -1366,7 +1367,7 @@ pub fn serve_live_node(
     move node: LiveNode,
     pg_workers: u64
 )
-    needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
 {
     let LiveNode { meta, c0, c1, c2, c3, b0, b1, b2, b3 } = move node
     defer {

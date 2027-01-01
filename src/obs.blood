@@ -118,9 +118,101 @@ pub fn local_data_dir_bytes(data_dir: str) -> u64 needs { std.sys.Fs } {
     total
 }
 
+/// Splits ASCII whitespace-separated tokens cleanly (ignoring consecutive spaces/tabs).
+priv fn split_ws_tokens(s: str) -> Vec<str> {
+    let raw = s.trim()
+    let bs = std.bytes.of_str(raw)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < bs.len() {
+        while i < bs.len() && (bs[i] == 32 || bs[i] == 9 || bs[i] == 13 || bs[i] == 10) { i += 1 }
+        if i >= bs.len() { break }
+        let start = i
+        while i < bs.len() && bs[i] != 32 && bs[i] != 9 && bs[i] != 13 && bs[i] != 10 { i += 1 }
+        if i > start {
+            out.push(raw[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn format_tenths(tenths: u64) -> str {
+    "${tenths / 10}.${tenths % 10}"
+}
+
+pub struct HostResources {
+    pub cpu_pct: str,
+    pub mem_pct: str,
+    pub rss_mb: str,
+    pub disk_pct: str,
+    pub disk_free_gb: str,
+}
+
+/// Samples live OS process CPU%, Memory% / RSS MB (`ps`), and volume disk usage (`df -k`) on macOS & Linux.
+pub fn sample_host_resources(data_dir: str) -> HostResources needs { std.sys.Process } {
+    let cpu_s = "0.0"
+    let mem_s = "0.0"
+    let rss_s = "0.0"
+    let disk_pct_s = "0%"
+    let disk_free_s = "0.0"
+
+    let pid = std.sys.Process.pid()
+    let ps_cmd = std.sys.Command {
+        program: "ps",
+        args: ["-o", "%cpu=,%mem=,rss=", "-p", "$pid"],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 500000000,
+    }
+    if (try std.sys.Process.run_status(ps_cmd)) is .Ok(ps_out) {
+        let toks = split_ws_tokens(ps_out.stdout)
+        if toks.len() >= 3 {
+            cpu_s = toks[0].clone()
+            mem_s = toks[1].clone()
+            let rss_kb_opt: Option<u64> = try std.num.parse_u64(toks[2])
+            if rss_kb_opt is .Some(kb) {
+                rss_s = format_tenths((kb * 10) / 1024)
+            }
+        }
+    }
+
+    let df_target = if data_dir.is_empty() { "." } else { data_dir }
+    let df_cmd = std.sys.Command {
+        program: "df",
+        args: ["-k", df_target.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 500000000,
+    }
+    if (try std.sys.Process.run_status(df_cmd)) is .Ok(df_out) {
+        let lines = df_out.stdout.trim().split("\n")
+        if lines.len() >= 2 {
+            let toks = split_ws_tokens(lines[lines.len() - 1])
+            if toks.len() >= 5 {
+                let avail_kb_opt: Option<u64> = try std.num.parse_u64(toks[3])
+                if avail_kb_opt is .Some(akb) {
+                    disk_free_s = format_tenths((akb * 10) / 1048576)
+                }
+                disk_pct_s = toks[4].clone()
+            }
+        }
+    }
+
+    HostResources {
+        cpu_pct: cpu_s,
+        mem_pct: mem_s,
+        rss_mb: rss_s,
+        disk_pct: disk_pct_s,
+        disk_free_gb: disk_free_s,
+    }
+}
+
 /// Formats a single local node's status/resource row for `SHOW NODES`.
 pub fn local_node_status_row(
     m: LiveMeta,
+    res: HostResources,
     col_parts: u64,
     col_local_bytes: u64,
     col_remote_bytes: u64,
@@ -146,6 +238,11 @@ pub fn local_node_status_row(
             m.self_peer_addr.clone(),
             "online",
             raft_role_name(m.raft.role),
+            res.cpu_pct.clone(),
+            res.mem_pct.clone(),
+            res.rss_mb.clone(),
+            res.disk_pct.clone(),
+            res.disk_free_gb.clone(),
             "$owned",
             "$col_parts",
             "$col_local_bytes",

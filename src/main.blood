@@ -153,7 +153,7 @@ priv fn resolve_s3_config(args: Vec<str>) -> Option<S3Config> needs { std.sys.En
 }
 
 priv fn run_server(args: Vec<str>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Env, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Process, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
     fails { DbError, std.sys.IoError }
 {
     let data_dir = flag_value(args, "--data") ?? "./bloodsql_data"
