@@ -134,6 +134,7 @@ test "3-node live cluster over TCP: primary + read-only replica + live split to 
                 if q_ro.ok && q_ro.rows.len() == 2 {
                     break true
                 }
+                let _ = try std.tasks.sleep(std.time.millis(15))
             } else {
                 false
             }
@@ -196,7 +197,7 @@ test "3-node live cluster over TCP: primary + read-only replica + live split to 
             assert after_del.rows[0].values[2] == "275.00"
 
             // Read-Only Replica (Node 2) syncs replicated columnar rows from BOTH Primaries and answers locally!
-            let ro_col_ok = for _attempt in 0..400 {
+            let ro_col_ok = for _attempt in 0..200 {
                 let q_ro_col = peer_exec_sql(p2_addr, "SELECT COUNT(*), SUM(amount), AVG(amount) FROM events")?
                 if q_ro_col.ok && q_ro_col.rows.len() == 1
                     && q_ro_col.rows[0].values[0] == "4"
@@ -205,6 +206,7 @@ test "3-node live cluster over TCP: primary + read-only replica + live split to 
                 {
                     break true
                 }
+                let _ = try std.tasks.sleep(std.time.millis(15))
             } else {
                 false
             }
@@ -319,12 +321,13 @@ test "P0.5 3-node Raft consensus & automatic primary failover over TCP: kill Nod
             assert peer_exec_sql(p1_addr, "INSERT INTO ledger VALUES ('2', 'beta', '750')")?.ok
 
             // Confirm Node 2 & Node 3 hot standbys have replicated BOTH rows via WAL before crash!
-            let synced_standby = for _attempt in 0..500 {
+            let synced_standby = for _attempt in 0..200 {
                 let s2 = peer_get_snapshot(p2_addr, ShardId { raw: 0 })?
                 let s3 = peer_get_snapshot(p3_addr, ShardId { raw: 0 })?
                 if s2.entries.len() >= 2 && s3.entries.len() >= 2 {
                     break true
                 }
+                let _ = try std.tasks.sleep(std.time.millis(15))
             } else { false }
             assert synced_standby
 
@@ -355,6 +358,7 @@ test "P0.5 3-node Raft consensus & automatic primary failover over TCP: kill Nod
                 if s0_moved && new_leader {
                     break true
                 }
+                let _ = try std.tasks.sleep(std.time.millis(20))
             } else { false }
             assert failed_over
 

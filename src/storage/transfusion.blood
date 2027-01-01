@@ -699,6 +699,7 @@ pub fn run_transfusion_local(
     let prefixes = transfusion_owned_prefixes(spec, self_id, cat)
     let files_done: u64 = 0
     let rows_done: u64 = 0
+    let consec_errs: u64 = 0
 
     for pi in 0..prefixes.len() {
         let pfx = prefixes[pi]
@@ -856,6 +857,7 @@ pub fn run_transfusion_local(
                     }
                     files_done += 1
                     rows_done += rcnt
+                    consec_errs = 0
                 }
                 .Err(e) => {
                     let emsg = std.text.show(e)
@@ -878,6 +880,11 @@ pub fn run_transfusion_local(
                         st.files_err += 1
                         st.last_error = emsg
                         m.transfusions.stats.insert(spec.name.clone(), st)
+                    }
+                    consec_errs += 1
+                    if consec_errs >= 3 {
+                        // Circuit-breaker: back off until the next poll tick instead of hammering a failing endpoint
+                        return (files_done, rows_done)
                     }
                 }
             }

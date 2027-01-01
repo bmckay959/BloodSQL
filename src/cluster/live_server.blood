@@ -1664,10 +1664,14 @@ priv fn live_wal_tailer(
     let col_cache: Map<str, Vec<SqlRow>> = Map.new()
     let pub_ticks: u64 = 0
     let disk_sec_ticks: u64 = 0
+    let sync_ticks: u64 = 0
+    let wal_hot = true
 
     while !stop.load(std.sync.Ordering.Acquire) {
+        let do_periodic_sync = (sync_ticks % 5) == 0
+        sync_ticks += 1
         pub_ticks += 1
-        if pub_ticks >= 100 {
+        if pub_ticks >= 10 {
             pub_ticks = 0
             let _ = col_stripes_tick_publish(c0, c1, c2, c3)
             tick_transfusions_local(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3)
@@ -1686,9 +1690,9 @@ priv fn live_wal_tailer(
         let (self_id, role, seed_opt, data_dir, cat) = meta_lock.with { m =>
             (m.node_id, m.role, m.seed_addr, m.data_dir.clone(), m.catalog.clone())
         }
-        // ReadOnly replicas poll cluster state from seed or any alive voter;
-        // BOTH ReadOnly replicas AND PrimaryCapable standby peers tail WALs for shards they don't own!
-        if role is .ReadOnly {
+        // ReadOnly replicas poll cluster state from seed or any alive voter every 500ms;
+        // BOTH ReadOnly replicas AND PrimaryCapable standby peers tail WALs (100ms when active, 500ms when idle)!
+        if (role is .ReadOnly) && do_periodic_sync {
             let synced_state = false
             if seed_opt is .Some(seed) {
                 let st_res = try rpc_get_cluster_state(seed)
@@ -1723,35 +1727,40 @@ priv fn live_wal_tailer(
             }
         }
         let (cur_cat, cur_schemas) = meta_lock.with { m => (m.catalog.clone(), m.schemas.clone()) }
-        for i in 0..cur_cat.shards.len() {
-            let r = cur_cat.shards[i]
-            if r.primary == self_id { continue }
-            if cur_cat.find_node(r.primary) is .Some(pinfo) {
-                let paddr_res = try std.sys.SocketAddr.parse(pinfo.addr)
-                if paddr_res is .Ok(paddr) {
-                    if !live_has_shard(b0, b1, b2, b3, r.id) {
-                        let snap_res = try peer_get_snapshot(paddr, r.id)
-                        if snap_res is .Ok(snap) {
-                            let eng_res = try ShardEngine.from_snapshot(
-                                r.id,
-                                r.start_key,
-                                r.end_key,
-                                snap.epoch,
-                                snap.lsn,
-                                snap.entries,
-                                live_wal_path(data_dir, self_id, r.id),
-                            )
-                            if eng_res is .Ok(eng) {
-                                live_put_shard(b0, b1, b2, b3, move eng)
+        if wal_hot || do_periodic_sync {
+            let pulled_total: u64 = 0
+            for i in 0..cur_cat.shards.len() {
+                let r = cur_cat.shards[i]
+                if r.primary == self_id { continue }
+                if cur_cat.find_node(r.primary) is .Some(pinfo) {
+                    let paddr_res = try std.sys.SocketAddr.parse(pinfo.addr)
+                    if paddr_res is .Ok(paddr) {
+                        if !live_has_shard(b0, b1, b2, b3, r.id) {
+                            let snap_res = try peer_get_snapshot(paddr, r.id)
+                            if snap_res is .Ok(snap) {
+                                let eng_res = try ShardEngine.from_snapshot(
+                                    r.id,
+                                    r.start_key,
+                                    r.end_key,
+                                    snap.epoch,
+                                    snap.lsn,
+                                    snap.entries,
+                                    live_wal_path(data_dir, self_id, r.id),
+                                )
+                                if eng_res is .Ok(eng) {
+                                    live_put_shard(b0, b1, b2, b3, move eng)
+                                    pulled_total += 1
+                                }
                             }
+                        } else {
+                            pulled_total += sync_one_replica_shard(paddr, b0, b1, b2, b3, r.id)
                         }
-                    } else {
-                        let _ = sync_one_replica_shard(paddr, b0, b1, b2, b3, r.id)
                     }
                 }
             }
+            wal_hot = pulled_total > 0
         }
-        if role is .ReadOnly {
+        if (role is .ReadOnly) && do_periodic_sync {
             // P0.4 + P1.4: Sync columnar tables on Read-Only Replicas:
             //   - When R2/S3 cold tier is active (`cold_tier != .None`), refresh directly from R2's
             //     two-level `col_manifest.bin` with ZERO load on ingest Primaries (P1.4)!
@@ -1808,7 +1817,7 @@ priv fn live_wal_tailer(
             }
         }
         let _ = cat
-        let sleep_res = try std.tasks.sleep(std.time.millis(10))
+        let sleep_res = try std.tasks.sleep(std.time.millis(100))
         if sleep_res is .Err(_) {
             return
         }
@@ -1827,7 +1836,7 @@ priv fn live_raft_ticker(
     needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, PeerAuth }
 {
     while !stop.load(std.sync.Ordering.Acquire) {
-        let sleep_res = try std.tasks.sleep(std.time.millis(40))
+        let sleep_res = try std.tasks.sleep(std.time.millis(120))
         if sleep_res is .Err(_) { return }
         if stop.load(std.sync.Ordering.Acquire) { return }
 
