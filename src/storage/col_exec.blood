@@ -201,54 +201,14 @@ priv fn sort_buf_by_config(mut tbl: ColumnTable) fails { DbError } {
     }
 }
 
-/// Flushes the typed write buffer into one immutable, compressed `.bcol` part (local NVMe or direct
-/// R2/S3 in `cold_only` mode) with per-column Zone Maps and exact byte offsets for column pruning.
-pub fn ColumnTable.flush_part(mut tbl: ColumnTable) -> Option<u64>
+/// Encodes `tbl.buf_*` into one immutable `.bcol` file (local atomic write or direct R2 PUT in `cold_only`)
+/// and returns `(part, eager_cache)` WITHOUT touching `tbl.parts` or manifests — safe to run lock-free!
+priv fn encode_and_write_buf_part(mut tbl: ColumnTable, part_id: u64) -> (ColumnPart, bool)
     needs { std.sys.Fs, ObjectStore }
     fails { DbError }
 {
-    if tbl.buf_rows == 0 {
-        return .None
-    }
-    // Strip any deleted rows from the write buffer so newly flushed `.bcol` parts start 100% clean
-    if tbl.buf_deleted_count > 0 {
-        let live_count = tbl.buf_rows - tbl.buf_deleted_count
-        if live_count == 0 {
-            for c in 0..tbl.columns.len() {
-                tbl.buf_ints[c].clear()
-                tbl.buf_strs[c].clear()
-            }
-            tbl.buf_rows = 0
-            tbl.buf_deleted.clear()
-            tbl.buf_deleted_count = 0
-            return .None
-        }
-        for c in 0..tbl.columns.len() {
-            match tbl.col_types[c] {
-                .Int64 => {
-                    let kept: Vec<i64> = Vec.with_capacity(live_count)
-                    for r in 0..tbl.buf_rows {
-                        if !tbl.buf_deleted[r] { kept.push(tbl.buf_ints[c][r]) }
-                    }
-                    tbl.buf_ints[c] = kept
-                }
-                _ => {
-                    let kept: Vec<str> = Vec.with_capacity(live_count)
-                    for r in 0..tbl.buf_rows {
-                        if !tbl.buf_deleted[r] { kept.push(tbl.buf_strs[c][r].clone()) }
-                    }
-                    tbl.buf_strs[c] = kept
-                }
-            }
-        }
-        tbl.buf_rows = live_count
-        tbl.buf_deleted.clear()
-        tbl.buf_deleted_count = 0
-    }
     std.sys.Fs.make_dir_all(tbl.data_dir) catch { e => fail io_err(e) }
     sort_buf_by_config(mut tbl)?
-    let part_id = tbl.next_part_id
-    tbl.next_part_id += 1
     let path = std.path.join(tbl.data_dir, "${tbl.name}_p$part_id.bcol")
     let del_path = std.path.join(tbl.data_dir, "${tbl.name}_p$part_id.del")
 
@@ -316,14 +276,12 @@ pub fn ColumnTable.flush_part(mut tbl: ColumnTable) -> Option<u64>
         }
     }
 
-    // Serialize header once to compute exact blob offsets, then write final `.bcol` atomically
     let hdr = std.bytes.Bytes.new()
     let magic = bcol_magic()
     for i in 0..4 { hdr.push_byte(magic[i]) }
     hdr.push_u16_be(1)
     hdr.push_u64_be(tbl.buf_rows)
     hdr.push_u32_be(tbl.columns.len().to_u32())
-    // Fixed-size directory stub: 40B per column metadata entry + variable strings in footer
     let meta_body = std.bytes.Bytes.new()
     for c in 0..zones.len() {
         let z = zones[c]
@@ -364,15 +322,13 @@ pub fn ColumnTable.flush_part(mut tbl: ColumnTable) -> Option<u64>
 
     let flushed_rows = tbl.buf_rows
     tbl.buf_rows = 0
-    tbl.rev += 1
-    tbl.access_seq += 1
-    tbl.parts.push(ColumnPart {
+    (ColumnPart {
         id: part_id,
         path: path,
         del_path: del_path,
         remote_key: remote_key,
         tier: tier,
-        last_used_seq: tbl.access_seq,
+        last_used_seq: 0,
         pinned: false,
         remote_synced: use_cold_only,
         row_count: flushed_rows,
@@ -383,7 +339,37 @@ pub fn ColumnTable.flush_part(mut tbl: ColumnTable) -> Option<u64>
         dict_cols: cached_dicts,
         deleted: [],
         deleted_count: 0,
-    })
+    }, eager_cache)
+}
+
+/// Lock-free builder: parses, sorts, Zstd-encodes, and writes one `.bcol` part OUTSIDE any stripe mutex!
+pub fn build_part_from_batch_off_lock(
+    mut scratch_tbl: ColumnTable,
+    part_id: u64,
+    batch: Vec<Vec<str>>
+) -> (ColumnPart, bool)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    for i in 0..batch.len() {
+        insert_row_into_buf(mut scratch_tbl, batch[i])?
+    }
+    encode_and_write_buf_part(mut scratch_tbl, part_id)?
+}
+
+/// Attaches a pre-built `.bcol` `ColumnPart` under the stripe mutex (~1-2 ms), enforces tiering,
+/// and coalesces into a single dirty-bucket manifest save.
+pub fn ColumnTable.attach_built_part(mut tbl: ColumnTable, move part: ColumnPart, eager_cache: bool) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let pid = part.id
+    let fsize = part.file_bytes
+    let use_cold_only = !(tbl.config.cold_tier is .None) && tbl.config.cold_only
+    tbl.rev += 1
+    tbl.access_seq += 1
+    part.last_used_seq = tbl.access_seq
+    tbl.parts.push(move part)
     let dirty_buckets: Vec<u64> = if !use_cold_only {
         enforce_tier_policy_collect(mut tbl)?
     } else {
@@ -392,11 +378,63 @@ pub fn ColumnTable.flush_part(mut tbl: ColumnTable) -> Option<u64>
     if eager_cache {
         enforce_col_ram_cache_budget(mut tbl, 33554432)
     }
-    let new_bid = part_manifest_bucket(part_id)
+    let new_bid = part_manifest_bucket(pid)
     if !dirty_buckets.contains(new_bid) {
         dirty_buckets.push(new_bid)
     }
     save_col_manifest_dirty(tbl, .Some(dirty_buckets))?
+    tbl.ticks_since_publish = 0
+    fsize
+}
+
+/// Flushes the typed write buffer into one immutable, compressed `.bcol` part (local NVMe or direct
+/// R2/S3 in `cold_only` mode) with per-column Zone Maps and exact byte offsets for column pruning.
+pub fn ColumnTable.flush_part(mut tbl: ColumnTable) -> Option<u64>
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if tbl.buf_rows == 0 {
+        return .None
+    }
+    // Strip any deleted rows from the write buffer so newly flushed `.bcol` parts start 100% clean
+    if tbl.buf_deleted_count > 0 {
+        let live_count = tbl.buf_rows - tbl.buf_deleted_count
+        if live_count == 0 {
+            for c in 0..tbl.columns.len() {
+                tbl.buf_ints[c].clear()
+                tbl.buf_strs[c].clear()
+            }
+            tbl.buf_rows = 0
+            tbl.buf_deleted.clear()
+            tbl.buf_deleted_count = 0
+            return .None
+        }
+        for c in 0..tbl.columns.len() {
+            match tbl.col_types[c] {
+                .Int64 => {
+                    let kept: Vec<i64> = Vec.with_capacity(live_count)
+                    for r in 0..tbl.buf_rows {
+                        if !tbl.buf_deleted[r] { kept.push(tbl.buf_ints[c][r]) }
+                    }
+                    tbl.buf_ints[c] = kept
+                }
+                _ => {
+                    let kept: Vec<str> = Vec.with_capacity(live_count)
+                    for r in 0..tbl.buf_rows {
+                        if !tbl.buf_deleted[r] { kept.push(tbl.buf_strs[c][r].clone()) }
+                    }
+                    tbl.buf_strs[c] = kept
+                }
+            }
+        }
+        tbl.buf_rows = live_count
+        tbl.buf_deleted.clear()
+        tbl.buf_deleted_count = 0
+    }
+    let part_id = tbl.next_part_id
+    tbl.next_part_id += 1
+    let (built_part, eager_cache) = encode_and_write_buf_part(mut tbl, part_id)?
+    let file_size = tbl.attach_built_part(move built_part, eager_cache)?
     clear_buf_wal(tbl.data_dir)?
     .Some(file_size)
 }
@@ -1663,6 +1701,7 @@ pub fn ColumnTable.delete_rows(mut tbl: ColumnTable, filters: Vec<PredFilter>) -
 {
     let compiled = compile_filters(tbl, filters)?
     let total_deleted: u64 = 0
+    let dirty_del_buckets: Vec<u64> = []
 
     // 1. Mark matching live rows in immutable `.bcol` parts
     for pi in 0..tbl.parts.len() {
@@ -1739,6 +1778,8 @@ pub fn ColumnTable.delete_rows(mut tbl: ColumnTable, filters: Vec<PredFilter>) -
                 tbl.parts[pi].deleted,
                 tbl.parts[pi].deleted_count,
             )?
+            let bid = part_manifest_bucket(tbl.parts[pi].id)
+            if !dirty_del_buckets.contains(bid) { dirty_del_buckets.push(bid) }
         }
         if !tbl.config.cache_columns {
             evict_part_columns(mut tbl.parts[pi])
@@ -1781,6 +1822,9 @@ pub fn ColumnTable.delete_rows(mut tbl: ColumnTable, filters: Vec<PredFilter>) -
 
     if total_deleted > 0 {
         tbl.rev += 1
+        if dirty_del_buckets.len() > 0 {
+            save_col_manifest_dirty(tbl, .Some(dirty_del_buckets))?
+        }
         maybe_auto_compact(mut tbl)?
     }
     total_deleted
@@ -1841,6 +1885,7 @@ pub fn ColumnTable.update_rows(
 
     let compiled = compile_filters(tbl, filters)?
     let new_rows: Vec<Vec<str>> = []
+    let dirty_upd_buckets: Vec<u64> = []
 
     // 1. Scan immutable `.bcol` parts
     for pi in 0..tbl.parts.len() {
@@ -1937,6 +1982,8 @@ pub fn ColumnTable.update_rows(
                 tbl.parts[pi].deleted,
                 tbl.parts[pi].deleted_count,
             )?
+            let bid = part_manifest_bucket(tbl.parts[pi].id)
+            if !dirty_upd_buckets.contains(bid) { dirty_upd_buckets.push(bid) }
         }
         if !tbl.config.cache_columns {
             evict_part_columns(mut tbl.parts[pi])
@@ -1992,6 +2039,10 @@ pub fn ColumnTable.update_rows(
         sync_buf_wal(tbl)?
     }
     if updated_count > 0 {
+        if dirty_upd_buckets.len() > 0 {
+            tbl.rev += 1
+            save_col_manifest_dirty(tbl, .Some(dirty_upd_buckets))?
+        }
         let _ = tbl.insert_batch(new_rows)?
         maybe_auto_compact(mut tbl)?
     }

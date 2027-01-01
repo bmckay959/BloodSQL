@@ -758,6 +758,55 @@ priv fn stripe_insert_batch_and_flush(bucket: std.sync.Mutex<Vec<ColumnTable>>, 
     needs { std.sys.Fs, ObjectStore }
     fails { DbError }
 {
+    if rows.len() == 0 {
+        return 0
+    }
+    // Fast path: reserve a part_id under a µs lock, sort/Zstd-encode/write `.bcol` OUTSIDE any mutex
+    // so `/api/nodes`, `/api/tables`, `/api/segments`, and concurrent `SELECT`s never wait ~250ms!
+    let prep_res: Result<Option<(ColumnTable, u64)>, DbError> = bucket.with { mut cts =>
+        try {
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    if cts[i].buf_rows == 0 && rows.len() <= cts[i].config.part_rows {
+                        let pid = cts[i].next_part_id
+                        cts[i].next_part_id += 1
+                        let scratch = ColumnTable.new(
+                            cts[i].name.clone(),
+                            cts[i].data_dir.clone(),
+                            cts[i].columns.clone(),
+                            cts[i].col_types.clone(),
+                            cts[i].shard_idx,
+                            cts[i].config.clone(),
+                        )
+                        scratch.remote_scope = cts[i].remote_scope.clone()
+                        break .Some((scratch, pid))
+                    }
+                    break .None
+                }
+            } else {
+                fail .TableNotFound { name: table.clone() }
+            }
+        }
+    }
+    let prep = match prep_res { .Ok(v) => v, .Err(e) => fail e }
+    if prep is .Some((scratch, pid)) {
+        let row_cnt = rows.len()
+        let (built_part, eager_cache) = build_part_from_batch_off_lock(mut scratch, pid, rows)?
+        let att_res: Result<u64, DbError> = bucket.with { mut cts =>
+            try {
+                for i in 0..cts.len() {
+                    if std.text.ascii_lower_str(cts[i].name) == want {
+                        let _ = cts[i].attach_built_part(move built_part, eager_cache)?
+                        break row_cnt
+                    }
+                } else {
+                    fail .TableNotFound { name: table.clone() }
+                }
+            }
+        }
+        return match att_res { .Ok(v) => v, .Err(e) => fail e }
+    }
+    // Fallback for multi-part batches or non-empty write buffer
     let r: Result<u64, DbError> = bucket.with { mut cts =>
         try {
             for i in 0..cts.len() {

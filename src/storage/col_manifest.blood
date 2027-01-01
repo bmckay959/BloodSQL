@@ -186,6 +186,8 @@ priv fn encode_bucket_bcmn(next_part_id: u64, parts: Vec<ColumnPart>, target_bid
         let tflags: u8 = (if p.tier is .Remote { 1u8 } else { 0u8 })
             | (if p.pinned { 2u8 } else { 0u8 })
             | (if p.remote_synced { 4u8 } else { 0u8 })
+            | (if p.deleted_count > 0 { 8u8 } else { 0u8 })
+            | 16u8
         body.push_byte(tflags)
         body.push_u64_be(p.row_count)
         body.push_u64_be(p.file_bytes)
@@ -466,6 +468,8 @@ priv fn decode_parts_bcmn(
         let tier = if (tier_b & 1) != 0 { PartTier.Remote } else { PartTier.Local }
         let pinned = (tier_b & 2) != 0
         let remote_synced = (tier is .Remote) || ((tier_b & 4) != 0)
+        let has_deletes = (tier_b & 8) != 0
+        let del_flag_known = (tier_b & 16) != 0
         let .Some(row_count) = r.u64_be() else { fail .CorruptWal { at: 0 } }
         let .Some(file_bytes) = r.u64_be() else { fail .CorruptWal { at: 0 } }
         let .Some(raw_bytes) = r.u64_be() else { fail .CorruptWal { at: 0 } }
@@ -498,13 +502,18 @@ priv fn decode_parts_bcmn(
             })
         }
         let local_del_path = std.path.join(data_dir, "${name}_p$pid.del")
-        let (del_mask, del_cnt) = load_delete_mask(
-            local_del_path,
-            col_del_remote_key(name, remote_scope, pid),
-            try_remote,
-            remote_only,
-            row_count,
-        )?
+        let (del_mask, del_cnt): (Vec<bool>, u64) = if !del_flag_known || has_deletes {
+            load_delete_mask(
+                local_del_path,
+                col_del_remote_key(name, remote_scope, pid),
+                try_remote,
+                remote_only,
+                row_count,
+            )?
+        } else {
+            let empty_del: Vec<bool> = []
+            (empty_del, 0)
+        }
         let _ = del_path
         let empty_ints: Vec<Vec<i64>> = []
         let empty_dicts: Vec<DictColumn> = []

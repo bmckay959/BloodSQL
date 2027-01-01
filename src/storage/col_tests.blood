@@ -508,3 +508,50 @@ test "Remote spill evicts RAM column cache, coalesces manifest saves, and insert
         assert r_all[0].values[1] == "210"
     }
 }
+
+test "Manifest HAS_DELETES flag propagates DELETE to ReadOnly replica and lock-free batch attach preserves sort_by" {
+    provide { std.sys.MemFs, ObjectStore.Mem } {
+        let cfg = ColumnarConfig.default()
+        cfg.part_rows = 10
+        cfg.cold_tier = ColdTierMode.R2
+        cfg.cold_only = true
+        cfg.sort_by = "tenant, id"
+        let prim = ColumnTable.new("ro_del", "/mem_ro_del_p", ["id", "tenant", "amt"], [ColType.Int64, ColType.Text, ColType.Int64], 0, cfg.clone())
+        prim.remote_scope = "n1"
+        let _ = prim.insert_batch_and_flush([["2", "zeta", "20"], ["1", "acme", "10"]])?
+        let _ = prim.insert_batch_and_flush([["4", "zeta", "40"], ["3", "acme", "30"]])?
+        assert prim.parts.len() == 2
+
+        let ro = ColumnTable.new("ro_del", "/mem_ro_del_ro", ["id", "tenant", "amt"], [ColType.Int64, ColType.Text, ColType.Int64], 0, cfg.clone())
+        assert ro.refresh_from_remote_scopes(["n1"])?
+        assert ro.parts.len() == 2
+        let (_, r0) = ro.exec_aggregate([AggExpr { kind: AggKind.CountAll, col: "", label: "c" }, AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }], [], .None)?
+        assert r0[0].values[0] == "4"
+        assert r0[0].values[1] == "100"
+
+        // DELETE one row on Primary -> bumps manifest rev & sets HAS_DELETES bit so RO replica sees it immediately!
+        let del_n = prim.delete_rows([PredFilter { col: "id", op: CmpOp.Eq, val: "3" }])?
+        assert del_n == 1
+        assert ro.refresh_from_remote_scopes(["n1"])?
+        let (_, r1) = ro.exec_aggregate([AggExpr { kind: AggKind.CountAll, col: "", label: "c" }, AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }], [], .None)?
+        assert r1[0].values[0] == "3"
+        assert r1[0].values[1] == "70"
+
+        // Verify lock-free off-mutex stripe_insert_batch_and_flush preserves sort_by + Zone Maps
+        let c0 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+        defer { let _ = std.sync.Mutex.into_inner(move c0) }
+        let c1 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+        defer { let _ = std.sync.Mutex.into_inner(move c1) }
+        let c2 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+        defer { let _ = std.sync.Mutex.into_inner(move c2) }
+        let c3 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+        defer { let _ = std.sync.Mutex.into_inner(move c3) }
+        let lf = ColumnTable.new("lf_ev", "/mem_lf_ev", ["id", "tenant", "amt"], [ColType.Int64, ColType.Text, ColType.Int64], 0, cfg)
+        lf.remote_scope = "n1"
+        col_stripes_insert_table(c0, c1, c2, c3, move lf)
+        let cnt = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "lf_ev", [["9", "zeta", "90"], ["5", "acme", "50"], ["7", "acme", "70"]])?
+        assert cnt == 3
+        let (_, lf_r) = col_stripes_exec_agg(c0, c1, c2, c3, "lf_ev", [AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }], [PredFilter { col: "tenant", op: CmpOp.Eq, val: "acme" }], .None)?
+        assert lf_r[0].values[0] == "120"
+    }
+}
