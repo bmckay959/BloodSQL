@@ -503,7 +503,7 @@ pub fn rpc_install_shard(target_addr: std.sys.SocketAddr, pkt: InstallShardPacke
     }
 }
 
-pub fn rpc_tag_apply_kv() -> u8 { 13 }
+pub fn rpc_tag_apply_kv() -> u8 { 24 }
 
 pub struct ApplyKvReq {
     pub shard_id: ShardId,
@@ -550,6 +550,19 @@ pub fn rpc_apply_kv(target_addr: std.sys.SocketAddr, req: ApplyKvReq)
 
 pub fn rpc_tag_col_partial_agg() -> u8 { 14 }
 pub fn rpc_tag_col_sync() -> u8 { 15 }
+pub fn rpc_tag_sync_rbac() -> u8 { 25 }
+
+/// Client RPC: pushes updated RBAC state (users, roles, grants) to a peer node immediately.
+pub fn rpc_sync_rbac(target_addr: std.sys.SocketAddr, rbac: RbacState)
+    needs { std.sys.Net, PeerAuth }
+{
+    let payload = encode_rbac_bytes(rbac)
+    let b = std.bytes.Bytes.with_capacity(1 + payload.len())
+    b.push_byte(rpc_tag_sync_rbac())
+    b.push_bytes(payload.view_of())
+    let r = try cluster_rpc_call(target_addr, b.view_of())
+    if r is .Err(e) { let _ = e }
+}
 
 /// Client RPC: runs a columnar partial aggregate (`COUNT`/`SUM`/`MIN`/`MAX`/`AVG`/`GROUP BY`)
 /// on a remote shard Primary and returns raw mergeable `PartialAggResult`.

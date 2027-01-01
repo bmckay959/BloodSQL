@@ -355,6 +355,20 @@ priv fn gather_live_columns_rows(
     merge_column_stat_rows(all_rows)
 }
 
+priv fn broadcast_rbac_to_peers(meta_lock: std.sync.Mutex<LiveMeta>, rbac: RbacState)
+    needs { std.sys.Net, PeerAuth }
+{
+    let (self_id, cat) = meta_lock.with { m => (m.node_id, m.catalog.clone()) }
+    for ni in 0..cat.nodes.len() {
+        let n = cat.nodes[ni]
+        if n.id == self_id { continue }
+        let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+        if paddr_res is .Ok(paddr) {
+            rpc_sync_rbac(paddr, rbac)
+        }
+    }
+}
+
 priv fn handle_live_peer_req(
     meta_lock: std.sync.Mutex<LiveMeta>,
     c0: std.sync.Mutex<Vec<ColumnTable>>,
@@ -378,6 +392,27 @@ priv fn handle_live_peer_req(
 
     if tag == 99 { // Shutdown
         return ([1u8], true)
+    }
+
+    if tag == rpc_tag_sync_rbac() {
+        let dec_res = try decode_rbac_bytes(req[1..req.len()])
+        if dec_res is .Ok(.Some(new_rbac)) {
+            let (ddir, final_rbac) = meta_lock.with { mut m =>
+                let updated = RbacState {
+                    auth_required: new_rbac.auth_required,
+                    cluster_secret: m.rbac.cluster_secret.clone(),
+                    roles: new_rbac.roles,
+                    users: new_rbac.users,
+                    grants: new_rbac.grants,
+                }
+                m.rbac = updated.clone()
+                (m.data_dir.clone(), updated)
+            }
+            let sr = try save_rbac_file(ddir, final_rbac)
+            if sr is .Err(e) { let _ = e }
+            return ([1u8], false)
+        }
+        return ([0u8], false)
     }
 
     if tag == rpc_tag_join_cluster() {
@@ -654,6 +689,14 @@ priv fn handle_live_peer_req(
             return (encode_sql_reply(rep), false)
         }
         if starts_with_ci(sql_clean, "remove node ") {
+            if !local_only {
+                if find_raft_leader_addr(meta_lock) is .Some(leader_addr) {
+                    let rep = peer_exec_sql(leader_addr, sql_clean) catch {
+                        e => RemoteSqlReply { ok: false, message: std.text.show(e), columns: [], rows: [] }
+                    }
+                    return (encode_sql_reply(rep), false)
+                }
+            }
             let rm = try exec_live_remove_node_sql(meta_lock, sql_clean)
             let rep = match rm {
                 .Ok(msg) => RemoteSqlReply { ok: true, message: msg, columns: [], rows: [] }
@@ -723,6 +766,31 @@ priv fn handle_live_peer_req(
                     rows: rows,
                 }), false)
             }
+        }
+        if starts_with_ci(sql_clean, "create role ")
+            || starts_with_ci(sql_clean, "create user ")
+            || starts_with_ci(sql_clean, "grant ")
+            || starts_with_ci(sql_clean, "revoke ")
+        {
+            let rres: Result<(str, str, RbacState), DbError> = meta_lock.with { mut m =>
+                try {
+                    let actor = if m.rbac.users.len() > 0 { m.rbac.users[0].username.clone() } else { "postgres" }
+                    match m.rbac.try_exec_sql(actor, sql_clean)? {
+                        .Some((_, _, _, rtag)) => (rtag, m.data_dir.clone(), m.rbac.clone())
+                        .None => fail DbError.MalformedSql { msg: "unrecognized RBAC statement" }
+                    }
+                }
+            }
+            let rep = match rres {
+                .Ok((rtag, rdir, rsnap)) => {
+                    let sr = try save_rbac_file(rdir, rsnap.clone())
+                    if sr is .Err(e) { let _ = e }
+                    broadcast_rbac_to_peers(meta_lock, rsnap)
+                    RemoteSqlReply { ok: true, message: rtag, columns: [], rows: [] }
+                }
+                .Err(e) => RemoteSqlReply { ok: false, message: std.text.show(e), columns: [], rows: [] }
+            }
+            return (encode_sql_reply(rep), false)
         }
         let rpc_tx = TxSession.idle()
         let qres = try exec_sql_live(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, mut rpc_tx, sql_clean, local_only)
@@ -880,6 +948,29 @@ priv fn live_pg_conn(
             continue
         }
 
+        let is_rbac_mut = starts_with_ci(sql_clean, "create role ")
+            || starts_with_ci(sql_clean, "create user ")
+            || starts_with_ci(sql_clean, "grant ")
+            || starts_with_ci(sql_clean, "revoke ")
+        if is_rbac_mut {
+            if find_raft_leader_addr(meta_lock) is .Some(leader_addr) {
+                let auth_ok: Result<(), DbError> = meta_lock.with { m => try m.rbac.authorize_sql(conn_user, sql_clean) }
+                if auth_ok is .Err(e) {
+                    send_frame_and_ready_tx(fd, pg_error_response(std.text.show(e)).view_of(), tx.active)?
+                    continue
+                }
+                let fwd = try peer_exec_sql(leader_addr, sql_clean)
+                match fwd {
+                    .Ok(rep) => if rep.ok {
+                        send_frame_and_ready_tx(fd, pg_command_complete(rep.message).view_of(), tx.active)?
+                    } else {
+                        send_frame_and_ready_tx(fd, pg_error_response(rep.message).view_of(), tx.active)?
+                    }
+                    .Err(e) => send_frame_and_ready_tx(fd, pg_error_response(std.text.show(e)).view_of(), tx.active)?
+                }
+                continue
+            }
+        }
         let rbac_res: Result<Option<(bool, Vec<str>, Vec<SqlRow>, str, str, RbacState)>, DbError> = meta_lock.with { mut m =>
             try {
                 match m.rbac.try_exec_sql(conn_user, sql_clean)? {
@@ -895,8 +986,9 @@ priv fn live_pg_conn(
             }
             .Ok(.Some((is_rows, rcols, rrows, rtag, rdir, rsnap))) => {
                 if !is_rows {
-                    let sr = try save_rbac_file(rdir, rsnap)
+                    let sr = try save_rbac_file(rdir, rsnap.clone())
                     if sr is .Err(e) { let _ = e }
+                    broadcast_rbac_to_peers(meta_lock, rsnap)
                     send_frame_and_ready_tx(fd, pg_command_complete(rtag).view_of(), tx.active)?
                 } else {
                     send_rows_and_ready_tx(fd, rcols, rrows, tx.active)?
@@ -995,6 +1087,18 @@ priv fn live_pg_conn(
             }
             continue
         } else if starts_with_ci(sql_clean, "remove node ") {
+            if find_raft_leader_addr(meta_lock) is .Some(leader_addr) {
+                let fwd = try peer_exec_sql(leader_addr, sql_clean)
+                match fwd {
+                    .Ok(rep) => if rep.ok {
+                        send_frame_and_ready(fd, pg_command_complete(rep.message).view_of())?
+                    } else {
+                        send_frame_and_ready(fd, pg_error_response(rep.message).view_of())?
+                    }
+                    .Err(e) => send_frame_and_ready(fd, pg_error_response(std.text.show(e)).view_of())?
+                }
+                continue
+            }
             let rm_res = try exec_live_remove_node_sql(meta_lock, sql_clean)
             match rm_res {
                 .Ok(msg) => send_frame_and_ready(fd, pg_command_complete(msg).view_of())?

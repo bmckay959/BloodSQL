@@ -314,6 +314,24 @@ def test_cluster_auth_sql_split_metrics(tmp: str):
         assert "permission denied" in (pg_query(c_bob, "DROP TABLE events")[3] or "")
         c_bob.close()
 
+        # Multi-entry-point verification directly against follower node2 (pg2)!
+        # 1. Live RBAC sync: bob (created on node1) immediately authenticates & queries on node2
+        c_bob2 = pg_connect(pg2, "bob", "bobpw")
+        assert pg_query(c_bob2, "SELECT COUNT(*), SUM(amt) FROM events")[1] == [["2", "1000"]]
+        c_bob2.close()
+        # 2. Follower-to-leader RBAC DDL + multi-row ROW batch INSERT + follower ALTER TABLE forwarding
+        c2 = pg_connect(pg2, "admin", "topsecret")
+        assert pg_query(c2, "CREATE USER carol PASSWORD 'carolpw' IN ROLE analyst_ro")[3] is None
+        r_b = pg_query(c2, "INSERT INTO accounts VALUES (10, 'acme', true, 10, 'batch1'), (11, 'zeta', true, 20, 'batch2')")
+        assert r_b[3] is None, r_b
+        r_a = pg_query(c2, "ALTER TABLE events SET (tier_eviction = 'lru')")
+        assert r_a[3] is None, r_a
+        c2.close()
+        c_carol1 = pg_connect(pg1, "carol", "carolpw")
+        assert pg_query(c_carol1, "SELECT COUNT(*) FROM events")[1] == [["2"]]
+        c_carol1.close()
+        assert pg_query(c, "SELECT id FROM accounts WHERE id IN (10, 11) ORDER BY id ASC")[1] == [["10"], ["11"]]
+
         # First-Committer-Wins WriteConflict across 2 live connections
         ca, cb = pg_connect(pg1, "admin", "topsecret"), pg_connect(pg1, "admin", "topsecret")
         assert pg_query(ca, "BEGIN")[3] is None and pg_query(cb, "BEGIN")[3] is None

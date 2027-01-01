@@ -185,11 +185,8 @@ pub fn pg_perform_auth_handshake(
     conn_user
 }
 
-/// Atomically persists RBAC users, roles, and grants to `rbac.bin` (and R2 `_meta/rbac.bin` if configured).
-pub fn save_rbac_file(data_dir: str, rbac: RbacState)
-    needs { std.sys.Fs, ObjectStore }
-    fails { DbError }
-{
+/// Serializes `RbacState` with CRC32C framing for disk persistence, R2 mirror, and cluster peer sync.
+pub fn encode_rbac_bytes(rbac: RbacState) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     b.push_byte(if rbac.auth_required { 1 } else { 0 })
     b.push_u32_be(rbac.roles.len().to_u32())
@@ -230,6 +227,15 @@ pub fn save_rbac_file(data_dir: str, rbac: RbacState)
     out.push_u32_be(crc)
     out.push_u32_be(b.len().to_u32())
     out.push_bytes(b.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Atomically persists RBAC users, roles, and grants to `rbac.bin` (and R2 `_meta/rbac.bin` if configured).
+pub fn save_rbac_file(data_dir: str, rbac: RbacState)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let out = encode_rbac_bytes(rbac)
     let path = std.path.join(data_dir, "rbac.bin")
     std.sys.Fs.write_atomic(path, out.view_of()) catch { e => fail io_err(e) }
     if ObjectStore.is_configured() {
@@ -243,27 +249,12 @@ priv fn read_rbac_str(mut r: std.bytes.Reader) -> str fails { DbError } {
     std.bytes.to_str(s) catch { _ => fail .CorruptWal { at: 0 } }
 }
 
-pub fn load_rbac_file(data_dir: str) -> Option<RbacState>
-    needs { std.sys.Fs, ObjectStore }
-    fails { DbError }
-{
-    let path = std.path.join(data_dir, "rbac.bin")
-    let exists = std.sys.Fs.exists(path) catch { e => fail io_err(e) }
-    let raw: Vec<u8> = if exists {
-        std.sys.Fs.read(path) catch { e => fail io_err(e) }
-    } else if ObjectStore.is_configured() {
-        match ObjectStore.get_object("_meta/rbac.bin")? {
-            .Some(bytes) => bytes
-            .None => return .None
-        }
-    } else {
-        return .None
-    }
+pub fn decode_rbac_bytes(raw: [u8]) -> Option<RbacState> fails { DbError } {
     if raw.len() < 8 { return .None }
-    let want_crc = std.bytes.load_u32_be(raw.view_of(), 0)
-    let blen = std.bytes.load_u32_be(raw.view_of(), 4).to_u64()
+    let want_crc = std.bytes.load_u32_be(raw, 0)
+    let blen = std.bytes.load_u32_be(raw, 4).to_u64()
     if raw.len() != 8 + blen { return .None }
-    let rf = std.bytes.Reader.new(raw.view_of())
+    let rf = std.bytes.Reader.new(raw)
     let _ = rf.skip(8)
     let .Some(body) = rf.take(blen) else { return .None }
     if std.hash.crc32c(body) != want_crc { return .None }
@@ -296,6 +287,25 @@ pub fn load_rbac_file(data_dir: str) -> Option<RbacState>
         grants.push(RbacGrant { role: role, table: table, can_select: ps != 0, can_insert: pi != 0, can_update: pu != 0, can_delete: pd != 0 })
     }
     .Some(RbacState { auth_required: ar != 0, cluster_secret: "", roles: roles, users: users, grants: grants })
+}
+
+pub fn load_rbac_file(data_dir: str) -> Option<RbacState>
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let path = std.path.join(data_dir, "rbac.bin")
+    let exists = std.sys.Fs.exists(path) catch { e => fail io_err(e) }
+    let raw: Vec<u8> = if exists {
+        std.sys.Fs.read(path) catch { e => fail io_err(e) }
+    } else if ObjectStore.is_configured() {
+        match ObjectStore.get_object("_meta/rbac.bin")? {
+            .Some(bytes) => bytes
+            .None => return .None
+        }
+    } else {
+        return .None
+    }
+    decode_rbac_bytes(raw.view_of())?
 }
 
 /// Builds Postgres v3 `AuthenticationCleartextPassword` ('R', auth_type = 3).

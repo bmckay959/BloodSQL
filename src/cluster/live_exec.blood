@@ -300,6 +300,119 @@ priv fn parse_dml_count_msg(msg: str) -> u64 {
     0
 }
 
+/// Resolves the current Raft Leader's peer `SocketAddr` when this node is a Read-Only Replica
+/// or a Raft Follower — returns `.None` if this node IS the leader (or single-node).
+pub fn find_raft_leader_addr(meta_lock: std.sync.Mutex<LiveMeta>) -> Option<std.sys.SocketAddr> {
+    meta_lock.with { m =>
+        if m.role is .ReadOnly {
+            if m.seed_addr is .Some(s) {
+                return .Some(s)
+            }
+            for ni in 0..m.catalog.nodes.len() {
+                if m.catalog.nodes[ni].role is .PrimaryCapable {
+                    let pr: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(m.catalog.nodes[ni].addr)
+                    if pr is .Some(a) { return .Some(a) }
+                }
+            }
+            return .None
+        }
+        if !(m.raft.role is .Leader) && m.catalog.voters.len() > 1 {
+            if m.raft.leader_id is .Some(lid) && lid != m.node_id {
+                if m.catalog.find_node(lid) is .Some(linfo) {
+                    let pr: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(linfo.addr)
+                    if pr is .Some(a) { return .Some(a) }
+                }
+            }
+        }
+        .None
+    }
+}
+
+priv fn fetch_one_remote_partial_agg(
+    nid: NodeId,
+    paddr: std.sys.SocketAddr,
+    sql_clean: str
+) -> Option<(NodeId, PartialAggResult)>
+    needs { std.sys.Net, PeerAuth }
+{
+    let remote_res = try rpc_col_partial_agg(paddr, sql_clean)
+    match remote_res {
+        .Ok(rp) => .Some((nid, rp))
+        .Err(_) => .None
+    }
+}
+
+/// Parallel cross-node scatter-gather for columnar partial aggregates: fans out up to 4 remote peer
+/// RPCs concurrently per wave via structured concurrency (`scope { fork ... }`)!
+priv fn fanout_col_partial_aggs(
+    peers: Vec<(NodeId, std.sys.SocketAddr)>,
+    sql_clean: str
+) -> Vec<(NodeId, PartialAggResult)>
+    needs { std.sys.Net, std.tasks.Tasks, PeerAuth }
+{
+    let out: Vec<(NodeId, PartialAggResult)> = []
+    if peers.len() == 0 { return out }
+    if peers.len() == 1 {
+        let (nid, addr) = peers[0]
+        if fetch_one_remote_partial_agg(nid, addr, sql_clean) is .Some(r) {
+            out.push(r)
+        }
+        return out
+    }
+    let idx: u64 = 0
+    while idx < peers.len() {
+        let rem = peers.len() - idx
+        if rem >= 4 {
+            let (n0, a0) = peers[idx]
+            let (n1, a1) = peers[idx + 1]
+            let (n2, a2) = peers[idx + 2]
+            let (n3, a3) = peers[idx + 3]
+            let (r0, r1, r2, r3) = scope {
+                let t0 = fork { fetch_one_remote_partial_agg(n0, a0, sql_clean) }
+                let t1 = fork { fetch_one_remote_partial_agg(n1, a1, sql_clean) }
+                let t2 = fork { fetch_one_remote_partial_agg(n2, a2, sql_clean) }
+                let v3 = fetch_one_remote_partial_agg(n3, a3, sql_clean)
+                (std.tasks.Task.join_ok(move t0), std.tasks.Task.join_ok(move t1), std.tasks.Task.join_ok(move t2), v3)
+            }
+            if r0 is .Some(v) { out.push(v) }
+            if r1 is .Some(v) { out.push(v) }
+            if r2 is .Some(v) { out.push(v) }
+            if r3 is .Some(v) { out.push(v) }
+            idx += 4
+        } else if rem == 3 {
+            let (n0, a0) = peers[idx]
+            let (n1, a1) = peers[idx + 1]
+            let (n2, a2) = peers[idx + 2]
+            let (r0, r1, r2) = scope {
+                let t0 = fork { fetch_one_remote_partial_agg(n0, a0, sql_clean) }
+                let t1 = fork { fetch_one_remote_partial_agg(n1, a1, sql_clean) }
+                let v2 = fetch_one_remote_partial_agg(n2, a2, sql_clean)
+                (std.tasks.Task.join_ok(move t0), std.tasks.Task.join_ok(move t1), v2)
+            }
+            if r0 is .Some(v) { out.push(v) }
+            if r1 is .Some(v) { out.push(v) }
+            if r2 is .Some(v) { out.push(v) }
+            idx += 3
+        } else if rem == 2 {
+            let (n0, a0) = peers[idx]
+            let (n1, a1) = peers[idx + 1]
+            let (r0, r1) = scope {
+                let t0 = fork { fetch_one_remote_partial_agg(n0, a0, sql_clean) }
+                let v1 = fetch_one_remote_partial_agg(n1, a1, sql_clean)
+                (std.tasks.Task.join_ok(move t0), v1)
+            }
+            if r0 is .Some(v) { out.push(v) }
+            if r1 is .Some(v) { out.push(v) }
+            idx += 2
+        } else {
+            let (n0, a0) = peers[idx]
+            if fetch_one_remote_partial_agg(n0, a0, sql_clean) is .Some(v) { out.push(v) }
+            idx += 1
+        }
+    }
+    out
+}
+
 priv fn sync_one_replica_shard(
     primary_addr: std.sys.SocketAddr,
     b0: std.sync.Mutex<Vec<ShardEngine>>,
@@ -449,23 +562,13 @@ pub fn exec_sql_live(
                 indexes: [],
             }
 
-            // P4.1: Forward DDL from Read-Only Replica OR Raft Follower to the current Raft Leader!
-            let fwd_addr_opt: Option<std.sys.SocketAddr> = meta_lock.with { m =>
-                if m.role is .ReadOnly {
-                    m.seed_addr
-                } else if !(m.raft.role is .Leader) && m.catalog.voters.len() > 1 {
-                    if m.raft.leader_id is .Some(lid) && lid != m.node_id {
-                        if m.catalog.find_node(lid) is .Some(linfo) {
-                            let pr: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(linfo.addr)
-                            pr
-                        } else { Option.None }
-                    } else { Option.None }
-                } else { Option.None }
-            }
-            if fwd_addr_opt is .Some(leader_addr) && !local_only {
-                let rep = peer_exec_sql(leader_addr, sql_clean)?
-                if !rep.ok {
-                    fail .MalformedSql { msg: rep.message }
+            // Universal DDL Forwarding: forward from Read-Only Replica OR Raft Follower to the Raft Leader!
+            if !local_only {
+                if find_raft_leader_addr(meta_lock) is .Some(leader_addr) {
+                    let rep = peer_exec_sql(leader_addr, sql_clean)?
+                    if !rep.ok {
+                        fail .MalformedSql { msg: rep.message }
+                    }
                 }
             }
 
@@ -500,15 +603,16 @@ pub fn exec_sql_live(
             QueryResult.Created { table: name, shard_col: shard_col }
         }
         .PresplitTable { table, num_shards, split_points } => {
-            let (self_role, seed_opt, cat, schema_opt) = meta_lock.with { m =>
-                (m.role, m.seed_addr, m.catalog.clone(), find_live_schema(m.schemas, table))
+            if !local_only {
+                if find_raft_leader_addr(meta_lock) is .Some(leader_addr) {
+                    let rep = peer_exec_sql(leader_addr, sql_clean)?
+                    if !rep.ok { fail .InvalidSplit { msg: rep.message } }
+                    let total = if split_points.len() > 0 { split_points.len() + 1 } else { num_shards }
+                    return QueryResult.Presplit { table: table, shards: total }
+                }
             }
-            if (self_role is .ReadOnly) && !local_only {
-                let .Some(seed) = seed_opt else { fail .MalformedSql { msg: "cannot forward PRESPLIT TABLE from ReadOnly replica without seed" } }
-                let rep = peer_exec_sql(seed, sql_clean)?
-                if !rep.ok { fail .InvalidSplit { msg: rep.message } }
-                let total = if split_points.len() > 0 { split_points.len() + 1 } else { num_shards }
-                return QueryResult.Presplit { table: table, shards: total }
+            let (cat, schema_opt) = meta_lock.with { m =>
+                (m.catalog.clone(), find_live_schema(m.schemas, table))
             }
             let .Some(schema) = schema_opt else { fail .TableNotFound { name: table } }
             let pts = if split_points.len() > 0 {
@@ -534,6 +638,13 @@ pub fn exec_sql_live(
             QueryResult.Presplit { table: schema.name, shards: pts.len() + 1 }
         }
         .AlterTableOptions { table, opts } => {
+            if !local_only {
+                if find_raft_leader_addr(meta_lock) is .Some(leader_addr) {
+                    let rep = peer_exec_sql(leader_addr, sql_clean)?
+                    if !rep.ok { fail .MalformedSql { msg: rep.message } }
+                    return QueryResult.Altered { table: table, summary: rep.message }
+                }
+            }
             let want = std.text.ascii_lower_str(table)
             let (alt_res, updated_meta): (Result<(str, ColumnarConfig), DbError>, LiveMeta) = meta_lock.with { mut m =>
                 let r = try {
@@ -577,6 +688,13 @@ pub fn exec_sql_live(
             QueryResult.Altered { table: tname, summary: next_cfg.summary() }
         }
         .DropTable { table, if_exists } => {
+            if !local_only {
+                if find_raft_leader_addr(meta_lock) is .Some(leader_addr) {
+                    let rep = peer_exec_sql(leader_addr, sql_clean)?
+                    if !rep.ok { fail .MalformedSql { msg: rep.message } }
+                    return QueryResult.Dropped { table: table }
+                }
+            }
             let want = std.text.ascii_lower_str(table)
             let (found_opt, updated_meta): (Option<TableSchema>, LiveMeta) = meta_lock.with { mut m =>
                 let f: Option<TableSchema> = .None
@@ -620,6 +738,13 @@ pub fn exec_sql_live(
             QueryResult.Dropped { table: sc.name }
         }
         .TruncateTable { table } => {
+            if !local_only {
+                if find_raft_leader_addr(meta_lock) is .Some(leader_addr) {
+                    let rep = peer_exec_sql(leader_addr, sql_clean)?
+                    if !rep.ok { fail .MalformedSql { msg: rep.message } }
+                    return QueryResult.Truncated { table: table }
+                }
+            }
             let (self_id, cat, sc_opt) = meta_lock.with { m => (m.node_id, m.catalog.clone(), find_live_schema(m.schemas, table)) }
             let .Some(sc) = sc_opt else { fail .TableNotFound { name: table } }
             if sc.engine is .Columnar {
@@ -640,6 +765,13 @@ pub fn exec_sql_live(
             QueryResult.Truncated { table: sc.name }
         }
         .AlterTableAddCol { table, col_name, col_type } => {
+            if !local_only {
+                if find_raft_leader_addr(meta_lock) is .Some(leader_addr) {
+                    let rep = peer_exec_sql(leader_addr, sql_clean)?
+                    if !rep.ok { fail .MalformedSql { msg: rep.message } }
+                    return QueryResult.Altered { table: table, summary: "ADD COLUMN $col_name" }
+                }
+            }
             let want = std.text.ascii_lower_str(table)
             let (found_opt, updated_meta): (Option<(str, bool)>, LiveMeta) = meta_lock.with { mut m =>
                 let res: Option<(str, bool)> = for i in 0..m.schemas.len() {
@@ -668,6 +800,13 @@ pub fn exec_sql_live(
             QueryResult.Altered { table: tname, summary: "ADD COLUMN $col_name" }
         }
         .CreateIndex { name, table, cols } => {
+            if !local_only {
+                if find_raft_leader_addr(meta_lock) is .Some(leader_addr) {
+                    let rep = peer_exec_sql(leader_addr, sql_clean)?
+                    if !rep.ok { fail .MalformedSql { msg: rep.message } }
+                    return QueryResult.IndexCreated { name: name, table: table, col: std.text.join(cols, ", ") }
+                }
+            }
             let want = std.text.ascii_lower_str(table)
             let (idx_res, updated_meta): (Result<(TableSchema, TableIndex, str), DbError>, LiveMeta) = meta_lock.with { mut m =>
                 let r = try {
@@ -854,7 +993,22 @@ pub fn exec_sql_live(
                     if route.primary == self_id && !(self_role is .ReadOnly) {
                         let _ = live_shard_put(b0, b1, b2, b3, route.id, key, enc)?
                     } else {
-                        fail .MalformedSql { msg: "batch INSERT on row table requires local shard primary" }
+                        let .Some(pinfo) = cat.find_node(route.primary) else {
+                            fail .NodeNotFound { node_id: route.primary.raw }
+                        }
+                        let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+                        rpc_apply_kv(paddr, ApplyKvReq { shard_id: route.id, key: key.clone(), val: enc, is_delete: false })?
+                    }
+                    for ii in 0..schema.indexes.len() {
+                        if encode_idx_key_opt(schema, schema.indexes[ii], vals) is .Some(ik) {
+                            let iroute = cat.locate(ik.view_of())?
+                            if iroute.primary == self_id && !(self_role is .ReadOnly) && live_has_shard(b0, b1, b2, b3, iroute.id) {
+                                let _ = live_shard_put(b0, b1, b2, b3, iroute.id, ik, key)?
+                            } else if cat.find_node(iroute.primary) is .Some(ipinfo) {
+                                let ipaddr = std.sys.SocketAddr.parse(ipinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+                                rpc_apply_kv(ipaddr, ApplyKvReq { shard_id: iroute.id, key: ik, val: key.clone(), is_delete: false })?
+                            }
+                        }
                     }
                 }
             }
@@ -956,21 +1110,24 @@ pub fn exec_sql_live(
                 let (fcols, frows) = apply_agg_post(cols, rows, having, order_by, limit)?
                 return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
             }
-            // Distributed Partial Aggregation (P0.4) + 4-core intra-node parallel part scanning!
+            // Distributed Partial Aggregation (P0.4) + 4-core intra-node + parallel cross-node peer fan-out!
             let partials: Vec<PartialAggResult> = []
             let served_by: Vec<NodeId> = [self_id]
             partials.push(col_stripes_exec_partial_agg_parallel(c0, c1, c2, c3, table, aggs, filters, group_by)?)
+            let remote_peers: Vec<(NodeId, std.sys.SocketAddr)> = []
             for ni in 0..cat.nodes.len() {
                 let n = cat.nodes[ni]
                 if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
                 let paddr_res = try std.sys.SocketAddr.parse(n.addr)
                 if paddr_res is .Ok(paddr) {
-                    let remote_res = try rpc_col_partial_agg(paddr, sql_clean)
-                    if remote_res is .Ok(rp) {
-                        partials.push(rp)
-                        served_by.push(n.id)
-                    }
+                    remote_peers.push((n.id, paddr))
                 }
+            }
+            let rresults = fanout_col_partial_aggs(remote_peers, sql_clean)
+            for ri in 0..rresults.len() {
+                let (nid, rp) = rresults[ri]
+                partials.push(rp.clone())
+                served_by.push(nid)
             }
             let (cols, rows) = merge_partial_aggregates(partials, aggs)
             let (fcols, frows) = apply_agg_post(cols, rows, having, order_by, limit)?
