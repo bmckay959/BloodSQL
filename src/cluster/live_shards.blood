@@ -22,6 +22,7 @@ pub struct LiveMeta {
     pub metrics: NodeMetrics,
     pub metrics_port: u16,
     pub auto_split_bytes: u64,
+    pub max_local_disk_pct: u64,
     pub transfusions: TransfusionState,
 }
 
@@ -637,6 +638,7 @@ pub fn LiveNode.boot(
             metrics: NodeMetrics.zero(),
             metrics_port: 0,
             auto_split_bytes: 0,
+            max_local_disk_pct: 70,
             transfusions: tf_st,
         }
         return LiveNode {
@@ -733,6 +735,7 @@ pub fn LiveNode.boot(
         metrics: NodeMetrics.zero(),
         metrics_port: 0,
         auto_split_bytes: 0,
+        max_local_disk_pct: 70,
         transfusions: tf_seed,
     }
     LiveNode {

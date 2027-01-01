@@ -68,10 +68,25 @@ pub fn TransfusionStats.zero() -> TransfusionStats {
     }
 }
 
+@derive(Eq)
+pub struct TransfusionBatch {
+    pub ran_at_ms: u64,
+    pub name: str,
+    pub node: str,
+    pub object_key: str,
+    pub etag: str,
+    pub status: str,
+    pub rows: u64,
+    pub bytes: u64,
+    pub duration_ms: u64,
+    pub error: str,
+}
+
 pub struct TransfusionState {
     pub specs: Vec<TransfusionSpec>,
     pub stats: Map<str, TransfusionStats>,
     pub ledger: Map<str, bool>,
+    pub batches: Vec<TransfusionBatch>,
 }
 
 pub fn TransfusionState.empty() -> TransfusionState {
@@ -79,6 +94,7 @@ pub fn TransfusionState.empty() -> TransfusionState {
         specs: [],
         stats: Map.new(),
         ledger: Map.new(),
+        batches: [],
     }
 }
 
@@ -251,13 +267,63 @@ pub fn load_transfusion_ledger(data_dir: str) -> Map<str, bool> needs { std.sys.
     out
 }
 
+priv fn sanitize_tsv_cell(s: str) -> str {
+    s.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+}
+
+pub fn append_transfusion_batch(data_dir: str, b: TransfusionBatch) needs { std.sys.Fs } {
+    let path = std.path.join(data_dir, "transfusions_batches.log")
+    let existing: Vec<u8> = match try std.sys.Fs.read(path) {
+        .Ok(raw) => raw
+        .Err(_) => []
+    }
+    let line = "${b.ran_at_ms}\t${sanitize_tsv_cell(b.name)}\t${sanitize_tsv_cell(b.node)}\t${sanitize_tsv_cell(b.object_key)}\t${sanitize_tsv_cell(b.etag)}\t${sanitize_tsv_cell(b.status)}\t${b.rows}\t${b.bytes}\t${b.duration_ms}\t${sanitize_tsv_cell(b.error)}\n"
+    let out = std.bytes.Bytes.with_capacity(existing.len() + line.len())
+    out.push_bytes(existing.view_of())
+    out.push_str(line)
+    let wr = try std.sys.Fs.write_atomic(path, out.view_of())
+    if wr is .Err(e) { let _ = e }
+}
+
+pub fn load_transfusion_batches(data_dir: str) -> Vec<TransfusionBatch> needs { std.sys.Fs } {
+    let out: Vec<TransfusionBatch> = []
+    let path = std.path.join(data_dir, "transfusions_batches.log")
+    let raw: Vec<u8> = match try std.sys.Fs.read(path) {
+        .Ok(v) => v
+        .Err(_) => return out
+    }
+    let txt = std.bytes.to_str(raw.view_of()) ?? ""
+    let lines = txt.split("\n")
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() { continue }
+        let cols = ln.split("\t")
+        if cols.len() >= 10 {
+            out.push(TransfusionBatch {
+                ran_at_ms: tf_parse_u64(cols[0]),
+                name: cols[1].clone(),
+                node: cols[2].clone(),
+                object_key: cols[3].clone(),
+                etag: cols[4].clone(),
+                status: cols[5].clone(),
+                rows: tf_parse_u64(cols[6]),
+                bytes: tf_parse_u64(cols[7]),
+                duration_ms: tf_parse_u64(cols[8]),
+                error: cols[9].clone(),
+            })
+        }
+    }
+    out
+}
+
 pub fn load_transfusion_state(data_dir: str) -> TransfusionState
     needs { std.sys.Fs }
     fails { DbError }
 {
     let specs = load_transfusions_file(data_dir)?
     let ledger = load_transfusion_ledger(data_dir)
-    TransfusionState { specs: specs, stats: Map.new(), ledger: ledger }
+    let batches = load_transfusion_batches(data_dir)
+    TransfusionState { specs: specs, stats: Map.new(), ledger: ledger, batches: batches }
 }
 
 /// Parses `CREATE TRANSFUSION <name> INTO <table> WITH (key = val, ...)`.
@@ -634,6 +700,7 @@ pub fn run_transfusion_local(
             let already = meta_lock.with { m => m.transfusions.ledger.lookup(lkey).is_some() }
             if already { continue }
 
+            let t0_ns = std.time.wall_ns()
             let ing_res: Result<(u64, u64), DbError> = try {
                 let raw = transfusion_get_object(spec, obj_key)?
                 let byte_len = raw.len()
@@ -719,11 +786,37 @@ pub fn run_transfusion_local(
                 (ingested_rows, byte_len)
             }
 
+            let t1_ns = std.time.wall_ns()
+            let ran_at_ms: u64 = if t1_ns > 0 { (t1_ns / 1000000).to_u64() } else { 0u64 }
+            let dur_ms: u64 = if t1_ns > t0_ns { ((t1_ns - t0_ns) / 1000000).to_u64() } else { 0u64 }
+            let node_lbl = "node${self_id.raw}"
+
             match ing_res {
                 .Ok((rcnt, blen)) => {
+                    let brec = TransfusionBatch {
+                        ran_at_ms: ran_at_ms,
+                        name: spec.name.clone(),
+                        node: node_lbl,
+                        object_key: obj_key.clone(),
+                        etag: etag.clone(),
+                        status: "ok",
+                        rows: rcnt,
+                        bytes: blen,
+                        duration_ms: dur_ms,
+                        error: "",
+                    }
                     append_transfusion_ledger(data_dir, lkey)
+                    append_transfusion_batch(data_dir, brec)
                     meta_lock.with { mut m =>
                         m.transfusions.ledger.insert(lkey.clone(), true)
+                        m.transfusions.batches.push(brec)
+                        if m.transfusions.batches.len() > 2000 {
+                            let kept: Vec<TransfusionBatch> = []
+                            for bi in (m.transfusions.batches.len() - 1000)..m.transfusions.batches.len() {
+                                kept.push(m.transfusions.batches[bi].clone())
+                            }
+                            m.transfusions.batches = kept
+                        }
                         let st = m.transfusions.stats.lookup(spec.name) ?? TransfusionStats.zero()
                         st.files_ok += 1
                         st.rows_ingested += rcnt
@@ -735,10 +828,25 @@ pub fn run_transfusion_local(
                     rows_done += rcnt
                 }
                 .Err(e) => {
+                    let emsg = std.text.show(e)
+                    let brec = TransfusionBatch {
+                        ran_at_ms: ran_at_ms,
+                        name: spec.name.clone(),
+                        node: node_lbl,
+                        object_key: obj_key.clone(),
+                        etag: etag.clone(),
+                        status: "error",
+                        rows: 0,
+                        bytes: 0,
+                        duration_ms: dur_ms,
+                        error: emsg.clone(),
+                    }
+                    append_transfusion_batch(data_dir, brec)
                     meta_lock.with { mut m =>
+                        m.transfusions.batches.push(brec)
                         let st = m.transfusions.stats.lookup(spec.name) ?? TransfusionStats.zero()
                         st.files_err += 1
-                        st.last_error = std.text.show(e)
+                        st.last_error = emsg
                         m.transfusions.stats.insert(spec.name.clone(), st)
                     }
                 }
@@ -848,6 +956,64 @@ pub fn merge_transfusion_rows(all_rows: Vec<SqlRow>) -> Vec<SqlRow> {
 priv fn tf_parse_u64(s: str) -> u64 {
     let p: Option<u64> = try std.num.parse_u64(s.trim())
     p ?? 0
+}
+
+/// Formats local `SHOW TRANSFUSION BATCHES [FOR <name>]` rows (newest first).
+pub fn local_transfusion_batches_rows(tf: TransfusionState, filter_name: Option<str>) -> Vec<SqlRow> {
+    let want_opt: Option<str> = match filter_name {
+        .Some(nm) => .Some(std.text.ascii_lower_str(nm.trim()))
+        .None => .None
+    }
+    let out: Vec<SqlRow> = []
+    let n = tf.batches.len()
+    for ri in 0..n {
+        let b = tf.batches[n - 1 - ri]
+        if want_opt is .Some(w) && std.text.ascii_lower_str(b.name) != w {
+            continue
+        }
+        let dms = if b.duration_ms == 0 { 1u64 } else { b.duration_ms }
+        let rps = (b.rows * 1000) / dms
+        let mb_x10 = (b.bytes * 10000) / (dms * 1048576)
+        let mbps_s = "${mb_x10 / 10}.${mb_x10 % 10}"
+        let err_s = if b.error.is_empty() { "—" } else { b.error.clone() }
+        out.push(SqlRow {
+            values: [
+                "${b.ran_at_ms}",
+                b.name.clone(),
+                b.node.clone(),
+                b.object_key.clone(),
+                b.etag.clone(),
+                b.status.clone(),
+                "${b.rows}",
+                "${b.bytes}",
+                "${b.duration_ms}",
+                "$rps",
+                mbps_s,
+                err_s,
+            ],
+        })
+    }
+    out
+}
+
+/// Merges `SHOW TRANSFUSION BATCHES` across all Primary nodes, sorted newest-first by `ran_at_ms`.
+pub fn merge_transfusion_batch_rows(all_rows: Vec<SqlRow>) -> Vec<SqlRow> {
+    let out = all_rows.clone()
+    let n = out.len()
+    // Insertion sort descending by ran_at_ms (fast on nearly-sorted per-node streams)
+    for i in 1..n {
+        let key_row = out[i].clone()
+        let key_ts = if key_row.values.len() > 0 { tf_parse_u64(key_row.values[0]) } else { 0u64 }
+        let j = i
+        while j > 0 {
+            let prev_ts = if out[j - 1].values.len() > 0 { tf_parse_u64(out[j - 1].values[0]) } else { 0u64 }
+            if prev_ts >= key_ts { break }
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = key_row
+    }
+    out
 }
 
 /// Producer CLI helper (`bloodsql preshard`): splits a CSV file into pre-sharded output directories

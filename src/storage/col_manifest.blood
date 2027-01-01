@@ -949,6 +949,119 @@ pub fn ColumnTable.unpin_parts(mut tbl: ColumnTable, filters: Vec<PredFilter>) -
     unpinned
 }
 
+priv fn pick_evict_victim(tbl: ColumnTable, allow_pinned: bool) -> Option<u64> {
+    if tbl.config.tier_eviction is .Lru {
+        let best_idx: Option<u64> = .None
+        let best_seq: u64 = 18446744073709551615
+        for pi in 0..tbl.parts.len() {
+            if (tbl.parts[pi].tier is .Local) && (allow_pinned || !tbl.parts[pi].pinned) {
+                if best_idx.is_none() || tbl.parts[pi].last_used_seq < best_seq {
+                    best_idx = .Some(pi)
+                    best_seq = tbl.parts[pi].last_used_seq
+                }
+            }
+        }
+        return best_idx
+    }
+    for pi in 0..tbl.parts.len() {
+        if (tbl.parts[pi].tier is .Local) && (allow_pinned || !tbl.parts[pi].pinned) {
+            return .Some(pi)
+        }
+    }
+    .None
+}
+
+/// Deterministic disk-pressure safety valve step:
+///   - When `cur_disk_pct >= max_disk_pct` (and table is backed by Remote `ObjectStore`),
+///     Stage 1 spills one unpinned Local part first (LRU/FIFO);
+///     Stage 2 automatically unpins & spills the least-recently-used (or oldest) pinned part so the node never hits ENOSPC!
+///   - Returns `(did_spill, auto_unpinned_count)`.
+pub fn ColumnTable.evict_for_disk_pressure_with_pct(mut tbl: ColumnTable, cur_disk_pct: u64, max_disk_pct: u64) -> (bool, u64)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if max_disk_pct == 0 || cur_disk_pct < max_disk_pct || (tbl.config.cold_tier is .None) || !ObjectStore.is_configured() {
+        return (false, 0)
+    }
+    // Stage 1: Evict unpinned local parts first
+    if pick_evict_victim(tbl, false) is .Some(vi) {
+        spill_part_to_remote(mut tbl.parts[vi])?
+        tbl.rev += 1
+        save_col_manifest(tbl)?
+        return (true, 0)
+    }
+    // Stage 2: No unpinned local parts remain — auto-unpin & spill least-recently-used pinned part!
+    if pick_evict_victim(tbl, true) is .Some(vi) {
+        let auto_unpinned: u64 = if tbl.parts[vi].pinned {
+            tbl.parts[vi].pinned = false
+            1
+        } else { 0 }
+        spill_part_to_remote(mut tbl.parts[vi])?
+        tbl.rev += 1
+        save_col_manifest(tbl)?
+        return (true, auto_unpinned)
+    }
+    (false, 0)
+}
+
+/// Live disk-pressure guard: checks actual volume usage (`df -k`) and spills unpinned then auto-unpins pinned
+/// segments until volume usage drops below `max_disk_pct` (or no remote-backed local parts remain).
+pub fn ColumnTable.evict_for_disk_pressure(mut tbl: ColumnTable, max_disk_pct: u64) -> u64
+    needs { std.sys.Fs, std.sys.Process, ObjectStore }
+    fails { DbError }
+{
+    if max_disk_pct == 0 || (tbl.config.cold_tier is .None) || !ObjectStore.is_configured() {
+        return 0
+    }
+    let total_unpinned: u64 = 0
+    while true {
+        let cur = sample_disk_used_pct(tbl.data_dir)
+        if cur < max_disk_pct { break }
+        let (spilled, unp) = tbl.evict_for_disk_pressure_with_pct(cur, max_disk_pct)?
+        if !spilled { break }
+        total_unpinned += unp
+    }
+    total_unpinned
+}
+
+test "Disk-pressure safety valve spills unpinned first, then auto-unpins LRU pinned segment without data loss" {
+    provide { std.sys.MemFs, ObjectStore.Mem } {
+        let cfg = ColumnarConfig.default()
+        cfg.part_rows = 2
+        cfg.cold_tier = ColdTierMode.R2
+        cfg.tier_eviction = TierEvictionPolicy.Lru
+        let tbl = ColumnTable.new("dp_ev", "/mem_dp", ["id", "tenant"], [ColType.Int64, ColType.Text], 0, cfg)
+        let _ = tbl.insert_batch([["1", "acme"], ["2", "acme"], ["3", "beta"], ["4", "beta"], ["5", "gamma"], ["6", "gamma"]])?
+        let _ = tbl.flush_part()?
+        assert tbl.parts.len() == 3
+
+        // Pin acme (part 1, older LRU) and beta (part 2, newer LRU); leave gamma (part 3) unpinned!
+        let _ = tbl.warm_parts([PredFilter { col: "tenant", op: CmpOp.Eq, val: "acme" }], true)?
+        let _ = tbl.warm_parts([PredFilter { col: "tenant", op: CmpOp.Eq, val: "beta" }], true)?
+        assert tbl.parts[0].pinned && tbl.parts[1].pinned && !tbl.parts[2].pinned
+
+        // Below threshold (65% < 70%): no eviction or unpin!
+        let (sp0, up0) = tbl.evict_for_disk_pressure_with_pct(65, 70)?
+        assert !sp0 && up0 == 0
+        assert tbl.parts[0].pinned && tbl.parts[1].pinned && (tbl.parts[2].tier is .Local)
+
+        // Above threshold (75% >= 70%): Stage 1 spills unpinned gamma (part 3) first; 0 auto-unpins!
+        let (sp1, up1) = tbl.evict_for_disk_pressure_with_pct(75, 70)?
+        assert sp1 && up1 == 0
+        assert (tbl.parts[2].tier is .Remote) && tbl.parts[0].pinned && tbl.parts[1].pinned
+
+        // Still above threshold (75% >= 70%): Stage 2 auto-unpins LRU pinned part (acme, part 1) & spills to Remote!
+        let (sp2, up2) = tbl.evict_for_disk_pressure_with_pct(75, 70)?
+        assert sp2 && up2 == 1
+        assert !tbl.parts[0].pinned && (tbl.parts[0].tier is .Remote)
+        assert tbl.parts[1].pinned && (tbl.parts[1].tier is .Local)
+
+        // All 6 rows still readable with zero data loss!
+        let rows = tbl.select_rows([], .None)?
+        assert rows.len() == 6
+    }
+}
+
 /// Returns a lightweight published-only snapshot of a columnar table (clones ONLY immutable
 /// published `.bcol` parts metadata—ZERO bytes of hot unpublished ingest buffers!).
 pub fn ColumnTable.published_snapshot(tbl: ColumnTable) -> ColumnTable {

@@ -1049,3 +1049,34 @@ pub fn col_stripes_add_column(
     else if slot == 2 { stripe_add_col(c2, want, col_name, col_type)? }
     else { stripe_add_col(c3, want, col_name, col_type)? }
 }
+
+priv fn stripe_enforce_disk_pressure(bucket: std.sync.Mutex<Vec<ColumnTable>>, max_disk_pct: u64) -> u64
+    needs { std.sys.Fs, std.sys.Process, ObjectStore }
+{
+    if max_disk_pct == 0 { return 0 }
+    bucket.with { mut cts =>
+        let unpinned: u64 = 0
+        for i in 0..cts.len() {
+            let r = try cts[i].evict_for_disk_pressure(max_disk_pct)
+            if r is .Ok(u) { unpinned += u }
+        }
+        unpinned
+    }
+}
+
+/// Checks local disk pressure across all columnar tables and auto-unpins & spills pinned segments when volume usage >= `max_disk_pct`.
+pub fn col_stripes_enforce_disk_pressure(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    max_disk_pct: u64
+) -> u64
+    needs { std.sys.Fs, std.sys.Process, ObjectStore }
+{
+    if max_disk_pct == 0 { return 0 }
+    stripe_enforce_disk_pressure(c0, max_disk_pct)
+        + stripe_enforce_disk_pressure(c1, max_disk_pct)
+        + stripe_enforce_disk_pressure(c2, max_disk_pct)
+        + stripe_enforce_disk_pressure(c3, max_disk_pct)
+}

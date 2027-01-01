@@ -717,6 +717,20 @@ def test_transfusions_separate_intake_bucket_and_preshard(tmp: str):
         assert tf_rows[0][0] == "ev_pipe" and tf_rows[0][1] == "tf_ev" and tf_rows[0][2] == "intake-bkt", tf_rows[0]
         assert tf_rows[0][6] == "active" and tf_rows[0][9] == "4" and tf_rows[0][11] == "40", tf_rows[0]
 
+        # SHOW TRANSFUSION BATCHES merges per-file batch history across both Primaries!
+        _, b_rows, _, b_err = pg_query(c1, "SHOW TRANSFUSION BATCHES FOR ev_pipe")
+        assert b_err is None and len(b_rows) == 4, (b_rows, b_err)
+        assert sum(int(r[6]) for r in b_rows) == 40 and all(r[5] == "ok" for r in b_rows), b_rows
+        assert {r[2] for r in b_rows} == {"node1", "node2"}, b_rows
+
+        # SHOW NODES exposes disk_used_gb, disk_total_gb, and auto_unpinned; SET max_local_disk_pct works live!
+        _, n_rows, _, n_err = pg_query(c1, "SHOW NODES")
+        assert n_err is None and len(n_rows) == 2 and len(n_rows[0]) == 22, (n_rows, n_err)
+        assert float(n_rows[0][19]) > 0.0 and float(n_rows[0][20]) > 0.0, n_rows[0]
+        assert pg_query(c1, "SET max_local_disk_pct = 99")[3] is None
+        _, cfg_m = pg_query(c1, "SHOW CONFIG")[0:2]
+        assert any(r[1] == "max_local_disk_pct" and r[2] == "99" for r in cfg_m), cfg_m
+
         # Direct .bcol Transfusion: grab a real .bcol file produced on disk by node1 and attach it to a fresh table!
         bcol_files = []
         for root, _dirs, files in os.walk(os.path.join(tmp, "tf_n1")):

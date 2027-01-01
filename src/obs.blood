@@ -13,6 +13,7 @@ pub struct NodeMetrics {
     pub writes_total: u64,
     pub errors_total: u64,
     pub copy_rows_total: u64,
+    pub auto_unpinned_parts: u64,
 }
 
 pub fn NodeMetrics.zero() -> NodeMetrics {
@@ -22,6 +23,7 @@ pub fn NodeMetrics.zero() -> NodeMetrics {
         writes_total: 0,
         errors_total: 0,
         copy_rows_total: 0,
+        auto_unpinned_parts: 0,
     }
 }
 
@@ -81,6 +83,9 @@ pub fn format_prometheus_metrics(
         "# HELP bloodsql_object_store_cache_hits_total Total Range block cache hits",
         "# TYPE bloodsql_object_store_cache_hits_total counter",
         "bloodsql_object_store_cache_hits_total{node=\"node$nid\"} ${obj.cache_hits}",
+        "# HELP bloodsql_auto_unpinned_parts_total Total pinned segments automatically unpinned under disk pressure",
+        "# TYPE bloodsql_auto_unpinned_parts_total counter",
+        "bloodsql_auto_unpinned_parts_total{node=\"node$nid\"} ${m.auto_unpinned_parts}",
         "",
     ]
     std.text.join(lines, "\n")
@@ -99,6 +104,7 @@ pub fn metrics_status_rows(m: NodeMetrics, raft: RaftState, obj: ObjectStoreStat
         SqlRow { values: ["object_store_puts", "${obj.put_count}"] },
         SqlRow { values: ["object_store_range_gets", "${obj.range_get_count}"] },
         SqlRow { values: ["object_store_cache_hits", "${obj.cache_hits}"] },
+        SqlRow { values: ["auto_unpinned_parts", "${m.auto_unpinned_parts}"] },
     ]
 }
 
@@ -146,6 +152,34 @@ pub struct HostResources {
     pub rss_mb: str,
     pub disk_pct: str,
     pub disk_free_gb: str,
+    pub disk_used_gb: str,
+    pub disk_total_gb: str,
+    pub disk_used_pct_num: u64,
+}
+
+/// Samples live volume disk-used percentage (`0..100`) on the filesystem holding `data_dir` via `df -k`.
+pub fn sample_disk_used_pct(data_dir: str) -> u64 needs { std.sys.Process } {
+    let df_target = if data_dir.is_empty() { "." } else { data_dir }
+    let df_cmd = std.sys.Command {
+        program: "df",
+        args: ["-k", df_target.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 500000000,
+    }
+    if (try std.sys.Process.run_status(df_cmd)) is .Ok(df_out) {
+        let lines = df_out.stdout.trim().split("\n")
+        if lines.len() >= 2 {
+            let toks = split_ws_tokens(lines[lines.len() - 1])
+            if toks.len() >= 5 {
+                let cleaned = toks[4].replace("%", "")
+                let p: Option<u64> = try std.num.parse_u64(cleaned.trim())
+                return p ?? 0
+            }
+        }
+    }
+    0
 }
 
 /// Samples live OS process CPU%, Memory% / RSS MB (`ps`), and volume disk usage (`df -k`) on macOS & Linux.
@@ -155,6 +189,9 @@ pub fn sample_host_resources(data_dir: str) -> HostResources needs { std.sys.Pro
     let rss_s = "0.0"
     let disk_pct_s = "0%"
     let disk_free_s = "0.0"
+    let disk_used_s = "0.0"
+    let disk_total_s = "0.0"
+    let disk_pct_num: u64 = 0
 
     let pid = std.sys.Process.pid()
     let ps_cmd = std.sys.Command {
@@ -191,11 +228,22 @@ pub fn sample_host_resources(data_dir: str) -> HostResources needs { std.sys.Pro
         if lines.len() >= 2 {
             let toks = split_ws_tokens(lines[lines.len() - 1])
             if toks.len() >= 5 {
+                let total_kb_opt: Option<u64> = try std.num.parse_u64(toks[1])
+                if total_kb_opt is .Some(tkb) {
+                    disk_total_s = format_tenths((tkb * 10) / 1048576)
+                }
+                let used_kb_opt: Option<u64> = try std.num.parse_u64(toks[2])
+                if used_kb_opt is .Some(ukb) {
+                    disk_used_s = format_tenths((ukb * 10) / 1048576)
+                }
                 let avail_kb_opt: Option<u64> = try std.num.parse_u64(toks[3])
                 if avail_kb_opt is .Some(akb) {
                     disk_free_s = format_tenths((akb * 10) / 1048576)
                 }
                 disk_pct_s = toks[4].clone()
+                let pct_clean = toks[4].replace("%", "")
+                let pct_opt: Option<u64> = try std.num.parse_u64(pct_clean.trim())
+                disk_pct_num = pct_opt ?? 0
             }
         }
     }
@@ -206,6 +254,9 @@ pub fn sample_host_resources(data_dir: str) -> HostResources needs { std.sys.Pro
         rss_mb: rss_s,
         disk_pct: disk_pct_s,
         disk_free_gb: disk_free_s,
+        disk_used_gb: disk_used_s,
+        disk_total_gb: disk_total_s,
+        disk_used_pct_num: disk_pct_num,
     }
 }
 
@@ -252,6 +303,9 @@ pub fn local_node_status_row(
             "${m.metrics.writes_total}",
             "${m.metrics.errors_total}",
             "${obj.cache_hits}",
+            res.disk_used_gb.clone(),
+            res.disk_total_gb.clone(),
+            "${m.metrics.auto_unpinned_parts}",
         ],
     }
 }
@@ -392,6 +446,7 @@ pub fn config_status_rows(m: LiveMeta, filter_table: Option<str>, obj_configured
         out.push(SqlRow { values: ["node", "data_dir", m.data_dir.clone()] })
         out.push(SqlRow { values: ["node", "synchronous_commit", sync_s] })
         out.push(SqlRow { values: ["node", "auto_split_bytes", "${m.auto_split_bytes}"] })
+        out.push(SqlRow { values: ["node", "max_local_disk_pct", "${m.max_local_disk_pct}"] })
         out.push(SqlRow { values: ["node", "metrics_port", "${m.metrics_port}"] })
         out.push(SqlRow { values: ["node", "auth_required", if m.rbac.auth_required { "true" } else { "false" }] })
         out.push(SqlRow { values: ["node", "object_store", if obj_configured { "configured" } else { "disabled" }] })
@@ -651,7 +706,7 @@ test "P4.3 Observability (EXPLAIN, Prometheus /metrics), PITR Backup/Restore & L
             raft,
             1,
             2,
-            NodeMetrics { queries_total: 42, reads_total: 30, writes_total: 12, errors_total: 1, copy_rows_total: 1000 },
+            NodeMetrics { queries_total: 42, reads_total: 30, writes_total: 12, errors_total: 1, copy_rows_total: 1000, auto_unpinned_parts: 0 },
             ObjectStore.stats(),
         )
         assert (try prom.find("bloodsql_queries_total{node=\"node1\"} 42")).is_ok()

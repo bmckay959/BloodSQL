@@ -108,7 +108,7 @@ priv fn exec_live_split_sql(
             sync_mode: m.sync_mode,
             next_tx_id: m.next_tx_id,
             raft: m.raft.clone(),
-            rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, transfusions: m.transfusions.clone(),
+            rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, transfusions: m.transfusions.clone(),
         }
     }
 
@@ -587,7 +587,7 @@ pub fn exec_sql_live(
                     sync_mode: m.sync_mode,
                     next_tx_id: m.next_tx_id,
                     raft: m.raft.clone(),
-                    rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, transfusions: m.transfusions.clone(),
+                    rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, transfusions: m.transfusions.clone(),
                 }
             }
             if engine is .Columnar {
@@ -672,7 +672,7 @@ pub fn exec_sql_live(
                     sync_mode: m.sync_mode,
                     next_tx_id: m.next_tx_id,
                     raft: m.raft.clone(),
-                    rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, transfusions: m.transfusions.clone(),
+                    rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, transfusions: m.transfusions.clone(),
                 }
                 (r, snap)
             }
@@ -708,7 +708,7 @@ pub fn exec_sql_live(
                     node_id: m.node_id, role: m.role, self_peer_addr: m.self_peer_addr.clone(),
                     seed_addr: m.seed_addr, data_dir: m.data_dir.clone(), catalog: m.catalog.clone(),
                     schemas: m.schemas.clone(), sync_mode: m.sync_mode, next_tx_id: m.next_tx_id,
-                    raft: m.raft.clone(), rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, transfusions: m.transfusions.clone(),
+                    raft: m.raft.clone(), rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, transfusions: m.transfusions.clone(),
                 }
                 (f, snap)
             }
@@ -785,7 +785,7 @@ pub fn exec_sql_live(
                     node_id: m.node_id, role: m.role, self_peer_addr: m.self_peer_addr.clone(),
                     seed_addr: m.seed_addr, data_dir: m.data_dir.clone(), catalog: m.catalog.clone(),
                     schemas: m.schemas.clone(), sync_mode: m.sync_mode, next_tx_id: m.next_tx_id,
-                    raft: m.raft.clone(), rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, transfusions: m.transfusions.clone(),
+                    raft: m.raft.clone(), rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, transfusions: m.transfusions.clone(),
                 }
                 (res, snap)
             }
@@ -831,7 +831,7 @@ pub fn exec_sql_live(
                     node_id: m.node_id, role: m.role, self_peer_addr: m.self_peer_addr.clone(),
                     seed_addr: m.seed_addr, data_dir: m.data_dir.clone(), catalog: m.catalog.clone(),
                     schemas: m.schemas.clone(), sync_mode: m.sync_mode, next_tx_id: m.next_tx_id,
-                    raft: m.raft.clone(), rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, transfusions: m.transfusions.clone(),
+                    raft: m.raft.clone(), rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, transfusions: m.transfusions.clone(),
                 }
                 (r, snap)
             }

@@ -31,7 +31,7 @@ priv fn gather_live_nodes_rows(
             seed_addr: m.seed_addr, data_dir: m.data_dir.clone(), catalog: m.catalog.clone(),
             schemas: m.schemas.clone(), sync_mode: m.sync_mode, next_tx_id: m.next_tx_id,
             raft: m.raft.clone(), rbac: m.rbac.clone(), metrics: m.metrics,
-            metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, transfusions: m.transfusions.clone(),
+            metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, transfusions: m.transfusions.clone(),
         }
         (m.node_id, m.catalog.clone(), m.data_dir.clone(), snap)
     }
@@ -61,7 +61,7 @@ priv fn gather_live_nodes_rows(
                 if cat.shards[si].primary == n.id || cat.shards[si].replicas.contains(n.id) { owned += 1 }
             }
             rows.push(SqlRow {
-                values: ["node${n.id.raw}", r_s, n.addr.clone(), "unreachable", "unknown", "0.0", "0.0", "0.0", "0%", "0.0", "$owned", "0", "0", "0", "0", "0", "0", "0", "0"],
+                values: ["node${n.id.raw}", r_s, n.addr.clone(), "unreachable", "unknown", "0.0", "0.0", "0.0", "0%", "0.0", "$owned", "0", "0", "0", "0", "0", "0", "0", "0", "0.0", "0.0", "0"],
             })
         }
     }
@@ -405,6 +405,75 @@ priv fn gather_live_transfusions_rows(meta_lock: std.sync.Mutex<LiveMeta>, local
     merge_transfusion_rows(all_rows)
 }
 
+priv fn gather_live_transfusion_batches_rows(
+    meta_lock: std.sync.Mutex<LiveMeta>,
+    sql_clean: str,
+    filter_name: Option<str>,
+    local_only: bool
+) -> Vec<SqlRow>
+    needs { std.sys.Net, PeerAuth }
+{
+    let (self_id, cat, local_rows) = meta_lock.with { m =>
+        (m.node_id, m.catalog.clone(), local_transfusion_batches_rows(m.transfusions, filter_name))
+    }
+    if local_only { return local_rows }
+    let all_rows = local_rows
+    for ni in 0..cat.nodes.len() {
+        let n = cat.nodes[ni]
+        if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
+        let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+        if paddr_res is .Ok(paddr) {
+            let rep_res = try peer_exec_sql(paddr, "LOCAL $sql_clean")
+            if rep_res is .Ok(rep) && rep.ok {
+                for ri in 0..rep.rows.len() { all_rows.push(rep.rows[ri].clone()) }
+            }
+        }
+    }
+    merge_transfusion_batch_rows(all_rows)
+}
+
+priv fn exec_set_max_disk_pct(
+    meta_lock: std.sync.Mutex<LiveMeta>,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    sql_clean: str,
+    local_only: bool
+) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, ObjectStore, PeerAuth }
+    fails { DbError }
+{
+    let eq_pos = sql_clean.find("=") catch { _ => fail .MalformedSql { msg: "usage: SET max_local_disk_pct = <0..100>" } }
+    let val_s = sql_clean[eq_pos + 1..sql_clean.len()].trim()
+    let pct = std.num.parse_u64(val_s) catch { _ => fail .MalformedSql { msg: "invalid max_local_disk_pct: $val_s" } }
+    if pct > 100 { fail .MalformedSql { msg: "max_local_disk_pct must be 0..100 (0 disables)" } }
+    let (self_id, cat) = meta_lock.with { mut m =>
+        m.max_local_disk_pct = pct
+        (m.node_id, m.catalog.clone())
+    }
+    let unp = col_stripes_enforce_disk_pressure(c0, c1, c2, c3, pct)
+    if unp > 0 {
+        meta_lock.with { mut m => m.metrics.auto_unpinned_parts += unp }
+    }
+    if !local_only {
+        for ni in 0..cat.nodes.len() {
+            let n = cat.nodes[ni]
+            if n.id == self_id { continue }
+            let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+            if paddr_res is .Ok(paddr) {
+                let pr = try peer_exec_sql(paddr, "LOCAL SET max_local_disk_pct = $pct")
+                if pr is .Err(e) { let _ = e }
+            }
+        }
+    }
+    if unp > 0 {
+        "SET max_local_disk_pct = $pct (auto_unpinned=$unp)"
+    } else {
+        "SET max_local_disk_pct = $pct"
+    }
+}
+
 /// Executes Transfusion DDL & control statements (`CREATE`, `RUN`, `PAUSE`, `RESUME`, `DROP TRANSFUSION`).
 priv fn exec_transfusion_sql(
     meta_lock: std.sync.Mutex<LiveMeta>,
@@ -643,7 +712,7 @@ priv fn handle_live_peer_req(
                     sync_mode: m.sync_mode,
                     next_tx_id: m.next_tx_id,
                     raft: m.raft.clone(),
-                    rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, transfusions: m.transfusions.clone(),
+                    rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, transfusions: m.transfusions.clone(),
                 }
                 (rep, snap)
             }
@@ -910,7 +979,7 @@ priv fn handle_live_peer_req(
                 return (encode_sql_reply(RemoteSqlReply {
                     ok: true,
                     message: "SELECT ${rows.len()}",
-                    columns: ["node", "role", "addr", "status", "raft_role", "cpu_pct", "mem_pct", "rss_mb", "disk_pct", "disk_free_gb", "shards", "col_parts", "local_bytes", "remote_bytes", "disk_bytes", "queries", "writes", "errors", "cache_hits"],
+                    columns: ["node", "role", "addr", "status", "raft_role", "cpu_pct", "mem_pct", "rss_mb", "disk_pct", "disk_free_gb", "shards", "col_parts", "local_bytes", "remote_bytes", "disk_bytes", "queries", "writes", "errors", "cache_hits", "disk_used_gb", "disk_total_gb", "auto_unpinned"],
                     rows: rows,
                 }), false)
             } else if lshow == "show segments" || lshow.starts_with("show segments ") {
@@ -956,7 +1025,24 @@ priv fn handle_live_peer_req(
                     columns: ["name", "table", "bucket", "prefix", "format", "sharded", "status", "poll_s", "on_complete", "files_ok", "files_err", "rows_ingested", "bytes_ingested", "last_error"],
                     rows: rows,
                 }), false)
+            } else if lshow == "show transfusion batches" || lshow.starts_with("show transfusion batches ") {
+                let fnm = parse_show_target_table(sql_clean, 24)
+                let rows = gather_live_transfusion_batches_rows(meta_lock, sql_clean, fnm, local_only)
+                return (encode_sql_reply(RemoteSqlReply {
+                    ok: true,
+                    message: "SELECT ${rows.len()}",
+                    columns: ["ran_at_ms", "name", "node", "object_key", "etag", "status", "rows", "bytes", "duration_ms", "rows_per_sec", "mb_per_sec", "error"],
+                    rows: rows,
+                }), false)
             }
+        }
+        if starts_with_ci(sql_clean, "set max_local_disk_pct") {
+            let sres = try exec_set_max_disk_pct(meta_lock, c0, c1, c2, c3, sql_clean, local_only)
+            let rep = match sres {
+                .Ok(msg) => RemoteSqlReply { ok: true, message: msg, columns: [], rows: [] }
+                .Err(e) => RemoteSqlReply { ok: false, message: std.text.show(e), columns: [], rows: [] }
+            }
+            return (encode_sql_reply(rep), false)
         }
         if starts_with_ci(sql_clean, "create transfusion ")
             || starts_with_ci(sql_clean, "run transfusion ")
@@ -1220,6 +1306,14 @@ priv fn live_pg_conn(
                 send_frame_and_ready(fd, pg_command_complete("SET").view_of())?
                 continue
             }
+            if lower.starts_with("set max_local_disk_pct") {
+                let sres = try exec_set_max_disk_pct(meta_lock, c0, c1, c2, c3, sql_clean, false)
+                match sres {
+                    .Ok(msg) => send_frame_and_ready(fd, pg_command_complete(msg).view_of())?
+                    .Err(e) => send_frame_and_ready(fd, pg_error_response(std.text.show(e)).view_of())?
+                }
+                continue
+            }
         } else if starts_with_ci(sql_clean, "show ") {
             let lower_show = std.text.ascii_lower_str(sql_clean)
             if lower_show == "show topology" {
@@ -1241,7 +1335,7 @@ priv fn live_pg_conn(
                 continue
             } else if lower_show == "show nodes" {
                 let rows = gather_live_nodes_rows(meta_lock, c0, c1, c2, c3, false)
-                send_rows_and_ready(fd, ["node", "role", "addr", "status", "raft_role", "cpu_pct", "mem_pct", "rss_mb", "disk_pct", "disk_free_gb", "shards", "col_parts", "local_bytes", "remote_bytes", "disk_bytes", "queries", "writes", "errors", "cache_hits"], rows)?
+                send_rows_and_ready(fd, ["node", "role", "addr", "status", "raft_role", "cpu_pct", "mem_pct", "rss_mb", "disk_pct", "disk_free_gb", "shards", "col_parts", "local_bytes", "remote_bytes", "disk_bytes", "queries", "writes", "errors", "cache_hits", "disk_used_gb", "disk_total_gb", "auto_unpinned"], rows)?
                 continue
             } else if lower_show == "show segments" || lower_show.starts_with("show segments ") {
                 let ft = parse_show_target_table(sql_clean, 13)
@@ -1265,6 +1359,11 @@ priv fn live_pg_conn(
             } else if lower_show == "show transfusions" {
                 let rows = gather_live_transfusions_rows(meta_lock, false)
                 send_rows_and_ready(fd, ["name", "table", "bucket", "prefix", "format", "sharded", "status", "poll_s", "on_complete", "files_ok", "files_err", "rows_ingested", "bytes_ingested", "last_error"], rows)?
+                continue
+            } else if lower_show == "show transfusion batches" || lower_show.starts_with("show transfusion batches ") {
+                let fnm = parse_show_target_table(sql_clean, 24)
+                let rows = gather_live_transfusion_batches_rows(meta_lock, sql_clean, fnm, false)
+                send_rows_and_ready(fd, ["ran_at_ms", "name", "node", "object_key", "etag", "status", "rows", "bytes", "duration_ms", "rows_per_sec", "mb_per_sec", "error"], rows)?
                 continue
             }
         } else if starts_with_ci(sql_clean, "create transfusion ")
@@ -1559,11 +1658,12 @@ priv fn live_wal_tailer(
     b2: std.sync.Mutex<Vec<ShardEngine>>,
     b3: std.sync.Mutex<Vec<ShardEngine>>
 )
-    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
 {
     let col_revs: Map<str, u64> = Map.new()
     let col_cache: Map<str, Vec<SqlRow>> = Map.new()
     let pub_ticks: u64 = 0
+    let disk_sec_ticks: u64 = 0
 
     while !stop.load(std.sync.Ordering.Acquire) {
         pub_ticks += 1
@@ -1571,6 +1671,17 @@ priv fn live_wal_tailer(
             pub_ticks = 0
             let _ = col_stripes_tick_publish(c0, c1, c2, c3)
             tick_transfusions_local(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3)
+            disk_sec_ticks += 1
+            if disk_sec_ticks >= 5 {
+                disk_sec_ticks = 0
+                let (role_dp, max_dp) = meta_lock.with { m => (m.role, m.max_local_disk_pct) }
+                if !(role_dp is .ReadOnly) && max_dp > 0 {
+                    let unp = col_stripes_enforce_disk_pressure(c0, c1, c2, c3, max_dp)
+                    if unp > 0 {
+                        meta_lock.with { mut m => m.metrics.auto_unpinned_parts += unp }
+                    }
+                }
+            }
         }
         let (self_id, role, seed_opt, data_dir, cat) = meta_lock.with { m =>
             (m.node_id, m.role, m.seed_addr, m.data_dir.clone(), m.catalog.clone())

@@ -165,6 +165,12 @@ priv fn run_server(args: Vec<str>)
     let auto_split_mb_s = flag_value(args, "--auto-split-mb") ?? "0"
     let auto_split_mb_opt: Option<u64> = try std.num.parse_u64(auto_split_mb_s)
     let auto_split_bytes = (auto_split_mb_opt ?? 0u64) * 1048576
+    let max_disk_s = flag_value(args, "--max-local-disk-pct") ?? "70"
+    let max_disk_opt: Option<u64> = try std.num.parse_u64(max_disk_s)
+    let max_local_disk_pct = {
+        let v = max_disk_opt ?? 70u64
+        if v > 100 { 100u64 } else { v }
+    }
     let auth_user = flag_value(args, "--auth-user") ?? (env_opt("BLOODSQL_AUTH_USER") ?? "postgres")
     let auth_pw = flag_value(args, "--auth-password") ?? (env_opt("BLOODSQL_AUTH_PASSWORD") ?? "")
     let cluster_secret = PeerAuth.secret()
@@ -277,6 +283,7 @@ priv fn run_server(args: Vec<str>)
     live_node.meta.with { mut m =>
         m.metrics_port = metrics_port
         m.auto_split_bytes = auto_split_bytes
+        m.max_local_disk_pct = max_local_disk_pct
     }
     let my_id = live_node.meta.with { m => m.node_id.raw }
     write_line("BloodSQL [node$my_id — $mode_label] listening:") catch {
@@ -357,7 +364,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("BloodSQL — First-Principles Sharded Primary/Read-Only SQL Database")?
     write_line("Usage:")?
     write_line("  bloodsql demo                                        Run in-memory 1-node -> RO replica -> 2-shard demo")?
-    write_line("  bloodsql start [--data DIR] [--pg-port 5432] [--peer-port 7401] [--metrics-port 9100] [--auto-split-mb N]")?
+    write_line("  bloodsql start [--data DIR] [--pg-port 5432] [--peer-port 7401] [--metrics-port 9100] [--auto-split-mb N] [--max-local-disk-pct 70]")?
     write_line("                 [--shards 1..8] [--join HOST:PORT | --follow HOST:PORT]")?
     write_line("                 [--auth-user USER] [--auth-password PASS] [--cluster-secret SECRET] [--tls-cert FILE --tls-key FILE]")?
     write_line("                 [--r2-account-id ID | --s3-endpoint URL] [--s3-bucket NAME] [--s3-region auto] [--s3-access-key K] [--s3-secret-key S]")?
