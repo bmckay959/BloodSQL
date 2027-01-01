@@ -721,7 +721,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
             let .Some(schema) = db.find_table(table) else {
                 fail .TableNotFound { name: table }
             }
-            let needs_full_post = distinct || order_by.len() > 0 || offset > 0
+            let needs_full_post = distinct || order_by.len() > 0 || offset > 0 || has_any_window_proj(proj_cols)
             let scan_limit: Option<u64> = if needs_full_post { .None } else { limit }
             if schema.engine is .Columnar {
                 let want = std.text.ascii_lower_str(schema.name)

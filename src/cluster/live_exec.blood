@@ -1359,7 +1359,7 @@ pub fn exec_sql_live(
                 (m.node_id, m.role, m.catalog.clone(), find_live_schema(m.schemas, table))
             }
             let .Some(schema) = schema_opt else { fail .TableNotFound { name: table } }
-            let needs_full_post = distinct || order_by.len() > 0 || offset > 0
+            let needs_full_post = distinct || order_by.len() > 0 || offset > 0 || has_any_window_proj(proj_cols)
             let scan_limit: Option<u64> = if needs_full_post { .None } else { limit }
             if schema.engine is .Columnar {
                 let local_rows = if or_branches.len() > 0 {
@@ -1387,7 +1387,34 @@ pub fn exec_sql_live(
                     if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
                     let paddr_res = try std.sys.SocketAddr.parse(n.addr)
                     if paddr_res is .Ok(paddr) {
-                        let rep_res = try peer_exec_sql(paddr, "LOCAL SELECT * FROM ${schema.name}")
+                        let remote_sql = if or_branches.len() == 0 && filters.len() > 0 {
+                            let wparts: Vec<str> = []
+                            let can_push = true
+                            for fi in 0..filters.len() {
+                                let f = filters[fi]
+                                let esc = f.val.replace("'", "''")
+                                match f.op {
+                                    .Eq => wparts.push("${f.col} = '$esc'")
+                                    .Ne => wparts.push("${f.col} != '$esc'")
+                                    .Gt => wparts.push("${f.col} > '$esc'")
+                                    .Ge => wparts.push("${f.col} >= '$esc'")
+                                    .Lt => wparts.push("${f.col} < '$esc'")
+                                    .Le => wparts.push("${f.col} <= '$esc'")
+                                    .Like => wparts.push("${f.col} LIKE '$esc'")
+                                    .IsNull => wparts.push("${f.col} IS NULL")
+                                    .IsNotNull => wparts.push("${f.col} IS NOT NULL")
+                                    _ => { can_push = false }
+                                }
+                            }
+                            if can_push && wparts.len() > 0 {
+                                "LOCAL SELECT * FROM ${schema.name} WHERE ${std.text.join(wparts, " AND ")}"
+                            } else {
+                                "LOCAL SELECT * FROM ${schema.name}"
+                            }
+                        } else {
+                            "LOCAL SELECT * FROM ${schema.name}"
+                        }
+                        let rep_res = try peer_exec_sql(paddr, remote_sql)
                         if rep_res is .Ok(rep) && rep.ok {
                             for k in 0..rep.rows.len() {
                                 if scan_limit is .Some(lim) && all_rows.len() >= lim { break }

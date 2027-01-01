@@ -823,6 +823,25 @@ def test_transfusions_separate_intake_bucket_and_preshard(tmp: str):
         n1_loc = int([ln.strip() for ln in n1_cli.splitlines() if ln.strip().isdigit()][0])
         n2_loc = int([ln.strip() for ln in n2_cli.splitlines() if ln.strip().isdigit()][0])
         assert rerouted_n in (n1_loc, n2_loc) and n1_loc + n2_loc == 20, (n1_loc, n2_loc, rerouted_n)
+
+        # Window functions over live 2-node distributed columnar table + WITH CTE Top-N per group!
+        _, win_rows, _, win_err = pg_query(
+            c1,
+            "WITH ranked AS ("
+            "  SELECT tenant, id, amt, "
+            "         ROW_NUMBER() OVER (PARTITION BY tenant ORDER BY amt DESC) AS rn, "
+            "         SUM(amt) OVER (PARTITION BY tenant) AS tenant_tot, "
+            "         amt - LAG(amt, 1, 0) OVER (PARTITION BY tenant ORDER BY id ASC) AS delta "
+            "  FROM tf_vs"
+            ") "
+            "SELECT tenant, id, amt, rn, tenant_tot FROM ranked WHERE rn <= 2 ORDER BY tenant ASC, rn ASC",
+        )
+        assert win_err is None and len(win_rows) == 4, (win_rows, win_err)
+        assert win_rows[0][0] == "t0" and win_rows[0][2] == "200" and win_rows[0][3] == "1" and win_rows[0][4] == "1100", win_rows
+        assert win_rows[1][0] == "t0" and win_rows[1][2] == "180" and win_rows[1][3] == "2", win_rows
+        assert win_rows[2][0] == "t1" and win_rows[2][2] == "190" and win_rows[2][3] == "1" and win_rows[2][4] == "1000", win_rows
+        assert win_rows[3][0] == "t1" and win_rows[3][2] == "170" and win_rows[3][3] == "2", win_rows
+
         assert pg_query(c1, "DROP TRANSFUSION vs_strict_tf")[3] is None
         assert pg_query(c1, "DROP TRANSFUSION vs_reroute_tf")[3] is None
 

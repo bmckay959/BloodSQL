@@ -346,6 +346,9 @@ priv fn parse_values_tuples(raw: str) -> Vec<Vec<str>> fails { DbError } {
 
 priv fn parse_agg_item(item_raw: str) -> Option<AggExpr> fails { DbError } {
     let (expr_part, alias_opt) = split_expr_alias(item_raw)
+    if has_window_over(expr_part) {
+        return .None
+    }
     let el = std.text.ascii_lower_str(expr_part)
     if !el.ends_with(")") {
         return .None

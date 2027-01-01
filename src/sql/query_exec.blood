@@ -354,7 +354,7 @@ pub fn format_order_by_list(order_by: Vec<(str, bool)>) -> str {
     std.text.join(parts, ", ")
 }
 
-priv fn find_col_in_list(cols: Vec<str>, name: str) -> Option<u64> {
+pub fn find_col_in_list(cols: Vec<str>, name: str) -> Option<u64> {
     let want = std.text.ascii_lower_str(name.trim())
     for i in 0..cols.len() {
         let cl = std.text.ascii_lower_str(cols[i])
@@ -391,10 +391,10 @@ pub fn agg_needs_row_eval(aggs: Vec<AggExpr>, group_by: Option<str>) -> bool {
 /// Applies multi-column `ORDER BY`, explicit/computed column projection (`AS`, arithmetic, `CASE`, `DATE_TRUNC`),
 /// `DISTINCT`, `OFFSET`, and `LIMIT`!
 pub fn apply_select_post(
-    cols: Vec<str>,
-    col_types: Vec<ColType>,
+    cols_in: Vec<str>,
+    col_types_in: Vec<ColType>,
     rows_in: Vec<SqlRow>,
-    proj_cols: Vec<str>,
+    proj_cols_in: Vec<str>,
     distinct: bool,
     order_by: Vec<(str, bool)>,
     offset: u64,
@@ -402,7 +402,11 @@ pub fn apply_select_post(
 ) -> (Vec<str>, Vec<SqlRow>)
     fails { DbError }
 {
-    let rows = rows_in.clone()
+    let (cols, col_types, rows, proj_cols) = if has_any_window_proj(proj_cols_in) {
+        materialize_window_columns(cols_in, col_types_in, rows_in, proj_cols_in)?
+    } else {
+        (cols_in.clone(), col_types_in.clone(), rows_in.clone(), proj_cols_in.clone())
+    }
 
     // Check if ORDER BY references an explicit alias (or computed column) defined in proj_cols; if so, project first then sort!
     let order_needs_projected = if proj_cols.len() > 0 && order_by.len() > 0 {
