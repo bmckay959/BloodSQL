@@ -186,9 +186,7 @@ priv fn encode_bucket_bcmn(next_part_id: u64, parts: Vec<ColumnPart>, target_bid
         let tflags: u8 = (if p.tier is .Remote { 1u8 } else { 0u8 })
             | (if p.pinned { 2u8 } else { 0u8 })
             | (if p.remote_synced { 4u8 } else { 0u8 })
-            | (if p.deleted_count > 0 { 8u8 } else { 0u8 })
-            | 16u8
-            | (if p.dedup_clean { 32u8 } else { 0u8 })
+            | (if p.dedup_clean { 8u8 } else { 0u8 })
         body.push_byte(tflags)
         body.push_u64_be(p.live_count)
         body.push_u64_be(p.deleted_count)
@@ -219,7 +217,7 @@ priv fn encode_bucket_bcmn(next_part_id: u64, parts: Vec<ColumnPart>, target_bid
     let out = std.bytes.Bytes.with_capacity(14 + body.len())
     let magic = bcmn_magic()
     for i in 0..4 { out.push_byte(magic[i]) }
-    out.push_u16_be(3)
+    out.push_u16_be(1)
     out.push_u32_be(crc)
     out.push_u32_be(body.len().to_u32())
     out.push_bytes(body.view_of())
@@ -455,7 +453,6 @@ priv fn decode_parts_bcmn(
     for i in 0..4 {
         if raw[i] != magic[i] { fail .CorruptWal { at: i } }
     }
-    let ver = std.bytes.load_u16_be(raw, 4)
     let want_crc = std.bytes.load_u32_be(raw, 6)
     let blen = std.bytes.load_u32_be(raw, 10).to_u64()
     if raw.len() != 14 + blen { fail .CorruptWal { at: 10 } }
@@ -476,15 +473,9 @@ priv fn decode_parts_bcmn(
         let tier = if (tier_b & 1) != 0 { PartTier.Remote } else { PartTier.Local }
         let pinned = (tier_b & 2) != 0
         let remote_synced = (tier is .Remote) || ((tier_b & 4) != 0)
-        let has_deletes = (tier_b & 8) != 0
-        let del_flag_known = (tier_b & 16) != 0
-        let dedup_clean = if ver >= 2 { (tier_b & 32) != 0 } else { true }
-        let .Some(count_field) = r.u64_be() else { fail .CorruptWal { at: 0 } }
-        let hdr_del_cnt: u64 = if ver >= 3 {
-            let .Some(dc) = r.u64_be() else { fail .CorruptWal { at: 0 } }
-            dc
-        } else { 0u64 }
-        let phys_row_count: u64 = if ver >= 3 { count_field + hdr_del_cnt } else { count_field }
+        let dedup_clean = (tier_b & 8) != 0
+        let .Some(live_cnt) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+        let .Some(deleted_cnt) = r.u64_be() else { fail .CorruptWal { at: 0 } }
         let .Some(file_bytes) = r.u64_be() else { fail .CorruptWal { at: 0 } }
         let .Some(raw_bytes) = r.u64_be() else { fail .CorruptWal { at: 0 } }
         let .Some(zcount) = r.u32_be() else { fail .CorruptWal { at: 0 } }
@@ -497,16 +488,11 @@ priv fn decode_parts_bcmn(
             let .Some(raw_len) = r.u64_be() else { fail .CorruptWal { at: 0 } }
             let .Some(min_u) = r.u64_be() else { fail .CorruptWal { at: 0 } }
             let .Some(max_u) = r.u64_be() else { fail .CorruptWal { at: 0 } }
-            let .Some(sum_u) = r.u64_be() else { fail .CorruptWal { at: 0 } }
-            let del_sum_u: u64 = if ver >= 2 {
-                let .Some(dsu) = r.u64_be() else { fail .CorruptWal { at: 0 } }
-                dsu
-            } else { 0u64 }
+            let .Some(live_sum_u) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+            let .Some(del_sum_u) = r.u64_be() else { fail .CorruptWal { at: 0 } }
             let min_s = read_col_str(mut r)?
             let max_s = read_col_str(mut r)?
             let .Some(distinct_c) = r.u64_be() else { fail .CorruptWal { at: 0 } }
-            let del_sum_i = del_sum_u.to_i64()
-            let live_sum_i = if ver >= 3 { sum_u.to_i64() } else { sum_u.to_i64() - del_sum_i }
             zones.push(ColZoneMeta {
                 col_type: if ct_b == 0 { ColType.Int64 } else { ColType.Text },
                 codec: if cd_b == 0 { CompressionCodec.Zstd } else { CompressionCodec.None },
@@ -515,41 +501,31 @@ priv fn decode_parts_bcmn(
                 raw_len: raw_len,
                 min_i64: min_u.to_i64(),
                 max_i64: max_u.to_i64(),
-                live_sum_i64: live_sum_i,
-                deleted_sum_i64: del_sum_i,
+                live_sum_i64: live_sum_u.to_i64(),
+                deleted_sum_i64: del_sum_u.to_i64(),
                 min_str: min_s,
                 max_str: max_s,
                 distinct_count: distinct_c,
             })
         }
+        let .Some(scnt) = r.u32_be() else { fail .CorruptWal { at: 0 } }
         let dedup_suspects: Vec<u64> = []
-        if ver >= 2 {
-            let .Some(scnt) = r.u32_be() else { fail .CorruptWal { at: 0 } }
-            for _si in 0..scnt.to_u64() {
-                let .Some(spid) = r.u64_be() else { fail .CorruptWal { at: 0 } }
-                dedup_suspects.push(spid)
-            }
+        for _si in 0..scnt.to_u64() {
+            let .Some(spid) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+            dedup_suspects.push(spid)
         }
         let local_del_path = std.path.join(data_dir, "${name}_p$pid.del")
-        let (del_mask, del_cnt): (Vec<bool>, u64) = if !del_flag_known || has_deletes {
-            load_delete_mask(
+        let del_mask: Vec<bool> = if deleted_cnt > 0 {
+            let (mask, _) = load_delete_mask(
                 local_del_path,
                 col_del_remote_key(name, remote_scope, pid),
                 try_remote,
                 remote_only,
-                phys_row_count,
+                live_cnt + deleted_cnt,
             )?
+            mask
         } else {
-            let empty_del: Vec<bool> = []
-            (empty_del, 0)
-        }
-        let eff_del_cnt = if del_cnt > 0 { del_cnt } else { hdr_del_cnt }
-        let live_cnt = if ver >= 3 {
-            count_field
-        } else if phys_row_count >= eff_del_cnt {
-            phys_row_count - eff_del_cnt
-        } else {
-            0u64
+            []
         }
         let _ = del_path
         let empty_ints: Vec<Vec<i64>> = []
@@ -584,7 +560,7 @@ priv fn decode_parts_bcmn(
             int_cols: empty_ints,
             dict_cols: empty_dicts,
             deleted: del_mask,
-            deleted_count: eff_del_cnt,
+            deleted_count: deleted_cnt,
             dedup_clean: dedup_clean,
             dedup_suspects: dedup_suspects,
             dedup_bloom_bits: load_part_bloom_opt(data_dir, name, remote_scope, pid, try_remote, remote_only),

@@ -176,7 +176,6 @@ pub fn encode_schemas_into(mut b: std.bytes.Bytes, schemas: Vec<TableSchema>) {
         let cf_b: u8 = (if s.col_config.cold_only { 1u8 } else { 0u8 })
             | (if s.col_config.tier_eviction is .Lru { 2u8 } else { 0u8 })
             | (if s.col_config.promote_on_read { 4u8 } else { 0u8 })
-            | 8u8 // dedup extension present
         b.push_byte(cf_b)
         b.push_byte(if s.col_config.consistency is .Eventual { 1 } else { 0 })
         b.push_u64_be(s.col_config.publish_interval_s)
@@ -241,17 +240,12 @@ pub fn decode_schemas_from(mut r: std.bytes.Reader) -> Vec<TableSchema> fails { 
         let .Some(pub_s) = r.u64_be() else { fail .CorruptWal { at: 0 } }
         let .Some(iw_b) = r.u8() else { fail .CorruptWal { at: 0 } }
         let sort_by = read_str_lp(mut r)?
-        let (dedup_key, dedup_version, dedup_mode, dedup_retention, dedup_bloom) = if (cold_only_b & 8) != 0 {
-            let dk = read_str_lp(mut r)?
-            let dv = read_str_lp(mut r)?
-            let .Some(dd_b) = r.u8() else { fail .CorruptWal { at: 0 } }
-            let dm = if (dd_b & 3) == 1 { DedupMode.Auto } else if (dd_b & 3) == 2 { DedupMode.Manual } else { DedupMode.Off }
-            let dr = if (dd_b & 4) != 0 { DedupRetention.Soft } else { DedupRetention.Hard }
-            let db = (dd_b & 8) != 0
-            (dk, dv, dm, dr, db)
-        } else {
-            ("", "", DedupMode.Off, DedupRetention.Hard, false)
-        }
+        let dedup_key = read_str_lp(mut r)?
+        let dedup_version = read_str_lp(mut r)?
+        let .Some(dd_b) = r.u8() else { fail .CorruptWal { at: 0 } }
+        let dedup_mode = if (dd_b & 3) == 1 { DedupMode.Auto } else if (dd_b & 3) == 2 { DedupMode.Manual } else { DedupMode.Off }
+        let dedup_retention = if (dd_b & 4) != 0 { DedupRetention.Soft } else { DedupRetention.Hard }
+        let dedup_bloom = (dd_b & 8) != 0
         let col_config = ColumnarConfig {
             part_rows: part_rows,
             auto_compact_dead_pct: compact_pct,
