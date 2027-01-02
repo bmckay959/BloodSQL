@@ -937,11 +937,35 @@ def test_pipes_separate_intake_bucket_and_preshard(tmp: str):
         assert opt_err is None and "OPTIMIZE opt_ev" in (opt_tag or ""), (opt_tag, opt_err)
         assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM opt_ev")[1] == [["6", "210"]]
         assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM opt_ev WHERE tenant = 'acme'")[1] == [["3", "90"]]
-        assert pg_query(c1, "ALTER TABLE opt_ev SET (max_unoptimized_segments = 64, optimize_group_parts = 6, optimize_lock_wait_ms = 5000, auto_optimize = true)")[3] is None
+        assert pg_query(c1, "ALTER TABLE opt_ev SET (max_unoptimized_segments = 64, optimize_group_parts = 6, optimize_lock_wait_ms = 5000, auto_optimize = true, ttl_col = 'ts', ttl_days = 30)")[3] is None
         cfg_opt = {(r[0], r[1]): r[2] for r in pg_query(c1, "SHOW CONFIG FOR opt_ev")[1]}
         assert cfg_opt.get(("table:opt_ev", "max_unoptimized_segments")) == "64", cfg_opt
         assert cfg_opt.get(("table:opt_ev", "optimize_group_parts")) == "6", cfg_opt
         assert cfg_opt.get(("table:opt_ev", "optimize_lock_wait_ms")) == "5000", cfg_opt
+        assert cfg_opt.get(("table:opt_ev", "ttl_col")) == "ts", cfg_opt
+        assert cfg_opt.get(("table:opt_ev", "ttl_seconds")) == "2592000", cfg_opt
+
+        # Built-in columnar system telemetry tables (`sys_node_metrics` & `sys_table_metrics`):
+        # Hidden from default SHOW TABLES, visible in SHOW SYSTEM TABLES, auto-populated on both Primaries!
+        _, user_tbls, _, ut_err = pg_query(c1, "SHOW TABLES")
+        assert ut_err is None and not any(r[0].startswith("sys_") for r in user_tbls), user_tbls
+        _, sys_tbls, _, st_err = pg_query(c1, "SHOW SYSTEM TABLES")
+        assert st_err is None and {r[0] for r in sys_tbls} == {"sys_node_metrics", "sys_table_metrics"}, (sys_tbls, st_err)
+        # Wait up to 3s for both Primaries' initial boot sample to land in `sys_node_metrics`
+        sys_nodes_seen = set()
+        for _ in range(15):
+            _, sn_rows, _, sn_err = pg_query(c1, "SELECT node, ts, cpu_x10, mem_mb_x10 FROM sys_node_metrics ORDER BY ts ASC")
+            assert sn_err is None, sn_err
+            sys_nodes_seen = {r[0] for r in sn_rows}
+            if len(sys_nodes_seen) >= 2:
+                break
+            time.sleep(0.2)
+        assert sys_nodes_seen == {"node1", "node2"}, f"expected both primaries in sys_node_metrics, got {sys_nodes_seen}"
+        assert pg_query(c1, "ALTER TABLE sys_node_metrics SET (ttl_days = 14)")[3] is None
+        cfg_sys = {(r[0], r[1]): r[2] for r in pg_query(c1, "SHOW CONFIG")[1]}
+        assert cfg_sys.get(("node", "sys_metrics_ttl_days")) == "14", cfg_sys
+        cfg_sn = {(r[0], r[1]): r[2] for r in pg_query(c1, "SHOW CONFIG FOR sys_node_metrics")[1]}
+        assert cfg_sn.get(("table:sys_node_metrics", "ttl_seconds")) == "1209600", cfg_sn
 
         # PAUSE / RESUME / DROP lifecycle
         assert pg_query(c1, "PAUSE PIPE ev_pipe")[3] is None

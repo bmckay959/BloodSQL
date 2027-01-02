@@ -1,0 +1,337 @@
+namespace bloodsql
+
+// Built-in self-hosted columnar system telemetry tables (`sys_node_metrics` & `sys_table_metrics`):
+//   - Stored natively as local `ENGINE = COLUMNAR` tables on every node (zero Prometheus needed!).
+//   - Sorted by `(ts_day, node, ts)` and `(ts_day, table_name, ts)` so each `.bcol` segment stays
+//     within a single day and expires in O(1) whole-segment drop via `ttl_col = 'ts'` (default 7 days).
+//   - `consistency = 'strong'`, `ingest_wal = 'off'`, `buf_sync_mode = 0` -> instant live reads with 0 fsyncs!
+//   - Hidden from default `SHOW TABLES` so user catalogs remain clean; inspectable via `SHOW SYSTEM TABLES`,
+//     `SHOW SEGMENTS FOR sys_node_metrics`, `SHOW CONFIG FOR sys_node_metrics`, and standard SQL!
+
+pub fn is_system_table_name(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name.trim())
+    low == "sys_node_metrics" || low == "sys_table_metrics"
+}
+
+pub fn default_sys_node_metrics_config() -> ColumnarConfig {
+    let cfg = ColumnarConfig.default()
+    cfg.part_rows = 360 // ~1 hour per segment at 10s sampling
+    cfg.sort_by = "ts_day, node, ts"
+    cfg.consistency = ColumnConsistency.Strong
+    cfg.ingest_wal = IngestWalMode.Off
+    cfg.ttl_col = "ts"
+    cfg.ttl_seconds = 604800 // 7 days default retention
+    cfg.max_unoptimized_segments = 0 // never blocks user Pipes
+    cfg.auto_optimize = true
+    cfg.cache_columns = true
+    cfg
+}
+
+pub fn default_sys_table_metrics_config() -> ColumnarConfig {
+    let cfg = ColumnarConfig.default()
+    cfg.part_rows = 1024
+    cfg.sort_by = "ts_day, table_name, ts"
+    cfg.consistency = ColumnConsistency.Strong
+    cfg.ingest_wal = IngestWalMode.Off
+    cfg.ttl_col = "ts"
+    cfg.ttl_seconds = 604800 // 7 days default retention
+    cfg.max_unoptimized_segments = 0 // never blocks user Pipes
+    cfg.auto_optimize = true
+    cfg.cache_columns = true
+    cfg
+}
+
+pub fn builtin_sys_node_metrics_schema() -> TableSchema {
+    TableSchema {
+        name: "sys_node_metrics",
+        columns: [
+            "ts_day",
+            "node",
+            "ts",
+            "cpu_x10",
+            "mem_mb_x10",
+            "disk_pct",
+            "queries_total",
+            "qps_delta",
+            "cache_hits",
+            "total_parts",
+            "local_bytes",
+            "remote_bytes",
+        ],
+        col_types: [
+            ColType.Int64,
+            ColType.Text,
+            ColType.Int64,
+            ColType.Int64,
+            ColType.Int64,
+            ColType.Int64,
+            ColType.Int64,
+            ColType.Int64,
+            ColType.Int64,
+            ColType.Int64,
+            ColType.Int64,
+            ColType.Int64,
+        ],
+        pk_idx: 2,
+        shard_idx: 1,
+        shard_hashed: false,
+        engine: TableEngine.Columnar,
+        col_config: default_sys_node_metrics_config(),
+        indexes: [],
+    }
+}
+
+pub fn builtin_sys_table_metrics_schema() -> TableSchema {
+    TableSchema {
+        name: "sys_table_metrics",
+        columns: [
+            "ts_day",
+            "table_name",
+            "node",
+            "ts",
+            "live_rows",
+            "rows_delta",
+            "dead_rows",
+            "segments",
+            "overlapping",
+            "local_parts",
+            "remote_parts",
+            "dirty_dedup",
+            "optimizing",
+            "active_readers",
+            "pending_gc",
+            "local_bytes",
+            "remote_bytes",
+        ],
+        col_types: [
+            ColType.Int64,
+            ColType.Text,
+            ColType.Text,
+            ColType.Int64,
+            ColType.Int64,
+            ColType.Int64,
+            ColType.Int64,
+            ColType.Int64,
+            ColType.Int64,
+            ColType.Int64,
+            ColType.Int64,
+            ColType.Int64,
+            ColType.Int64,
+            ColType.Int64,
+            ColType.Int64,
+            ColType.Int64,
+            ColType.Int64,
+        ],
+        pk_idx: 3,
+        shard_idx: 1,
+        shard_hashed: false,
+        engine: TableEngine.Columnar,
+        col_config: default_sys_table_metrics_config(),
+        indexes: [],
+    }
+}
+
+pub fn builtin_sys_schemas() -> Vec<TableSchema> {
+    [builtin_sys_node_metrics_schema(), builtin_sys_table_metrics_schema()]
+}
+
+pub fn find_builtin_sys_schema(name: str) -> Option<TableSchema> {
+    let low = std.text.ascii_lower_str(name.trim())
+    if low == "sys_node_metrics" {
+        return .Some(builtin_sys_node_metrics_schema())
+    }
+    if low == "sys_table_metrics" {
+        return .Some(builtin_sys_table_metrics_schema())
+    }
+    .None
+}
+
+priv fn sys_ttl_cfg_path(data_dir: str) -> str {
+    std.path.join(data_dir, "sys_metrics_ttl.cfg")
+}
+
+/// Loads persisted custom TTL durations (in seconds) for `sys_node_metrics` and `sys_table_metrics`.
+pub fn load_sys_metrics_ttl_cfg(data_dir: str) -> (u64, u64) needs { std.sys.Fs } {
+    let node_ttl: u64 = 604800
+    let tbl_ttl: u64 = 604800
+    let path = sys_ttl_cfg_path(data_dir)
+    if (try std.sys.Fs.exists(path)) is .Ok(true) {
+        if (try std.sys.Fs.read(path)) is .Ok(raw) {
+            let txt = std.bytes.to_str(raw.view_of()) ?? ""
+            let lines = txt.split("\n")
+            for i in 0..lines.len() {
+                let ln = lines[i].trim()
+                if ln.starts_with("sys_node_metrics=") {
+                    let p: Option<u64> = try std.num.parse_u64(ln[17..ln.len()].trim())
+                    if p is .Some(v) { node_ttl = v }
+                } else if ln.starts_with("sys_table_metrics=") {
+                    let p: Option<u64> = try std.num.parse_u64(ln[18..ln.len()].trim())
+                    if p is .Some(v) { tbl_ttl = v }
+                }
+            }
+        }
+    }
+    (node_ttl, tbl_ttl)
+}
+
+/// Persists custom TTL durations (in seconds) for `sys_node_metrics` and `sys_table_metrics`.
+pub fn save_sys_metrics_ttl_cfg(data_dir: str, node_ttl_s: u64, table_ttl_s: u64) needs { std.sys.Fs } {
+    let body = "sys_node_metrics=$node_ttl_s\nsys_table_metrics=$table_ttl_s\n"
+    let wr = try std.sys.Fs.write_atomic(sys_ttl_cfg_path(data_dir), std.bytes.of_str(body).view_of())
+    if wr is .Err(e) { let _ = e }
+}
+
+/// Opens `sys_node_metrics` and `sys_table_metrics` during `LiveNode.boot` directly into the
+/// pre-mutex columnar stripe vectors (`cv0..cv3`) with `buf_sync_mode = 0` (zero fsync overhead).
+pub fn open_builtin_sys_tables_into(
+    data_dir: str,
+    node_id: NodeId,
+    role: NodeRole,
+    mut cv0: Vec<ColumnTable>,
+    mut cv1: Vec<ColumnTable>,
+    mut cv2: Vec<ColumnTable>,
+    mut cv3: Vec<ColumnTable>
+)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let scope = if role is .ReadOnly { "" } else { "n${node_id.raw}" }
+    let (node_ttl_s, tbl_ttl_s) = load_sys_metrics_ttl_cfg(data_dir)
+    let sys_list = builtin_sys_schemas()
+    for i in 0..sys_list.len() {
+        let sc = sys_list[i]
+        let cfg = sc.col_config.clone()
+        cfg.ttl_seconds = if i == 0 { node_ttl_s } else { tbl_ttl_s }
+        let cdir = std.path.join(data_dir, "col_${sc.name}")
+        let tbl = ColumnTable.open_scoped(sc.name, cdir, sc.columns, sc.col_types, sc.shard_idx, cfg, scope)?
+        tbl.buf_sync_mode = 0
+        let slot = col_stripe_slot(tbl.name)
+        if slot == 0 { cv0.push(move tbl) }
+        else if slot == 1 { cv1.push(move tbl) }
+        else if slot == 2 { cv2.push(move tbl) }
+        else { cv3.push(move tbl) }
+    }
+}
+
+/// Parses a decimal string like `"12.4"` or `"85"` into tenths (`124`, `850`).
+priv fn parse_tenths_i64(raw: str) -> i64 {
+    let s = raw.trim().replace("%", "")
+    if s.is_empty() { return 0 }
+    if (try s.find(".")) is .Ok(dot) {
+        let whole_s = s[0..dot].trim()
+        let frac_s = s[dot + 1..s.len()].trim()
+        let w_opt: Option<i64> = try std.num.parse_i64(whole_s)
+        let w = w_opt ?? 0
+        let f_digit: i64 = if frac_s.len() > 0 {
+            let f_opt: Option<i64> = try std.num.parse_i64(frac_s[0..1])
+            f_opt ?? 0
+        } else {
+            0
+        }
+        if w < 0 { w * 10 - f_digit } else { w * 10 + f_digit }
+    } else {
+        let w_opt: Option<i64> = try std.num.parse_i64(s)
+        (w_opt ?? 0) * 10
+    }
+}
+
+/// Mutable state carried across 10-second telemetry samples on each Primary node.
+pub struct SysMetricsSamplerState {
+    pub has_prev: bool,
+    pub prev_queries: u64,
+    pub prev_tbl_rows: Map<str, u64>,
+}
+
+pub fn SysMetricsSamplerState.new() -> SysMetricsSamplerState {
+    SysMetricsSamplerState {
+        has_prev: false,
+        prev_queries: 0,
+        prev_tbl_rows: Map.new(),
+    }
+}
+
+/// Records one 10-second snapshot of local node resources + per-user-table columnar diagnostics
+/// directly into `sys_node_metrics` and `sys_table_metrics` (zero network hops, zero fsyncs!).
+pub fn sample_local_sys_metrics_tick(
+    meta_lock: std.sync.Mutex<LiveMeta>,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    mut st: SysMetricsSamplerState,
+    now_s: i64
+)
+    needs { std.sys.Fs, std.sys.Process, ObjectStore }
+{
+    let (self_id, self_role, data_dir, schemas, q_tot) = meta_lock.with { m =>
+        (m.node_id, m.role, m.data_dir.clone(), m.schemas.clone(), m.metrics.queries_total)
+    }
+    if self_role is .ReadOnly {
+        return
+    }
+    let ts_day = now_s / 86400
+    let node_label = "node${self_id.raw}"
+    let hres = sample_host_resources(data_dir)
+    let (tot_parts, loc_bytes, rem_bytes) = col_stripes_totals(c0, c1, c2, c3)
+    let obj_st = ObjectStore.stats()
+    let q_delta: u64 = if st.has_prev && q_tot >= st.prev_queries { q_tot - st.prev_queries } else { 0 }
+    st.prev_queries = q_tot
+
+    let cpu_x10 = parse_tenths_i64(hres.cpu_pct)
+    let mem_x10 = parse_tenths_i64(hres.rss_mb)
+    let node_vals: Vec<str> = [
+        "$ts_day",
+        node_label.clone(),
+        "$now_s",
+        "$cpu_x10",
+        "$mem_x10",
+        "${hres.disk_used_pct_num}",
+        "$q_tot",
+        "$q_delta",
+        "${obj_st.cache_hits}",
+        "$tot_parts",
+        "$loc_bytes",
+        "$rem_bytes",
+    ]
+    let ins_n = try col_stripes_insert_row(c0, c1, c2, c3, "sys_node_metrics", node_vals)
+    if ins_n is .Err(e) { let _ = e }
+
+    for i in 0..schemas.len() {
+        let sc = schemas[i]
+        if !(sc.engine is .Columnar) || is_system_table_name(sc.name) {
+            continue
+        }
+        if col_stripes_table_stats(c0, c1, c2, c3, sc.name) is .Some(ts) {
+            let tkey = std.text.ascii_lower_str(sc.name)
+            let prev_r = st.prev_tbl_rows.lookup(tkey) ?? ts.total_rows
+            let r_delta: i64 = if st.has_prev {
+                ts.total_rows.to_i64() - prev_r.to_i64()
+            } else {
+                0
+            }
+            st.prev_tbl_rows.insert(tkey, ts.total_rows)
+            let tbl_vals: Vec<str> = [
+                "$ts_day",
+                sc.name.clone(),
+                node_label.clone(),
+                "$now_s",
+                "${ts.total_rows}",
+                "$r_delta",
+                "${ts.dead_rows}",
+                "${ts.part_count}",
+                "${ts.overlapping_parts}",
+                "${ts.local_parts}",
+                "${ts.remote_parts}",
+                "${ts.dirty_dedup_parts}",
+                "${ts.optimizing_parts}",
+                "${ts.active_readers}",
+                "${ts.pending_gc_files}",
+                "${ts.local_bytes}",
+                "${ts.remote_bytes}",
+            ]
+            let ins_t = try col_stripes_insert_row(c0, c1, c2, c3, "sys_table_metrics", tbl_vals)
+            if ins_t is .Err(e) { let _ = e }
+        }
+    }
+    st.has_prev = true
+}

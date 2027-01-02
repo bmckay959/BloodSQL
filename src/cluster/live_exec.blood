@@ -248,7 +248,7 @@ priv fn find_live_schema(schemas: Vec<TableSchema>, name: str) -> Option<TableSc
             return .Some(schemas[i].clone())
         }
     }
-    .None
+    find_builtin_sys_schema(name)
 }
 
 priv fn ensure_local_col_tables(
@@ -654,6 +654,34 @@ pub fn exec_sql_live(
             QueryResult.Presplit { table: schema.name, shards: pts.len() + 1 }
         }
         .AlterTableOptions { table, opts } => {
+            if is_system_table_name(table) {
+                let .Some(sys_sc) = find_builtin_sys_schema(table) else {
+                    fail .TableNotFound { name: table }
+                }
+                let cur_cfg = col_stripes_get_config(c0, c1, c2, c3, sys_sc.name) ?? sys_sc.col_config
+                let next_cfg = apply_columnar_options(cur_cfg, opts)?
+                col_stripes_set_config(c0, c1, c2, c3, sys_sc.name, next_cfg)?
+                let (self_id, data_dir, cat) = meta_lock.with { m => (m.node_id, m.data_dir.clone(), m.catalog.clone()) }
+                let (mut_nttl, mut_tttl) = load_sys_metrics_ttl_cfg(data_dir)
+                if std.text.ascii_lower_str(sys_sc.name) == "sys_node_metrics" {
+                    mut_nttl = next_cfg.ttl_seconds
+                } else {
+                    mut_tttl = next_cfg.ttl_seconds
+                }
+                save_sys_metrics_ttl_cfg(data_dir, mut_nttl, mut_tttl)
+                if !local_only {
+                    for ni in 0..cat.nodes.len() {
+                        let nd = cat.nodes[ni]
+                        if nd.id == self_id { continue }
+                        let paddr_res = try std.sys.SocketAddr.parse(nd.addr)
+                        if paddr_res is .Ok(paddr) {
+                            let pr = try peer_exec_sql(paddr, "LOCAL $sql_clean")
+                            if pr is .Err(e) { let _ = e }
+                        }
+                    }
+                }
+                return QueryResult.Altered { table: sys_sc.name, summary: next_cfg.summary() }
+            }
             if !local_only {
                 if find_raft_leader_addr(meta_lock) is .Some(leader_addr) {
                     let rep = peer_exec_sql(leader_addr, sql_clean)?

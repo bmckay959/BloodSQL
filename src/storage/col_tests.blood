@@ -100,6 +100,8 @@ test "columnar crash-restart recovery: col_manifest.bin + .del bitmaps + remote 
             max_unoptimized_segments: 256,
             optimize_group_parts: 4,
             optimize_lock_wait_ms: 10000,
+            ttl_col: "",
+            ttl_seconds: 0,
         }
         let cols: Vec<str> = ["id", "tenant", "kind", "amount"]
         let types: Vec<ColType> = [ColType.Int64, ColType.Text, ColType.Text, ColType.Int64]
@@ -1039,6 +1041,59 @@ test "Per-segment mutation lock waits only on colliding parts and Pipe backpress
             }
             assert unpinned.load(std.sync.Ordering.Acquire)
             assert del_a == 4
+        }
+    }
+}
+
+test "O(1) whole-segment TTL expiration and DELETE pruning drop aged .bcol parts without rewriting" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ObjectStore.Mem } {
+        provide { std.sys.MemFs } {
+            let cfg = ColumnarConfig.default()
+            cfg.part_rows = 2
+            cfg.sort_by = "ts"
+            cfg.ttl_col = "ts"
+            cfg.ttl_seconds = 86400 // 1 day retention
+            let t = ColumnTable.new(
+                "ttl_ev",
+                "ttl_ev_dir",
+                ["ts", "node", "val"],
+                [ColType.Int64, ColType.Text, ColType.Int64],
+                1,
+                cfg,
+            )
+            // Part 1: Day 1 (old, ts=1000..2000)
+            let _ = t.insert_batch_and_flush([["1000", "node1", "10"], ["2000", "node1", "20"]])?
+            // Part 2: Day 2 (mid, ts=100000..101000)
+            let _ = t.insert_batch_and_flush([["100000", "node1", "30"], ["101000", "node1", "40"]])?
+            // Part 3: Day 3 (fresh, ts=200000..201000)
+            let _ = t.insert_batch_and_flush([["200000", "node1", "50"], ["201000", "node1", "60"]])?
+            assert t.parts.len() == 3
+
+            // Pin an active reader epoch before TTL drop -> deferred GC holds expired file until reader finishes!
+            let rgen = t.gc_gen
+            t.reader_gens.push(rgen)
+            let (dropped, rl0, _) = t.expire_ttl_parts(150000) // cutoff = 63600 -> Part 1 (max=2000) drops in O(1)!
+            assert dropped == 1
+            assert rl0.len() == 0
+            assert t.pending_gc.len() == 1
+            assert t.parts.len() == 2
+            assert t.stats().total_rows == 4
+
+            // Releasing the reader drains pending_gc cleanly!
+            let (rl_done, rr_done) = t.release_reader_gen(rgen)
+            assert rl_done.len() == 1
+            cleanup_obsolete_part_files(rl_done, rr_done)
+            assert t.pending_gc.len() == 0
+
+            // O(1) whole-segment DELETE: `WHERE ts < 150000` drops Part 2 whole (0 `.del` masks, parts shrinks 2 -> 1)!
+            let del_cnt = t.delete_rows([PredFilter { col: "ts", op: CmpOp.Lt, val: "150000" }])?
+            assert del_cnt == 2
+            assert t.parts.len() == 1
+            assert t.stats().total_rows == 2
+            assert t.stats().dead_rows == 0
+            let rem = t.select_rows([], .None)?
+            assert rem.len() == 2
+            assert rem[0].values[0] == "200000"
         }
     }
 }

@@ -196,6 +196,8 @@ pub fn encode_schemas_into(mut b: std.bytes.Bytes, schemas: Vec<TableSchema>) {
         b.push_u64_be(s.col_config.max_unoptimized_segments)
         b.push_u64_be(s.col_config.optimize_group_parts)
         b.push_u64_be(s.col_config.optimize_lock_wait_ms)
+        push_str_lp(mut b, s.col_config.ttl_col)
+        b.push_u64_be(s.col_config.ttl_seconds)
         b.push_u32_be(s.columns.len().to_u32())
         for j in 0..s.columns.len() {
             push_str_lp(mut b, s.columns[j])
@@ -254,6 +256,8 @@ pub fn decode_schemas_from(mut r: std.bytes.Reader) -> Vec<TableSchema> fails { 
         let .Some(max_unopt) = r.u64_be() else { fail .CorruptWal { at: 0 } }
         let .Some(opt_k) = r.u64_be() else { fail .CorruptWal { at: 0 } }
         let .Some(opt_wait) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+        let ttl_col = read_str_lp(mut r)?
+        let .Some(ttl_secs) = r.u64_be() else { fail .CorruptWal { at: 0 } }
         let col_config = ColumnarConfig {
             part_rows: part_rows,
             auto_compact_dead_pct: compact_pct,
@@ -277,6 +281,8 @@ pub fn decode_schemas_from(mut r: std.bytes.Reader) -> Vec<TableSchema> fails { 
             max_unoptimized_segments: max_unopt,
             optimize_group_parts: if opt_k < 2 { 4u64 } else { opt_k },
             optimize_lock_wait_ms: opt_wait,
+            ttl_col: ttl_col,
+            ttl_seconds: ttl_secs,
         }
         let .Some(ccount) = r.u32_be() else { fail .CorruptWal { at: 0 } }
         let cols: Vec<str> = []
@@ -699,6 +705,8 @@ test "schemas.bin atomic persistence survives restart" {
             max_unoptimized_segments: 256,
             optimize_group_parts: 4,
             optimize_lock_wait_ms: 10000,
+            ttl_col: "",
+            ttl_seconds: 0,
         }
         let schemas: Vec<TableSchema> = [
             TableSchema {

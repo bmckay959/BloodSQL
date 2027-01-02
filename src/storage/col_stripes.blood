@@ -50,10 +50,10 @@ pub fn col_stripes_set_sync_all(
     c3: std.sync.Mutex<Vec<ColumnTable>>,
     mode: u8
 ) {
-    c0.with { mut cts => for i in 0..cts.len() { cts[i].buf_sync_mode = mode } }
-    c1.with { mut cts => for i in 0..cts.len() { cts[i].buf_sync_mode = mode } }
-    c2.with { mut cts => for i in 0..cts.len() { cts[i].buf_sync_mode = mode } }
-    c3.with { mut cts => for i in 0..cts.len() { cts[i].buf_sync_mode = mode } }
+    c0.with { mut cts => for i in 0..cts.len() { if !is_system_table_name(cts[i].name) { cts[i].buf_sync_mode = mode } } }
+    c1.with { mut cts => for i in 0..cts.len() { if !is_system_table_name(cts[i].name) { cts[i].buf_sync_mode = mode } } }
+    c2.with { mut cts => for i in 0..cts.len() { if !is_system_table_name(cts[i].name) { cts[i].buf_sync_mode = mode } } }
+    c3.with { mut cts => for i in 0..cts.len() { if !is_system_table_name(cts[i].name) { cts[i].buf_sync_mode = mode } } }
 }
 
 pub fn col_stripes_storage_rows(
@@ -100,6 +100,7 @@ priv fn stripe_storage_totals(bucket: std.sync.Mutex<Vec<ColumnTable>>) -> (u64,
         let loc_b: u64 = 0
         let rem_b: u64 = 0
         for i in 0..cts.len() {
+            if is_system_table_name(cts[i].name) { continue }
             let st = cts[i].stats()
             parts += st.part_count
             loc_b += st.local_bytes
@@ -1161,6 +1162,33 @@ pub fn col_stripes_set_config(
     else if slot == 1 { stripe_set_config(c1, want, cfg)? }
     else if slot == 2 { stripe_set_config(c2, want, cfg)? }
     else { stripe_set_config(c3, want, cfg)? }
+}
+
+priv fn stripe_get_config(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str) -> Option<ColumnarConfig> {
+    bucket.with { cts =>
+        for i in 0..cts.len() {
+            if std.text.ascii_lower_str(cts[i].name) == want {
+                break .Some(cts[i].config.clone())
+            }
+        } else {
+            .None
+        }
+    }
+}
+
+pub fn col_stripes_get_config(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str
+) -> Option<ColumnarConfig> {
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    if slot == 0 { stripe_get_config(c0, want) }
+    else if slot == 1 { stripe_get_config(c1, want) }
+    else if slot == 2 { stripe_get_config(c2, want) }
+    else { stripe_get_config(c3, want) }
 }
 
 priv fn stripe_drop_table(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str)

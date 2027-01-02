@@ -16,6 +16,7 @@ pub struct NodeMetrics {
     pub auto_unpinned_parts: u64,
     pub bg_optimize_runs: u64,
     pub bg_compact_runs: u64,
+    pub ttl_parts_dropped: u64,
 }
 
 pub fn NodeMetrics.zero() -> NodeMetrics {
@@ -28,6 +29,7 @@ pub fn NodeMetrics.zero() -> NodeMetrics {
         auto_unpinned_parts: 0,
         bg_optimize_runs: 0,
         bg_compact_runs: 0,
+        ttl_parts_dropped: 0,
     }
 }
 
@@ -96,6 +98,9 @@ pub fn format_prometheus_metrics(
         "# HELP bloodsql_bg_compact_runs_total Total background compact parts completed",
         "# TYPE bloodsql_bg_compact_runs_total counter",
         "bloodsql_bg_compact_runs_total{node=\"node$nid\"} ${m.bg_compact_runs}",
+        "# HELP bloodsql_ttl_parts_dropped_total Total expired segments dropped in O(1) by TTL retention",
+        "# TYPE bloodsql_ttl_parts_dropped_total counter",
+        "bloodsql_ttl_parts_dropped_total{node=\"node$nid\"} ${m.ttl_parts_dropped}",
         "",
     ]
     std.text.join(lines, "\n")
@@ -117,6 +122,7 @@ pub fn metrics_status_rows(m: NodeMetrics, raft: RaftState, obj: ObjectStoreStat
         SqlRow { values: ["auto_unpinned_parts", "${m.auto_unpinned_parts}"] },
         SqlRow { values: ["bg_optimize_runs", "${m.bg_optimize_runs}"] },
         SqlRow { values: ["bg_compact_runs", "${m.bg_compact_runs}"] },
+        SqlRow { values: ["ttl_parts_dropped", "${m.ttl_parts_dropped}"] },
     ]
 }
 
@@ -479,7 +485,13 @@ pub fn merge_column_stat_rows(all_rows: Vec<SqlRow>) -> Vec<SqlRow> {
 }
 
 /// Formats structured `SHOW CONFIG [FOR <table>]` rows covering node runtime settings and table configs.
-pub fn config_status_rows(m: LiveMeta, filter_table: Option<str>, obj_configured: bool) -> Vec<SqlRow> {
+pub fn config_status_rows(
+    m: LiveMeta,
+    filter_table: Option<str>,
+    obj_configured: bool,
+    sys_node_cfg: ColumnarConfig,
+    sys_table_cfg: ColumnarConfig
+) -> Vec<SqlRow> {
     let want_opt: Option<str> = match filter_table {
         .Some(t) => .Some(std.text.ascii_lower_str(t.trim()))
         .None => .None
@@ -492,6 +504,7 @@ pub fn config_status_rows(m: LiveMeta, filter_table: Option<str>, obj_configured
             .Witness => "Witness"
         }
         let sync_s = if m.sync_mode == 0 { "off" } else if m.sync_mode == 2 { "stable" } else { "on" }
+        let sys_days = sys_node_cfg.ttl_seconds / 86400
         out.push(SqlRow { values: ["node", "node_id", "node${m.node_id.raw}"] })
         out.push(SqlRow { values: ["node", "role", role_s] })
         out.push(SqlRow { values: ["node", "peer_addr", m.self_peer_addr.clone()] })
@@ -501,12 +514,25 @@ pub fn config_status_rows(m: LiveMeta, filter_table: Option<str>, obj_configured
         out.push(SqlRow { values: ["node", "max_local_disk_pct", "${m.max_local_disk_pct}"] })
         out.push(SqlRow { values: ["node", "bg_max_cpus", "${m.bg_max_cpus}"] })
         out.push(SqlRow { values: ["node", "bg_cpu_idle_max_pct", "${m.bg_cpu_idle_max_pct}"] })
+        out.push(SqlRow { values: ["node", "sys_metrics_ttl_days", "$sys_days"] })
         out.push(SqlRow { values: ["node", "metrics_port", "${m.metrics_port}"] })
         out.push(SqlRow { values: ["node", "auth_required", if m.rbac.auth_required { "true" } else { "false" }] })
         out.push(SqlRow { values: ["node", "object_store", if obj_configured { "configured" } else { "disabled" }] })
     }
-    for i in 0..m.schemas.len() {
-        let sc = m.schemas[i]
+    let all_schemas = m.schemas.clone()
+    if want_opt is .Some(w) {
+        if w == "sys_node_metrics" {
+            let sc = builtin_sys_node_metrics_schema()
+            sc.col_config = sys_node_cfg.clone()
+            all_schemas.push(sc)
+        } else if w == "sys_table_metrics" {
+            let sc = builtin_sys_table_metrics_schema()
+            sc.col_config = sys_table_cfg.clone()
+            all_schemas.push(sc)
+        }
+    }
+    for i in 0..all_schemas.len() {
+        let sc = all_schemas[i]
         if want_opt is .Some(w) && std.text.ascii_lower_str(sc.name) != w {
             continue
         }
@@ -550,6 +576,8 @@ pub fn config_status_rows(m: LiveMeta, filter_table: Option<str>, obj_configured
             out.push(SqlRow { values: [scope.clone(), "max_unoptimized_segments", "${cfg.max_unoptimized_segments}"] })
             out.push(SqlRow { values: [scope.clone(), "optimize_group_parts", "${cfg.optimize_group_parts}"] })
             out.push(SqlRow { values: [scope.clone(), "optimize_lock_wait_ms", "${cfg.optimize_lock_wait_ms}"] })
+            out.push(SqlRow { values: [scope.clone(), "ttl_col", cfg.ttl_col.clone()] })
+            out.push(SqlRow { values: [scope.clone(), "ttl_seconds", "${cfg.ttl_seconds}"] })
         }
     }
     out
@@ -777,7 +805,7 @@ test "P4.3 Observability (EXPLAIN, Prometheus /metrics), PITR Backup/Restore & L
             raft,
             1,
             2,
-            NodeMetrics { queries_total: 42, reads_total: 30, writes_total: 12, errors_total: 1, copy_rows_total: 1000, auto_unpinned_parts: 0, bg_optimize_runs: 0, bg_compact_runs: 0 },
+            NodeMetrics { queries_total: 42, reads_total: 30, writes_total: 12, errors_total: 1, copy_rows_total: 1000, auto_unpinned_parts: 0, bg_optimize_runs: 0, bg_compact_runs: 0, ttl_parts_dropped: 0 },
             ObjectStore.stats(),
         )
         assert (try prom.find("bloodsql_queries_total{node=\"node1\"} 42")).is_ok()

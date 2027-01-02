@@ -621,6 +621,7 @@ pub fn LiveNode.boot(
                 else { cv3.push(move tbl) }
             }
         }
+        open_builtin_sys_tables_into(data_dir, joined.assigned_id, role, mut cv0, mut cv1, mut cv2, mut cv3)?
         let raft_st = RaftState.new_follower(joined.assigned_id, NodeId { raw: 1 }, joined.catalog, joined.schemas)
         save_raft_state(data_dir, raft_st)?
         let rbac_st = load_rbac_file(data_dir)? ?? RbacState.open_trust()
@@ -694,6 +695,7 @@ pub fn LiveNode.boot(
             else { cv3.push(move tbl) }
         }
     }
+    open_builtin_sys_tables_into(data_dir, n1, NodeRole.PrimaryCapable, mut cv0, mut cv1, mut cv2, mut cv3)?
     let saved_raft_opt = load_raft_state(data_dir, n1)?
     let (init_cat, init_schemas, raft_seed): (CatalogState, Vec<TableSchema>, RaftState) = match saved_raft_opt {
         .Some(sr) => {

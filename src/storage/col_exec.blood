@@ -828,6 +828,58 @@ priv fn compile_filters(tbl: ColumnTable, filters: Vec<PredFilter>) -> Vec<Compi
     out
 }
 
+/// Zone-map guarantee check: returns `true` ONLY when every single row in `part` is
+/// mathematically guaranteed to satisfy ALL compiled `WHERE` filters (with zero NULL ambiguity).
+/// Enables O(1) whole-segment `DELETE` pruning without reading or decompressing `.bcol` columns!
+priv fn part_all_rows_match_compiled(part: ColumnPart, compiled: Vec<CompiledFilter>) -> bool {
+    if compiled.len() == 0 {
+        return false
+    }
+    let null_s = sql_null_sentinel()
+    for fi in 0..compiled.len() {
+        let cf = compiled[fi]
+        if cf.col_idx >= part.zones.len() {
+            return false
+        }
+        let z = part.zones[cf.col_idx]
+        if cf.is_int {
+            if z.min_i64 <= col_i64_null_sentinel() {
+                return false // Part may contain NULLs; fall back to row-level scan
+            }
+            let ok = match cf.op {
+                .Eq => z.min_i64 == cf.i64_val && z.max_i64 == cf.i64_val
+                .Ne => z.max_i64 < cf.i64_val || z.min_i64 > cf.i64_val
+                .Lt => z.max_i64 < cf.i64_val
+                .Le => z.max_i64 <= cf.i64_val
+                .Gt => z.min_i64 > cf.i64_val
+                .Ge => z.min_i64 >= cf.i64_val
+                _ => false
+            }
+            if !ok { return false }
+        } else {
+            if is_sql_null(z.min_str) || is_sql_null(z.max_str) {
+                return false
+            }
+            if !(std.bytes.cmp(std.bytes.of_str(z.min_str).view_of(), std.bytes.of_str(null_s).view_of()) is .Greater) {
+                return false
+            }
+            let min_cmp = std.bytes.cmp(std.bytes.of_str(z.min_str).view_of(), std.bytes.of_str(cf.str_val).view_of())
+            let max_cmp = std.bytes.cmp(std.bytes.of_str(z.max_str).view_of(), std.bytes.of_str(cf.str_val).view_of())
+            let ok = match cf.op {
+                .Eq => (min_cmp is .Equal) && (max_cmp is .Equal)
+                .Ne => (max_cmp is .Less) || (min_cmp is .Greater)
+                .Lt => max_cmp is .Less
+                .Le => !(max_cmp is .Greater)
+                .Gt => min_cmp is .Greater
+                .Ge => !(min_cmp is .Less)
+                _ => false
+            }
+            if !ok { return false }
+        }
+    }
+    true
+}
+
 @derive(Copy)
 pub struct AggAccum {
     pub count: u64,
@@ -2076,13 +2128,36 @@ pub fn ColumnTable.delete_rows(mut tbl: ColumnTable, filters: Vec<PredFilter>) -
     let compiled = compile_filters(tbl, filters)?
     let total_deleted: u64 = 0
     let dirty_del_buckets: Vec<u64> = []
+    let drop_part_ids: Vec<u64> = []
+    let drop_local: Vec<str> = []
+    let drop_remote: Vec<str> = []
+    let can_drop_whole = !(tbl.config.dedup_retention is .Soft) && compiled.len() > 0
+    let mirror_all = !(tbl.config.cold_tier is .None)
 
-    // 1. Mark matching live rows in immutable `.bcol` parts
+    // 1. Mark matching live rows in immutable `.bcol` parts (or O(1) whole-segment drop when Zone Maps guarantee 100% match!)
     for pi in 0..tbl.parts.len() {
         if tbl.parts[pi].live_count == 0 {
             continue
         }
         if compiled.len() > 0 && !part_may_match_filters(tbl, tbl.parts[pi], filters)? {
+            continue
+        }
+        if can_drop_whole && !tbl.optimizing_parts.contains(tbl.parts[pi].id) && part_all_rows_match_compiled(tbl.parts[pi], compiled) {
+            let p = tbl.parts[pi]
+            total_deleted += p.live_count
+            drop_part_ids.push(p.id)
+            let bid = part_manifest_bucket(p.id)
+            if !dirty_del_buckets.contains(bid) { dirty_del_buckets.push(bid) }
+            if p.tier is .Local { drop_local.push(p.path.clone()) }
+            if p.remote_synced || (p.tier is .Remote) { drop_remote.push(p.remote_key.clone()) }
+            if p.deleted_count > 0 {
+                drop_local.push(p.del_path.clone())
+                if mirror_all { drop_remote.push(col_del_remote_key(tbl.name, tbl.remote_scope, p.id)) }
+            }
+            if p.dedup_bloom_bits.len() > 0 {
+                drop_local.push(col_bloom_path(tbl.data_dir, tbl.name, p.id))
+                if mirror_all { drop_remote.push(col_bloom_remote_key(tbl.name, tbl.remote_scope, p.id)) }
+            }
             continue
         }
         for fi in 0..compiled.len() {
@@ -2208,10 +2283,25 @@ pub fn ColumnTable.delete_rows(mut tbl: ColumnTable, filters: Vec<PredFilter>) -
         sync_buf_wal(tbl)?
     }
 
+    if drop_part_ids.len() > 0 {
+        let kept_parts: Vec<ColumnPart> = []
+        for pi in 0..tbl.parts.len() {
+            if !drop_part_ids.contains(tbl.parts[pi].id) {
+                kept_parts.push(tbl.parts[pi].clone())
+            }
+        }
+        tbl.parts = kept_parts
+        let _ = tbl.refresh_backpressure()
+    }
+
     if total_deleted > 0 {
         tbl.rev += 1
         if dirty_del_buckets.len() > 0 {
             save_col_manifest_dirty(tbl, .Some(dirty_del_buckets))?
+        }
+        if drop_part_ids.len() > 0 {
+            let (rl, rr) = tbl.retire_obsolete_files(drop_local, drop_remote)
+            cleanup_obsolete_part_files(rl, rr)
         }
         maybe_auto_compact(mut tbl)?
     }
@@ -2552,8 +2642,9 @@ pub fn columnar_segment_rows(node_label: str, tables: Vec<ColumnTable>, filter_t
     let out: Vec<SqlRow> = []
     for ti in 0..tables.len() {
         let tbl = tables[ti]
-        if want_opt is .Some(w) && std.text.ascii_lower_str(tbl.name) != w {
-            continue
+        match want_opt {
+            .Some(w) => if std.text.ascii_lower_str(tbl.name) != w { continue }
+            .None => if is_system_table_name(tbl.name) { continue }
         }
         for pi in 0..tbl.parts.len() {
             let p = tbl.parts[pi]

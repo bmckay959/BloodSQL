@@ -186,6 +186,8 @@ pub struct ColumnarConfig {
     pub max_unoptimized_segments: u64,
     pub optimize_group_parts: u64,
     pub optimize_lock_wait_ms: u64,
+    pub ttl_col: str,
+    pub ttl_seconds: u64,
 }
 
 pub fn ColumnarConfig.default() -> ColumnarConfig {
@@ -212,6 +214,8 @@ pub fn ColumnarConfig.default() -> ColumnarConfig {
         max_unoptimized_segments: 256,
         optimize_group_parts: 4,
         optimize_lock_wait_ms: 10000,
+        ttl_col: "",
+        ttl_seconds: 0,
     }
 }
 
@@ -269,7 +273,16 @@ pub fn ColumnarConfig.summary(cfg: ColumnarConfig) -> str {
     } else {
         ",opt_bp=off,opt_k=${cfg.optimize_group_parts}"
     }
-    "part_rows=${cfg.part_rows},compact=${cfg.auto_compact_dead_pct}%,codec=$codec_s,cache=$cache_s,hot=$hot_s,tier=$tier_s,cons=$cons_s$sort_s$evict_s$prom_s$dedup_s$opt_s"
+    let ttl_s = if !cfg.ttl_col.is_empty() && cfg.ttl_seconds > 0 {
+        if cfg.ttl_seconds >= 86400 && (cfg.ttl_seconds % 86400) == 0 {
+            ",ttl=${cfg.ttl_col}:${cfg.ttl_seconds / 86400}d"
+        } else if cfg.ttl_seconds >= 3600 && (cfg.ttl_seconds % 3600) == 0 {
+            ",ttl=${cfg.ttl_col}:${cfg.ttl_seconds / 3600}h"
+        } else {
+            ",ttl=${cfg.ttl_col}:${cfg.ttl_seconds}s"
+        }
+    } else { "" }
+    "part_rows=${cfg.part_rows},compact=${cfg.auto_compact_dead_pct}%,codec=$codec_s,cache=$cache_s,hot=$hot_s,tier=$tier_s,cons=$cons_s$sort_s$evict_s$prom_s$dedup_s$opt_s$ttl_s"
 }
 
 /// Applies key=value options from `WITH (...)` or `ALTER TABLE ... SET (...)` with strict validation.
@@ -469,6 +482,23 @@ pub fn apply_columnar_options(base: ColumnarConfig, opts: Vec<WhereFilter>) -> C
                 fail .MalformedSql { msg: "optimize_lock_wait_ms must be between 0 and 60000" }
             }
             cfg.optimize_lock_wait_ms = n
+        } else if k == "ttl_col" || k == "retention_col" {
+            cfg.ttl_col = v_raw.clone()
+        } else if k == "ttl_seconds" || k == "retention_seconds" {
+            let n = std.num.parse_u64(v_raw) catch {
+                _ => fail .MalformedSql { msg: "invalid ttl_seconds value '$v_raw'" }
+            }
+            cfg.ttl_seconds = n
+        } else if k == "ttl_hours" || k == "retention_hours" {
+            let n = std.num.parse_u64(v_raw) catch {
+                _ => fail .MalformedSql { msg: "invalid ttl_hours value '$v_raw'" }
+            }
+            cfg.ttl_seconds = n * 3600
+        } else if k == "ttl_days" || k == "retention_days" {
+            let n = std.num.parse_u64(v_raw) catch {
+                _ => fail .MalformedSql { msg: "invalid ttl_days value '$v_raw'" }
+            }
+            cfg.ttl_seconds = n * 86400
         } else {
             fail .MalformedSql { msg: "unknown columnar option '$k'" }
         }

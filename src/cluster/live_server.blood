@@ -238,6 +238,40 @@ priv fn gather_live_tables_rows(
     merge_table_stat_rows(all_rows)
 }
 
+priv fn gather_live_system_tables_rows(
+    meta_lock: std.sync.Mutex<LiveMeta>,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    local_only: bool
+) -> Vec<SqlRow>
+    needs { std.sys.Fs, std.sys.Net, PeerAuth }
+{
+    let (self_id, self_role, cat) = meta_lock.with { m => (m.node_id, m.role, m.catalog.clone()) }
+    let sys_schemas = builtin_sys_schemas()
+    let all_rows = gather_local_tables_rows(self_id, cat, sys_schemas, c0, c1, c2, c3, b0, b1, b2, b3)
+    if local_only || (self_role is .ReadOnly) {
+        return all_rows
+    }
+    for ni in 0..cat.nodes.len() {
+        let n = cat.nodes[ni]
+        if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
+        let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+        if paddr_res is .Ok(paddr) {
+            let rep_res = try peer_exec_sql(paddr, "LOCAL SHOW SYSTEM TABLES")
+            if rep_res is .Ok(rep) && rep.ok {
+                for ri in 0..rep.rows.len() { all_rows.push(rep.rows[ri].clone()) }
+            }
+        }
+    }
+    merge_table_stat_rows(all_rows)
+}
+
 priv fn gather_local_columns_rows(
     self_id: NodeId,
     cat: CatalogState,
@@ -258,9 +292,15 @@ priv fn gather_local_columns_rows(
         .Some(t) => .Some(std.text.ascii_lower_str(t.trim()))
         .None => .None
     }
+    let eff_schemas = schemas.clone()
+    if want_opt is .Some(w) {
+        if find_builtin_sys_schema(w) is .Some(ssc) {
+            eff_schemas.push(ssc)
+        }
+    }
     let out: Vec<SqlRow> = []
-    for i in 0..schemas.len() {
-        let sc = schemas[i]
+    for i in 0..eff_schemas.len() {
+        let sc = eff_schemas[i]
         if want_opt is .Some(w) && std.text.ascii_lower_str(sc.name) != w { continue }
         if sc.engine is .Columnar {
             let crows = col_stripes_column_rows(c0, c1, c2, c3, sc.name)
@@ -1058,7 +1098,9 @@ priv fn handle_live_peer_req(
                 }), false)
             } else if lshow == "show config" || lshow.starts_with("show config ") {
                 let ft = parse_show_target_table(sql_clean, 11)
-                let rows = meta_lock.with { m => config_status_rows(m, ft, ObjectStore.is_configured()) }
+                let snc = col_stripes_get_config(c0, c1, c2, c3, "sys_node_metrics") ?? default_sys_node_metrics_config()
+                let stc = col_stripes_get_config(c0, c1, c2, c3, "sys_table_metrics") ?? default_sys_table_metrics_config()
+                let rows = meta_lock.with { m => config_status_rows(m, ft, ObjectStore.is_configured(), snc, stc) }
                 return (encode_sql_reply(RemoteSqlReply {
                     ok: true,
                     message: "SELECT ${rows.len()}",
@@ -1067,6 +1109,14 @@ priv fn handle_live_peer_req(
                 }), false)
             } else if lshow == "show tables" {
                 let rows = gather_live_tables_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, local_only)
+                return (encode_sql_reply(RemoteSqlReply {
+                    ok: true,
+                    message: "SELECT ${rows.len()}",
+                    columns: ["table", "engine", "shard_by", "columns", "live_rows", "dead_rows", "segments", "local_bytes", "remote_bytes", "disk_bytes", "raw_bytes", "ratio", "savings_pct", "indexes", "overlapping_parts", "dirty_dedup_parts", "optimizing_parts", "active_readers", "pending_gc_files", "backpressure", "local_parts", "remote_parts"],
+                    rows: rows,
+                }), false)
+            } else if lshow == "show system tables" {
+                let rows = gather_live_system_tables_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, local_only)
                 return (encode_sql_reply(RemoteSqlReply {
                     ok: true,
                     message: "SELECT ${rows.len()}",
@@ -1428,11 +1478,17 @@ priv fn live_pg_conn(
                 continue
             } else if lower_show == "show config" || lower_show.starts_with("show config ") {
                 let ft = parse_show_target_table(sql_clean, 11)
-                let rows = meta_lock.with { m => config_status_rows(m, ft, ObjectStore.is_configured()) }
+                let snc = col_stripes_get_config(c0, c1, c2, c3, "sys_node_metrics") ?? default_sys_node_metrics_config()
+                let stc = col_stripes_get_config(c0, c1, c2, c3, "sys_table_metrics") ?? default_sys_table_metrics_config()
+                let rows = meta_lock.with { m => config_status_rows(m, ft, ObjectStore.is_configured(), snc, stc) }
                 send_rows_and_ready(fd, ["scope", "key", "value"], rows)?
                 continue
             } else if lower_show == "show tables" {
                 let rows = gather_live_tables_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, false)
+                send_rows_and_ready(fd, ["table", "engine", "shard_by", "columns", "live_rows", "dead_rows", "segments", "local_bytes", "remote_bytes", "disk_bytes", "raw_bytes", "ratio", "savings_pct", "indexes", "overlapping_parts", "dirty_dedup_parts", "optimizing_parts", "active_readers", "pending_gc_files", "backpressure", "local_parts", "remote_parts"], rows)?
+                continue
+            } else if lower_show == "show system tables" {
+                let rows = gather_live_system_tables_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, false)
                 send_rows_and_ready(fd, ["table", "engine", "shard_by", "columns", "live_rows", "dead_rows", "segments", "local_bytes", "remote_bytes", "disk_bytes", "raw_bytes", "ratio", "savings_pct", "indexes", "overlapping_parts", "dirty_dedup_parts", "optimizing_parts", "active_readers", "pending_gc_files", "backpressure", "local_parts", "remote_parts"], rows)?
                 continue
             } else if lower_show == "show columns" || lower_show.starts_with("show columns ") {
@@ -1914,10 +1970,12 @@ priv fn live_wal_tailer(
     }
 }
 
-/// Dedicated CPU-budgeted background maintenance loop (`COMPACT` + `OPTIMIZE`):
+/// Dedicated CPU-budgeted background maintenance loop (`COMPACT` + `OPTIMIZE` + O(1) TTL + 10s telemetry):
 ///   - Runs on its own task so WAL tailing and Pipe polling NEVER stutter!
 ///   - Strictly obeys `bg_max_cpus` (0 disables) and yields whenever process CPU % exceeds `bg_cpu_idle_max_pct`
 ///     so background tasks NEVER starve user queries!
+///   - Records 10-second local telemetry directly into `sys_node_metrics` & `sys_table_metrics` (0 fsyncs)
+///     and expires aged `.bcol` segments in O(1) via `ttl_col` Zone Maps!
 priv fn live_bg_maintenance_loop(
     stop: std.sync.Atomic<bool>,
     meta_lock: std.sync.Mutex<LiveMeta>,
@@ -1926,23 +1984,44 @@ priv fn live_bg_maintenance_loop(
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>
 )
-    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, ObjectStore }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ObjectStore }
 {
     let ticks: u64 = 0
+    let sample_cycle: u64 = 0
+    let boot_sampled = false
+    let sampler = SysMetricsSamplerState.new()
     while !stop.load(std.sync.Ordering.Acquire) {
         let sleep_res = try std.tasks.sleep(std.time.millis(500))
         if sleep_res is .Err(_) { return }
         if stop.load(std.sync.Ordering.Acquire) { return }
         ticks += 1
+        if !boot_sampled && ticks >= 2 {
+            boot_sampled = true
+            let now_boot_s = std.time.wall_ns() / 1000000000
+            sample_local_sys_metrics_tick(meta_lock, c0, c1, c2, c3, mut sampler, now_boot_s)
+        }
         let bp_now = (ticks % 2) == 0 && col_stripes_has_backpressure(c0, c1, c2, c3)
         if !bp_now && ticks < 10 {
             continue // every 5s normally, every 1s when Pipe backpressure is active!
         }
-        if ticks >= 10 {
+        let full_5s_tick = ticks >= 10
+        if full_5s_tick {
             ticks = 0
         }
         // Always drain any unpinned deferred GC files from completed snapshots (negligible overhead)
         let _ = col_stripes_gc_drain_tick(c0, c1, c2, c3)
+        if full_5s_tick {
+            let now_s = std.time.wall_ns() / 1000000000
+            let ttl_dropped = col_stripes_ttl_expire_tick(c0, c1, c2, c3, now_s)
+            if ttl_dropped > 0 {
+                meta_lock.with { mut m => m.metrics.ttl_parts_dropped += ttl_dropped }
+            }
+            sample_cycle += 1
+            if sample_cycle >= 2 {
+                sample_cycle = 0
+                sample_local_sys_metrics_tick(meta_lock, c0, c1, c2, c3, mut sampler, now_s)
+            }
+        }
         let (role, max_cpus, idle_max_pct) = meta_lock.with { m =>
             (m.role, m.bg_max_cpus, m.bg_cpu_idle_max_pct)
         }

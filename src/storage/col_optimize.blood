@@ -919,6 +919,112 @@ pub fn col_stripes_gc_drain_tick(
     tot
 }
 
+/// O(1) Whole-Segment TTL Expiration: drops any `.bcol` segment whose `ttl_col` Zone Map `max_i64`
+/// is strictly older than `now_s - ttl_seconds` (auto-handles both Unix seconds and Unix milliseconds!).
+/// Zero decompression, zero `.del` masks, and deferred-GC safe for concurrent in-flight readers!
+pub fn ColumnTable.expire_ttl_parts(mut tbl: ColumnTable, now_s: i64) -> (u64, Vec<str>, Vec<str>)
+    needs { std.sys.Fs, ObjectStore }
+{
+    if tbl.config.ttl_seconds == 0 || tbl.config.ttl_col.trim().is_empty() || tbl.parts.len() == 0 {
+        return (0, [], [])
+    }
+    let .Some(ts_idx) = col_idx_by_name(tbl.columns, tbl.config.ttl_col.trim()) else {
+        return (0, [], [])
+    }
+    if !(tbl.col_types[ts_idx] is .Int64) {
+        return (0, [], [])
+    }
+    let cutoff_s = now_s - tbl.config.ttl_seconds.to_i64()
+    let cutoff_ms = cutoff_s * 1000
+    let mirror = !(tbl.config.cold_tier is .None)
+    let kept: Vec<ColumnPart> = []
+    let dirty_buckets: Vec<u64> = []
+    let dl: Vec<str> = []
+    let dr: Vec<str> = []
+    let dropped: u64 = 0
+
+    for pi in 0..tbl.parts.len() {
+        let p = tbl.parts[pi]
+        let expired = if !tbl.optimizing_parts.contains(p.id) && ts_idx < p.zones.len() {
+            let z = p.zones[ts_idx]
+            if z.max_i64 == col_i64_null_sentinel() {
+                false
+            } else if z.max_i64 >= 10000000000i64 {
+                z.max_i64 < cutoff_ms
+            } else {
+                z.max_i64 < cutoff_s
+            }
+        } else {
+            false
+        }
+        if expired {
+            dropped += 1
+            let bid = part_manifest_bucket(p.id)
+            if !dirty_buckets.contains(bid) { dirty_buckets.push(bid) }
+            if p.tier is .Local { dl.push(p.path.clone()) }
+            if p.remote_synced || (p.tier is .Remote) { dr.push(p.remote_key.clone()) }
+            if p.deleted_count > 0 {
+                dl.push(p.del_path.clone())
+                if mirror { dr.push(col_del_remote_key(tbl.name, tbl.remote_scope, p.id)) }
+            }
+            if p.dedup_bloom_bits.len() > 0 {
+                dl.push(col_bloom_path(tbl.data_dir, tbl.name, p.id))
+                if mirror { dr.push(col_bloom_remote_key(tbl.name, tbl.remote_scope, p.id)) }
+            }
+        } else {
+            kept.push(p.clone())
+        }
+    }
+    if dropped == 0 {
+        return (0, [], [])
+    }
+    tbl.parts = kept
+    tbl.rev += 1
+    let _ = tbl.refresh_backpressure()
+    let mr = try save_col_manifest_dirty(tbl, .Some(dirty_buckets))
+    if mr is .Err(e) { let _ = e }
+    let (rl, rr) = tbl.retire_obsolete_files(dl, dr)
+    (dropped, rl, rr)
+}
+
+priv fn stripe_ttl_expire(bucket: std.sync.Mutex<Vec<ColumnTable>>, now_s: i64) -> (u64, Vec<str>, Vec<str>)
+    needs { std.sys.Fs, ObjectStore }
+{
+    bucket.with { mut cts =>
+        let tot: u64 = 0
+        let rl: Vec<str> = []
+        let rr: Vec<str> = []
+        for i in 0..cts.len() {
+            let (d, l, r) = cts[i].expire_ttl_parts(now_s)
+            tot += d
+            for li in 0..l.len() { rl.push(l[li].clone()) }
+            for ri in 0..r.len() { rr.push(r[ri].clone()) }
+        }
+        (tot, rl, rr)
+    }
+}
+
+/// Runs O(1) whole-segment TTL expiration across all 4 columnar stripes, unlinking expired files off-lock.
+pub fn col_stripes_ttl_expire_tick(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    now_s: i64
+) -> u64
+    needs { std.sys.Fs, ObjectStore }
+{
+    let (d0, l0, r0) = stripe_ttl_expire(c0, now_s)
+    let (d1, l1, r1) = stripe_ttl_expire(c1, now_s)
+    let (d2, l2, r2) = stripe_ttl_expire(c2, now_s)
+    let (d3, l3, r3) = stripe_ttl_expire(c3, now_s)
+    cleanup_obsolete_part_files(l0, r0)
+    cleanup_obsolete_part_files(l1, r1)
+    cleanup_obsolete_part_files(l2, r2)
+    cleanup_obsolete_part_files(l3, r3)
+    d0 + d1 + d2 + d3
+}
+
 /// Cleans up newly written orphan files if a CAS swap aborted due to concurrent mutation.
 priv fn cleanup_aborted_new_parts(tbl_meta: ColumnTable, new_parts: Vec<ColumnPart>)
     needs { std.sys.Fs, ObjectStore }
