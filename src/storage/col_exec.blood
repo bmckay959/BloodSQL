@@ -239,31 +239,10 @@ priv fn encode_and_write_buf_part(mut tbl: ColumnTable, part_id: u64) -> (Column
     for c in 0..tbl.columns.len() {
         match tbl.col_types[c] {
             .Int64 => {
-                let (comp, raw_b, min_v, max_v, sum_v) = encode_int64_column(tbl.buf_ints[c], codec)
-                let del_sum_v: i64 = 0
-                if intra_del_cnt > 0 {
-                    for r in 0..intra_losers.len() {
-                        if intra_losers[r] {
-                            let iv = tbl.buf_ints[c][r]
-                            if iv != col_i64_null_sentinel() { del_sum_v += iv }
-                        }
-                    }
-                }
+                let (comp, raw_b) = encode_int64_column(tbl.buf_ints[c], codec)
+                let stats = if intra_del_cnt > 0 { IntZoneStats.from_values(tbl.buf_ints[c], intra_losers) } else { IntZoneStats.from_values(tbl.buf_ints[c], []) }
                 total_raw += raw_b
-                zones.push(ColZoneMeta {
-                    col_type: ColType.Int64,
-                    codec: codec,
-                    offset: 0,
-                    comp_len: comp.len(),
-                    raw_len: raw_b,
-                    min_i64: min_v,
-                    max_i64: max_v,
-                    live_sum_i64: sum_v - del_sum_v,
-                    deleted_sum_i64: del_sum_v,
-                    min_str: "",
-                    max_str: "",
-                    distinct_count: 0,
-                })
+                zones.push(stats.to_zone(codec, comp.len(), raw_b))
                 col_blobs.push(comp)
                 if eager_cache {
                     cached_ints.push(tbl.buf_ints[c].clone())
@@ -696,7 +675,7 @@ priv fn col_idx_by_name(columns: Vec<str>, name: str) -> Option<u64> {
 }
 
 priv fn cmp_i64_op(v: i64, op: CmpOp, target: i64, raw_str: str) -> bool {
-    let is_null = v == col_i64_null_sentinel()
+    let is_null = is_col_i64_null(v)
     match op {
         .IsNull => is_null
         .IsNotNull => !is_null
@@ -750,6 +729,7 @@ priv fn part_may_match_filters(tbl: ColumnTable, part: ColumnPart, filters: Vec<
                 let target = std.num.parse_i64(f.val) catch {
                     _ => fail .MalformedSql { msg: "invalid integer predicate '${f.val}'" }
                 }
+                if z.has_i64_nulls() { continue }
                 match f.op {
                     .Eq => if target < z.min_i64 || target > z.max_i64 { return false }
                     .Gt => if z.max_i64 <= target { return false }
@@ -843,7 +823,7 @@ priv fn part_all_rows_match_compiled(part: ColumnPart, compiled: Vec<CompiledFil
         }
         let z = part.zones[cf.col_idx]
         if cf.is_int {
-            if z.min_i64 <= col_i64_null_sentinel() {
+            if z.has_i64_nulls() {
                 return false // Part may contain NULLs; fall back to row-level scan
             }
             let ok = match cf.op {
@@ -880,35 +860,6 @@ priv fn part_all_rows_match_compiled(part: ColumnPart, compiled: Vec<CompiledFil
     true
 }
 
-@derive(Copy)
-pub struct AggAccum {
-    pub count: u64,
-    pub sum: i64,
-    pub min_v: i64,
-    pub max_v: i64,
-}
-
-pub fn AggAccum.empty() -> AggAccum {
-    AggAccum { count: 0, sum: 0, min_v: 9223372036854775807, max_v: -9223372036854775807 }
-}
-
-pub fn AggAccum.add(mut a: AggAccum, v: i64) {
-    a.count += 1
-    a.sum += v
-    if v < a.min_v { a.min_v = v }
-    if v > a.max_v { a.max_v = v }
-}
-
-pub fn AggAccum.merge(mut a: AggAccum, b: AggAccum) {
-    if b.count == 0 {
-        return
-    }
-    a.count += b.count
-    a.sum += b.sum
-    if b.min_v < a.min_v { a.min_v = b.min_v }
-    if b.max_v > a.max_v { a.max_v = b.max_v }
-}
-
 pub struct PartialAggGroup {
     pub key: str,
     pub accs: Vec<AggAccum>,
@@ -922,7 +873,7 @@ pub struct PartialAggResult {
 
 /// Merges partial aggregate states from 1..N sharded nodes into exact global SQL rows
 /// (`COUNT`/`SUM`/`MIN`/`MAX`/`AVG` + `GROUP BY`).
-pub fn merge_partial_aggregates(partials: Vec<PartialAggResult>, aggs: Vec<AggExpr>) -> (Vec<str>, Vec<SqlRow>) {
+pub fn merge_partial_aggregates(partials: Vec<PartialAggResult>, aggs: Vec<AggExpr>) -> (Vec<str>, Vec<SqlRow>) fails { DbError } {
     if partials.len() == 0 {
         let headers: Vec<str> = []
         for ai in 0..aggs.len() { headers.push(aggs[ai].label.clone()) }
@@ -945,7 +896,7 @@ pub fn merge_partial_aggregates(partials: Vec<PartialAggResult>, aggs: Vec<AggEx
         }
         let vals: Vec<str> = []
         for ai in 0..aggs.len() {
-            vals.push(format_agg_value(aggs[ai].kind, merged[ai]))
+            vals.push(format_agg_value(aggs[ai].kind, merged[ai])?)
         }
         return (headers, [SqlRow { values: vals }])
     }
@@ -980,12 +931,14 @@ pub fn merge_partial_aggregates(partials: Vec<PartialAggResult>, aggs: Vec<AggEx
     for g in 0..gkeys.len() {
         let vals: Vec<str> = [gkeys[g].clone()]
         for ai in 0..aggs.len() {
-            vals.push(format_agg_value(aggs[ai].kind, gaccs[g][ai]))
+            vals.push(format_agg_value(aggs[ai].kind, gaccs[g][ai])?)
         }
         out_rows.push(SqlRow { values: vals })
     }
     (headers, out_rows)
 }
+
+priv fn wide_sum_flag() -> u64 { 9223372036854775808 }
 
 pub fn encode_partial_agg_result(res: PartialAggResult) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
@@ -1004,10 +957,13 @@ pub fn encode_partial_agg_result(res: PartialAggResult) -> Vec<u8> {
         b.push_u32_be(g.accs.len().to_u32())
         for ai in 0..g.accs.len() {
             let a = g.accs[ai]
-            b.push_u64_be(a.count)
-            b.push_u64_be(a.sum.to_u64())
+            // The top bit of `count` flags an out-of-range sum, whose carry word follows.
+            let wide = !a.sum.fits_i64()
+            b.push_u64_be(if wide { a.count | wide_sum_flag() } else { a.count })
+            b.push_u64_be(a.sum.low.to_u64())
             b.push_u64_be(a.min_v.to_u64())
             b.push_u64_be(a.max_v.to_u64())
+            if wide { b.push_u64_be(a.sum.carry.to_u64()) }
         }
     }
     std.bytes.Bytes.into_vec(move b)
@@ -1034,9 +990,13 @@ pub fn decode_partial_agg_result(raw: [u8]) -> PartialAggResult fails { DbError 
             let .Some(sum_u) = r.u64_be() else { fail .CorruptWal { at: 0 } }
             let .Some(min_u) = r.u64_be() else { fail .CorruptWal { at: 0 } }
             let .Some(max_u) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+            let carry: i64 = if (cnt & wide_sum_flag()) != 0 {
+                let .Some(carry_u) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+                carry_u.to_i64()
+            } else { 0 }
             accs.push(AggAccum {
-                count: cnt,
-                sum: sum_u.to_i64(),
+                count: cnt & (wide_sum_flag() - 1),
+                sum: WideSum { low: sum_u.to_i64(), carry },
                 min_v: min_u.to_i64(),
                 max_v: max_u.to_i64(),
             })
@@ -1046,22 +1006,17 @@ pub fn decode_partial_agg_result(raw: [u8]) -> PartialAggResult fails { DbError 
     PartialAggResult { headers: headers, has_group_by: gb_b != 0, groups: groups }
 }
 
-priv fn format_agg_value(kind: AggKind, acc: AggAccum) -> str {
+priv fn format_agg_value(kind: AggKind, acc: AggAccum) -> str fails { DbError } {
     match kind {
         .CountAll => "${acc.count}"
-        .Sum => "${acc.sum}"
+        .Sum => "${acc.checked_sum()?}"
         .Min => if acc.count == 0 { "NULL" } else { "${acc.min_v}" }
         .Max => if acc.count == 0 { "NULL" } else { "${acc.max_v}" }
         .Avg => {
             if acc.count == 0 {
                 "NULL"
             } else {
-                // Fixed 2-decimal integer arithmetic (fast & exact without float formatting drift)
-                let scaled = (acc.sum * 100) / acc.count.to_i64()
-                let whole = scaled / 100
-                let frac_raw = scaled % 100
-                let frac = if frac_raw < 0 { -frac_raw } else { frac_raw }
-                if frac < 10 { "$whole.0$frac" } else { "$whole.$frac" }
+                acc.sum.avg_fixed2(acc.count)
             }
         }
     }
@@ -1161,7 +1116,7 @@ priv fn part_all_rows_match_filters_core(part: ColumnPart, compiled: Vec<Compile
         }
         let z = part.zones[cf.col_idx]
         if cf.is_int {
-            if z.min_i64 == col_i64_null_sentinel() {
+            if z.has_i64_nulls() {
                 return false
             }
             let ok = match cf.op {
@@ -1176,6 +1131,10 @@ priv fn part_all_rows_match_filters_core(part: ColumnPart, compiled: Vec<Compile
             if !ok { return false }
         } else {
             if z.distinct_count == 0 {
+                return false
+            }
+            // NULLs never match a comparison, so a range that could hold them proves nothing.
+            if !(std.bytes.cmp(std.bytes.of_str(z.min_str).view_of(), std.bytes.of_str(sql_null_sentinel()).view_of()) is .Greater) {
                 return false
             }
             let min_b = std.bytes.of_str(z.min_str)
@@ -1193,6 +1152,16 @@ priv fn part_all_rows_match_filters_core(part: ColumnPart, compiled: Vec<Compile
                 _ => false
             }
             if !ok { return false }
+        }
+    }
+    true
+}
+
+/// Returns `false` when any aggregated column's zone holds NULLs or an out-of-range sum.
+priv fn part_zones_can_aggregate(part: ColumnPart, aggs: Vec<AggExpr>, agg_cols: Vec<u64>) -> bool {
+    for ai in 0..aggs.len() {
+        if !(aggs[ai].kind is .CountAll) && !part.zones[agg_cols[ai]].can_aggregate_i64() {
+            return false
         }
     }
     true
@@ -1218,7 +1187,7 @@ priv fn part_single_group_key(tbl: ColumnTable, part: ColumnPart, gb_idx: u64) -
     }
     let z = part.zones[gb_idx]
     if tbl.col_types[gb_idx] is .Int64 {
-        if z.min_i64 != col_i64_null_sentinel() && z.min_i64 == z.max_i64 {
+        if !z.has_i64_nulls() && z.min_i64 == z.max_i64 {
             return .Some("${z.min_i64}")
         }
         return .None
@@ -1265,6 +1234,7 @@ pub fn ColumnTable.exec_partial_aggregate_opts(
             let shadow_opt = shadows.lookup(pi)
             let can_zm = shadow_opt.is_none()
                 && part_all_rows_match_filters_core(tbl.parts[pi], compiled)
+                && part_zones_can_aggregate(tbl.parts[pi], aggs, agg_cols)
                 && (include_soft_deletes || tbl.parts[pi].deleted_count == 0 || can_zone_with_del)
             if can_zm {
                 // O(1) whole-segment Zone-Map metadata pushdown — works EVEN WITH SOFT DELETES for COUNT/SUM/AVG!
@@ -1289,12 +1259,7 @@ pub fn ColumnTable.exec_partial_aggregate_opts(
                     if aggs[ai].kind is .CountAll {
                         accs[ai].count += eff_rows
                     } else {
-                        let z = p_zm.zones[agg_cols[ai]]
-                        let eff_sum = if include_soft_deletes { z.total_sum_i64() } else { z.live_sum_i64 }
-                        accs[ai].count += eff_rows
-                        accs[ai].sum += eff_sum
-                        if z.min_i64 < accs[ai].min_v { accs[ai].min_v = z.min_i64 }
-                        if z.max_i64 > accs[ai].max_v { accs[ai].max_v = z.max_i64 }
+                        p_zm.zones[agg_cols[ai]].accumulate_i64(mut accs[ai], eff_rows, include_soft_deletes)
                     }
                 }
                 continue
@@ -1386,7 +1351,7 @@ pub fn ColumnTable.exec_partial_aggregate_opts(
                         if aggs[ai].kind is .CountAll {
                             accs[ai].count += 1
                         } else {
-                            accs[ai].add(part.int_cols[agg_cols[ai]][row])
+                            accs[ai].add_col_i64(part.int_cols[agg_cols[ai]][row])
                         }
                     }
                 }
@@ -1429,7 +1394,7 @@ pub fn ColumnTable.exec_partial_aggregate_opts(
                     if aggs[ai].kind is .CountAll {
                         accs[ai].count += 1
                     } else {
-                        accs[ai].add(tbl.buf_ints[agg_cols[ai]][row])
+                        accs[ai].add_col_i64(tbl.buf_ints[agg_cols[ai]][row])
                     }
                 }
             }
@@ -1472,6 +1437,7 @@ pub fn ColumnTable.exec_partial_aggregate_opts(
         // O(1) whole-segment GROUP BY pushdown: works EVEN WITH SOFT DELETES for COUNT/SUM/AVG!
         if shadow_opt_gb.is_none()
             && part_all_rows_match_filters_core(tbl.parts[pi], compiled)
+            && part_zones_can_aggregate(tbl.parts[pi], aggs, agg_cols)
             && (include_soft_deletes || tbl.parts[pi].deleted_count == 0 || can_zone_with_del)
         {
             if part_single_group_key(tbl, tbl.parts[pi], gb_idx) is .Some(gkey) {
@@ -1496,12 +1462,7 @@ pub fn ColumnTable.exec_partial_aggregate_opts(
                         if aggs[ai].kind is .CountAll {
                             group_accs[gslot][ai].count += eff_rows
                         } else {
-                            let z = p_gb.zones[agg_cols[ai]]
-                            let eff_sum = if include_soft_deletes { z.total_sum_i64() } else { z.live_sum_i64 }
-                            group_accs[gslot][ai].count += eff_rows
-                            group_accs[gslot][ai].sum += eff_sum
-                            if z.min_i64 < group_accs[gslot][ai].min_v { group_accs[gslot][ai].min_v = z.min_i64 }
-                            if z.max_i64 > group_accs[gslot][ai].max_v { group_accs[gslot][ai].max_v = z.max_i64 }
+                            p_gb.zones[agg_cols[ai]].accumulate_i64(mut group_accs[gslot][ai], eff_rows, include_soft_deletes)
                         }
                     }
                 }
@@ -1597,7 +1558,7 @@ pub fn ColumnTable.exec_partial_aggregate_opts(
                         if aggs[ai].kind is .CountAll {
                             local_accs[g][ai].count += 1
                         } else {
-                            local_accs[g][ai].add(part.int_cols[agg_cols[ai]][row])
+                            local_accs[g][ai].add_col_i64(part.int_cols[agg_cols[ai]][row])
                         }
                     }
                 }
@@ -1620,11 +1581,7 @@ pub fn ColumnTable.exec_partial_aggregate_opts(
                     }
                 }
                 for ai in 0..aggs.len() {
-                    let la = local_accs[g][ai]
-                    group_accs[gslot][ai].count += la.count
-                    group_accs[gslot][ai].sum += la.sum
-                    if la.min_v < group_accs[gslot][ai].min_v { group_accs[gslot][ai].min_v = la.min_v }
-                    if la.max_v > group_accs[gslot][ai].max_v { group_accs[gslot][ai].max_v = la.max_v }
+                    group_accs[gslot][ai].merge(local_accs[g][ai])
                 }
             }
         } else {
@@ -1653,7 +1610,7 @@ pub fn ColumnTable.exec_partial_aggregate_opts(
                     true
                 }
                 if matched {
-                    let gkey = "${part.int_cols[gb_idx][row]}"
+                    let gkey = col_i64_to_cell(part.int_cols[gb_idx][row])
                     let gslot = match group_map.lookup(gkey) {
                         .Some(s) => s
                         .None => {
@@ -1670,7 +1627,7 @@ pub fn ColumnTable.exec_partial_aggregate_opts(
                         if aggs[ai].kind is .CountAll {
                             group_accs[gslot][ai].count += 1
                         } else {
-                            group_accs[gslot][ai].add(part.int_cols[agg_cols[ai]][row])
+                            group_accs[gslot][ai].add_col_i64(part.int_cols[agg_cols[ai]][row])
                         }
                     }
                 }
@@ -1711,7 +1668,7 @@ pub fn ColumnTable.exec_partial_aggregate_opts(
         }
         if matched {
             let gkey = if tbl.col_types[gb_idx] is .Int64 {
-                "${tbl.buf_ints[gb_idx][row]}"
+                col_i64_to_cell(tbl.buf_ints[gb_idx][row])
             } else {
                 tbl.buf_strs[gb_idx][row].clone()
             }
@@ -1731,7 +1688,7 @@ pub fn ColumnTable.exec_partial_aggregate_opts(
                 if aggs[ai].kind is .CountAll {
                     group_accs[gslot][ai].count += 1
                 } else {
-                    group_accs[gslot][ai].add(tbl.buf_ints[agg_cols[ai]][row])
+                    group_accs[gslot][ai].add_col_i64(tbl.buf_ints[agg_cols[ai]][row])
                 }
             }
         }
@@ -1947,7 +1904,7 @@ pub fn ColumnTable.exec_aggregate_opts(
     fails { DbError }
 {
     let partial = tbl.exec_partial_aggregate_opts(aggs, filters, group_by, include_soft_deletes)?
-    merge_partial_aggregates([partial], aggs)
+    merge_partial_aggregates([partial], aggs)?
 }
 
 /// Scans rows from a columnar table with optional predicates, LIMIT, and `include_soft_deletes` audit mode!
@@ -2024,7 +1981,7 @@ pub fn ColumnTable.select_rows_opts(
                 for c in 0..tbl.columns.len() {
                     if tbl.col_types[c] is .Int64 {
                         let iv = part.int_cols[c][row]
-                        vals.push(if iv == col_i64_null_sentinel() { sql_null_sentinel() } else { "$iv" })
+                        vals.push(col_i64_to_cell(iv))
                     } else {
                         let did = part.dict_cols[c].ids[row].to_u64()
                         vals.push(part.dict_cols[c].dict[did].clone())
@@ -2071,7 +2028,7 @@ pub fn ColumnTable.select_rows_opts(
             for c in 0..tbl.columns.len() {
                 if tbl.col_types[c] is .Int64 {
                     let iv = tbl.buf_ints[c][row]
-                    vals.push(if iv == col_i64_null_sentinel() { sql_null_sentinel() } else { "$iv" })
+                    vals.push(col_i64_to_cell(iv))
                 } else {
                     vals.push(tbl.buf_strs[c][row].clone())
                 }
@@ -2200,10 +2157,7 @@ pub fn ColumnTable.delete_rows(mut tbl: ColumnTable, filters: Vec<PredFilter>) -
                     ensure_part_column_loaded(mut tbl.parts[pi], c, ColType.Int64)?
                     for di in 0..newly_del_rows.len() {
                         let iv = tbl.parts[pi].int_cols[c][newly_del_rows[di]]
-                        if iv != col_i64_null_sentinel() {
-                            tbl.parts[pi].zones[c].live_sum_i64 -= iv
-                            tbl.parts[pi].zones[c].deleted_sum_i64 += iv
-                        }
+                        tbl.parts[pi].zones[c].transfer_to_deleted(iv)
                     }
                 }
             }
@@ -2416,7 +2370,7 @@ pub fn ColumnTable.update_rows(
                 let vals: Vec<str> = []
                 for c in 0..tbl.columns.len() {
                     if tbl.col_types[c] is .Int64 {
-                        vals.push("${tbl.parts[pi].int_cols[c][row]}")
+                        vals.push(col_i64_to_cell(tbl.parts[pi].int_cols[c][row]))
                     } else {
                         let did = tbl.parts[pi].dict_cols[c].ids[row].to_u64()
                         vals.push(tbl.parts[pi].dict_cols[c].dict[did].clone())
@@ -2432,10 +2386,7 @@ pub fn ColumnTable.update_rows(
                 for c in 0..tbl.columns.len() {
                     if tbl.col_types[c] is .Int64 {
                         let iv = tbl.parts[pi].int_cols[c][row]
-                        if iv != col_i64_null_sentinel() {
-                            tbl.parts[pi].zones[c].live_sum_i64 -= iv
-                            tbl.parts[pi].zones[c].deleted_sum_i64 += iv
-                        }
+                        tbl.parts[pi].zones[c].transfer_to_deleted(iv)
                     }
                 }
             }
@@ -2481,7 +2432,7 @@ pub fn ColumnTable.update_rows(
             for c in 0..tbl.columns.len() {
                 if tbl.col_types[c] is .Int64 {
                     let iv = tbl.buf_ints[c][row]
-                    vals.push(if iv == col_i64_null_sentinel() { sql_null_sentinel() } else { "$iv" })
+                    vals.push(col_i64_to_cell(iv))
                 } else {
                     vals.push(tbl.buf_strs[c][row].clone())
                 }
@@ -2554,7 +2505,7 @@ pub fn ColumnTable.compact(mut tbl: ColumnTable) -> ColumnStorageStats
                 for c in 0..tbl.columns.len() {
                     if tbl.col_types[c] is .Int64 {
                         let iv = part.int_cols[c][row]
-                        vals.push(if iv == col_i64_null_sentinel() { sql_null_sentinel() } else { "$iv" })
+                        vals.push(col_i64_to_cell(iv))
                     } else {
                         let did = part.dict_cols[c].ids[row].to_u64()
                         vals.push(part.dict_cols[c].dict[did].clone())
@@ -2647,7 +2598,7 @@ pub fn columnar_segment_rows(node_label: str, tables: Vec<ColumnTable>, filter_t
                 if zi < p.zones.len() {
                     let z = p.zones[zi]
                     if z.col_type is .Int64 {
-                        zparts.push("${tbl.columns[zi]}:[${z.min_i64}..${z.max_i64}]")
+                        zparts.push("${tbl.columns[zi]}:${z.i64_range_label()}")
                     } else {
                         zparts.push("${tbl.columns[zi]}:[${z.min_str}..${z.max_str}]")
                     }
@@ -2712,6 +2663,7 @@ pub fn columnar_column_rows(tbl: ColumnTable) -> Vec<SqlRow> {
         let comp_b: u64 = 0
         let segs: u64 = 0
         let has_i64_mm = false
+        let has_i64_nulls = false
         let min_i: i64 = 0
         let max_i: i64 = 0
         let has_str_mm = false
@@ -2730,6 +2682,8 @@ pub fn columnar_column_rows(tbl: ColumnTable) -> Vec<SqlRow> {
                 raw_b += z.raw_len
                 comp_b += z.comp_len
                 if z.col_type is .Int64 {
+                    if z.has_i64_nulls() { has_i64_nulls = true }
+                    if z.all_i64_nulls() { continue }
                     if !has_i64_mm {
                         min_i = z.min_i64
                         max_i = z.max_i64
@@ -2757,7 +2711,7 @@ pub fn columnar_column_rows(tbl: ColumnTable) -> Vec<SqlRow> {
         }
         let (ratio_s, sav_s) = format_compression_stats(raw_b, comp_b)
         let min_out = if is_int {
-            if has_i64_mm { "$min_i" } else { "—" }
+            if has_i64_mm && !has_i64_nulls { "$min_i" } else { "—" }
         } else {
             if has_str_mm { min_s } else { "—" }
         }

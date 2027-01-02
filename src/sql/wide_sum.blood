@@ -1,0 +1,104 @@
+namespace bloodsql
+
+/// Exact 128-bit running sum of `i64` values, equal to `carry * 2^64 + low`.
+/// Keeping the full sum makes overflow depend only on the final total, so the outcome is the
+/// same however rows are ordered, split across parts, or merged from peers.
+@derive(Copy, Eq, Show)
+pub struct WideSum {
+    pub low: i64 = 0,
+    pub carry: i64 = 0,
+}
+
+pub fn WideSum.empty() -> WideSum {
+    WideSum {}
+}
+
+pub fn WideSum.add(mut s: WideSum, v: i64) {
+    let r = s.low.wrapping_add(v)
+    if ((s.low ^ r) & (v ^ r)) < 0 {
+        s.carry += if v < 0 { -1i64 } else { 1i64 }
+    }
+    s.low = r
+}
+
+pub fn WideSum.merge(mut s: WideSum, other: WideSum) {
+    s.carry += other.carry
+    s.add(other.low)
+}
+
+pub fn WideSum.fits_i64(s: WideSum) -> bool {
+    s.carry == 0
+}
+
+pub fn WideSum.to_i64_checked(s: WideSum, op: str) -> i64 fails { DbError } {
+    if !s.fits_i64() { fail int_overflow_err(op) }
+    s.low
+}
+
+pub fn WideSum.is_negative(s: WideSum) -> bool {
+    s.carry < 0 || (s.carry == 0 && s.low < 0)
+}
+
+/// Divides the magnitude by `d`, returning `(quotient, remainder)`.
+/// Requires `d > 0` and a quotient that fits in `u64`, which holds for any average of `d` values.
+priv fn WideSum.div_magnitude(s: WideSum, d: u64) -> (u64, u64) {
+    if s.fits_i64() {
+        let mag = s.low.unsigned_abs()
+        return (mag / d, mag % d)
+    }
+    // Convert to two's-complement (hi, lo), then take the magnitude.
+    let hi = (if s.low < 0 { s.carry - 1 } else { s.carry }).to_u64()
+    let lo = s.low.to_u64()
+    if s.is_negative() {
+        hi = hi ^ std.u64.MAX
+        lo = (lo ^ std.u64.MAX).wrapping_add(1)
+        if lo == 0 { hi += 1 }
+    }
+    let rem = hi
+    let quot: u64 = 0
+    let bit: u64 = 64
+    while bit > 0 {
+        bit -= 1
+        let top = rem >> 63
+        rem = (rem << 1) | ((lo >> bit) & 1)
+        if top == 1 || rem >= d {
+            rem = rem.wrapping_sub(d)
+            quot = quot | (1u64 << bit)
+        }
+    }
+    (quot, rem)
+}
+
+priv fn signed_from_magnitude(mag: u64, negative: bool) -> i64 {
+    if negative { mag.wrapping_neg().to_i64() } else { mag.to_i64() }
+}
+
+/// Average truncated toward zero. Requires `count > 0`.
+pub fn WideSum.avg_trunc(s: WideSum, count: u64) -> i64 {
+    let (q, _) = s.div_magnitude(count)
+    signed_from_magnitude(q, s.is_negative())
+}
+
+/// Average truncated toward zero at two decimals, e.g. `"-0.50"`. Requires `count > 0`.
+pub fn WideSum.avg_fixed2(s: WideSum, count: u64) -> str {
+    let (q, r) = s.div_magnitude(count)
+    let frac = hundredths(r, count)
+    let sign = if s.is_negative() && (q > 0 || frac > 0) { "-" } else { "" }
+    if frac < 10 { "$sign$q.0$frac" } else { "$sign$q.$frac" }
+}
+
+/// `floor(r * 100 / d)` for `r < d`.
+priv fn hundredths(r: u64, d: u64) -> u64 {
+    if r <= std.u64.MAX / 100 { return (r * 100) / d }
+    let frac: u64 = 0
+    let acc: u64 = 0
+    for _i in 0..100u64 {
+        if acc >= d - r {
+            acc -= d - r
+            frac += 1
+        } else {
+            acc += r
+        }
+    }
+    frac
+}

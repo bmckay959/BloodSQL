@@ -38,8 +38,8 @@ priv fn read_varint_u64(mut r: std.bytes.Reader) -> u64 fails { DbError } {
 }
 
 /// Encodes an `Int64` column using Delta + ZigZag + LEB128 varint, optionally Zstd-compressed.
-/// Returns `(encoded_bytes, raw_uncompressed_bytes, min, max, sum)`.
-pub fn encode_int64_column(vals: Vec<i64>, codec: CompressionCodec) -> (Vec<u8>, u64, i64, i64, i64) {
+/// Returns `(encoded_bytes, raw_uncompressed_bytes)`. Zone statistics come from `IntZoneStats`.
+pub fn encode_int64_column(vals: Vec<i64>, codec: CompressionCodec) -> (Vec<u8>, u64) {
     let n = vals.len()
     let raw_bytes = n * 8
     if n == 0 {
@@ -47,22 +47,15 @@ pub fn encode_int64_column(vals: Vec<i64>, codec: CompressionCodec) -> (Vec<u8>,
             .Zstd => std.compress.zstd.compress([])
             .None => []
         }
-        return (empty, 0, 0, 0, 0)
+        return (empty, 0)
     }
-    let min_v = vals[0]
-    let max_v = vals[0]
-    let sum_v: i64 = 0
     let buf = std.bytes.Bytes.with_capacity(n * 2 + 16)
     push_varint_u64(mut buf, n)
     buf.push_u64_le(vals[0].to_u64())
-    sum_v += vals[0]
     let prev = vals[0]
 
     for i in 1..n {
         let cur = vals[i]
-        if cur < min_v { min_v = cur }
-        if cur > max_v { max_v = cur }
-        sum_v += cur
         let delta = cur.wrapping_sub(prev)
         push_varint_u64(mut buf, zigzag_encode(delta))
         prev = cur
@@ -72,7 +65,7 @@ pub fn encode_int64_column(vals: Vec<i64>, codec: CompressionCodec) -> (Vec<u8>,
         .Zstd => std.compress.zstd.compress(buf.view_of())
         .None => std.bytes.Bytes.into_vec(move buf)
     }
-    (comp, raw_bytes, min_v, max_v, sum_v)
+    (comp, raw_bytes)
 }
 
 /// Decompresses and decodes a Delta + ZigZag (+ optional Zstd) `Int64` column.

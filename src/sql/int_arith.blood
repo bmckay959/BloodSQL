@@ -1,0 +1,38 @@
+namespace bloodsql
+
+// Checked 64-bit integer arithmetic for SQL evaluation. Plain `+`, `-`, `*`, `/` trap and take
+// the server down on overflow, so every operation on user data goes through these helpers.
+
+pub fn int_overflow_err(op: str) -> DbError {
+    DbError.IntOverflow { msg: "bigint out of range in $op" }
+}
+
+pub fn sql_int_add(a: i64, b: i64) -> i64 fails { DbError } {
+    std.i64.checked_add(a, b) catch { _ => fail int_overflow_err("addition") }
+}
+
+pub fn sql_int_sub(a: i64, b: i64) -> i64 fails { DbError } {
+    std.i64.checked_sub(a, b) catch { _ => fail int_overflow_err("subtraction") }
+}
+
+pub fn sql_int_mul(a: i64, b: i64) -> i64 fails { DbError } {
+    std.i64.checked_mul(a, b) catch { _ => fail int_overflow_err("multiplication") }
+}
+
+pub fn sql_int_neg(a: i64) -> i64 fails { DbError } {
+    std.i64.checked_neg(a) catch { _ => fail int_overflow_err("negation") }
+}
+
+pub fn sql_int_abs(a: i64) -> i64 fails { DbError } {
+    if a < 0 { sql_int_neg(a)? } else { a }
+}
+
+/// Callers handle `b == 0` themselves.
+pub fn sql_int_div(a: i64, b: i64) -> i64 fails { DbError } {
+    std.i64.checked_div(a, b) catch { _ => fail int_overflow_err("division") }
+}
+
+/// Callers handle `b == 0` themselves. `MIN % -1` is mathematically 0 even though `MIN / -1` overflows.
+pub fn sql_int_rem(a: i64, b: i64) -> i64 {
+    if b == -1 { 0 } else { a % b }
+}

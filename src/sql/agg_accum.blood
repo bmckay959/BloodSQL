@@ -1,0 +1,36 @@
+namespace bloodsql
+
+/// Mergeable state for `COUNT`, `SUM`, `MIN`, `MAX`, and `AVG`, shared by every executor.
+@derive(Copy)
+pub struct AggAccum {
+    pub count: u64,
+    pub sum: WideSum,
+    pub min_v: i64,
+    pub max_v: i64,
+}
+
+pub fn AggAccum.empty() -> AggAccum {
+    AggAccum { count: 0, sum: WideSum.empty(), min_v: std.i64.MAX, max_v: std.i64.MIN }
+}
+
+pub fn AggAccum.add(mut a: AggAccum, v: i64) {
+    a.count += 1
+    a.sum.add(v)
+    if v < a.min_v { a.min_v = v }
+    if v > a.max_v { a.max_v = v }
+}
+
+pub fn AggAccum.merge(mut a: AggAccum, b: AggAccum) {
+    if b.count == 0 {
+        return
+    }
+    a.count += b.count
+    a.sum.merge(b.sum)
+    if b.min_v < a.min_v { a.min_v = b.min_v }
+    if b.max_v > a.max_v { a.max_v = b.max_v }
+}
+
+/// The exact total. Only `SUM` can fail; `MIN`, `MAX`, and `AVG` always fit in `i64`.
+pub fn AggAccum.checked_sum(a: AggAccum) -> i64 fails { DbError } {
+    a.sum.to_i64_checked("SUM")?
+}

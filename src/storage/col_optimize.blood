@@ -71,12 +71,12 @@ priv fn part_zone_sort_le(a: ColumnPart, b: ColumnPart, sort_cols: Vec<(u64, boo
         let za = a.zones[ci]
         let zb = b.zones[ci]
         if col_types[ci] is .Int64 {
-            let a_lo = if desc { -za.max_i64 } else { za.min_i64 }
-            let b_lo = if desc { -zb.max_i64 } else { zb.min_i64 }
+            let a_lo = if desc { zb.max_i64 } else { za.min_i64 }
+            let b_lo = if desc { za.max_i64 } else { zb.min_i64 }
             if a_lo < b_lo { return true }
             if a_lo > b_lo { return false }
-            let a_hi = if desc { -za.min_i64 } else { za.max_i64 }
-            let b_hi = if desc { -zb.min_i64 } else { zb.max_i64 }
+            let a_hi = if desc { zb.min_i64 } else { za.max_i64 }
+            let b_hi = if desc { za.min_i64 } else { zb.max_i64 }
             if a_hi < b_hi { return true }
             if a_hi > b_hi { return false }
         } else {
@@ -492,31 +492,10 @@ priv fn write_sorted_part_off_lock(
     for c in 0..tbl_meta.columns.len() {
         match tbl_meta.col_types[c] {
             .Int64 => {
-                let (comp, raw_b, min_v, max_v, sum_v) = encode_int64_column(out_ints[c], codec)
-                let del_sum_v: i64 = 0
-                if out_del_cnt > 0 {
-                    for r in 0..row_count {
-                        if out_del[r] {
-                            let iv = out_ints[c][r]
-                            if iv != col_i64_null_sentinel() { del_sum_v += iv }
-                        }
-                    }
-                }
+                let (comp, raw_b) = encode_int64_column(out_ints[c], codec)
+                let stats = if out_del_cnt > 0 { IntZoneStats.from_values(out_ints[c], out_del) } else { IntZoneStats.from_values(out_ints[c], []) }
                 total_raw += raw_b
-                zones.push(ColZoneMeta {
-                    col_type: ColType.Int64,
-                    codec: codec,
-                    offset: 0,
-                    comp_len: comp.len(),
-                    raw_len: raw_b,
-                    min_i64: min_v,
-                    max_i64: max_v,
-                    live_sum_i64: sum_v - del_sum_v,
-                    deleted_sum_i64: del_sum_v,
-                    min_str: "",
-                    max_str: "",
-                    distinct_count: 0,
-                })
+                zones.push(stats.to_zone(codec, comp.len(), raw_b))
                 col_blobs.push(comp)
                 empty_ints.push([])
                 empty_dicts.push(DictColumn { dict: [], ids: [] })
@@ -997,7 +976,7 @@ pub fn ColumnTable.expire_ttl_parts(mut tbl: ColumnTable, now_s: i64) -> (u64, V
         let p = tbl.parts[pi]
         let expired = if !tbl.optimizing_parts.contains(p.id) && ts_idx < p.zones.len() {
             let z = p.zones[ts_idx]
-            if z.max_i64 == col_i64_null_sentinel() {
+            if z.all_i64_nulls() {
                 false
             } else if z.max_i64 >= 10000000000i64 {
                 z.max_i64 < cutoff_ms

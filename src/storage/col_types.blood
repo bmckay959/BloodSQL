@@ -510,6 +510,7 @@ pub fn apply_columnar_options(base: ColumnarConfig, opts: Vec<WhereFilter>) -> C
 /// `live_sum_i64` and `deleted_sum_i64` are tracked independently:
 ///   - Normal live queries read `live_sum_i64` directly (zero math, safe by default!).
 ///   - Audit `WITH SOFT_DELETES` queries join them (`z.total_sum_i64() == live_sum_i64 + deleted_sum_i64`).
+/// See `col_int_zone.blood` for how NULLs and out-of-range sums are marked.
 @derive(Eq)
 pub struct ColZoneMeta {
     pub col_type: ColType,
@@ -527,7 +528,7 @@ pub struct ColZoneMeta {
 }
 
 pub fn ColZoneMeta.total_sum_i64(z: ColZoneMeta) -> i64 {
-    z.live_sum_i64 + z.deleted_sum_i64
+    z.live_sum_i64.wrapping_add(z.deleted_sum_i64)
 }
 
 /// One immutable columnar part (local NVMe or remote R2/S3) + cached decoded columns + positional delete mask.

@@ -593,6 +593,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                 let cstmt = parse_sql(csql)?
                 let (ccols, crows): (Vec<str>, Vec<SqlRow>) = match try exec_stmt_on_virtual_tables(cstmt, vschemas, vrows) {
                     .Ok(res) => res
+                    .Err(.IntOverflow { msg }) => fail .IntOverflow { msg }
                     .Err(_) => match db.exec(csql, now_ms)? {
                         .Rows { columns, rows, .. } => (columns, rows)
                         _ => ([], [])

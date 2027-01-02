@@ -1,0 +1,109 @@
+namespace bloodsql
+
+// Regression tests for integer overflow in SQL expressions, aggregates, and window functions.
+
+priv fn arith_test_eval(expr: str) -> str fails { DbError } {
+    eval_sql_expr(expr, ["lo", "hi"], [ColType.Int64, ColType.Int64], ["${std.i64.MIN}", "${std.i64.MAX}"])?
+}
+
+priv fn arith_test_rows(mut db: BloodSql, sql: str) -> Vec<str>
+    needs { std.sys.Fs, WalSink, ObjectStore }
+    fails { DbError }
+{
+    match db.exec(sql, 1000)? {
+        .Rows { rows, .. } => [std.text.join(r.values, ",") for r in rows]
+        _ => []
+    }
+}
+
+test "integer overflow in expressions is an error" {
+    let overflowing = [
+        "hi + 1",
+        "lo - 1",
+        "hi * 2",
+        "lo / -1",
+        "-lo",
+        "ABS(lo)",
+        "DATE_TRUNC('day', lo)",
+        "COALESCE(NULL, hi + 1)",
+        "CASE WHEN hi > 0 THEN hi + 1 ELSE 0 END",
+        "CASE WHEN (hi + 1) > 0 THEN 1 ELSE 0 END",
+    ]
+    for e in overflowing {
+        assert (try arith_test_eval(e)) is .Err(.IntOverflow { .. })
+    }
+    assert arith_test_eval("hi - 1 + 1")? == "9223372036854775807"
+    assert arith_test_eval("-9223372036854775808")? == "-9223372036854775808"
+    assert arith_test_eval("lo % -1")? == "0"
+    assert arith_test_eval("hi / 0")? == sql_null_sentinel()
+    assert arith_test_eval("CASE WHEN hi < 0 THEN hi + 1 ELSE 7 END")? == "7"
+    assert arith_test_eval("- 5")? == "-5"
+}
+
+test "WideSum stays exact beyond i64 and averages without overflow" {
+    let s = WideSum.empty()
+    s.add(std.i64.MAX)
+    s.add(std.i64.MAX)
+    s.add(std.i64.MAX)
+    assert !s.fits_i64()
+    assert s.avg_trunc(3) == std.i64.MAX
+    assert s.avg_fixed2(3) == "9223372036854775807.00"
+    assert s.avg_fixed2(4) == "6917529027641081855.25"
+    s.add(-std.i64.MAX)
+    s.add(-std.i64.MAX)
+    assert s.to_i64_checked("SUM")? == std.i64.MAX
+
+    let n = WideSum.empty()
+    n.add(std.i64.MIN)
+    n.merge(WideSum { low: std.i64.MIN })
+    assert n.is_negative() && !n.fits_i64()
+    assert n.avg_trunc(2) == std.i64.MIN
+    assert n.avg_fixed2(2) == "-9223372036854775808.00"
+    assert n.avg_fixed2(3) == "-6148914691236517205.33"
+
+    assert WideSum { low: 7 }.avg_fixed2(2) == "3.50"
+    assert WideSum { low: -1 }.avg_fixed2(2) == "-0.50"
+    assert WideSum { low: -7 }.avg_fixed2(2) == "-3.50"
+    assert WideSum { low: -1 }.avg_fixed2(1000) == "0.00"
+    assert WideSum { low: -7 }.avg_trunc(2) == -3
+    assert hundredths(std.u64.MAX / 2, std.u64.MAX) == 49
+}
+
+test "integer overflow in SQL queries is an error on row and columnar tables" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Disabled } {
+        let db = BloodSql.single_node("overflow_sql", "127.0.0.1:7995", 1000)?
+        for engine in ["", " ENGINE = COLUMNAR"] {
+            let t = if engine.is_empty() { "r" } else { "c" }
+            let _ = db.exec("CREATE TABLE $t (id BIGINT, x BIGINT)$engine", 1000)?
+            let _ = db.exec("INSERT INTO $t VALUES (1, 1), (2, 9223372036854775807)", 1000)?
+            let failing = [
+                "SELECT x + 1 FROM $t",
+                "SELECT SUM(x) FROM $t",
+                "SELECT SUM(x + 1) FROM $t",
+                "SELECT COUNT(x + 1) FROM $t",
+                "SELECT x * 0, SUM(x) FROM $t GROUP BY x * 0",
+                "SELECT COUNT(*) FROM $t GROUP BY x + 1",
+                "SELECT SUM(x) OVER () FROM $t",
+                "SELECT SUM(x) OVER (ORDER BY id) FROM $t",
+                "SELECT SUM(x) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM $t",
+                "SELECT ROW_NUMBER() OVER (PARTITION BY x + 1) FROM $t",
+                "SELECT ROW_NUMBER() OVER (ORDER BY x + 1) FROM $t",
+                "SELECT LAG(x, 1, x + 9223372036854775807) OVER (ORDER BY id) FROM $t",
+                "WITH a AS (SELECT id, x FROM $t), b AS (SELECT x + 1 AS y FROM a) SELECT y FROM b",
+            ]
+            for q in failing {
+                let res = try db.exec(q, 1000)
+                assert res is .Err(.IntOverflow { .. })
+            }
+            assert arith_test_rows(mut db, "SELECT MIN(x), MAX(x) FROM $t")? == ["1,9223372036854775807"]
+            assert arith_test_rows(mut db, "SELECT x + 1 FROM $t ORDER BY id LIMIT 1")? == ["2"]
+            assert arith_test_rows(mut db, "SELECT MAX(x) OVER () FROM $t LIMIT 1")? == ["9223372036854775807"]
+            assert arith_test_rows(mut db, "SELECT id FROM $t ORDER BY id LIMIT 18446744073709551615 OFFSET 1")? == ["2"]
+            assert arith_test_rows(mut db, "SELECT LEAD(x, 18446744073709551615, 0) OVER (ORDER BY id) FROM $t")? == ["0", "0"]
+            assert arith_test_rows(mut db, "SELECT COUNT(*) OVER (ORDER BY id ROWS BETWEEN 18446744073709551615 PRECEDING AND 18446744073709551615 FOLLOWING) FROM $t")? == ["2", "2"]
+        }
+        assert arith_test_rows(mut db, "SELECT AVG(x) FROM r")? == ["4611686018427387904"]
+        assert arith_test_rows(mut db, "SELECT AVG(x) FROM c")? == ["4611686018427387904.00"]
+        assert arith_test_rows(mut db, "SELECT AVG(x) OVER () FROM r LIMIT 1")? == ["4611686018427387904.00"]
+    }
+}

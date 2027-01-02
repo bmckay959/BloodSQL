@@ -1,0 +1,166 @@
+namespace bloodsql
+
+// Regression tests for NULL handling and integer overflow in columnar aggregation.
+
+priv fn zone_test_table(dir: str, cfg: ColumnarConfig) -> ColumnTable {
+    ColumnTable.new("t", dir, ["id", "g", "x"], [ColType.Int64, ColType.Text, ColType.Int64], 0, cfg)
+}
+
+priv fn zone_test_agg(kind: AggKind) -> AggExpr {
+    AggExpr { kind, col: if kind is .CountAll { "" } else { "x" }, label: "a" }
+}
+
+priv fn zone_test_all_aggs() -> Vec<AggExpr> {
+    [zone_test_agg(.CountAll), zone_test_agg(.Sum), zone_test_agg(.Min), zone_test_agg(.Max), zone_test_agg(.Avg)]
+}
+
+priv fn zone_test_pred(col: str, op: CmpOp, val: str) -> PredFilter {
+    PredFilter { col: col.clone(), op, val: val.clone() }
+}
+
+/// Runs the aggregates and renders each result row as comma-joined cells.
+priv fn zone_test_run(mut tbl: ColumnTable, aggs: Vec<AggExpr>, filters: Vec<PredFilter>, group_by: Option<str>) -> Vec<str>
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let (_, rows) = tbl.exec_aggregate_opts(aggs, filters, group_by, false)?
+    [std.text.join(r.values, ",") for r in rows]
+}
+
+test "columnar aggregates skip NULLs in the buffer, in flushed parts, and after reopening" {
+    provide { std.sys.MemFs, ObjectStore.Disabled } {
+        let tbl = zone_test_table("null_aggs", ColumnarConfig { auto_compact_dead_pct: 100, ..ColumnarConfig.default() })
+        let nul = sql_null_sentinel()
+        tbl.insert_row(["1", "a", "10"])?
+        tbl.insert_row(["2", "a", nul.clone()])?
+        tbl.insert_row(["3", "a", "-4"])?
+        tbl.insert_row(["4", "a", nul.clone()])?
+        for phase in 0..3u64 {
+            if phase == 1 {
+                let _ = tbl.flush_part()?
+                let z = tbl.parts[0].zones[2]
+                assert z.has_i64_nulls() && !z.can_aggregate_i64()
+                assert z.max_i64 == 10 && z.live_sum_i64 == 6
+                assert z.i64_range_label() == "[NULL..10]"
+                assert tbl.parts[0].zones[0].can_aggregate_i64()
+            } else if phase == 2 {
+                tbl = ColumnTable.open("t", "null_aggs", ["id", "g", "x"], [ColType.Int64, ColType.Text, ColType.Int64], 0, ColumnarConfig { auto_compact_dead_pct: 100, ..ColumnarConfig.default() })?
+            }
+            assert zone_test_run(mut tbl, zone_test_all_aggs(), [], .None)? == ["4,6,-4,10,3.00"]
+            assert zone_test_run(mut tbl, zone_test_all_aggs(), [], .Some("g"))? == ["a,4,6,-4,10,3.00"]
+            assert zone_test_run(mut tbl, zone_test_all_aggs(), [zone_test_pred("id", .Gt, "0")], .None)? == ["4,6,-4,10,3.00"]
+            let grouped = zone_test_run(mut tbl, [zone_test_agg(.CountAll), zone_test_agg(.Max)], [], .Some("x"))?
+            assert grouped.contains("$nul,2,NULL") && grouped.contains("10,1,10") && grouped.contains("-4,1,-4")
+        }
+
+        assert tbl.delete_rows([zone_test_pred("id", .Eq, "2")])? == 1
+        assert tbl.delete_rows([zone_test_pred("id", .Eq, "3")])? == 1
+        assert tbl.parts[0].zones[2].live_sum_i64 == 10 && tbl.parts[0].zones[2].deleted_sum_i64 == -4
+        assert zone_test_run(mut tbl, zone_test_all_aggs(), [], .None)? == ["2,10,10,10,10.00"]
+        let (_, audit) = tbl.exec_aggregate_opts(zone_test_all_aggs(), [], .None, true)?
+        assert audit[0].values == ["4", "6", "-4", "10", "3.00"]
+        let _ = tbl.compact()?
+        assert zone_test_run(mut tbl, zone_test_all_aggs(), [], .None)? == ["2,10,10,10,10.00"]
+    }
+}
+
+test "columnar parts holding only NULLs flush, aggregate, and survive TTL" {
+    provide { std.sys.MemFs, ObjectStore.Disabled } {
+        let cfg = ColumnarConfig { part_rows: 2, ttl_col: "x", ttl_seconds: 10, ..ColumnarConfig.default() }
+        let tbl = zone_test_table("all_nulls", cfg)
+        let _ = tbl.insert_batch([["1", "a", sql_null_sentinel()], ["2", "b", sql_null_sentinel()]])?
+        assert tbl.parts.len() == 1
+        assert tbl.parts[0].zones[2].all_i64_nulls()
+        assert tbl.parts[0].zones[2].i64_range_label() == "[NULL]"
+        assert zone_test_run(mut tbl, zone_test_all_aggs(), [], .None)? == ["2,0,NULL,NULL,NULL"]
+        assert zone_test_run(mut tbl, [zone_test_agg(.Avg)], [], .Some("g"))? == ["a,NULL", "b,NULL"]
+        let (dropped, _, _) = tbl.expire_ttl_parts(1000)
+        assert dropped == 0
+        let cols = columnar_column_rows(tbl)
+        assert cols[2].values[10] == "—" && cols[2].values[11] == "—"
+
+        // The smallest i64 next to a NULL is still found.
+        let _ = tbl.insert_batch([["3", "a", "${std.i64.MIN}"], ["4", "b", sql_null_sentinel()]])?
+        assert zone_test_run(mut tbl, [zone_test_agg(.CountAll)], [zone_test_pred("x", .Eq, "${std.i64.MIN}")], .None)? == ["1"]
+        assert zone_test_run(mut tbl, [zone_test_agg(.Max)], [], .None)? == ["${std.i64.MIN}"]
+    }
+}
+
+test "zone-map filter shortcuts exclude NULL text rows" {
+    provide { std.sys.MemFs, ObjectStore.Disabled } {
+        let tbl = zone_test_table("text_nulls", ColumnarConfig { part_rows: 2, ..ColumnarConfig.default() })
+        let _ = tbl.insert_batch([["1", "a", "1"], ["2", sql_null_sentinel(), "2"]])?
+        assert zone_test_run(mut tbl, [zone_test_agg(.CountAll)], [zone_test_pred("g", .Lt, "z")], .None)? == ["1"]
+    }
+}
+
+test "columnar SUM overflow is an error while MIN, MAX, and AVG still work" {
+    provide { std.sys.MemFs, ObjectStore.Disabled, std.tasks.PoolTasks } {
+        let tbl = zone_test_table("sum_overflow", ColumnarConfig { part_rows: 2, ..ColumnarConfig.default() })
+        let big = "9223372036854775807"
+        tbl.insert_row(["1", "a", big.clone()])?
+        tbl.insert_row(["2", "a", "1"])?
+        assert tbl.parts.len() == 1
+        assert !tbl.parts[0].zones[2].can_aggregate_i64()
+
+        let reopened = ColumnTable.open("t", "sum_overflow", ["id", "g", "x"], [ColType.Int64, ColType.Text, ColType.Int64], 0, ColumnarConfig.default())?
+        assert (try zone_test_run(mut reopened, [zone_test_agg(.Sum)], [], .None)) is .Err(.IntOverflow { .. })
+        assert (try zone_test_run(mut tbl, [zone_test_agg(.Sum)], [], .Some("g"))) is .Err(.IntOverflow { .. })
+        assert (try zone_test_run(mut tbl, [zone_test_agg(.Sum)], [], .Some("id"))) is .Ok(_)
+        let raw = std.sys.Fs.read(tbl.parts[0].path)?
+        let imported = zone_test_table("sum_overflow_import", ColumnarConfig.default())
+        let _ = imported.attach_raw_bcol(raw.view_of())?
+        assert (try zone_test_run(mut imported, [zone_test_agg(.Sum)], [], .None)) is .Err(.IntOverflow { .. })
+
+        let safe: Vec<AggExpr> = [zone_test_agg(.Min), zone_test_agg(.Max), zone_test_agg(.Avg)]
+        assert zone_test_run(mut tbl, safe, [], .None)? == ["1,$big,4611686018427387904.00"]
+
+        // The overflow survives the peer encoding.
+        let aggs: Vec<AggExpr> = [zone_test_agg(.Sum)]
+        let pa = tbl.exec_partial_aggregate_opts(aggs, [], .None, false)?
+        let decoded = decode_partial_agg_result(encode_partial_agg_result(pa).view_of())?
+        assert decoded.groups[0].accs[0].count == 2
+        assert (try merge_partial_aggregates([decoded], aggs)) is .Err(.IntOverflow { .. })
+
+        // A later part brings the total back in range.
+        let _ = tbl.insert_batch([["3", "a", "-1"], ["4", "a", "0"], ["5", "a", "0"], ["6", "a", "0"], ["7", "a", "0"], ["8", "a", "0"]])?
+        assert zone_test_run(mut tbl, aggs, [], .None)? == [big.clone()]
+        let par = tbl.exec_partial_aggregate_parallel_opts(aggs, [], .Some("g"), false)?
+        let (_, prows) = merge_partial_aggregates([par], aggs)?
+        assert prows[0].values == ["a", big.clone()]
+
+        assert tbl.delete_rows([zone_test_pred("id", .Eq, "1")])? == 1
+        assert zone_test_run(mut tbl, aggs, [], .None)? == ["0"]
+    }
+}
+
+test "deleting a row that pushes the live zone sum out of range falls back to scanning" {
+    provide { std.sys.MemFs, ObjectStore.Disabled } {
+        let tbl = zone_test_table("del_overflow", ColumnarConfig { part_rows: 3, auto_compact_dead_pct: 100, ..ColumnarConfig.default() })
+        let big = "9223372036854775807"
+        let _ = tbl.insert_batch([["1", "a", big.clone()], ["2", "a", "5"], ["3", "a", "-5"]])?
+        assert tbl.parts[0].zones[2].can_aggregate_i64()
+        assert tbl.delete_rows([zone_test_pred("id", .Eq, "3")])? == 1
+        assert !tbl.parts[0].zones[2].can_aggregate_i64()
+        assert (try zone_test_run(mut tbl, [zone_test_agg(.Sum)], [], .None)) is .Err(.IntOverflow { .. })
+        let (_, audit) = tbl.exec_aggregate_opts([zone_test_agg(.Sum)], [], .None, true)?
+        assert audit[0].values == [big.clone()]
+    }
+}
+
+test "OPTIMIZE keeps NULL and overflow zone markers and handles extreme descending keys" {
+    provide { std.sys.MemFs, ObjectStore.Disabled } {
+        let cfg = ColumnarConfig { part_rows: 3, sort_by: "id desc", ..ColumnarConfig.default() }
+        let tbl = zone_test_table("opt_zone", cfg)
+        let big = "9223372036854775807"
+        let _ = tbl.insert_batch([
+            ["${std.i64.MIN}", "a", sql_null_sentinel()], ["10", "a", big.clone()], ["20", "a", big.clone()],
+            ["${std.i64.MIN}", "b", sql_null_sentinel()], ["11", "b", big.clone()], ["21", "b", "1"],
+        ])?
+        let st = tbl.optimize(false)?
+        assert st.rows_rewritten == 6
+        assert zone_test_run(mut tbl, [zone_test_agg(.CountAll), zone_test_agg(.Min), zone_test_agg(.Max)], [], .None)? == ["6,1,$big"]
+        assert (try zone_test_run(mut tbl, [zone_test_agg(.Sum)], [], .None)) is .Err(.IntOverflow { .. })
+        assert zone_test_run(mut tbl, [zone_test_agg(.CountAll)], [zone_test_pred("x", .IsNull, "")], .None)? == ["2"]
+    }
+}

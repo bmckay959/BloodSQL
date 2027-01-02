@@ -398,10 +398,10 @@ priv fn win_eval_expr_fast(
     cols: Vec<str>,
     col_types: Vec<ColType>,
     row_vals: Vec<str>
-) -> str {
+) -> str fails { DbError } {
     match plain_idx {
         .Some(ci) => if ci < row_vals.len() { row_vals[ci].clone() } else { sql_null_sentinel() }
-        .None => eval_sql_expr(expr, cols, col_types, row_vals)
+        .None => eval_sql_expr(expr, cols, col_types, row_vals)?
     }
 }
 
@@ -468,10 +468,10 @@ priv fn win_sort_partition(
     p_keys = out_keys
 }
 
-priv fn win_format_agg_result(kind: WindowFnKind, acc: AggAccum, arg_is_int: bool, min_str: str, max_str: str) -> str {
+priv fn win_format_agg_result(kind: WindowFnKind, acc: AggAccum, arg_is_int: bool, min_str: str, max_str: str) -> str fails { DbError } {
     match kind {
         .CountAll | .Count => "${acc.count}"
-        .Sum => if acc.count == 0 { sql_null_sentinel() } else { "${acc.sum}" }
+        .Sum => if acc.count == 0 { sql_null_sentinel() } else { "${acc.checked_sum()?}" }
         .Min => {
             if acc.count == 0 { sql_null_sentinel() }
             else if arg_is_int { "${acc.min_v}" }
@@ -486,15 +486,16 @@ priv fn win_format_agg_result(kind: WindowFnKind, acc: AggAccum, arg_is_int: boo
             if acc.count == 0 {
                 sql_null_sentinel()
             } else {
-                let scaled = (acc.sum * 100) / acc.count.to_i64()
-                let whole = scaled / 100
-                let frac_raw = scaled % 100
-                let frac = if frac_raw < 0 { -frac_raw } else { frac_raw }
-                if frac < 10 { "$whole.0$frac" } else { "$whole.$frac" }
+                acc.sum.avg_fixed2(acc.count)
             }
         }
         _ => sql_null_sentinel()
     }
+}
+
+/// Caps a frame offset well beyond any partition size so bound arithmetic cannot overflow.
+priv fn win_frame_offset(n: u64) -> i64 {
+    if n > 1000000000 { 1000000000 } else { n.to_i64() }
 }
 
 /// Computes `(lo_opt, hi_opt)` inclusive indices within `[0, m-1]` for row `p` under the given frame bounds.
@@ -518,16 +519,16 @@ priv fn win_frame_bounds(
     let mi = m.to_i64()
     let lo_i: i64 = match spec.frame_start {
         .UnboundedPreceding => 0
-        .Preceding { n } => pi - n.to_i64()
+        .Preceding { n } => pi - win_frame_offset(n)
         .CurrentRow => if spec.is_rows_frame { pi } else { peer_lo.to_i64() }
-        .Following { n } => pi + n.to_i64()
+        .Following { n } => pi + win_frame_offset(n)
         .UnboundedFollowing => mi - 1
     }
     let hi_i: i64 = match spec.frame_end {
         .UnboundedPreceding => 0
-        .Preceding { n } => pi - n.to_i64()
+        .Preceding { n } => pi - win_frame_offset(n)
         .CurrentRow => if spec.is_rows_frame { pi } else { peer_hi.to_i64() }
-        .Following { n } => pi + n.to_i64()
+        .Following { n } => pi + win_frame_offset(n)
         .UnboundedFollowing => mi - 1
     }
     if hi_i < 0 || lo_i >= mi || lo_i > hi_i {
@@ -582,7 +583,7 @@ pub fn eval_window_column(
             ci < col_types.len() && (col_types[ci] is .Int64)
         } else {
             ob_idxs.push(.None)
-            let sample = eval_sql_expr(oe, cols, col_types, rows[0].values)
+            let sample = eval_sql_expr(oe, cols, col_types, rows[0].values)?
             let pn: Option<i64> = try std.num.parse_i64(sample.trim())
             pn.is_some()
         }
@@ -616,7 +617,7 @@ pub fn eval_window_column(
         for ri in 0..n {
             let kparts: Vec<str> = Vec.with_capacity(spec.partition_by.len())
             for pi in 0..spec.partition_by.len() {
-                kparts.push(win_eval_expr_fast(spec.partition_by[pi], pb_idxs[pi], cols, col_types, rows[ri].values))
+                kparts.push(win_eval_expr_fast(spec.partition_by[pi], pb_idxs[pi], cols, col_types, rows[ri].values)?)
             }
             let pkey = std.text.join(kparts, "\u{001f}")
             let slot = match pmap.lookup(pkey) {
@@ -645,7 +646,7 @@ pub fn eval_window_column(
                 let kv: Vec<str> = Vec.with_capacity(spec.order_by.len())
                 for oi in 0..spec.order_by.len() {
                     let (oe, _) = spec.order_by[oi]
-                    kv.push(win_eval_expr_fast(oe, ob_idxs[oi], cols, col_types, rvals))
+                    kv.push(win_eval_expr_fast(oe, ob_idxs[oi], cols, col_types, rvals)?)
                 }
                 p_keys.push(kv)
             }
@@ -713,7 +714,7 @@ pub fn eval_window_column(
         let arg_vals: Vec<str> = Vec.with_capacity(m)
         if !(spec.fn_kind is .CountAll) {
             for p in 0..m {
-                arg_vals.push(win_eval_expr_fast(spec.arg_expr, arg_plain, cols, col_types, rows[p_idxs[p]].values))
+                arg_vals.push(win_eval_expr_fast(spec.arg_expr, arg_plain, cols, col_types, rows[p_idxs[p]].values)?)
             }
         }
 
@@ -724,7 +725,7 @@ pub fn eval_window_column(
                     if p >= off {
                         out[p_idxs[p]] = arg_vals[p - off].clone()
                     } else if spec.default_expr is .Some(def_e) {
-                        out[p_idxs[p]] = eval_sql_expr(def_e, cols, col_types, rows[p_idxs[p]].values)
+                        out[p_idxs[p]] = eval_sql_expr(def_e, cols, col_types, rows[p_idxs[p]].values)?
                     } else {
                         out[p_idxs[p]] = sql_null_sentinel()
                     }
@@ -733,10 +734,10 @@ pub fn eval_window_column(
             .Lead => {
                 let off = spec.offset_n
                 for p in 0..m {
-                    if p + off < m {
+                    if off < m - p {
                         out[p_idxs[p]] = arg_vals[p + off].clone()
                     } else if spec.default_expr is .Some(def_e) {
-                        out[p_idxs[p]] = eval_sql_expr(def_e, cols, col_types, rows[p_idxs[p]].values)
+                        out[p_idxs[p]] = eval_sql_expr(def_e, cols, col_types, rows[p_idxs[p]].values)?
                     } else {
                         out[p_idxs[p]] = sql_null_sentinel()
                     }
@@ -789,7 +790,7 @@ pub fn eval_window_column(
                             }
                         }
                     }
-                    let res_s = win_format_agg_result(spec.fn_kind, acc, arg_is_int, min_s, max_s)
+                    let res_s = win_format_agg_result(spec.fn_kind, acc, arg_is_int, min_s, max_s)?
                     for p in 0..m { out[p_idxs[p]] = res_s.clone() }
                 } else if is_running_cumul {
                     // O(m) running prefix pass (exact RANGE peers when !has_frame or !is_rows_frame, else ROWS)
@@ -821,7 +822,7 @@ pub fn eval_window_column(
                             }
                             cur += 1
                         }
-                        let res_s = win_format_agg_result(spec.fn_kind, acc, arg_is_int, min_s, max_s)
+                        let res_s = win_format_agg_result(spec.fn_kind, acc, arg_is_int, min_s, max_s)?
                         if use_peers {
                             for q in p..=target_hi { out[p_idxs[q]] = res_s.clone() }
                             p = target_hi + 1
@@ -860,7 +861,7 @@ pub fn eval_window_column(
                                         }
                                     }
                                 }
-                                out[p_idxs[p]] = win_format_agg_result(spec.fn_kind, acc, arg_is_int, min_s, max_s)
+                                out[p_idxs[p]] = win_format_agg_result(spec.fn_kind, acc, arg_is_int, min_s, max_s)?
                             }
                         }
                     }
