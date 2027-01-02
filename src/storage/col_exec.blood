@@ -1934,18 +1934,6 @@ pub fn ColumnTable.exec_partial_aggregate_parallel_opts(
     combine_partial_agg_results([p0, p1, p2, p3], aggs)
 }
 
-pub fn ColumnTable.exec_partial_aggregate_parallel(
-    mut tbl: ColumnTable,
-    aggs: Vec<AggExpr>,
-    filters: Vec<PredFilter>,
-    group_by: Option<str>
-) -> PartialAggResult
-    needs { std.sys.Fs, ObjectStore, std.tasks.Tasks }
-    fails { DbError }
-{
-    tbl.exec_partial_aggregate_parallel_opts(aggs, filters, group_by, false)?
-}
-
 /// Executes analytical aggregations (`COUNT(*)`, `SUM`, `MIN`, `MAX`, `AVG`) with optional
 /// `WHERE` predicates, `GROUP BY col`, and `include_soft_deletes` audit mode.
 pub fn ColumnTable.exec_aggregate_opts(
@@ -1960,20 +1948,6 @@ pub fn ColumnTable.exec_aggregate_opts(
 {
     let partial = tbl.exec_partial_aggregate_opts(aggs, filters, group_by, include_soft_deletes)?
     merge_partial_aggregates([partial], aggs)
-}
-
-/// Executes analytical aggregations (`COUNT(*)`, `SUM`, `MIN`, `MAX`, `AVG`) with optional
-/// `WHERE` predicates and optional `GROUP BY col` directly over compressed columnar parts!
-pub fn ColumnTable.exec_aggregate(
-    mut tbl: ColumnTable,
-    aggs: Vec<AggExpr>,
-    filters: Vec<PredFilter>,
-    group_by: Option<str>
-) -> (Vec<str>, Vec<SqlRow>)
-    needs { std.sys.Fs, ObjectStore }
-    fails { DbError }
-{
-    tbl.exec_aggregate_opts(aggs, filters, group_by, false)?
 }
 
 /// Scans rows from a columnar table with optional predicates, LIMIT, and `include_soft_deletes` audit mode!

@@ -5,36 +5,58 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+env:
+  # Keep in sync with the Blood release pinned in package.lock.
+  BLOOD_VERSION: "0.0.29"
+  BLOOD_SHA256: "f9d08c66232ecf20ac9b57653e9556fd1f21e956e72cae2ba7cf829e303e7e86"
+
 jobs:
   verify:
-    runs-on: macos-latest
+    runs-on: macos-15
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Verify Blood toolchain
+      - name: Install Blood toolchain
         run: |
-          if ! command -v blood >/dev/null 2>&1; then
-            echo "Install Anomaly Blood toolchain (>= v0.0.29) in runner image or setup step."
-            exit 1
-          fi
-          blood --version
+          archive="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          echo "${BLOOD_SHA256}  $RUNNER_TEMP/$archive" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/blood/blood" --version
 
       - name: Type check (all errors)
+        id: check
         run: blood check --all-errors
 
+      # Later steps still run after a failure so one run reports every result.
       - name: Lint (zero findings enforced)
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
         run: blood lint
 
       - name: Unit & Integration Tests
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
         run: blood test
 
-      - name: AddressSanitizer & ThreadSanitizer Verification
-        run: |
-          blood test --asan
-          blood test --tsan
+      - name: AddressSanitizer Verification
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: blood test --asan
+
+      - name: ThreadSanitizer Verification
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: blood test --tsan
 
       - name: Release Build
+        id: build
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
         run: blood build --release -o ./bloodsql
 
       - name: Live Multi-Process E2E & Mock-S3 Regression Suite
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 tests/test_e2e.py

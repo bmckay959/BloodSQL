@@ -161,7 +161,7 @@ pub fn ShardEngine.open(
         let base = wal_path[0..wal_path.len() - 4]
         for pi in 0..8u64 {
             let ppath = "${base}_p${pi}.wal"
-            let pexists = std.sys.Fs.exists(ppath) catch { _ => false }
+            let pexists = std.sys.Fs.exists(ppath) catch { e => fail io_err(e) }
             if pexists {
                 let (_, pdec) = WalLog.open_or_create(ppath)?
                 for fi in 0..pdec.frames.len() {

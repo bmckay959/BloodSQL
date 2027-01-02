@@ -173,7 +173,8 @@ priv fn local_explain_tier_rows_inner(
 }
 
 priv fn parse_tier_u64(s: str) -> u64 {
-    std.text.parse_u64(s.trim()) catch { _ => 0 }
+    let parsed: Option<u64> = try std.text.parse_u64(s.trim())
+    parsed ?? 0
 }
 
 priv fn gather_live_explain_tiers(
