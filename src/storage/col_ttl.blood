@@ -1,0 +1,43 @@
+namespace bloodsql
+
+/// Whether the newest value in `z` is older than `cutoff_s`. NULL rows do not keep a part alive,
+/// but a part holding only NULLs never expires.
+priv fn zone_expired(z: columnar.Zone, cutoff_s: i64) -> bool {
+    if z.count() == 0 { return false }
+    if z.null_count == 0 { return z.expired(cutoff_s) }
+    (columnar.Zone { rows: z.count(), null_count: 0, ..z.clone() }).expired(cutoff_s)
+}
+
+/// Drops every part whose `ttl_col` zone ends before `now_s - ttl_seconds`, without reading it.
+/// Integer columns hold epoch seconds or milliseconds; date and timestamp columns work natively.
+pub fn ColumnTable.expire_ttl_parts(mut tbl: ColumnTable, now_s: i64) -> (u64, Vec<str>, Vec<str>)
+    needs { std.sys.Fs, ObjectStore }
+{
+    if tbl.config.ttl_seconds == 0 || tbl.config.ttl_col.trim().is_empty() || tbl.parts.is_empty() {
+        return (0, [], [])
+    }
+    let .Some(ci) = col_idx_by_name(tbl.columns, tbl.config.ttl_col.trim()) else { return (0, [], []) }
+    let cutoff_s = now_s.saturating_sub(tbl.config.ttl_seconds.to_i64())
+    let kept: Vec<ColumnPart> = []
+    let dirty: Vec<u64> = []
+    let dl: Vec<str> = []
+    let dr: Vec<str> = []
+    let dropped: u64 = 0
+    for p in tbl.parts {
+        if !tbl.optimizing_parts.contains(p.id) && ci < p.meta.zones.len() && zone_expired(p.meta.zones[ci], cutoff_s) {
+            dropped += 1
+            mark_dirty(mut dirty, p.id)
+            collect_part_files(tbl, p, mut dl, mut dr)
+        } else {
+            kept.push(p.clone())
+        }
+    }
+    if dropped == 0 { return (0, [], []) }
+    tbl.parts = kept
+    tbl.rev += 1
+    let _ = tbl.refresh_backpressure()
+    let mr = try save_col_manifest_dirty(tbl, .Some(dirty))
+    if mr is .Err(e) { let _ = e }
+    let (rl, rr) = tbl.retire_obsolete_files(dl, dr)
+    (dropped, rl, rr)
+}

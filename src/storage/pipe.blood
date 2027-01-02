@@ -834,20 +834,20 @@ pub fn run_pipe_local(
                         }
                         if !do_route_split {
                             // Zero-hop, zero-copy direct-to-local columnar ingest + direct `.bcol` flush!
-                            let n = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, schema.name, rows_cells(rows, schema.cols))?
+                            let n = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, schema.name, rows)?
                             (n, 0u64)
                         } else {
                             // Auto mode or verify_shard='reroute' with stragglers: keep local rows zero-hop & forward stragglers!
-                            let local_rows: Vec<Vec<str>> = []
+                            let local_rows: Vec<value.Row> = []
                             let remote_ids: Vec<NodeId> = []
                             let remote_batches: Vec<Vec<Vec<str>>> = []
                             for ri in 0..rows.len() {
-                                let vs = row_cells(rows[ri], schema.cols)
                                 let sp = schema.shard_prefix(rows[ri])
                                 let route = cat.locate(sp.view_of())?
                                 if route.primary == self_id {
-                                    local_rows.push(vs)
+                                    local_rows.push(rows[ri].clone())
                                 } else {
+                                    let vs = row_cells(rows[ri], schema.cols)
                                     let slot_opt: Option<u64> = for j in 0..remote_ids.len() {
                                         if remote_ids[j] == route.primary { break .Some(j) }
                                     } else { .None }

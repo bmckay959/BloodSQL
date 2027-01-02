@@ -80,6 +80,9 @@ pub fn TableSchema.check_new_column(sc: TableSchema, col: value.Column) fails { 
     if find_col_idx(sc, col.name).is_some() {
         fail .Dialect(.DuplicateColumn { column: col.name.clone() })
     }
+    if sc.engine is .Columnar && !col.nullable {
+        fail .MalformedSql { msg: "column '${col.name}' added to a columnar table must allow NULL" }
+    }
 }
 
 pub fn TableSchema.add_column(mut sc: TableSchema, col: value.Column) {

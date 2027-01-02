@@ -1,0 +1,306 @@
+namespace bloodsql
+
+// `DELETE`, `UPDATE`, compaction, truncation, and `ADD COLUMN` on a columnar table.
+
+priv fn part_live_rows(part: ColumnPart) -> Vec<u64> {
+    visible_rows(part.total_rows(), part.deleted, [])
+}
+
+priv fn delete_buf_rows(mut tbl: ColumnTable, rows: [u64]) {
+    if rows.is_empty() { return }
+    if tbl.buf_deleted.is_empty() { tbl.buf_deleted = Vec.filled(tbl.buf_rows, false) }
+    for r in rows {
+        if tbl.buf_deleted[r] { continue }
+        tbl.buf_deleted[r] = true
+        tbl.buf_deleted_count += 1
+    }
+}
+
+priv fn mark_dirty(mut dirty: Vec<u64>, part_id: u64) {
+    let bid = part_manifest_bucket(part_id)
+    if !dirty.contains(bid) { dirty.push(bid) }
+}
+
+/// Files and objects that become obsolete once `p` leaves the manifest.
+priv fn collect_part_files(tbl: ColumnTable, p: ColumnPart, mut local: Vec<str>, mut remote: Vec<str>) {
+    let mirror = !(tbl.config.cold_tier is .None)
+    if p.tier is .Local { local.push(p.path.clone()) }
+    if p.remote_synced || p.tier is .Remote { remote.push(p.remote_key.clone()) }
+    if p.deleted_count > 0 {
+        local.push(p.del_path.clone())
+        if mirror { remote.push(col_del_remote_key(tbl.name, tbl.remote_scope, p.id)) }
+    }
+    if !p.dedup_bloom_bits.is_empty() {
+        local.push(col_bloom_path(tbl.data_dir, tbl.name, p.id))
+        if mirror { remote.push(col_bloom_remote_key(tbl.name, tbl.remote_scope, p.id)) }
+    }
+}
+
+/// Live rows matching `cond` in each part, then in the buffer as the last entry. Found before
+/// anything changes, so a failing condition leaves the table untouched.
+priv fn dml_hits(mut tbl: ColumnTable, mut cond: ColCond) -> Vec<Vec<u64>>
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let out: Vec<Vec<u64>> = Vec.with_capacity(tbl.parts.len() + 1)
+    for pi in 0..tbl.parts.len() {
+        if tbl.parts[pi].live_count == 0 || !cond.may_match(tbl.parts[pi]) {
+            out.push([])
+            continue
+        }
+        let rows = part_live_rows(tbl.parts[pi])
+        out.push(cond.select_part(mut tbl.parts[pi], rows)?)
+        release_part(mut tbl, pi)
+    }
+    out.push(cond.select(tbl.buf.chunks(), buf_live_rows(tbl))?)
+    out
+}
+
+/// Deletes matching live rows using per-part positional delete masks. Parts whose zones prove
+/// every row matches are dropped without being read.
+pub fn ColumnTable.delete_rows(mut tbl: ColumnTable, filters: Vec<PredFilter>, recheck: Option<ColRecheck> = .None) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let cond = compile_filters(tbl, filters, recheck)?
+    let found: Vec<Vec<u64>> = if cond.has_residual() { dml_hits(mut tbl, mut cond)? } else { [] }
+    let total: u64 = 0
+    let dirty: Vec<u64> = []
+    let drop_ids: Vec<u64> = []
+    let drop_local: Vec<str> = []
+    let drop_remote: Vec<str> = []
+    let can_drop_whole = !(tbl.config.dedup_retention is .Soft) && cond.active && !cond.has_residual()
+    for pi in 0..tbl.parts.len() {
+        if tbl.parts[pi].live_count == 0 || !cond.may_match(tbl.parts[pi]) { continue }
+        let id = tbl.parts[pi].id
+        if can_drop_whole && !tbl.optimizing_parts.contains(id) && cond.all_match(tbl.parts[pi]) {
+            total += tbl.parts[pi].live_count
+            drop_ids.push(id)
+            mark_dirty(mut dirty, id)
+            collect_part_files(tbl, tbl.parts[pi], mut drop_local, mut drop_remote)
+            continue
+        }
+        let hits = if cond.has_residual() {
+            found[pi].clone()
+        } else {
+            let rows = part_live_rows(tbl.parts[pi])
+            cond.select_part(mut tbl.parts[pi], rows)?
+        }
+        total += hits.len()
+        delete_part_rows(mut tbl, pi, hits, mut dirty)?
+        release_part(mut tbl, pi)
+    }
+    let buf_hits = if cond.has_residual() { found[tbl.parts.len()].clone() } else { cond.select(tbl.buf.chunks(), buf_live_rows(tbl))? }
+    if !buf_hits.is_empty() {
+        delete_buf_rows(mut tbl, buf_hits)
+        total += buf_hits.len()
+        sync_buf_wal(tbl)?
+    }
+    if !drop_ids.is_empty() {
+        tbl.parts.retain { p => !drop_ids.contains(p.id) }
+        let _ = tbl.refresh_backpressure()
+    }
+    if total > 0 {
+        tbl.rev += 1
+        if !dirty.is_empty() { save_col_manifest_dirty(tbl, .Some(dirty))? }
+        if !drop_ids.is_empty() {
+            let (rl, rr) = tbl.retire_obsolete_files(drop_local, drop_remote)
+            cleanup_obsolete_part_files(rl, rr)
+        }
+        maybe_auto_compact(mut tbl)?
+    }
+    total
+}
+
+/// Automatically triggers `compact()` if `auto_compact_dead_pct > 0` and dead rows exceed threshold.
+priv fn maybe_auto_compact(mut tbl: ColumnTable)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if tbl.config.dedup_retention is .Soft {
+        return // Soft-delete audit history is NEVER purged automatically by compaction!
+    }
+    let pct = tbl.config.auto_compact_dead_pct
+    if pct == 0 {
+        return
+    }
+    let has_dirty_part = for pi in 0..tbl.parts.len() {
+        if tbl.parts[pi].deleted_count > 0 { break true }
+    } else { false }
+    if !has_dirty_part {
+        return
+    }
+    let st = tbl.stats()
+    let total_phys = st.total_rows + st.dead_rows
+    if st.dead_rows > 0 && total_phys > 0 && (st.dead_rows * 100) >= (total_phys * pct) {
+        let _ = tbl.compact()?
+    }
+}
+
+/// `update_typed` with constant values given as text.
+pub fn ColumnTable.update_rows(
+    mut tbl: ColumnTable,
+    sets: Vec<WhereFilter>,
+    filters: Vec<PredFilter>,
+    recheck: Option<ColRecheck> = .None
+) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let bound: Vec<Assignment> = []
+    for s in sets {
+        let .Some(c) = col_idx_by_name(tbl.columns, s.col) else {
+            fail .MalformedSql { msg: "unknown column '${s.col}' in UPDATE" }
+        }
+        bound.push(Assignment { col: c, source: .Const(cell_value(s.val, tbl.cols[c].ty)?) })
+    }
+    let update = RowUpdate { cols: tbl.cols.clone(), sets: bound, filter: RowFilter {} }
+    tbl.update_typed(update, ColScan { filters: filters.clone(), recheck: recheck.clone() })?
+}
+
+/// Replaces matching live rows: marks them deleted and appends the updated versions. Every new
+/// row is computed first, so an error in any of them changes nothing.
+pub fn ColumnTable.update_typed(mut tbl: ColumnTable, update: RowUpdate, scan: ColScan) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if update.sets.is_empty() { fail .MalformedSql { msg: "UPDATE requires at least one SET assignment" } }
+    if update.cols.len() != tbl.cols.len() {
+        fail .MalformedSql { msg: "columnar table '${tbl.name}' does not match its schema" }
+    }
+    let cond = compile_filters(tbl, scan.filters, scan.recheck)?
+    let hits = dml_hits(mut tbl, mut cond)?
+    let fresh: Vec<value.Row> = []
+    for pi in 0..tbl.parts.len() {
+        if hits[pi].is_empty() { continue }
+        load_all_part_columns(mut tbl.parts[pi])?
+        for r in hits[pi] { push_updated(update, chunk_row(tbl.parts[pi].cache, r), mut fresh)? }
+        release_part(mut tbl, pi)
+    }
+    let buf_hits = hits[tbl.parts.len()]
+    for r in buf_hits { push_updated(update, tbl.buf.row(r), mut fresh)? }
+    if fresh.is_empty() { return 0 }
+
+    let dirty: Vec<u64> = []
+    for pi in 0..tbl.parts.len() {
+        delete_part_rows(mut tbl, pi, hits[pi], mut dirty)?
+        release_part(mut tbl, pi)
+    }
+    if !buf_hits.is_empty() {
+        delete_buf_rows(mut tbl, buf_hits)
+        sync_buf_wal(tbl)?
+    }
+    if !dirty.is_empty() {
+        tbl.rev += 1
+        save_col_manifest_dirty(tbl, .Some(dirty))?
+    }
+    let _ = tbl.insert_typed_rows(fresh)?
+    maybe_auto_compact(mut tbl)?
+    fresh.len()
+}
+
+priv fn push_updated(update: RowUpdate, row: value.Row, mut out: Vec<value.Row>) fails { DbError } {
+    if update.apply(row)? is .Some(next) { out.push(next) }
+}
+
+/// Rewrites parts with deleted rows to reclaim space, then retires the obsolete files.
+pub fn ColumnTable.compact(mut tbl: ColumnTable) -> ColumnStorageStats
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if tbl.config.dedup_retention is .Soft {
+        // Soft-delete retention protects historical rows from COMPACT; use explicit PURGE SOFT DELETES instead!
+        return tbl.stats()
+    }
+    let clean: Vec<ColumnPart> = []
+    let dead_local: Vec<str> = []
+    let dead_remote: Vec<str> = []
+    let survivors = columnar.Batch.new(tbl.cols)
+    for pi in 0..tbl.parts.len() {
+        if tbl.parts[pi].deleted_count == 0 {
+            clean.push(tbl.parts[pi].clone())
+            continue
+        }
+        collect_part_files(tbl, tbl.parts[pi], mut dead_local, mut dead_remote)
+        if tbl.parts[pi].live_count > 0 {
+            load_all_part_columns(mut tbl.parts[pi])?
+            let kept = part_batch(tbl.parts[pi], tbl.cols, part_live_rows(tbl.parts[pi]))?
+            lift_columnar(try survivors.extend(kept))?
+        }
+    }
+    tbl.parts = clean
+    flush_batch_rows(mut tbl, survivors)?
+    tbl.rev += 1
+    // Persist the updated manifest atomically BEFORE deleting/retiring obsolete local/remote files (crash-safe!)
+    save_col_manifest(tbl)?
+    let (ready_local, ready_remote) = tbl.retire_obsolete_files(dead_local, dead_remote)
+    cleanup_obsolete_part_files(ready_local, ready_remote)
+    tbl.stats()
+}
+
+/// Removes all parts and buffered rows, keeping the schema and config.
+pub fn ColumnTable.truncate(mut tbl: ColumnTable)
+    needs { std.sys.Fs, ObjectStore }
+{
+    let dead_local: Vec<str> = []
+    let dead_remote: Vec<str> = []
+    for p in tbl.parts {
+        collect_part_files(tbl, p, mut dead_local, mut dead_remote)
+        if p.deleted_count == 0 {
+            dead_local.push(p.del_path.clone())
+            if !(tbl.config.cold_tier is .None) { dead_remote.push(col_del_remote_key(tbl.name, tbl.remote_scope, p.id)) }
+        }
+    }
+    tbl.parts.clear()
+    clear_buf(mut tbl)
+    tbl.rev += 1
+    let cr = try clear_buf_wal(tbl.data_dir)
+    if cr is .Err(e) { let _ = e }
+    let mr = try save_col_manifest(tbl)
+    if mr is .Err(e) { let _ = e }
+    let (ready_local, ready_remote) = tbl.retire_obsolete_files(dead_local, dead_remote)
+    cleanup_obsolete_part_files(ready_local, ready_remote)
+}
+
+pub fn ColumnTable.add_column(mut tbl: ColumnTable, col_name: str, col_type: ColType)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    tbl.add_typed_column(value.Column { name: own_text(col_name), ty: legacy_sql_type(col_type) })?
+}
+
+/// Adds a column holding NULL in every existing row. Parts are rewritten so that each one
+/// carries every column.
+pub fn ColumnTable.add_typed_column(mut tbl: ColumnTable, col: value.Column)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let existing = columnar.Batch.new(tbl.cols)
+    let s = begin_scan(mut tbl, false)?
+    for pi in 0..tbl.parts.len() {
+        if s.skips(tbl.parts[pi]) { continue }
+        load_all_part_columns(mut tbl.parts[pi])?
+        let kept = part_batch(tbl.parts[pi], tbl.cols, s.part_rows(tbl.parts[pi], pi))?
+        lift_columnar(try existing.extend(kept))?
+        release_part(mut tbl, pi)
+    }
+    // Rows still waiting in the buffer survive even when readers cannot see them yet.
+    let kept = lift_columnar(try tbl.buf.take(visible_rows(tbl.buf_rows, tbl.buf_deleted, s.shadows.lookup(tbl.parts.len()) ?? [])))?
+    lift_columnar(try existing.extend(kept))?
+    let added = columnar.Chunk.null_filled(col.ty, existing.len())
+    lift_columnar(try existing.push_column(col.clone(), added))?
+
+    tbl.truncate()
+    tbl.columns.push(col.name.clone())
+    tbl.col_types.push(legacy_col_type(col.ty))
+    tbl.cols.push(col.clone())
+    set_buf(mut tbl, columnar.Batch.new(tbl.cols))
+    if !existing.is_empty() {
+        if existing.len() < rows_per_part(tbl.config) {
+            let _ = tbl.insert_typed_rows(existing.to_rows())?
+        } else {
+            flush_batch_rows(mut tbl, existing)?
+        }
+    }
+    tbl.rev += 1
+}

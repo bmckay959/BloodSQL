@@ -1,11 +1,9 @@
 namespace bloodsql
 
-// First-principles Columnar Storage Engine (`ENGINE = COLUMNAR`) for BloodSQL:
-//   - Immutable `.bcol` columnar parts (row groups) with CRC32C header + per-column byte offsets
-//   - Int64 columns: Delta + ZigZag + LEB128 varint + Zstd compression + (min, max, sum) Zone Maps
-//   - Text columns: Dictionary + RLE-varint + Zstd compression + (min, max, distinct) Zone Maps
-//   - True column pruning (`Fs.read_at` reads only requested columns) + in-memory column cache
-//   - Dictionary-ID pushdown for `WHERE col = 'x'` and `GROUP BY col` (zero per-row string hashing!)
+// Columnar storage engine (`ENGINE = COLUMNAR`) over the typed `columnar` module:
+//   - Immutable `.bcol` v2 parts with per-column zones and byte offsets
+//   - Column pruning (`Fs.read_at` reads only the requested columns) and an in-memory column cache
+//   - Positional delete masks, hybrid local/remote tiering, deduplication, and re-clustering
 
 @derive(Copy, Eq, Show)
 pub enum TableEngine {
@@ -38,53 +36,14 @@ pub enum CmpOp {
     In,
 }
 
-pub fn col_i64_null_sentinel() -> i64 { -9223372036854775807 }
-
-/// SQL `LIKE` matcher (`%` = 0+ chars, `_` = 1 char), iterative O(n*m) with zero recursion.
-pub fn sql_like_match(text: str, pattern: str) -> bool {
-    let tb = std.bytes.of_str(text)
-    let pb = std.bytes.of_str(pattern)
-    let ti: u64 = 0
-    let pi: u64 = 0
-    let star_p: Option<u64> = .None
-    let star_t: u64 = 0
-    while ti < tb.len() {
-        if pi < pb.len() && (pb[pi] == 95 || pb[pi] == tb[ti]) { // '_' or exact byte
-            ti += 1
-            pi += 1
-        } else if pi < pb.len() && pb[pi] == 37 { // '%'
-            star_p = .Some(pi)
-            star_t = ti
-            pi += 1
-        } else if star_p is .Some(sp) {
-            pi = sp + 1
-            star_t += 1
-            ti = star_t
-        } else {
-            return false
-        }
-    }
-    while pi < pb.len() && pb[pi] == 37 {
-        pi += 1
-    }
-    pi == pb.len()
-}
-
-pub fn in_list_contains(val: str, list_encoded: str) -> bool {
-    let items = list_encoded.split("\u{001f}")
-    for i in 0..items.len() {
-        if items[i] == val {
-            return true
-        }
-    }
-    false
-}
-
+/// One condition of a columnar scan. `cond` carries the typed form; without it, `op` and `val`
+/// are read as text in the column's type, with `IN` items separated by `\u{001f}`.
 @derive(Eq)
 pub struct PredFilter {
     pub col: str,
     pub op: CmpOp,
     pub val: str,
+    pub cond: Option<expr.ColumnTest> = .None,
 }
 
 @derive(Copy, Eq, Show)
@@ -101,13 +60,6 @@ pub struct AggExpr {
     pub kind: AggKind,
     pub col: str, // empty for CountAll
     pub label: str,
-}
-
-/// Decoded dictionary-encoded string column: keeps unique strings in `dict`
-/// and compact `u32` IDs per row for fast integer-compare filtering & array-indexed GROUP BY.
-pub struct DictColumn {
-    pub dict: Vec<str>,
-    pub ids: Vec<u32>,
 }
 
 @derive(Copy, Eq, Show)
@@ -506,31 +458,6 @@ pub fn apply_columnar_options(base: ColumnarConfig, opts: Vec<WhereFilter>) -> C
     cfg
 }
 
-/// Per-column zone map + file offset inside one `.bcol` part.
-/// `live_sum_i64` and `deleted_sum_i64` are tracked independently:
-///   - Normal live queries read `live_sum_i64` directly (zero math, safe by default!).
-///   - Audit `WITH SOFT_DELETES` queries join them (`z.total_sum_i64() == live_sum_i64 + deleted_sum_i64`).
-/// See `col_int_zone.blood` for how NULLs and out-of-range sums are marked.
-@derive(Eq)
-pub struct ColZoneMeta {
-    pub col_type: ColType,
-    pub codec: CompressionCodec,
-    pub offset: u64,
-    pub comp_len: u64,
-    pub raw_len: u64,
-    pub min_i64: i64,
-    pub max_i64: i64,
-    pub live_sum_i64: i64,
-    pub deleted_sum_i64: i64,
-    pub min_str: str,
-    pub max_str: str,
-    pub distinct_count: u64,
-}
-
-pub fn ColZoneMeta.total_sum_i64(z: ColZoneMeta) -> i64 {
-    z.live_sum_i64.wrapping_add(z.deleted_sum_i64)
-}
-
 /// One immutable columnar part (local NVMe or remote R2/S3) + cached decoded columns + positional delete mask.
 /// `live_count` and `deleted_count` are tracked independently; physical `.bcol` row length is `part.total_rows()`.
 pub struct ColumnPart {
@@ -545,9 +472,9 @@ pub struct ColumnPart {
     pub live_count: u64,
     pub file_bytes: u64,
     pub raw_bytes: u64,
-    pub zones: Vec<ColZoneMeta>,
-    pub int_cols: Vec<Vec<i64>>,      // aligned with table columns; empty for Text columns
-    pub dict_cols: Vec<DictColumn>,   // aligned with table columns; empty for Int64 columns
+    pub meta: columnar.PartMeta,      // zones and byte ranges of every physical row
+    pub live_zones: Vec<columnar.Zone>, // zones of live rows in numeric columns once rows are deleted; empty otherwise
+    pub cache: Vec<columnar.Chunk>,   // decoded columns aligned with table columns; empty until loaded
     pub deleted: Vec<bool>,           // empty when deleted_count == 0 (zero overhead for clean parts)
     pub deleted_count: u64,
     pub dedup_clean: bool,            // true when guaranteed dedup-clean vs all prior parts
@@ -573,6 +500,7 @@ pub struct ColumnTable {
     pub remote_scope: str, // "" for single-node/unscoped, "n<node_id>" for collision-free multi-primary R2 paths
     pub columns: Vec<str>,
     pub col_types: Vec<ColType>,
+    pub cols: Vec<value.Column>,
     pub shard_idx: u64,
     pub config: ColumnarConfig,
     pub buf_sync_mode: u8, // 0 = off, 1 = Ordered (F_BARRIERFSYNC), 2 = Stable (F_FULLFSYNC)
@@ -580,9 +508,8 @@ pub struct ColumnTable {
     pub access_seq: u64,   // monotonic LRU access clock for hybrid tier eviction
     pub ticks_since_publish: u64, // seconds elapsed with unpublished rows in Eventual mode (P1.1)
     pub next_part_id: u64,
-    pub buf_rows: u64,
-    pub buf_ints: Vec<Vec<i64>>,
-    pub buf_strs: Vec<Vec<str>>,
+    pub buf_rows: u64,     // always equals `buf.len()`
+    pub buf: columnar.Batch,
     pub buf_deleted: Vec<bool>,
     pub buf_deleted_count: u64,
     pub parts: Vec<ColumnPart>,

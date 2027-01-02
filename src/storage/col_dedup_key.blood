@@ -1,0 +1,84 @@
+namespace bloodsql
+
+// Dedup keys, versions, and choosing the winning row for each key.
+
+/// The dedup key of one row. Equal values give equal keys.
+priv fn dedup_key(chunks: [columnar.Chunk], keys: [u64], row: u64) -> str {
+    if keys.len() == 1 {
+        let c = chunks[keys[0]]
+        if c.data() is .Int(v) && !c.is_null(row) { return "${v[row]}" }
+    }
+    codec.index_key([chunks[k].value(row) for k in keys])
+}
+
+/// Hashes of the dedup keys of `rows`, for bloom filters.
+priv fn dedup_hashes(chunks: [columnar.Chunk], keys: [u64], rows: [u64]) -> Vec<(u32, u32)> {
+    if keys.is_empty() { return [] }
+    let out: Vec<(u32, u32)> = Vec.with_capacity(rows.len())
+    for r in rows { out.push(composite_key_hashes(dedup_key(chunks, keys, r))) }
+    out
+}
+
+/// The version of one row. Text holding an integer counts as that integer; NULL is lowest.
+priv fn dedup_version(chunks: [columnar.Chunk], ver: Option<u64>, row: u64) -> value.Value {
+    let .Some(c) = ver else { return .Null }
+    let v = chunks[c].value(row)
+    if v is .Text(s) {
+        let parsed: Option<i64> = try std.num.parse_i64(s.trim())
+        return .Int(parsed ?? 0)
+    }
+    v
+}
+
+priv fn version_wins(v: value.Value, prev: value.Value) -> bool {
+    if prev.is_null() { return true }
+    if v.is_null() { return false }
+    !(v < prev)
+}
+
+/// Tracks the winning row per key. Later rows win ties.
+priv struct DedupWinners {
+    keys: Vec<u64>,
+    ver: Option<u64>,
+    best: Map<str, (value.Value, u64, u64)> = Map.new(),
+    /// Superseded rows per slot.
+    losers: Vec<Vec<u64>>,
+    count: u64 = 0,
+}
+
+pub fn DedupWinners.new(keys: [u64], ver: Option<u64>, slots: u64) -> DedupWinners {
+    DedupWinners { keys: keys.to_vec(), ver, losers: [[] for _ in 0..slots] }
+}
+
+pub fn DedupWinners.offer(mut w: DedupWinners, chunks: [columnar.Chunk], rows: [u64], slot: u64) {
+    for r in rows {
+        let k = dedup_key(chunks, w.keys, r)
+        let v = dedup_version(chunks, w.ver, r)
+        match w.best.lookup(k) {
+            .None => w.best.insert(k, (v, slot, r)),
+            .Some((prev, prev_slot, prev_row)) => {
+                w.count += 1
+                if version_wins(v, prev) {
+                    w.losers[prev_slot].push(prev_row)
+                    w.best.insert(k, (v, slot, r))
+                } else {
+                    w.losers[slot].push(r)
+                }
+            },
+        }
+    }
+}
+
+/// Offers the live rows of the given parts in ascending part id order.
+pub fn DedupWinners.offer_parts(mut w: DedupWinners, mut tbl: ColumnTable, mut pis: Vec<u64>)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let ids = [p.id for p in tbl.parts]
+    pis.sort_by { a, b => ids[a].cmp(ids[b]) }
+    for pi in pis {
+        load_part_columns(mut tbl.parts[pi], w.keys)?
+        if w.ver is .Some(c) { ensure_part_column_loaded(mut tbl.parts[pi], c)? }
+        w.offer(tbl.parts[pi].cache, part_live_rows(tbl.parts[pi]), pi)
+    }
+}

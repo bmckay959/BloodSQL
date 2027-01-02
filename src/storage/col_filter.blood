@@ -1,0 +1,143 @@
+namespace bloodsql
+
+// The compiled `WHERE` clause of a columnar scan, update, or delete.
+
+priv fn col_idx_by_name(columns: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..columns.len() {
+        if std.text.eq_ignore_ascii_case(columns[i], name) { return .Some(i) }
+    }
+    .None
+}
+
+/// A `WHERE` clause ready to run: a predicate the columnar kernels evaluate, then an optional
+/// residual expression.
+priv struct ColCond {
+    pred: columnar.Predicate = .And([]),
+    active: bool = false,
+    /// Columns `pred` reads.
+    cols: Vec<u64> = [],
+    residual: Option<RowFilter> = .None,
+    residual_cols: Vec<u64> = [],
+    scratch: Vec<value.Value> = [],
+}
+
+priv fn legacy_compare(op: CmpOp) -> value.CompareOp {
+    match op {
+        .Ne => .Ne,
+        .Gt => .Gt,
+        .Ge => .Ge,
+        .Lt => .Lt,
+        .Le => .Le,
+        _ => .Eq,
+    }
+}
+
+/// Escapes backslashes so a pattern whose only wildcard is `%` keeps its meaning.
+priv fn literal_like(pattern: str) -> str {
+    if pattern.contains("\\") { pattern.replace("\\", "\\\\") } else { own_text(pattern) }
+}
+
+priv fn filter_operand(s: str, col: value.Column) -> value.Value fails { DbError } {
+    cell_value(s, col.ty.kind().widest())?
+}
+
+priv fn filter_predicate(f: PredFilter, c: u64, col: value.Column) -> columnar.Predicate fails { DbError } {
+    if f.cond is .Some(t) {
+        return match t {
+            .Compare { op, operand } => .Compare(columnar.Filter { column: c, op, operand: operand.clone() }),
+            .IsNull { negated } => if negated { .IsNotNull(c) } else { .IsNull(c) },
+            .OneOf { list } => .In { column: c, list: list.clone() },
+            .Like { pattern } => .Like { column: c, pattern: literal_like(pattern) },
+        }
+    }
+    match f.op {
+        .IsNull => .IsNull(c),
+        .IsNotNull => .IsNotNull(c),
+        .Like => .Like { column: c, pattern: f.val.clone() },
+        .In => {
+            let list: Vec<value.Value> = []
+            for item in f.val.split("\u{001f}") { list.push(filter_operand(item, col)?) }
+            .In { column: c, list }
+        },
+        op => .Compare(columnar.Filter { column: c, op: legacy_compare(op), operand: filter_operand(f.val, col)? }),
+    }
+}
+
+priv fn compile_filters(tbl: ColumnTable, filters: [PredFilter], recheck: Option<ColRecheck> = .None) -> ColCond fails { DbError } {
+    let cond = ColCond {}
+    if !filters.is_empty() {
+        let preds: Vec<columnar.Predicate> = Vec.with_capacity(filters.len())
+        for f in filters {
+            let .Some(c) = col_idx_by_name(tbl.columns, f.col) else {
+                fail .MalformedSql { msg: "unknown column '${f.col}' in WHERE" }
+            }
+            preds.push(filter_predicate(f, c, tbl.cols[c])?)
+        }
+        cond.pred = .And(preds)
+        cond.active = true
+        lift_columnar(try cond.pred.check(tbl.cols, sql_semantics()))?
+        cond.cols = cond.pred.columns(tbl.cols.len())
+    }
+    if recheck is .Some(r) {
+        if r.cols.len() != tbl.cols.len() {
+            fail .MalformedSql { msg: "columnar table '${tbl.name}' does not match its schema" }
+        }
+        cond.residual = .Some(r.filter.clone())
+        cond.residual_cols = r.filter.columns()
+        cond.scratch = [.Null for _ in tbl.cols]
+    }
+    cond
+}
+
+pub fn ColCond.has_residual(c: ColCond) -> bool { c.residual.is_some() }
+
+/// False only when no row of the part can match.
+pub fn ColCond.may_match(c: ColCond, part: ColumnPart) -> bool {
+    !c.active || part.meta.may_match_where(c.pred, sql_semantics())
+}
+
+/// True only when every physical row of the part matches.
+pub fn ColCond.all_match(c: ColCond, part: ColumnPart) -> bool {
+    if c.residual.is_some() || part.total_rows() == 0 { return false }
+    !c.active || part.meta.all_match_where(c.pred, sql_semantics())
+}
+
+/// Whether a part may match `filters`, for callers that only estimate.
+priv fn part_may_match_filters(tbl: ColumnTable, part: ColumnPart, filters: Vec<PredFilter>) -> bool fails { DbError } {
+    compile_filters(tbl, filters)?.may_match(part)
+}
+
+/// The entries of `rows` that match, stopping after `limit`.
+pub fn ColCond.select(mut c: ColCond, chunks: [columnar.Chunk], move rows: Vec<u64>, limit: Option<u64> = .None) -> Vec<u64> fails { DbError } {
+    let hits = if c.active { lift_columnar(try columnar.select_chunks(chunks, c.pred, rows, sql_semantics()))? } else { rows }
+    c.recheck(chunks, hits, limit)?
+}
+
+pub fn ColCond.recheck(mut c: ColCond, chunks: [columnar.Chunk], move hits: Vec<u64>, limit: Option<u64>) -> Vec<u64> fails { DbError } {
+    let .Some(f) = c.residual else {
+        if limit is .Some(n) && hits.len() > n { hits.truncate(n) }
+        return hits
+    }
+    let out: Vec<u64> = []
+    for r in hits {
+        if limit is .Some(n) && out.len() >= n { break }
+        columnar.fill_row(chunks, c.residual_cols, r, mut c.scratch)
+        if f.matches(c.scratch)? { out.push(r) }
+    }
+    out
+}
+
+/// The entries of `rows` in `part` that match, decoding only the columns needed.
+pub fn ColCond.select_part(mut c: ColCond, mut part: ColumnPart, move rows: Vec<u64>, limit: Option<u64> = .None) -> Vec<u64>
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if rows.is_empty() { return rows }
+    let hits = rows
+    if c.active && !part.meta.all_match_where(c.pred, sql_semantics()) {
+        load_part_columns(mut part, c.cols)?
+        hits = lift_columnar(try columnar.select_chunks(part.cache, c.pred, hits, sql_semantics()))?
+    }
+    if c.residual.is_some() && !hits.is_empty() { load_part_columns(mut part, c.residual_cols)? }
+    c.recheck(part.cache, hits, limit)?
+}

@@ -74,10 +74,6 @@ pub fn insert_rows(sc: TableSchema, rows: [Vec<str>]) -> Vec<value.Row> fails { 
     out
 }
 
-pub fn rows_cells(rows: [value.Row], cols: [value.Column]) -> Vec<Vec<str>> {
-    [row_cells(r, cols) for r in rows]
-}
-
 priv enum Assigned {
     Const(value.Value),
     Computed(expr.Expr),

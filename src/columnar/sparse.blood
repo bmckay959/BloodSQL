@@ -1,0 +1,184 @@
+namespace bloodsql.columnar
+
+// Operations over partially loaded parts. `chunks` holds one entry per table column; columns
+// the operation does not read may be empty placeholders from `Chunk.empty`.
+
+/// A chunk with no rows.
+pub fn Chunk.empty(ty: bloodsql.value.SqlType) -> Chunk { empty_chunk(ty, 0) }
+
+/// The given rows of the chunk, in the given order.
+pub fn Chunk.take(c: Chunk, rows: [u64]) -> Chunk fails { Error } {
+    for r in rows {
+        if r >= c.rows { fail .RowOutOfRange { index: r, count: c.rows } }
+    }
+    take_chunk(c, rows)
+}
+
+/// The zone of the rows not flagged in `deleted`.
+pub fn Chunk.live_zone(c: Chunk, deleted: [bool]) -> Zone {
+    if deleted.len() == 0 { return c.zone() }
+    let rows: Vec<u64> = [r for r in 0..c.rows if r >= deleted.len() || !deleted[r]]
+    take_chunk(c, rows).zone()
+}
+
+/// Approximate heap bytes the chunk occupies.
+pub fn Chunk.heap_bytes(c: Chunk) -> u64 {
+    match c.data {
+        .Bool(_) => c.rows,
+        .Date(_) => c.rows * 4,
+        .Decimal(_) | .Uuid(_) => c.rows * 16,
+        .Text(v) => {
+            let n = c.rows * 24
+            for s in v { n += s.len() }
+            n
+        }
+        .DictText(d) => {
+            let n = c.rows * 4 + d.entries.len() * 24
+            for s in d.entries { n += s.len() }
+            n
+        }
+        .Bytes(b) => c.rows * 8 + b.data.len(),
+        .Json(v) => {
+            let n = c.rows * 24
+            for j in v { n += j.as_str().len() }
+            n
+        }
+        _ => c.rows * 8,
+    }
+}
+
+/// Fails unless `p` can be evaluated over `columns`.
+pub fn Predicate.check(p: Predicate, columns: [bloodsql.value.Column], sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) fails { Error } {
+    check_predicate(p, columns, sem)?
+}
+
+/// The columns `p` reads, in ascending order.
+pub fn Predicate.columns(p: Predicate, width: u64) -> Vec<u64> {
+    let used: Vec<bool> = Vec.filled(width, false)
+    mark_columns(p, mut used)
+    [i for i in 0..width if used[i]]
+}
+
+priv fn check_loaded(chunks: [Chunk], column: u64, rows: [u64]) fails { Error } {
+    check_column(column, chunks.len())?
+    let n = chunks[column].rows
+    for r in rows {
+        if r >= n { fail .RowOutOfRange { index: r, count: n } }
+    }
+}
+
+/// The entries of `rows`, which must ascend, for which `p` is true. Validate `p` with
+/// `Predicate.check` first.
+pub fn select_chunks(chunks: [Chunk], p: Predicate, rows: [u64], sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) -> Vec<u64> fails { Error } {
+    let used: Vec<bool> = Vec.filled(chunks.len(), false)
+    check_predicate_bounds(p, chunks.len())?
+    mark_columns(p, mut used)
+    for i in 0..used.len() {
+        if used[i] { check_loaded(chunks, i, rows)? }
+    }
+    if rows.len() == 0 { return [] }
+    if p is .And(ps) {
+        let out = rows.to_vec()
+        for q in ps {
+            if out.is_empty() { break }
+            out = narrow(chunks, q, sem, out)?
+        }
+        return out
+    }
+    narrow(chunks, p, sem, rows)?
+}
+
+priv fn check_predicate_bounds(p: Predicate, width: u64) fails { Error } {
+    match p {
+        .Compare(f) => check_column(f.column, width)?,
+        .IsNull(c) | .IsNotNull(c) => check_column(c, width)?,
+        .In { column, .. } | .Between { column, .. } | .Like { column, .. } => check_column(column, width)?,
+        .And(ps) | .Or(ps) => for q in ps { check_predicate_bounds(q, width)? },
+        .Not(q) => check_predicate_bounds(q.view(), width)?,
+    }
+}
+
+/// A batch of the given rows of `chunks`, which hold every column.
+pub fn take_chunks(columns: [bloodsql.value.Column], chunks: [Chunk], rows: [u64]) -> Batch fails { Error } {
+    if chunks.len() != columns.len() { fail .ColumnCount { expected: columns.len(), got: chunks.len() } }
+    let out: Vec<Chunk> = Vec.with_capacity(chunks.len())
+    for c in chunks { out.push(c.take(rows)?) }
+    Batch.from_chunks(columns, out)?
+}
+
+/// Row `row` of `chunks`, reading only the columns in `used`. Other cells are NULL.
+pub fn fill_row(chunks: [Chunk], used: [u64], row: u64, mut out: Vec<bloodsql.value.Value>) {
+    for c in used { out[c] = chunks[c].value(row) }
+}
+
+/// Orders row `a` of `x` against row `b` of `y` under `keys`.
+pub fn compare_across(x: [Chunk], a: u64, y: [Chunk], b: u64, keys: [SortKey], sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) -> Ordering {
+    cmp_keys_across(x, a, y, b, keys, sem)
+}
+
+/// The given rows in sorted order. Ties keep their input order.
+pub fn sort_chunks(chunks: [Chunk], rows: [u64], keys: [SortKey], sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) -> Vec<u64> {
+    let out = rows.to_vec()
+    let sorted = for i in 1..out.len() {
+        if cmp_keys_across(chunks, out[i - 1], chunks, out[i], keys, sem) is .Greater { break false }
+    } else { true }
+    if !sorted { out.sort_by { a, b => cmp_keys_across(chunks, a, chunks, b, keys, sem) } }
+    out
+}
+
+/// Builds a batch from rows picked out of several inputs with the same columns.
+pub fn gather(columns: [bloodsql.value.Column], inputs: [Batch], picks: [RowRef]) -> Batch fails { Error } {
+    for b in inputs {
+        check_shape(b)?
+        check_same_types(columns, b.columns)?
+    }
+    for p in picks {
+        if p.source >= inputs.len() { fail mismatch("input ${p.source} is outside ${inputs.len()} inputs") }
+        let n = inputs[p.source].rows
+        if p.row >= n { fail .RowOutOfRange { index: p.row, count: n } }
+    }
+    let out = empty_batch(columns, picks.len())
+    for c in 0..columns.len() {
+        for p in picks { push_from_chunk(mut out.chunks[c], inputs[p.source].chunks[c], p.row) }
+    }
+    out.rows = picks.len()
+    out
+}
+
+/// The exact integer sum of an `Int` zone as two's complement `(low, high)` words.
+pub fn Zone.int_sum(z: Zone) -> (u64, u64) {
+    let s = WideSum {}
+    if z.sum is .Decimal(d) { wide_add_decimal(mut s, d) }
+    (s.lo, s.hi)
+}
+
+/// The order in which `merge_sorted` would emit the rows of `inputs`.
+pub fn merge_order(inputs: [Batch], keys: [SortKey], sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) -> Vec<RowRef> fails { Error } {
+    let total: u64 = 0
+    for b in inputs {
+        check_shape(b)?
+        for k in keys { check_column(k.column, b.chunks.len())? }
+        total += b.rows
+    }
+    let out: Vec<RowRef> = Vec.with_capacity(total)
+    let heads: Vec<u64> = Vec.filled(inputs.len(), 0)
+    let heap: Vec<u64> = [i for i in 0..inputs.len() if inputs[i].rows > 0]
+    let j = heap.len() / 2
+    while j > 0 {
+        j -= 1
+        merge_sift(mut heap, j, inputs, heads, keys, sem)
+    }
+    while !heap.is_empty() {
+        let i = heap[0]
+        let r = heads[i]
+        out.push(RowRef { source: i, row: r })
+        heads[i] = r + 1
+        if heads[i] == inputs[i].rows {
+            let last = heap.try_pop() ?? i
+            if heap.is_empty() { break }
+            heap[0] = last
+        }
+        merge_sift(mut heap, 0, inputs, heads, keys, sem)
+    }
+    out
+}

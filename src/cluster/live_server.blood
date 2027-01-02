@@ -523,7 +523,7 @@ priv fn gather_local_columns_rows(
             for ci in 0..crows.len() { out.push(crows[ci].clone()) }
         } else {
             let tp = encode_table_prefix(sc.name)
-            let decoded: Vec<Vec<str>> = []
+            let decoded: Vec<value.Row> = []
             let segs: u64 = 0
             for si in 0..cat.shards.len() {
                 let r = cat.shards[si]
@@ -533,7 +533,7 @@ priv fn gather_local_columns_rows(
                     if kvs_res is .Ok(kvs) {
                         for k in 0..kvs.len() {
                             if (try decode_stored_row(sc, kvs[k].val.view_of())) is .Ok(vs) {
-                                decoded.push(row_cells(vs, sc.cols))
+                                decoded.push(vs)
                             }
                         }
                     }
@@ -543,34 +543,16 @@ priv fn gather_local_columns_rows(
                 let raw_b: u64 = 0
                 let is_int = sc.col_types[ci] is .Int64
                 let seen: Map<str, bool> = Map.new()
-                let has_mm = false
-                let min_i: i64 = 0
-                let max_i: i64 = 0
-                let min_s = ""
-                let max_s = ""
-                for ri in 0..decoded.len() {
-                    if ci >= decoded[ri].len() { continue }
-                    let v = decoded[ri][ci]
-                    if is_sql_null(v) { continue }
+                let vals: Vec<value.Value> = []
+                for row in decoded {
+                    if ci >= row.values.len() || row.values[ci].is_null() { continue }
+                    let v = cell_text(row.values[ci], sc.cols[ci].ty)
                     raw_b += if is_int { 8u64 } else { 4 + v.len() }
-                    seen.insert(v.clone(), true)
-                    if is_int {
-                        let iv_opt: Option<i64> = try std.num.parse_i64(v)
-                        if iv_opt is .Some(iv) {
-                            if !has_mm { min_i = iv; max_i = iv; has_mm = true }
-                            else { if iv < min_i { min_i = iv }; if iv > max_i { max_i = iv } }
-                        }
-                    } else {
-                        if !has_mm { min_s = v.clone(); max_s = v.clone(); has_mm = true }
-                        else {
-                            if std.bytes.cmp(std.bytes.of_str(v).view_of(), std.bytes.of_str(min_s).view_of()) is .Less { min_s = v.clone() }
-                            if std.bytes.cmp(std.bytes.of_str(v).view_of(), std.bytes.of_str(max_s).view_of()) is .Greater { max_s = v.clone() }
-                        }
-                    }
+                    seen.insert(v, true)
+                    vals.push(row.values[ci].clone())
                 }
                 let (ratio_s, sav_s) = format_compression_stats(raw_b, raw_b)
-                let min_out = if !has_mm { "—" } else if is_int { "$min_i" } else { min_s }
-                let max_out = if !has_mm { "—" } else if is_int { "$max_i" } else { max_s }
+                let (min_out, max_out) = value_range_cells(vals, sc.cols[ci].ty)
                 let dist_out = if seen.len() == 0 { "—" } else { "${seen.len()}" }
                 out.push(SqlRow {
                     values: [
@@ -2393,23 +2375,23 @@ priv fn live_blood_conn(
                 if flush_now && copy_err.is_none() {
                     if schema.engine is .Columnar {
                         if single_primary {
-                            let ir = try col_stripes_insert_batch(c0, c1, c2, c3, schema.name, rows_cells(batch, schema.cols))
+                            let ir = try col_stripes_insert_batch(c0, c1, c2, c3, schema.name, batch)
                             match ir {
                                 .Ok(n) => total_rows += n
                                 .Err(e) => copy_err = .Some(std.text.show(e))
                             }
                         } else {
                             let rr: Result<u64, DbError> = try {
-                                let local_rows: Vec<Vec<str>> = []
+                                let local_rows: Vec<value.Row> = []
                                 let remote_ids: Vec<NodeId> = []
                                 let remote_batches: Vec<Vec<Vec<str>>> = []
                                 for ri in 0..batch.len() {
-                                    let vs = row_cells(batch[ri], schema.cols)
                                     let sp = schema.shard_prefix(batch[ri])
                                     let route = cat.locate(sp.view_of())?
                                     if route.primary == self_id && !(self_role is .ReadOnly) {
-                                        local_rows.push(vs)
+                                        local_rows.push(batch[ri].clone())
                                     } else {
+                                        let vs = row_cells(batch[ri], schema.cols)
                                         let slot_opt: Option<u64> = for j in 0..remote_ids.len() {
                                             if remote_ids[j] == route.primary { break .Some(j) }
                                         } else { .None }
@@ -2789,7 +2771,7 @@ priv fn live_wal_tailer(
                         }
                     }
                     let cdir = std.path.join(data_dir, "col_${sc.name}_rep")
-                    let fresh = ColumnTable.new(sc.name, cdir, sc.columns, sc.col_types, sc.shard_idx, sc.col_config)
+                    let fresh = ColumnTable.typed(sc.name, cdir, sc.cols, sc.shard_idx, sc.col_config)
                     fresh.buf_sync_mode = 0
                     let ins_res = try fresh.insert_batch(merged_rows)
                     if ins_res is .Ok(_) {

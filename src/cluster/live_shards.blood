@@ -184,7 +184,7 @@ pub fn LiveNode.boot(
                 let sc = joined.schemas[i]
                 if sc.engine is .Columnar {
                     let cdir = std.path.join(data_dir, "col_${sc.name}")
-                    let tbl = ColumnTable.open_scoped(sc.name, cdir, sc.columns, sc.col_types, sc.shard_idx, sc.col_config, join_scope)?
+                    let tbl = ColumnTable.open_typed(sc.name, cdir, sc.cols, sc.shard_idx, sc.col_config, join_scope)?
                     let slot = col_stripe_slot(tbl.name)
                     if slot == 0 { cv0.push(move tbl) }
                     else if slot == 1 { cv1.push(move tbl) }
@@ -268,7 +268,7 @@ pub fn LiveNode.boot(
         let sc = saved_schemas[i]
         if sc.engine is .Columnar {
             let cdir = std.path.join(data_dir, "col_${sc.name}")
-            let tbl = ColumnTable.open_scoped(sc.name, cdir, sc.columns, sc.col_types, sc.shard_idx, sc.col_config, "n${n1.raw}")?
+            let tbl = ColumnTable.open_typed(sc.name, cdir, sc.cols, sc.shard_idx, sc.col_config, "n${n1.raw}")?
             let slot = col_stripe_slot(tbl.name)
             if slot == 0 { cv0.push(move tbl) }
             else if slot == 1 { cv1.push(move tbl) }

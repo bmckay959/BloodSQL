@@ -2,9 +2,8 @@ namespace bloodsql
 
 // Columnar manifests (BCML/BCMN), delete bitmaps, buf.wal, and hybrid FIFO/LRU tiering + WARM/UNPIN.
 
-priv fn bcol_magic() -> [u8; 4] { [66, 67, 79, 76] } // "BCOL"
 priv fn bdel_magic() -> [u8; 4] { [66, 68, 69, 76] } // "BDEL"
-priv fn bcmn_magic() -> [u8; 4] { [66, 67, 77, 78] } // "BCMN" (bucket / v1 manifest)
+priv fn bcmn_magic() -> [u8; 4] { [66, 67, 77, 78] } // "BCMN" (bucket manifest)
 priv fn bcml_magic() -> [u8; 4] { [66, 67, 77, 76] } // "BCML" (v2 two-level manifest list)
 
 priv fn manifest_bucket_size() -> u64 { 1024 }
@@ -192,22 +191,9 @@ priv fn encode_bucket_bcmn(next_part_id: u64, parts: Vec<ColumnPart>, target_bid
         body.push_u64_be(p.deleted_count)
         body.push_u64_be(p.file_bytes)
         body.push_u64_be(p.raw_bytes)
-        body.push_u32_be(p.zones.len().to_u32())
-        for z_idx in 0..p.zones.len() {
-            let z = p.zones[z_idx]
-            body.push_byte(if z.col_type is .Int64 { 0 } else { 1 })
-            body.push_byte(if z.codec is .Zstd { 0 } else { 1 })
-            body.push_u64_be(z.offset)
-            body.push_u64_be(z.comp_len)
-            body.push_u64_be(z.raw_len)
-            body.push_u64_be(z.min_i64.to_u64())
-            body.push_u64_be(z.max_i64.to_u64())
-            body.push_u64_be(z.live_sum_i64.to_u64())
-            body.push_u64_be(z.deleted_sum_i64.to_u64())
-            push_col_str(mut body, z.min_str)
-            push_col_str(mut body, z.max_str)
-            body.push_u64_be(z.distinct_count)
-        }
+        p.meta.encode_into(mut body)
+        body.push_u32_be(p.live_zones.len().to_u32())
+        for z in p.live_zones { z.encode_into(mut body) }
         body.push_u32_be(p.dedup_suspects.len().to_u32())
         for si in 0..p.dedup_suspects.len() {
             body.push_u64_be(p.dedup_suspects[si])
@@ -217,7 +203,7 @@ priv fn encode_bucket_bcmn(next_part_id: u64, parts: Vec<ColumnPart>, target_bid
     let out = std.bytes.Bytes.with_capacity(14 + body.len())
     let magic = bcmn_magic()
     for i in 0..4 { out.push_byte(magic[i]) }
-    out.push_u16_be(1)
+    out.push_u16_be(2)
     out.push_u32_be(crc)
     out.push_u32_be(body.len().to_u32())
     out.push_bytes(body.view_of())
@@ -298,108 +284,12 @@ priv fn save_col_manifest(tbl: ColumnTable)
     save_col_manifest_buckets(tbl, .None)?
 }
 
-/// Appends CRC32C-framed row records to `buf.wal` with configurable fsync durability (`sync_mode`).
-priv fn append_buf_wal_rows(data_dir: str, rows: Vec<Vec<str>>, sync_mode: u8)
-    needs { std.sys.Fs }
-    fails { DbError }
-{
-    if rows.len() == 0 {
-        return
-    }
-    std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
-    let out = std.bytes.Bytes.new()
-    for i in 0..rows.len() {
-        let payload = encode_row_values(rows[i])
-        let crc = std.hash.crc32c(payload.view_of())
-        out.push_u32_be(crc)
-        out.push_u32_be(payload.len().to_u32())
-        out.push_bytes(payload.view_of())
-    }
-    let fd = std.sys.Fs.open(col_buf_wal_path(data_dir), std.sys.OpenHow.Append) catch { e => fail io_err(e) }
-    defer { std.sys.Fs.close_quiet(move fd) }
-    std.sys.Fs.write_all(fd, out.view_of()) catch { e => fail io_err(e) }
-    if sync_mode == 1 {
-        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered) catch { e => fail io_err(e) }
-    } else if sync_mode == 2 {
-        std.sys.Fs.sync(fd, std.os.SyncMode.Stable) catch { e => fail io_err(e) }
-    }
+/// Typed columns for a table declared with fixed storage classes.
+priv fn legacy_cols(columns: [str], col_types: [ColType]) -> Vec<value.Column> {
+    [value.Column { name: columns[i].clone(), ty: legacy_sql_type(col_types[i]) } for i in 0..columns.len()]
 }
 
-/// Rewrites `buf.wal` atomically with only surviving live rows from the write buffer (after buffer DELETE/UPDATE).
-priv fn sync_buf_wal(tbl: ColumnTable)
-    needs { std.sys.Fs }
-    fails { DbError }
-{
-    let wpath = col_buf_wal_path(tbl.data_dir)
-    let live_count = tbl.buf_rows - tbl.buf_deleted_count
-    if live_count == 0 {
-        let exists = std.sys.Fs.exists(wpath) catch { e => fail io_err(e) }
-        if exists {
-            std.sys.Fs.remove(wpath) catch { e => fail io_err(e) }
-        }
-        return
-    }
-    std.sys.Fs.make_dir_all(tbl.data_dir) catch { e => fail io_err(e) }
-    let out = std.bytes.Bytes.new()
-    let has_del = tbl.buf_deleted_count > 0
-    for row in 0..tbl.buf_rows {
-        if has_del && tbl.buf_deleted[row] { continue }
-        let vals: Vec<str> = []
-        for c in 0..tbl.columns.len() {
-            if tbl.col_types[c] is .Int64 {
-                vals.push("${tbl.buf_ints[c][row]}")
-            } else {
-                vals.push(tbl.buf_strs[c][row].clone())
-            }
-        }
-        let payload = encode_row_values(vals)
-        let crc = std.hash.crc32c(payload.view_of())
-        out.push_u32_be(crc)
-        out.push_u32_be(payload.len().to_u32())
-        out.push_bytes(payload.view_of())
-    }
-    std.sys.Fs.write_atomic(wpath, out.view_of()) catch { e => fail io_err(e) }
-}
-
-priv fn clear_buf_wal(data_dir: str) needs { std.sys.Fs } fails { DbError } {
-    let wpath = col_buf_wal_path(data_dir)
-    let exists = std.sys.Fs.exists(wpath) catch { e => fail io_err(e) }
-    if exists {
-        std.sys.Fs.remove(wpath) catch { e => fail io_err(e) }
-    }
-}
-
-/// Replays valid CRC32C frames from `buf.wal` on startup, stopping cleanly at any torn power-loss tail.
-priv fn load_buf_wal_rows(data_dir: str) -> Vec<Vec<str>>
-    needs { std.sys.Fs }
-    fails { DbError }
-{
-    let wpath = col_buf_wal_path(data_dir)
-    let exists = std.sys.Fs.exists(wpath) catch { e => fail io_err(e) }
-    if !exists {
-        return []
-    }
-    let raw = std.sys.Fs.read(wpath) catch { e => fail io_err(e) }
-    let r = std.bytes.Reader.new(raw.view_of())
-    let rows: Vec<Vec<str>> = []
-    while r.remaining() >= 8 {
-        let .Some(want_crc) = r.u32_be() else { break }
-        let .Some(plen_u32) = r.u32_be() else { break }
-        let plen = plen_u32.to_u64()
-        if r.remaining() < plen {
-            break // torn tail at power loss
-        }
-        let .Some(payload) = r.take(plen) else { break }
-        if std.hash.crc32c(payload) != want_crc {
-            break // torn/corrupt tail frame
-        }
-        let dec = try decode_row_values(payload)
-        let .Ok(vals) = dec else { break }
-        rows.push(vals)
-    }
-    rows
-}
-
+/// An empty table over columns declared with fixed storage classes.
 pub fn ColumnTable.new(
     name: str,
     data_dir: str,
@@ -408,18 +298,23 @@ pub fn ColumnTable.new(
     shard_idx: u64,
     config: ColumnarConfig
 ) -> ColumnTable {
-    let buf_ints: Vec<Vec<i64>> = []
-    let buf_strs: Vec<Vec<str>> = []
-    for _i in 0..columns.len() {
-        buf_ints.push([])
-        buf_strs.push([])
-    }
+    ColumnTable.typed(name, data_dir, legacy_cols(columns, col_types), shard_idx, config)
+}
+
+pub fn ColumnTable.typed(
+    name: str,
+    data_dir: str,
+    cols: [value.Column],
+    shard_idx: u64,
+    config: ColumnarConfig
+) -> ColumnTable {
     ColumnTable {
         name: name.clone(),
         data_dir: data_dir.clone(),
         remote_scope: "",
-        columns: columns.clone(),
-        col_types: col_types.clone(),
+        columns: legacy_col_names(cols),
+        col_types: legacy_col_types(cols),
+        cols: cols.to_vec(),
         shard_idx: shard_idx,
         config: config.clone(),
         buf_sync_mode: 1,
@@ -428,8 +323,7 @@ pub fn ColumnTable.new(
         ticks_since_publish: 0,
         next_part_id: 1,
         buf_rows: 0,
-        buf_ints: buf_ints,
-        buf_strs: buf_strs,
+        buf: columnar.Batch.new(cols),
         buf_deleted: [],
         buf_deleted_count: 0,
         parts: [],
@@ -446,7 +340,7 @@ priv fn decode_parts_bcmn(
     name: str,
     remote_scope: str,
     data_dir: str,
-    num_cols: u64,
+    cols: [value.Column],
     try_remote: bool,
     remote_only: bool
 ) -> (u64, Vec<ColumnPart>)
@@ -458,6 +352,8 @@ priv fn decode_parts_bcmn(
     for i in 0..4 {
         if raw[i] != magic[i] { fail .CorruptWal { at: i } }
     }
+    let version = raw[4].to_u64() * 256 + raw[5].to_u64()
+    if version != 2 { fail .Io { msg: "unsupported columnar manifest version $version for table '$name'" } }
     let want_crc = std.bytes.load_u32_be(raw, 6)
     let blen = std.bytes.load_u32_be(raw, 10).to_u64()
     if raw.len() != 14 + blen { fail .CorruptWal { at: 10 } }
@@ -483,36 +379,13 @@ priv fn decode_parts_bcmn(
         let .Some(deleted_cnt) = r.u64_be() else { fail .CorruptWal { at: 0 } }
         let .Some(file_bytes) = r.u64_be() else { fail .CorruptWal { at: 0 } }
         let .Some(raw_bytes) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+        let meta = lift_columnar(try columnar.PartMeta.decode(mut r))?
+        lift_columnar(try meta.check_schema(cols))?
+        if live_cnt.saturating_add(deleted_cnt) != meta.rows { fail .CorruptWal { at: 0 } }
         let .Some(zcount) = r.u32_be() else { fail .CorruptWal { at: 0 } }
-        let zones: Vec<ColZoneMeta> = []
-        for _zi in 0..zcount.to_u64() {
-            let .Some(ct_b) = r.u8() else { fail .CorruptWal { at: 0 } }
-            let .Some(cd_b) = r.u8() else { fail .CorruptWal { at: 0 } }
-            let .Some(offset) = r.u64_be() else { fail .CorruptWal { at: 0 } }
-            let .Some(comp_len) = r.u64_be() else { fail .CorruptWal { at: 0 } }
-            let .Some(raw_len) = r.u64_be() else { fail .CorruptWal { at: 0 } }
-            let .Some(min_u) = r.u64_be() else { fail .CorruptWal { at: 0 } }
-            let .Some(max_u) = r.u64_be() else { fail .CorruptWal { at: 0 } }
-            let .Some(live_sum_u) = r.u64_be() else { fail .CorruptWal { at: 0 } }
-            let .Some(del_sum_u) = r.u64_be() else { fail .CorruptWal { at: 0 } }
-            let min_s = read_col_str(mut r)?
-            let max_s = read_col_str(mut r)?
-            let .Some(distinct_c) = r.u64_be() else { fail .CorruptWal { at: 0 } }
-            zones.push(ColZoneMeta {
-                col_type: if ct_b == 0 { ColType.Int64 } else { ColType.Text },
-                codec: if cd_b == 0 { CompressionCodec.Zstd } else { CompressionCodec.None },
-                offset: offset,
-                comp_len: comp_len,
-                raw_len: raw_len,
-                min_i64: min_u.to_i64(),
-                max_i64: max_u.to_i64(),
-                live_sum_i64: live_sum_u.to_i64(),
-                deleted_sum_i64: del_sum_u.to_i64(),
-                min_str: min_s,
-                max_str: max_s,
-                distinct_count: distinct_c,
-            })
-        }
+        if zcount.to_u64() > cols.len() { fail .CorruptWal { at: 0 } }
+        let live_zones: Vec<columnar.Zone> = []
+        for _zi in 0..zcount.to_u64() { live_zones.push(lift_columnar(try columnar.Zone.decode(mut r))?) }
         let .Some(scnt) = r.u32_be() else { fail .CorruptWal { at: 0 } }
         let dedup_suspects: Vec<u64> = []
         for _si in 0..scnt.to_u64() {
@@ -533,12 +406,6 @@ priv fn decode_parts_bcmn(
             []
         }
         let _ = del_path
-        let empty_ints: Vec<Vec<i64>> = []
-        let empty_dicts: Vec<DictColumn> = []
-        for _ci in 0..num_cols {
-            empty_ints.push([])
-            empty_dicts.push(DictColumn { dict: [], ids: [] })
-        }
         let local_part_path = if remote_only {
             let fname = if remote_scope.is_empty() {
                 "${name}_p$pid.bcol"
@@ -561,9 +428,9 @@ priv fn decode_parts_bcmn(
             live_count: live_cnt,
             file_bytes: file_bytes,
             raw_bytes: raw_bytes,
-            zones: zones,
-            int_cols: empty_ints,
-            dict_cols: empty_dicts,
+            meta,
+            live_zones,
+            cache: empty_cache(cols),
             deleted: del_mask,
             deleted_count: deleted_cnt,
             dedup_clean: dedup_clean,
@@ -578,7 +445,7 @@ priv fn load_parts_from_manifest_raw(
     name: str,
     remote_scope: str,
     data_dir: str,
-    num_cols: u64,
+    cols: [value.Column],
     raw: [u8],
     try_remote: bool,
     remote_only: bool
@@ -590,10 +457,12 @@ priv fn load_parts_from_manifest_raw(
     let ml = bcml_magic()
     let is_v2 = raw[0] == ml[0] && raw[1] == ml[1] && raw[2] == ml[2] && raw[3] == ml[3]
     if !is_v2 {
-        let (next_pid, parts) = decode_parts_bcmn(raw, name, remote_scope, data_dir, num_cols, try_remote, remote_only)?
+        let (next_pid, parts) = decode_parts_bcmn(raw, name, remote_scope, data_dir, cols, try_remote, remote_only)?
         return (0, next_pid, parts)
     }
     // v2 Two-Level Manifest List ("BCML")
+    let version = raw[4].to_u64() * 256 + raw[5].to_u64()
+    if version != 2 { fail .Io { msg: "unsupported columnar manifest version $version for table '$name'" } }
     let want_crc = std.bytes.load_u32_be(raw, 6)
     let blen = std.bytes.load_u32_be(raw, 10).to_u64()
     if raw.len() != 14 + blen { fail .CorruptWal { at: 10 } }
@@ -618,7 +487,7 @@ priv fn load_parts_from_manifest_raw(
             .None
         }
         if braw_opt is .Some(braw) {
-            let (_, bparts) = decode_parts_bcmn(braw.view_of(), name, remote_scope, data_dir, num_cols, try_remote, remote_only)?
+            let (_, bparts) = decode_parts_bcmn(braw.view_of(), name, remote_scope, data_dir, cols, try_remote, remote_only)?
             for pi in 0..bparts.len() {
                 all_parts.push(bparts[pi].clone())
             }
@@ -640,7 +509,7 @@ priv fn load_manifest_into_table(
         tbl.name,
         tbl.remote_scope,
         tbl.data_dir,
-        tbl.columns.len(),
+        tbl.cols,
         raw,
         try_remote,
         remote_only,
@@ -691,7 +560,7 @@ pub fn ColumnTable.refresh_from_remote_scopes(mut tbl: ColumnTable, scopes: Vec<
             tbl.name,
             found_scopes[fi],
             tbl.data_dir,
-            tbl.columns.len(),
+            tbl.cols,
             found_raws[fi].view_of(),
             true,
             true,
@@ -729,7 +598,22 @@ pub fn ColumnTable.open_scoped(
     needs { std.sys.Fs, ObjectStore }
     fails { DbError }
 {
-    let tbl = ColumnTable.new(name, data_dir, columns, col_types, shard_idx, config)
+    ColumnTable.open_typed(name, data_dir, legacy_cols(columns, col_types), shard_idx, config, remote_scope)?
+}
+
+/// Opens an existing columnar table over typed columns, with an R2/S3 node scope (`""` or `"n<node_id>"`).
+pub fn ColumnTable.open_typed(
+    name: str,
+    data_dir: str,
+    cols: [value.Column],
+    shard_idx: u64,
+    config: ColumnarConfig,
+    remote_scope: str = ""
+) -> ColumnTable
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let tbl = ColumnTable.typed(name, data_dir, cols, shard_idx, config)
     tbl.remote_scope = remote_scope.clone()
     let mpath = col_manifest_path(data_dir)
     let has_local_manifest = std.sys.Fs.exists(mpath) catch { e => fail io_err(e) }
@@ -746,37 +630,12 @@ pub fn ColumnTable.open_scoped(
     }
 
     // Replay any unflushed buffered rows from `buf.wal` (torn-tail safe)
-    let wal_rows = load_buf_wal_rows(data_dir)?
-    for i in 0..wal_rows.len() {
-        let vals = wal_rows[i]
-        if vals.len() != tbl.columns.len() { continue }
-        let parsed_ints: Vec<i64> = []
-        let ok_row = for c in 0..tbl.columns.len() {
-            match tbl.col_types[c] {
-                .Int64 => {
-                    if is_sql_null(vals[c]) {
-                        parsed_ints.push(col_i64_null_sentinel())
-                    } else {
-                        let p: Option<i64> = try std.num.parse_i64(vals[c])
-                        match p {
-                            .Some(n) => parsed_ints.push(n)
-                            .None => break false
-                        }
-                    }
-                }
-                _ => parsed_ints.push(0)
-            }
-        } else {
-            true
-        }
-        if !ok_row { continue }
-        for c in 0..tbl.columns.len() {
-            match tbl.col_types[c] {
-                .Int64 => tbl.buf_ints[c].push(parsed_ints[c])
-                _ => tbl.buf_strs[c].push(vals[c].clone())
-            }
-        }
-        tbl.buf_rows += 1
+    for stored in load_buf_wal_rows(data_dir)? {
+        // Rows written before an `ADD COLUMN` are shorter.
+        if stored.values.len() > tbl.cols.len() { continue }
+        let row = stored.clone()
+        while row.values.len() < tbl.cols.len() { row.values.push(.Null) }
+        push_buf_row(mut tbl, row)?
     }
     tbl
 }
@@ -800,21 +659,15 @@ pub fn ColumnTable.open(
 /// Drops cached decoded column arrays from one part and releases heap backing buffers immediately
 /// (keeps compact Zone Maps & `.bcol` offsets in RAM).
 priv fn evict_part_columns(mut part: ColumnPart) {
-    for c in 0..part.int_cols.len() {
-        part.int_cols[c] = []
-    }
-    for c in 0..part.dict_cols.len() {
-        part.dict_cols[c] = DictColumn { dict: [], ids: [] }
+    for c in 0..part.cache.len() {
+        if part.cache[c].len() > 0 { part.cache[c] = columnar.Chunk.empty(part.cache[c].ty()) }
     }
 }
 
 priv fn part_cached_col_bytes(part: ColumnPart) -> u64 {
     let total: u64 = 0
-    for c in 0..part.int_cols.len() {
-        total += part.int_cols[c].len() * 8
-    }
-    for c in 0..part.dict_cols.len() {
-        total += part.dict_cols[c].ids.len() * 4
+    for c in 0..part.cache.len() {
+        if part.cache[c].len() > 0 { total += part.cache[c].heap_bytes() }
     }
     total
 }
@@ -926,7 +779,7 @@ priv fn enforce_tier_policy_collect(mut tbl: ColumnTable) -> Vec<u64>
             for pi in 0..tbl.parts.len() {
                 let p = tbl.parts[pi]
                 if (p.tier is .Local) && !p.pinned {
-                    let is_l0 = sort_cols_ev.len() > 0 && part_is_wide_l0(p, sort_cols_ev, tbl.col_types)
+                    let is_l0 = sort_cols_ev.len() > 0 && part_is_wide_l0(p, sort_cols_ev)
                     if !is_l0 && (best_clean.is_none() || p.last_used_seq < best_clean_seq) {
                         best_clean = .Some(pi)
                         best_clean_seq = p.last_used_seq
@@ -945,7 +798,7 @@ priv fn enforce_tier_policy_collect(mut tbl: ColumnTable) -> Vec<u64>
                 let p = tbl.parts[pi]
                 if (p.tier is .Local) && !p.pinned {
                     if first_any.is_none() { first_any = .Some(pi) }
-                    let is_l0 = sort_cols_ev.len() > 0 && part_is_wide_l0(p, sort_cols_ev, tbl.col_types)
+                    let is_l0 = sort_cols_ev.len() > 0 && part_is_wide_l0(p, sort_cols_ev)
                     if !is_l0 {
                         first_clean = .Some(pi)
                         break
@@ -1000,14 +853,14 @@ pub fn ColumnTable.warm_parts(mut tbl: ColumnTable, filters: Vec<PredFilter>, pi
     needs { std.sys.Fs, ObjectStore }
     fails { DbError }
 {
-    let _ = compile_filters(tbl, filters)?
+    let cond = compile_filters(tbl, filters)?
     let warmed: u64 = 0
     let pinned_cnt: u64 = 0
     for pi in 0..tbl.parts.len() {
         if tbl.parts[pi].live_count == 0 {
             continue
         }
-        if filters.len() > 0 && !part_may_match_filters(tbl, tbl.parts[pi], filters)? {
+        if !cond.may_match(tbl.parts[pi]) {
             continue
         }
         tbl.access_seq += 1
@@ -1036,13 +889,13 @@ pub fn ColumnTable.unpin_parts(mut tbl: ColumnTable, filters: Vec<PredFilter>) -
     needs { std.sys.Fs, ObjectStore }
     fails { DbError }
 {
-    let _ = compile_filters(tbl, filters)?
+    let cond = compile_filters(tbl, filters)?
     let unpinned: u64 = 0
     for pi in 0..tbl.parts.len() {
         if !tbl.parts[pi].pinned {
             continue
         }
-        if filters.len() > 0 && !part_may_match_filters(tbl, tbl.parts[pi], filters)? {
+        if !cond.may_match(tbl.parts[pi]) {
             continue
         }
         tbl.parts[pi].pinned = false
@@ -1172,18 +1025,13 @@ test "Disk-pressure safety valve spills unpinned first, then auto-unpins LRU pin
 /// Returns a lightweight published-only snapshot of a columnar table (clones ONLY immutable
 /// published `.bcol` parts metadata—ZERO bytes of hot unpublished ingest buffers!).
 pub fn ColumnTable.published_snapshot(tbl: ColumnTable) -> ColumnTable {
-    let empty_ints: Vec<Vec<i64>> = []
-    let empty_strs: Vec<Vec<str>> = []
-    for _i in 0..tbl.columns.len() {
-        empty_ints.push([])
-        empty_strs.push([])
-    }
     ColumnTable {
         name: tbl.name.clone(),
         data_dir: tbl.data_dir.clone(),
         remote_scope: tbl.remote_scope.clone(),
         columns: tbl.columns.clone(),
         col_types: tbl.col_types.clone(),
+        cols: tbl.cols.clone(),
         shard_idx: tbl.shard_idx,
         config: tbl.config.clone(),
         buf_sync_mode: tbl.buf_sync_mode,
@@ -1192,8 +1040,7 @@ pub fn ColumnTable.published_snapshot(tbl: ColumnTable) -> ColumnTable {
         ticks_since_publish: 0,
         next_part_id: tbl.next_part_id,
         buf_rows: 0,
-        buf_ints: empty_ints,
-        buf_strs: empty_strs,
+        buf: columnar.Batch.new(tbl.cols),
         buf_deleted: [],
         buf_deleted_count: 0,
         parts: tbl.parts.clone(),
@@ -1216,7 +1063,7 @@ pub fn ColumnTable.set_config(mut tbl: ColumnTable, new_cfg: ColumnarConfig)
             evict_part_columns(mut tbl.parts[pi])
         }
     }
-    if tbl.buf_rows >= tbl.config.part_rows {
+    if tbl.buf_rows >= rows_per_part(tbl.config) {
         let _ = tbl.flush_part()?
     }
     enforce_tier_policy(mut tbl)?

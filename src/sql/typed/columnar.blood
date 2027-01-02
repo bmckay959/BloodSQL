@@ -1,6 +1,6 @@
 namespace bloodsql
 
-// Adapts typed predicates and writes to the columnar engine, which stores integers and text.
+// Adapts typed predicates and writes to the columnar engine.
 
 /// The rows a columnar scan, `UPDATE`, or `DELETE` selects.
 pub struct ColScan {
@@ -25,7 +25,7 @@ priv fn legacy_op(op: value.CompareOp) -> CmpOp {
     }
 }
 
-/// Whether equal values of `ty` always have equal stored text.
+/// Whether equal values of `ty` always have equal text, for grouping by rendered keys.
 priv fn text_equality_holds(ty: value.SqlType) -> bool {
     match ty {
         .Float(_) | .Json => false,
@@ -34,46 +34,27 @@ priv fn text_equality_holds(ty: value.SqlType) -> bool {
     }
 }
 
-/// Whether the byte order of stored text matches the order of values of `ty`.
-priv fn text_order_holds(ty: value.SqlType) -> bool {
-    ty is .Int(_) | .Text | .Bool | .Uuid | .Date | .Timestamp | .Instant
-}
-
-priv fn col_operand(v: value.Value, ty: value.SqlType) -> Option<str> {
-    if v is .Int(n) && is_col_i64_null(n) { return .None }
-    if ty is .Decimal(_) {
-        // A wider operand has no stored equivalent.
-        let fitted: Option<value.Value> = try v.assign(ty, sql_semantics())
-        if !(fitted is .Some(f) && f == v) { return .None }
-        return .Some(cell_text(fitted ?? .Null, ty))
-    }
-    let s = cell_text(v, ty)
-    if is_sql_null(s) { return .None }
-    .Some(s)
-}
-
+/// The engine's form of one condition, or `.None` when the engine cannot evaluate it.
 priv fn col_filter(f: expr.ScanFilter, col: value.Column) -> Option<PredFilter> {
-    let name = col.name.clone()
-    match f.cond {
+    let kind = col.ty.kind()
+    let (op, val): (CmpOp, str) = match f.cond {
         .Compare { op, operand } => {
-            let ok = if op is .Eq | .Ne { text_equality_holds(col.ty) } else { text_order_holds(col.ty) }
-            if !ok { return .None }
-            let .Some(val) = col_operand(operand, col.ty) else { return .None }
-            .Some(PredFilter { col: name, op: legacy_op(op), val })
+            if operand.kind() != .Some(kind) { return .None }
+            (legacy_op(op), cell_text(operand, col.ty))
         },
-        .IsNull { negated } => .Some(PredFilter { col: name, op: if negated { .IsNotNull } else { .IsNull }, val: "" }),
+        .IsNull { negated } => (if negated { .IsNotNull } else { .IsNull }, ""),
         .OneOf { list } => {
-            if list.is_empty() || !text_equality_holds(col.ty) { return .None }
-            let items: Vec<str> = []
             for v in list {
-                let .Some(s) = col_operand(v, col.ty) else { return .None }
-                if s.contains("\u{001f}") { return .None }
-                items.push(s)
+                if v.kind() != .Some(kind) { return .None }
             }
-            .Some(PredFilter { col: name, op: .In, val: std.text.join(items, "\u{001f}") })
+            (.In, std.text.join([cell_text(v, col.ty) for v in list], "\u{001f}"))
         },
-        .Like { pattern } => .Some(PredFilter { col: name, op: .Like, val: pattern.clone() }),
+        .Like { pattern } => {
+            if !(kind is .Text) { return .None }
+            (.Like, pattern.clone())
+        },
     }
+    .Some(PredFilter { col: col.name.clone(), op, val, cond: .Some(f.cond.clone()) })
 }
 
 pub fn RowFilter.col_scan(f: RowFilter, sc: TableSchema) -> ColScan {
@@ -107,24 +88,9 @@ pub fn col_command_filters_for(sc: Option<TableSchema>, clause: str) -> Vec<Pred
     }
 }
 
-/// Constant assignments for a columnar `UPDATE`.
-pub fn col_command_sets(sc: TableSchema, sets: [WhereFilter]) -> Vec<WhereFilter> fails { DbError } {
-    let out: Vec<WhereFilter> = []
-    for a in bind_assignments(sc, sets, false)? {
-        let col = sc.cols[a.col]
-        match a.source {
-            .Const(v) => out.push(WhereFilter { col: col.name.clone(), val: cell_text(v, col.ty) }),
-            .Computed(e) => {
-                if !e.referenced_columns().is_empty() {
-                    fail .MalformedSql { msg: "UPDATE of a columnar table accepts only constant values (column '${col.name}')" }
-                }
-                let v = eval_bound(e, [])?
-                require_present(col, v)?
-                out.push(WhereFilter { col: col.name.clone(), val: cell_text(v, col.ty) })
-            },
-        }
-    }
-    out
+/// The assignments of a columnar `UPDATE`. The engine applies the `WHERE` clause itself.
+pub fn col_command_sets(sc: TableSchema, sets: [WhereFilter]) -> RowUpdate fails { DbError } {
+    RowUpdate { cols: sc.cols.clone(), sets: bind_assignments(sc, sets, false)?, filter: RowFilter {} }
 }
 
 pub fn col_dml_filters(sc: TableSchema, clause: str) -> ColScan fails { DbError } {

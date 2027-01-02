@@ -1,0 +1,283 @@
+namespace bloodsql
+
+// Reading and writing `.bcol` v2 parts for the columnar engine.
+
+pub fn lift_columnar<T>(move r: Result<T, columnar.Error>) -> T fails { DbError } {
+    match move r {
+        .Ok(v) => v,
+        .Err(.Value(e)) => fail .Value(e),
+        .Err(.BadMagic | .Corrupt { .. }) => fail .CorruptWal { at: 0 },
+        .Err(.UnsupportedVersion { found }) => fail .Io { msg: "unsupported .bcol format version $found" },
+        .Err(e) => fail .MalformedSql { msg: "columnar storage: $e" },
+    }
+}
+
+priv fn empty_cache(cols: [value.Column]) -> Vec<columnar.Chunk> {
+    [columnar.Chunk.empty(c.ty) for c in cols]
+}
+
+/// Rows per part, within what the format allows.
+priv fn rows_per_part(cfg: ColumnarConfig) -> u64 {
+    if cfg.part_rows < 1 { 16384 } else { std.num.min(cfg.part_rows, columnar.MAX_ROWS) }
+}
+
+priv fn col_sort_key(column: u64, desc: bool) -> columnar.SortKey {
+    columnar.SortKey { column, order: value.SortOrder { direction: if desc { .Desc } else { .Asc } } }
+}
+
+priv fn col_sort_keys(sort_cols: [(u64, bool)]) -> Vec<columnar.SortKey> {
+    [col_sort_key(c, desc) for (c, desc) in sort_cols]
+}
+
+/// The zone of column `c` over the rows a query sees, or `.None` when it must read them.
+pub fn ColumnPart.visible_zone(p: ColumnPart, c: u64, include_deleted: bool) -> Option<columnar.Zone> {
+    if c >= p.meta.zones.len() { return .None }
+    if include_deleted || p.deleted_count == 0 { return .Some(p.meta.zones[c].clone()) }
+    if c < p.live_zones.len() && p.live_zones[c].rows == p.live_count && p.live_count > 0 {
+        return .Some(p.live_zones[c].clone())
+    }
+    .None
+}
+
+/// Whether column `c` is decoded in memory.
+pub fn ColumnPart.is_loaded(p: ColumnPart, c: u64) -> bool {
+    c < p.cache.len() && p.cache[c].len() > 0
+}
+
+/// Live-row zones for the numeric columns of a part with deleted rows.
+priv fn compute_live_zones(chunks: [columnar.Chunk], deleted: [bool]) -> Vec<columnar.Zone> {
+    if deleted.is_empty() { return [] }
+    [if c.ty().kind().is_numeric() { c.live_zone(deleted) } else { columnar.Zone { ty: c.ty() } } for c in chunks]
+}
+
+/// A copy of the part's metadata without decoded columns or dedup hints.
+priv fn part_meta_copy(p: ColumnPart) -> ColumnPart {
+    ColumnPart {
+        id: p.id,
+        path: p.path.clone(),
+        del_path: p.del_path.clone(),
+        remote_key: p.remote_key.clone(),
+        tier: p.tier,
+        last_used_seq: p.last_used_seq,
+        pinned: p.pinned,
+        remote_synced: p.remote_synced,
+        live_count: p.live_count,
+        file_bytes: p.file_bytes,
+        raw_bytes: p.raw_bytes,
+        meta: p.meta.clone(),
+        live_zones: p.live_zones.clone(),
+        cache: [columnar.Chunk.empty(c.ty()) for c in p.cache],
+        deleted: p.deleted.clone(),
+        deleted_count: p.deleted_count,
+        dedup_clean: p.dedup_clean,
+        dedup_suspects: [],
+        dedup_bloom_bits: [],
+    }
+}
+
+/// An empty table with the schema, placement, and settings of `tbl`.
+priv fn scratch_table(tbl: ColumnTable) -> ColumnTable {
+    let t = ColumnTable.typed(tbl.name, tbl.data_dir, tbl.cols, tbl.shard_idx, tbl.config)
+    t.remote_scope = tbl.remote_scope.clone()
+    t
+}
+
+priv fn read_local_range(path: str, offset: u64, len: u64) -> Vec<u8>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { e => fail io_err(e) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    if len == 0 { return [] }
+    let out = std.bytes.Bytes.with_capacity(len)
+    let got = std.sys.Fs.read_at(fd, offset, len, mut out) catch { e => fail io_err(e) }
+    if got != len { fail .CorruptWal { at: offset } }
+    out.into_vec()
+}
+
+/// Reads only column `c` of a local `.bcol` file.
+pub fn read_pruned_column(path: str, meta: columnar.PartMeta, c: u64) -> columnar.Chunk
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    if c >= meta.chunks.len() { fail .CorruptWal { at: c } }
+    let info = meta.chunks[c]
+    let payload = read_local_range(path, info.offset, info.stored_len)?
+    lift_columnar(try meta.decode_chunk(c, payload))?
+}
+
+priv fn read_remote_column(key: str, meta: columnar.PartMeta, c: u64) -> columnar.Chunk
+    needs { ObjectStore }
+    fails { DbError }
+{
+    let info = meta.chunks[c]
+    let payload = ObjectStore.get_range(key, info.offset, info.stored_len)?
+    lift_columnar(try meta.decode_chunk(c, payload))?
+}
+
+/// Decodes column `c` of a part unless it is cached. Local parts use `Fs.read_at` and fall back
+/// to the object store when another reader evicted the file; remote parts use a range read.
+priv fn ensure_part_column_loaded(mut part: ColumnPart, c: u64)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if part.total_rows() == 0 || part.cache[c].len() > 0 { return }
+    if c >= part.meta.chunks.len() { fail .CorruptWal { at: c } }
+    if part.tier is .Remote {
+        part.cache[c] = read_remote_column(part.remote_key, part.meta, c)?
+        return
+    }
+    match try read_pruned_column(part.path, part.meta, c) {
+        .Ok(chunk) => part.cache[c] = chunk,
+        .Err(e) => {
+            if !part.remote_synced || !ObjectStore.is_configured() { fail e }
+            part.cache[c] = read_remote_column(part.remote_key, part.meta, c)?
+            part.tier = PartTier.Remote
+        },
+    }
+}
+
+priv fn load_part_columns(mut part: ColumnPart, cols: [u64])
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    for c in cols { ensure_part_column_loaded(mut part, c)? }
+}
+
+priv fn load_all_part_columns(mut part: ColumnPart)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    for c in 0..part.cache.len() { ensure_part_column_loaded(mut part, c)? }
+}
+
+/// The given rows of a fully loaded part.
+priv fn part_batch(part: ColumnPart, cols: [value.Column], rows: [u64]) -> columnar.Batch fails { DbError } {
+    lift_columnar(try columnar.take_chunks(cols, part.cache, rows))?
+}
+
+priv fn write_part_bytes(tbl: ColumnTable, part_id: u64, raw: [u8], move meta: columnar.PartMeta) -> ColumnPart
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    std.sys.Fs.make_dir_all(tbl.data_dir) catch { e => fail io_err(e) }
+    let path = std.path.join(tbl.data_dir, "${tbl.name}_p$part_id.bcol")
+    let remote_key = col_part_remote_key(tbl.name, tbl.remote_scope, part_id)
+    let cold = !(tbl.config.cold_tier is .None) && tbl.config.cold_only
+    if cold {
+        ObjectStore.put_object(remote_key, raw)?
+    } else {
+        std.sys.Fs.write_atomic(path, raw) catch { e => fail io_err(e) }
+    }
+    ColumnPart {
+        id: part_id,
+        path,
+        del_path: std.path.join(tbl.data_dir, "${tbl.name}_p$part_id.del"),
+        remote_key,
+        tier: if cold { PartTier.Remote } else { PartTier.Local },
+        last_used_seq: 0,
+        pinned: false,
+        remote_synced: cold,
+        live_count: meta.rows,
+        file_bytes: raw.len(),
+        raw_bytes: meta.raw_len(),
+        meta,
+        live_zones: [],
+        cache: empty_cache(tbl.cols),
+        deleted: [],
+        deleted_count: 0,
+        dedup_clean: true,
+        dedup_suspects: [],
+        dedup_bloom_bits: [],
+    }
+}
+
+/// Encodes `b` as one part and stores it with its delete mask and bloom filter. Touches no
+/// manifest, so it can run outside the stripe lock. `deleted` may be empty.
+priv fn store_batch_part(
+    tbl: ColumnTable,
+    part_id: u64,
+    b: columnar.Batch,
+    deleted: [bool],
+    key_hashes: Vec<(u32, u32)>,
+    cache: bool,
+) -> ColumnPart
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let opts = columnar.WriteOptions { compression: if tbl.config.compression is .Zstd { .Zstd } else { .Uncompressed } }
+    let built = lift_columnar(try columnar.build_part(b, opts))?
+    let part = write_part_bytes(tbl, part_id, built.bytes, built.meta)?
+    let mirror = !(tbl.config.cold_tier is .None)
+    let dead: u64 = 0
+    for d in deleted { if d { dead += 1 } }
+    if dead > 0 {
+        part.deleted = deleted.to_vec()
+        part.deleted_count = dead
+        part.live_count = b.len() - dead
+        part.live_zones = compute_live_zones(b.chunks(), deleted)
+        save_delete_mask(part.del_path, col_del_remote_key(tbl.name, tbl.remote_scope, part_id), mirror, part.deleted, dead)?
+    }
+    if tbl.dedup_enabled() && tbl.config.dedup_bloom && !key_hashes.is_empty() {
+        part.dedup_bloom_bits = build_bloom_from_hashes(key_hashes)
+        save_part_bloom(tbl.data_dir, tbl.name, tbl.remote_scope, part_id, mirror, part.dedup_bloom_bits)?
+    }
+    if cache {
+        for c in 0..b.columns.len() {
+            let info = part.meta.chunks[c]
+            // Dictionary form keeps filtering and grouping on cached text cheap.
+            part.cache[c] = if info.encoding is .Dictionary {
+                lift_columnar(try part.meta.decode_chunk(c, built.bytes.view_of()[info.offset..info.offset + info.stored_len]))?
+            } else {
+                b.chunks()[c].clone()
+            }
+        }
+    }
+    part
+}
+
+/// Marks live `rows` of part `pi` deleted and persists the mask and live zones.
+priv fn delete_part_rows(mut tbl: ColumnTable, pi: u64, rows: [u64], mut dirty: Vec<u64>)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if rows.is_empty() { return }
+    for c in 0..tbl.cols.len() {
+        if tbl.cols[c].ty.kind().is_numeric() { ensure_part_column_loaded(mut tbl.parts[pi], c)? }
+    }
+    let n = tbl.parts[pi].total_rows()
+    if tbl.parts[pi].deleted.is_empty() { tbl.parts[pi].deleted = Vec.filled(n, false) }
+    for r in rows {
+        if tbl.parts[pi].deleted[r] { continue }
+        tbl.parts[pi].deleted[r] = true
+        tbl.parts[pi].live_count = tbl.parts[pi].live_count.saturating_sub(1)
+        tbl.parts[pi].deleted_count += 1
+    }
+    tbl.parts[pi].live_zones = compute_live_zones(tbl.parts[pi].cache, tbl.parts[pi].deleted)
+    let id = tbl.parts[pi].id
+    save_delete_mask(
+        tbl.parts[pi].del_path,
+        col_del_remote_key(tbl.name, tbl.remote_scope, id),
+        !(tbl.config.cold_tier is .None),
+        tbl.parts[pi].deleted,
+        tbl.parts[pi].deleted_count,
+    )?
+    let bid = part_manifest_bucket(id)
+    if !dirty.contains(bid) { dirty.push(bid) }
+}
+
+/// Rows `0..n` that neither mask hides. Either mask may be empty.
+priv fn visible_rows(n: u64, deleted: [bool], shadow: [bool]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    let has_del = deleted.len() == n
+    let has_shadow = shadow.len() == n
+    if !has_del && !has_shadow {
+        for r in 0..n { out.push(r) }
+        return out
+    }
+    for r in 0..n {
+        if (has_del && deleted[r]) || (has_shadow && shadow[r]) { continue }
+        out.push(r)
+    }
+    out
+}

@@ -324,7 +324,7 @@ pub fn open_builtin_sys_tables_into(
         let cfg = sc.col_config.clone()
         cfg.ttl_seconds = if i == 0 { node_ttl_s } else if i == 1 { tbl_ttl_s } else if i == 2 { qry_ttl_s } else { cfg_ttl_s }
         let cdir = std.path.join(data_dir, "col_${sc.name}")
-        let tbl = ColumnTable.open_scoped(sc.name, cdir, sc.columns, sc.col_types, sc.shard_idx, cfg, scope)?
+        let tbl = ColumnTable.open_typed(sc.name, cdir, sc.cols, sc.shard_idx, cfg, scope)?
         tbl.buf_sync_mode = 0
         let slot = col_stripe_slot(tbl.name)
         if slot == 0 { cv0.push(move tbl) }

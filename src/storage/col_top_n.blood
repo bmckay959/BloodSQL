@@ -1,0 +1,120 @@
+namespace bloodsql
+
+// Bounded `ORDER BY ... LIMIT` scans over a columnar table.
+
+/// Columns of `part` that were decoded before the scan touched it.
+priv fn loaded_columns(part: ColumnPart) -> Vec<bool> {
+    [c.len() > 0 for c in part.cache]
+}
+
+/// Bytes of newly decoded columns one scan may leave in the cache.
+priv const TOP_N_CACHE_BYTES: u64 = 33_554_432
+
+/// Drops what the scan decoded beyond `budget`, so memory stays flat however many parts it reads.
+priv fn drop_new_columns(mut part: ColumnPart, before: [bool], mut budget: u64) {
+    for c in 0..part.cache.len() {
+        if before[c] || part.cache[c].len() == 0 { continue }
+        let size = part.cache[c].heap_bytes()
+        if size <= budget {
+            budget -= size
+        } else {
+            part.cache[c] = columnar.Chunk.empty(part.cache[c].ty())
+        }
+    }
+}
+
+priv fn top_n_budget(tbl: ColumnTable) -> u64 {
+    if !tbl.config.cache_columns { return 0 }
+    let held: u64 = 0
+    for p in tbl.parts { held += part_cached_col_bytes(p) }
+    TOP_N_CACHE_BYTES.saturating_sub(held)
+}
+
+/// The rows `plan` selects, in order and with `OFFSET` applied. Columns the plan does not use
+/// are NULL. Ties keep scan order.
+pub fn ColumnTable.select_top_n(mut tbl: ColumnTable, scan: ColScan, plan: TopNPlan, include_soft_deletes: bool) -> Vec<value.Row>
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let cond = compile_filters(tbl, scan.filters, scan.recheck)?
+    if plan.limit == 0 { return [] }
+    let s = begin_scan(mut tbl, include_soft_deletes)?
+    if !plan.computed.is_empty() {
+        let out = top_n_computed(mut tbl, mut cond, mut s, plan)?
+        end_scan(mut tbl, s)?
+        return out
+    }
+    let sem = sql_semantics()
+    let top = lift_columnar(try columnar.TopN.keeping(tbl.cols, plan.keys, plan.used, plan.limit, plan.offset, sem))?
+    let key_cols = [k.column for k in plan.keys]
+    let stored = top.stored().to_vec()
+    let n = tbl.parts.len()
+    // The buffer tie-breaks after every part, so it can only go first when keys order the rows.
+    if !plan.keys.is_empty() {
+        lift_columnar(try top.push_chunks(tbl.buf.chunks(), cond.select(tbl.buf.chunks(), s.buf_rows(tbl))?, n))?
+    }
+    let lead = if key_cols.is_empty() { 0u64 } else { key_cols[0] }
+    let zones: Vec<columnar.Zone> = Vec.with_capacity(n)
+    for p in tbl.parts {
+        if s.skips(p) || !cond.may_match(p) || lead >= p.meta.zones.len() {
+            zones.push(columnar.Zone { ty: tbl.cols[lead].ty })
+        } else {
+            zones.push(p.visible_zone(lead, include_soft_deletes) ?? p.meta.zones[lead].clone())
+        }
+    }
+    let budget = top_n_budget(tbl)
+    let order = lift_columnar(try columnar.VisitOrder.new(zones, plan.keys, sem))?
+    while order.next(top) is .Some(pi) {
+        s.touch(mut tbl, pi)?
+        let before = loaded_columns(tbl.parts[pi])
+        let want: Option<u64> = if plan.keys.is_empty() { .Some(plan.fetch() - top.len()) } else { .None }
+        let hits = cond.select_part(mut tbl.parts[pi], s.part_rows(tbl.parts[pi], pi), want)?
+        if !hits.is_empty() {
+            load_part_columns(mut tbl.parts[pi], key_cols)?
+            let picked = lift_columnar(try top.contenders(tbl.parts[pi].cache, hits, pi))?
+            if !picked.is_empty() {
+                load_part_columns(mut tbl.parts[pi], stored)?
+                lift_columnar(try top.push_chunks(tbl.parts[pi].cache, picked, pi))?
+            }
+        }
+        drop_new_columns(mut tbl.parts[pi], before, mut budget)
+        release_part(mut tbl, pi)
+    }
+    if plan.keys.is_empty() && !top.is_full() {
+        let hits = cond.select(tbl.buf.chunks(), s.buf_rows(tbl), .Some(plan.fetch() - top.len()))?
+        lift_columnar(try top.push_chunks(tbl.buf.chunks(), hits, n))?
+    }
+    end_scan(mut tbl, s)?
+    top.finish_sparse().to_rows()
+}
+
+priv fn feed_sink(mut sink: RowSink, chunks: [columnar.Chunk], used: [u64], rows: [u64]) fails { DbError } {
+    for r in rows {
+        let values: Vec<value.Value> = [.Null for _ in chunks]
+        columnar.fill_row(chunks, used, r, mut values)
+        sink.push(value.Row { values })?
+    }
+}
+
+/// The same scan when a sort key is computed, reading one part at a time.
+priv fn top_n_computed(mut tbl: ColumnTable, mut cond: ColCond, mut s: ScanState, plan: TopNPlan) -> Vec<value.Row>
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let budget = top_n_budget(tbl)
+    let sink = RowSink.new(tbl.cols.len(), .Some(plan.clone()), .None)
+    for pi in 0..tbl.parts.len() {
+        if s.skips(tbl.parts[pi]) || !cond.may_match(tbl.parts[pi]) { continue }
+        s.touch(mut tbl, pi)?
+        let before = loaded_columns(tbl.parts[pi])
+        let hits = cond.select_part(mut tbl.parts[pi], s.part_rows(tbl.parts[pi], pi))?
+        if !hits.is_empty() {
+            load_part_columns(mut tbl.parts[pi], plan.used)?
+            feed_sink(mut sink, tbl.parts[pi].cache, plan.used, hits)?
+        }
+        drop_new_columns(mut tbl.parts[pi], before, mut budget)
+        release_part(mut tbl, pi)
+    }
+    feed_sink(mut sink, tbl.buf.chunks(), plan.used, cond.select(tbl.buf.chunks(), s.buf_rows(tbl))?)?
+    sink.take()
+}
