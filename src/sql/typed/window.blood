@@ -13,17 +13,38 @@ pub fn has_any_window_proj(proj: [str]) -> bool {
     false
 }
 
-priv fn add_row_windows(mut st: WindowStage, calls: [expr.WindowCall], cols: [value.Column], prefix: str) fails { DbError } {
+/// Adds `calls` and returns the index of the window each one reads. With `reuse`, a call equal
+/// to an earlier one reads that one's result.
+priv fn add_row_windows(mut st: WindowStage, mut shapes: Vec<WindowShape>, calls: [expr.WindowCall], cols: [value.Column], prefix: str, reuse: bool = false) -> Vec<u64> fails { DbError } {
+    let ids: Vec<u64> = []
     for call in calls {
         let operands = window_operands(call)?
         let bound: Vec<expr.Expr> = []
+        let keys: Vec<expr.Shape> = []
         for o in operands {
             let target = window_operand_target(call, operands, bound)
             bound.push(if target is .Any { bind_col_or_expr(o, cols)? } else { bind_sql(o, cols, target)? })
+            keys.push(expr_shape(o, cols)?)
         }
-        let name = window_name(prefix, st.windows.len())
-        add_window(mut st, call, bound, name)?
+        let shape = window_shape(call, keys)?
+        let at = if reuse { first_window(shapes, shape) } else { shapes.len() }
+        ids.push(at)
+        if at < shapes.len() { continue }
+        add_window(mut st, call, bound, window_name(prefix, at))?
+        shapes.push(shape)
     }
+    ids
+}
+
+/// `term` rewritten as the position of the select item that computes the same thing, if any.
+priv fn distinct_window_term(term: str, items: [ProjItem], scope: [value.Column]) -> str fails { DbError } {
+    if output_position(term, items, true)?.is_some() { return own_text(term) }
+    let _ = bind_col_or_expr(term, scope)?
+    let want = expr_shape(term, scope)?
+    for i in 0..items.len() {
+        if expr_shape(items[i].text, scope)? == want { return "${i + 1}" }
+    }
+    own_text(term)
 }
 
 priv fn select_with_windows(
@@ -39,10 +60,11 @@ priv fn select_with_windows(
     let parsed: Vec<Option<expr.Item>> = []
     let labels: Vec<str> = []
     let prefix = window_prefix(cols, proj, order_by)
+    let shapes: Vec<WindowShape> = []
     for raw in proj {
         if has_window_over(raw) {
             let (item, split) = split_window_item(raw, prefix, st.windows.len())?
-            add_row_windows(mut st, split.calls, cols, prefix)?
+            let _ = add_row_windows(mut st, mut shapes, split.calls, cols, prefix)?
             labels.push(item.alias.clone() ?? written_expr(raw, item, split))
             parsed.push(.Some(item))
         } else {
@@ -54,8 +76,8 @@ priv fn select_with_windows(
     for t in order_by {
         if has_window_over(t.expr) {
             let split = lift_expr(try expr.split_windows(t.expr, prefix, st.windows.len()))?
-            add_row_windows(mut st, split.calls, cols, prefix)?
-            terms.push(expr.OrderTerm { expr: split.text, order: t.order })
+            let ids = add_row_windows(mut st, mut shapes, split.calls, cols, prefix, true)?
+            terms.push(expr.OrderTerm { expr: split.renamed(prefix, ids), order: t.order })
         } else {
             terms.push(t.clone())
         }
@@ -76,6 +98,9 @@ priv fn select_with_windows(
             },
             .None => items.push(bind_proj_item(proj[i], cols)?),
         }
+    }
+    if distinct {
+        for i in 0..terms.len() { terms[i].expr = distinct_window_term(terms[i].expr, items, scope)? }
     }
     run_windows(st, mut rows)?
     run_projection(scope, move rows, items, false, distinct, terms, offset, limit)?

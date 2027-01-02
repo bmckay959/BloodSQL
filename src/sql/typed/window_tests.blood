@@ -91,9 +91,13 @@ test "typed windows on row and columnar tables" {
                 ("select row_number() over (order by id) rn from T order by row_number() over (order by id desc) limit 2", "5 4"),
                 ("select ntile(2) over (order by id), sum(null) over () from T where id < 3 order by id", "1|NULL 2|NULL"),
                 ("select distinct count(*) over (partition by g) from T order by 1", "1 2"),
+                ("select distinct count(*) over (partition by g) from T order by count( * ) OVER (partition BY T.g) desc", "2 1"),
+                ("select distinct x+0, sum(x) over (order by id rows 1 preceding) + 1 from T where id < 3 order by SUM(x) OVER (ORDER BY id ROWS (1) PRECEDING) + 1 desc", "20|31 10|11"),
+                ("select distinct x+0, count(*) over () from T where id < 3 order by x + 0 desc", "20|2 10|2"),
             ])?
             let res = db.exec("SELECT RANK() OVER (ORDER BY id) FROM $t", 1000)?
             assert res is .Rows { columns, .. } && columns == ["RANK() OVER (ORDER BY id)"]
+            assert agg_fails(mut db, "SELECT DISTINCT RANK() OVER (ORDER BY id) FROM $t ORDER BY RANK() OVER (ORDER BY id DESC)").contains("must appear in select list")
             assert agg_fails(mut db, "SELECT COUNT(DISTINCT x) OVER () FROM $t").contains("not supported")
             assert agg_fails(mut db, "SELECT NTILE(0) OVER () FROM $t").contains("greater than zero")
             assert agg_fails(mut db, "SELECT NOPE() OVER () FROM $t").contains("does not exist")

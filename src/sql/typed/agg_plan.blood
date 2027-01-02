@@ -21,23 +21,30 @@ priv struct PendingWindow {
     call: expr.WindowCall,
     operands: Vec<str>,
     handles: Vec<u64>,
+    shape: WindowShape,
 }
 
 @derive(Copy)
 priv enum OrderSource { Output(u64), Handle(u64) }
 
-/// Replaces window calls in `text` and collects their operands.
-priv fn collect_windows(mut g: expr.Grouping, mut pending: Vec<PendingWindow>, prefix: str, text: str) -> str fails { DbError } {
+/// Replaces window calls in `text` and collects their operands. With `reuse`, a call equal to
+/// an earlier one reads that one's result.
+priv fn collect_windows(mut g: expr.Grouping, mut pending: Vec<PendingWindow>, prefix: str, text: str, reuse: bool = false) -> str fails { DbError } {
     if !has_window_over(text) { return own_text(text) }
     let split = lift_expr(try expr.split_windows(text, prefix, pending.len()))?
-    for call in move split.calls {
+    let ids: Vec<u64> = []
+    for call in split.calls {
         let operands = window_operands(call)?
         let handles: Vec<u64> = []
         for o in operands { handles.push(lift_expr(try g.collect(o))?) }
-        g.add_later(window_name(prefix, pending.len()))
-        pending.push(PendingWindow { call, operands, handles })
+        let shape = window_shape(call, [g.shape(h) for h in handles])?
+        let at = if reuse { first_window([w.shape.clone() for w in pending], shape) } else { pending.len() }
+        ids.push(at)
+        if at < pending.len() { continue }
+        g.add_later(window_name(prefix, at))
+        pending.push(PendingWindow { call: call.clone(), operands, handles, shape })
     }
-    split.text
+    split.renamed(prefix, ids)
 }
 
 priv fn parse_agg_item(raw: str, cols: [value.Column], prefix: str, first_window: u64) -> AggItem fails { DbError } {
@@ -67,6 +74,7 @@ priv fn agg_input(mut p: AggPlan, e: expr.Expr) -> u64 {
 
 /// The output an `ORDER BY` term names by position or alias.
 priv fn agg_order_output(term: str, items: [AggItem], aliases: [expr.Alias], owners: [u64]) -> Option<u64> fails { DbError } {
+    if has_window_over(term) { return .None }
     if lift_expr(try expr.output_ordinal(term, items.len(), "ORDER BY"))? is .Some(i) { return .Some(i) }
     if expr.find_alias(term, aliases) is .Some(a) { return .Some(owners[a]) }
     .None
@@ -127,7 +135,7 @@ priv fn plan_aggregate(name: str, cols: [value.Column], q: AggQuery, unique: Opt
             order.push(.Output(i))
             continue
         }
-        let text = collect_windows(mut g, mut pending, prefix, agg_text(t.expr, cols))?
+        let text = collect_windows(mut g, mut pending, prefix, agg_text(t.expr, cols), true)?
         let h = lift_expr(try g.collect(text, aliases))?
         let same: Option<u64> = for i in 0..items.len() {
             if g.same(items[i].handle, h) { break .Some(i) }

@@ -60,6 +60,9 @@ test "typed aggregates agree on row and columnar tables" {
                 ("select distinct count(*) from T group by g order by 1", "1 2"),
                 ("select distinct SUM(x)+1 from T group by g order by sum( x ) + 1 desc", "31 6"),
                 ("select distinct upper(g) from T where g is not null group by g order by UPPER(T.g) desc", "B A"),
+                ("select distinct rank() over (order by max(x)) from T group by g order by RANK() OVER (ORDER BY MAX( x )) desc", "3 2 1"),
+                ("select g from T group by g order by max(x) + count(*) over () desc, g", "b a NULL"),
+                ("select distinct lag(g, 1) over (order by g) from T group by g order by lag(g) over (order by T.g) nulls first", "NULL a b"),
                 ("select g, x from T where id < 3 group by g, x order by x desc", "a|20 a|10"),
                 ("select T.g, sum(T.x) from T where g = 'a' group by T.g", "a|30"),
                 ("select count(*) from T where f > 1", "3"),
@@ -77,6 +80,7 @@ test "typed aggregates agree on row and columnar tables" {
             assert agg_fails(mut db, "SELECT COUNT(*) FROM $t GROUP BY 9").contains("not in select list")
             assert agg_fails(mut db, "SELECT COUNT(*) FROM $t ORDER BY -1").contains("not in select list")
             assert agg_fails(mut db, "SELECT DISTINCT g FROM $t GROUP BY g ORDER BY COUNT(*)").contains("must appear in select list")
+            assert agg_fails(mut db, "SELECT DISTINCT LAG(g, 1) OVER (ORDER BY g) FROM $t GROUP BY g ORDER BY LAG(g, 2) OVER (ORDER BY g)").contains("must appear in select list")
             assert agg_fails(mut db, "SELECT COUNT(*) FROM $t GROUP BY SUM(x)").contains("not allowed")
             assert agg_fails(mut db, "SELECT SUM(DISTINCT x) FROM $t").contains("not supported")
             assert agg_fails(mut db, "SELECT MAX(x > 1) FROM $t").contains("does not exist")

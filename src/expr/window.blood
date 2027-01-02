@@ -33,6 +33,18 @@ pub struct WindowSplit {
     pub text: str,
     pub calls: Vec<WindowCall> = [],
     priv spans: Vec<(u64, u64)> = [],
+    /// The text around the calls: one more piece than there are calls.
+    priv pieces: Vec<str> = [],
+}
+
+/// `text` with the n-th call named `<prefix><ids[n]>`.
+pub fn WindowSplit.renamed(s: WindowSplit, prefix: str, ids: [u64]) -> str {
+    let out = s.pieces[0].clone()
+    for i in 0..ids.len() {
+        out.push("\"$prefix${ids[i]}\"")
+        out.push(s.pieces[i + 1])
+    }
+    out
 }
 
 /// Whether `text` contains a window call.
@@ -76,6 +88,7 @@ pub fn split_windows(text: str, prefix: str, first: u64 = 0) -> WindowSplit fail
             p_next(mut p)
             p_over(mut p, text, mut call)?
             out.text.push(text[copied..from])
+            out.pieces.push(own(text[copied..from]))
             out.text.push("\"$prefix${first + out.calls.len()}\"")
             out.calls.push(call)
             copied = p.toks[p.pos - 1].end
@@ -85,6 +98,7 @@ pub fn split_windows(text: str, prefix: str, first: u64 = 0) -> WindowSplit fail
         p_next(mut p)
     }
     out.text.push(text[copied..])
+    out.pieces.push(own(text[copied..]))
     out
 }
 

@@ -1,0 +1,59 @@
+namespace bloodsql
+
+// Recognizes a window call repeated in `ORDER BY`, so that it reads the selected window's result.
+
+/// What a window call computes, independent of how it was written.
+@derive(Eq)
+priv struct WindowShape {
+    call: expr.WindowCall,
+    operands: Vec<expr.Shape>,
+    /// Offsets and frame bounds, which must be constants.
+    consts: Vec<expr.Shape>,
+}
+
+priv fn expr_shape(text: str, cols: [value.Column]) -> expr.Shape fails { DbError } {
+    lift_expr(try expr.shape(agg_text(text, cols), cols, sql_semantics()))?
+}
+
+priv fn edge_shape(edge: expr.FrameEdge, mut consts: Vec<expr.Shape>) -> expr.FrameEdge fails { DbError } {
+    match edge {
+        .Preceding(t) => {
+            consts.push(expr_shape(t, [])?)
+            .Preceding("")
+        },
+        .Following(t) => {
+            consts.push(expr_shape(t, [])?)
+            .Following("")
+        },
+        _ => edge.clone(),
+    }
+}
+
+/// The shape of `call`, given the shapes of its `window_operands`.
+priv fn window_shape(call: expr.WindowCall, move operands: Vec<expr.Shape>) -> WindowShape fails { DbError } {
+    let rest = call.clone()
+    let consts: Vec<expr.Shape> = []
+    rest.partition_by = []
+    for i in 0..rest.order_by.len() { rest.order_by[i].expr = "" }
+    let is_lag = call.name == "lag" || call.name == "lead"
+    for i in 0..rest.args.len() {
+        if call.name == "ntile" || (is_lag && i == 1) { consts.push(expr_shape(call.args[i], [])?) }
+        rest.args[i] = ""
+    }
+    if is_lag && rest.args.len() == 1 {
+        consts.push(expr_shape("1", [])?)
+        rest.args.push("")
+    }
+    if call.frame is .Some(f) {
+        let start = edge_shape(f.start, mut consts)?
+        rest.frame = .Some(expr.FrameSpec { range: f.range, start, end: edge_shape(f.end, mut consts)? })
+    }
+    WindowShape { call: rest, operands, consts }
+}
+
+/// The index of the first of `shapes` equal to `want`, or `shapes.len()` when none is.
+priv fn first_window(shapes: [WindowShape], want: WindowShape) -> u64 {
+    for i in 0..shapes.len() {
+        if shapes[i] == want { break i }
+    } else { shapes.len() }
+}
