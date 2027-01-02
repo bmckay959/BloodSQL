@@ -363,6 +363,11 @@ priv fn rec_remote_rows(addr: std.sys.SocketAddr, sid: u64) -> u64 needs { PeerA
     remote_scan([(addr, ShardId { raw: sid })], encode_table_prefix("acct"))?.len()
 }
 
+priv fn rec_catch_up(n: LiveNode) -> bool needs { std.sys.Fs, std.sys.Net, ObjectStore, PeerAuth, PeerPool } {
+    let heard: Vec<NodeId> = []
+    live_catch_up(n.meta, n.fast, n.ratm, n.c0, n.c1, n.c2, n.c3, mut heard)
+}
+
 test "recovery: a joined node resumes its shards and receives replayed writes" {
     provide {
         std.sys.Host,
@@ -440,7 +445,7 @@ test "recovery: a joined node resumes its shards and receives replayed writes" {
             defer { LiveNode.close(move n1) }
             rec_expect(n1, "SELECT bal FROM acct WHERE tenant = 'a' AND id = 1", "500")?
             assert n1.meta.with { m => m.pending_replay.len() } == 1
-            assert !live_catch_up(n1.meta, n1.fast, n1.ratm, n1.c0, n1.c1, n1.c2, n1.c3)
+            assert !rec_catch_up(n1)
             live_retry_replay(n1.meta, n1.fast, n1.rmeta, n1.ratm, n1.rstripes)
             assert n1.meta.with { m => m.pending_replay.len() } == 1
             assert recover_committed_2pc_txs(d1)?.len() == 1
@@ -460,14 +465,36 @@ test "recovery: a joined node resumes its shards and receives replayed writes" {
                 // Boot never waits on a peer; the background retry delivers the rest.
                 assert n1.meta.with { m => m.pending_replay.len() } == 1
                 // Schemas missed while down come back from the peer, even at the same catalog version.
-                let known = n1.meta.with { m => m.schemas.clone() }
-                n1.meta.with { mut m => m.schemas[0].indexes = [] }
-                assert live_catch_up(n1.meta, n1.fast, n1.ratm, n1.c0, n1.c1, n1.c2, n1.c3)
+                let (known, sv) = n1.meta.with { m => (m.schemas.clone(), m.catalog.schema_version) }
+                n1.meta.with { mut m =>
+                    m.schemas[0].indexes = []
+                    m.catalog.schema_version = sv - 1
+                }
+                assert rec_catch_up(n1)
                 assert n1.meta.with { m => m.schemas.clone() } == known
-                n1.meta.with { mut m => m.schemas = [] }
-                save_schemas_file(d1, [])?
-                assert live_catch_up(n1.meta, n1.fast, n1.ratm, n1.c0, n1.c1, n1.c2, n1.c3)
+                // A drop missed while down is taken over too.
+                n1.meta.with { mut m =>
+                    let extra = m.schemas[0].clone()
+                    extra.name = "dropped_meanwhile"
+                    m.schemas.push(extra)
+                    m.catalog.schema_version = sv - 1
+                }
+                assert rec_catch_up(n1)
                 assert n1.meta.with { m => m.schemas.clone() } == known
+                // A drop made here outlives the older schemas of a peer, even with a newer layout.
+                n1.meta.with { mut m =>
+                    m.schemas = []
+                    m.schemas_changed()
+                    m.catalog.version -= 1
+                }
+                assert rec_catch_up(n1)
+                assert n1.meta.with { m => m.schemas.is_empty() }
+                n1.meta.with { mut m =>
+                    m.schemas = known.clone()
+                    m.catalog.schema_version = sv
+                    m.persist_quietly()
+                }
+                FastMeta.bump(n1.fast)
                 live_retry_replay(n1.meta, n1.fast, n1.rmeta, n1.ratm, n1.rstripes)
                 assert n1.meta.with { m => m.pending_replay.is_empty() }
                 assert recover_committed_2pc_txs(d1)?.is_empty()
@@ -492,6 +519,31 @@ test "recovery: a joined node resumes its shards and receives replayed writes" {
             assert n1.meta.with { m => m.pending_replay.is_empty() }
             assert recover_committed_2pc_txs(d1)?.is_empty()
             rec_expect(n1, "SELECT bal FROM acct WHERE tenant = 'z' AND id = 2", "800")?
+
+            // A split whose layout cannot be saved moves no columnar rows.
+            let tx = TxSession.idle()
+            rec_run(n1, mut tx, [
+                "CREATE TABLE aa (id BIGINT, tenant TEXT) ENGINE = COLUMNAR SHARD BY tenant",
+                "INSERT INTO aa VALUES (1, 'a'), (2, 'z')",
+            ])?
+            let state = live_state_path(d1)
+            let kept = std.sys.Fs.read(state)?
+            std.sys.Fs.remove(state)?
+            std.sys.Fs.make_dir_all("$state/block")?
+            let split = "SPLIT TABLE aa AT 'm' TO node2"
+            assert (try rec_run(n1, mut tx, [split.clone()])) is .Err(_)
+            assert col_stripes_select_rows(n1.c0, n1.c1, n1.c2, n1.c3, "aa", [], .None)?.len() == 2
+            assert peer_exec_sql(a2, "LOCAL SELECT COUNT(*) FROM aa")?.rows[0].values[0] == "0"
+            std.sys.Fs.remove("$state/block")?
+            std.sys.Fs.remove(state)?
+            std.sys.Fs.write(state, kept)?
+            rec_run(n1, mut tx, [split.clone()])?
+            assert col_stripes_select_rows(n1.c0, n1.c1, n1.c2, n1.c3, "aa", [], .None)?.len() == 1
+            assert peer_exec_sql(a2, "LOCAL SELECT COUNT(*) FROM aa")?.rows[0].values[0] == "1"
+
+            // A drop reaches the peer.
+            rec_run(n1, mut tx, ["DROP TABLE aa"])?
+            assert find_live_schema(rpc_get_cluster_state(a2)?.schemas, "aa").is_none()
         }
     }
 }

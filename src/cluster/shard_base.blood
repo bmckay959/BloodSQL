@@ -110,7 +110,7 @@ pub fn row_undo_split(
     split: LiveSplitInfo
 ) {
     let sync_mode = ratm.sync_mode.load(std.sync.Ordering.Acquire).to_u8()
-    row_remove_shard(rmeta, rstripes, left)
-    row_remove_shard(rmeta, rstripes, right)
+    row_remove_shard(rmeta, ratm, rstripes, left)
+    row_remove_shard(rmeta, ratm, rstripes, right)
     row_install_from_snapshot(rmeta, ratm, rstripes, parent.id, split.left_start, split.right_end, split.new_epoch, split.split_lsn, wal_path, sync_mode, split.entries)
 }

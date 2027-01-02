@@ -50,29 +50,18 @@ pub fn LiveMeta.persist(mut m: LiveMeta) needs { std.sys.Fs } fails { DbError } 
     save_live_state(m.data_dir, LiveNodeState { node_id: m.node_id, catalog: m.catalog.clone(), schemas: m.schemas.clone(), received: m.received.clone() })?
 }
 
-/// Saves `cat` and then adopts it. When the save fails, the catalog in use stays as it was.
-pub fn LiveMeta.publish_catalog(mut m: LiveMeta, cat: CatalogState) needs { std.sys.Fs } fails { DbError } {
-    let before = m.catalog.clone()
-    let received = m.received.clone()
-    m.catalog = cat.clone()
-    if (try m.persist()) is .Err(e) {
-        m.catalog = before
-        m.received = received
-        fail e
-    }
-}
-
 /// Saves this node's state after a change that was already applied in memory.
 pub fn LiveMeta.persist_quietly(mut m: LiveMeta) needs { std.sys.Fs } {
     let _ = try m.persist()
 }
 
-/// Saves the schemas after a DDL statement, in `schemas.bin` and in this node's state.
+/// Saves the schemas after a DDL statement. A restart reads this node's state, so that is
+/// written first and `schemas.bin` follows as its mirror.
 pub fn live_save_schemas(meta: std.sync.Mutex<LiveMeta>, data_dir: str, schemas: Vec<TableSchema>)
     needs { std.sys.Fs, ObjectStore }
     fails { DbError }
 {
-    save_schemas_file(data_dir, schemas)?
     let saved: Result<(), DbError> = meta.with { mut m => try m.persist() }
     saved?
+    save_schemas_file(data_dir, schemas)?
 }

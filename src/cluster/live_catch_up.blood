@@ -1,33 +1,105 @@
 namespace bloodsql
 
-// Bringing a resumed node up to date with the catalog and schemas its peers hold.
+// Ordering of schema changes between nodes, and bringing a resumed node up to date with the
+// catalog and schemas its peers hold.
 
-/// Whether `theirs` holds everything in `mine` and more tables, columns or indexes.
-priv fn schemas_extend(theirs: [TableSchema], mine: [TableSchema]) -> bool {
-    if theirs.len() < mine.len() { return false }
-    let more = theirs.len() > mine.len()
-    for sc in mine {
-        let found = for t in theirs {
-            if t.name != sc.name { continue }
-            if t.columns.len() < sc.columns.len() || t.indexes.len() < sc.indexes.len() { return false }
-            if t.columns.len() > sc.columns.len() || t.indexes.len() > sc.indexes.len() { more = true }
-            break true
-        } else { false }
-        if !found { return false }
+/// Whether schemas that came with `theirs` replace the ones held with `ours`. Each DDL
+/// statement raises `schema_version`, so drops and additions are ordered alike.
+pub fn schemas_newer(ours: CatalogState, mine: [TableSchema], theirs: CatalogState, other: [TableSchema]) -> bool {
+    if theirs.schema_version != ours.schema_version { return theirs.schema_version > ours.schema_version }
+    // Schemas loaded from `schemas.bin` alone carry no version.
+    ours.schema_version == 0 && other.len() > mine.len()
+}
+
+/// Records that a DDL statement changed this node's schemas. Call under the same lock.
+pub fn LiveMeta.schemas_changed(mut m: LiveMeta) {
+    m.catalog.schema_version += 1
+}
+
+/// Replaces the layout and keeps the version of the schemas held here.
+pub fn LiveMeta.adopt_catalog(mut m: LiveMeta, cat: CatalogState) {
+    let sv = m.catalog.schema_version
+    m.catalog = cat.clone()
+    m.catalog.schema_version = sv
+}
+
+/// Takes over whatever part of a peer's layout and schemas is newer than this node's. Returns
+/// whether anything changed and the columnar tables that the newer schemas dropped.
+pub fn LiveMeta.adopt_peer_state(mut m: LiveMeta, cat: CatalogState, schemas: Vec<TableSchema>, strict: bool) -> (bool, Vec<str>) {
+    let changed = false
+    let dropped: Vec<str> = []
+    if schemas_newer(m.catalog, m.schemas, cat, schemas) {
+        if m.role is .PrimaryCapable {
+            for sc in m.schemas {
+                if (sc.engine is .Columnar) && find_live_schema(schemas, sc.name).is_none() { dropped.push(sc.name.clone()) }
+            }
+        }
+        m.schemas = schemas.clone()
+        m.catalog.schema_version = cat.schema_version
+        changed = true
     }
-    more
+    if cat.version > m.catalog.version || (!strict && cat.version == m.catalog.version) {
+        if cat.version > m.catalog.version { changed = true }
+        m.adopt_catalog(cat)
+    }
+    (changed, dropped)
 }
 
-/// Whether a node holding `cat` and `schemas` should adopt the schemas in `pkt`. Schema changes
-/// leave the catalog version alone, so at an equal version only additions are taken. That keeps
-/// a peer that is behind from undoing a change made here.
-priv fn takes_peer_schemas(cat: CatalogState, schemas: [TableSchema], pkt: ClusterMetaPacket) -> bool {
-    if pkt.catalog.version > cat.version { return pkt.schemas.len() >= schemas.len() && pkt.schemas.view_of() != schemas }
-    pkt.catalog.version == cat.version && schemas_extend(pkt.schemas, schemas)
+/// Brings this node's columnar tables in line with schemas adopted from a peer.
+pub fn sync_local_col_tables(
+    node_id: NodeId,
+    role: NodeRole,
+    data_dir: str,
+    schemas: Vec<TableSchema>,
+    dropped: [str],
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>
+)
+    needs { std.sys.Fs, ObjectStore }
+{
+    for t in dropped { col_stripes_drop_table(c0, c1, c2, c3, t) }
+    ensure_local_col_tables(node_id, role, data_dir, schemas, c0, c1, c2, c3)
 }
 
-/// Takes over a newer catalog and schemas from reachable peers, such as a failover or a new
-/// table from while this node was down. Returns false while no peer has answered.
+/// Takes over newer state from the peer at `addr`. Returns false when the peer did not answer
+/// or does not belong to this cluster.
+pub fn live_pull_state(
+    meta: std.sync.Mutex<LiveMeta>,
+    fast: FastMeta,
+    ratm: RowAtomics,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    addr: std.sys.SocketAddr
+) -> bool
+    needs { std.sys.Fs, std.sys.Net, ObjectStore, PeerAuth, PeerPool }
+{
+    let .Ok(pkt) = try rpc_get_cluster_state(addr) else { return false }
+    let (known, changed, newer, dropped, self_id, role, data_dir, schemas) = meta.with { mut m =>
+        let known = knows_same_node(m.catalog, pkt.catalog, m.node_id)
+        let newer = known && pkt.catalog.version > m.catalog.version
+        let (changed, dropped): (bool, Vec<str>) = if known { m.adopt_peer_state(pkt.catalog, pkt.schemas, true) } else { (false, []) }
+        if changed { m.persist_quietly() }
+        (known, changed, newer, dropped, m.node_id, m.role, m.data_dir.clone(), m.schemas.clone())
+    }
+    if newer {
+        for r in pkt.catalog.shards {
+            if r.primary == self_id { row_set_shard_epoch(ratm, r.id, r.epoch) }
+        }
+    }
+    if changed {
+        sync_local_col_tables(self_id, role, data_dir, schemas, dropped, c0, c1, c2, c3)
+        FastMeta.bump(fast)
+    }
+    known
+}
+
+/// Asks each peer not yet in `heard` for newer state, such as a failover or a schema change
+/// from while this node was down. Returns true once every peer has answered, so a peer that
+/// is still starting gets asked later.
 pub fn live_catch_up(
     meta: std.sync.Mutex<LiveMeta>,
     fast: FastMeta,
@@ -35,33 +107,20 @@ pub fn live_catch_up(
     c0: std.sync.Mutex<Vec<ColumnTable>>,
     c1: std.sync.Mutex<Vec<ColumnTable>>,
     c2: std.sync.Mutex<Vec<ColumnTable>>,
-    c3: std.sync.Mutex<Vec<ColumnTable>>
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    mut heard: Vec<NodeId>
 ) -> bool
-    needs { std.sys.Fs, std.sys.Net, PeerAuth, PeerPool }
+    needs { std.sys.Fs, std.sys.Net, ObjectStore, PeerAuth, PeerPool }
 {
-    let (self_id, role, data_dir, cat) = meta.with { m => (m.node_id, m.role, m.data_dir.clone(), m.catalog.clone()) }
-    let peers = [n.clone() for n in cat.nodes if n.id != self_id && n.role is .PrimaryCapable]
-    let reached = peers.is_empty()
-    for n in peers {
-        let .Ok(addr) = try resolve_peer_addr(n.addr) else { continue }
-        let .Ok(pkt) = try rpc_get_cluster_state(addr) else { continue }
-        reached = true
-        if !knows_same_node(cat, pkt.catalog, self_id) { continue }
-        let (newer, adopted) = meta.with { mut m =>
-            let newer = pkt.catalog.version > m.catalog.version
-            let adopted = takes_peer_schemas(m.catalog, m.schemas, pkt)
-            if adopted { m.schemas = pkt.schemas.clone() }
-            if newer { m.catalog = pkt.catalog.clone() }
-            if newer || adopted { m.persist_quietly() }
-            (newer, adopted)
+    let (self_id, cat) = meta.with { m => (m.node_id, m.catalog.clone()) }
+    let done = true
+    for n in cat.nodes {
+        if n.id == self_id || !(n.role is .PrimaryCapable) || heard.contains(n.id) { continue }
+        let .Ok(addr) = try resolve_peer_addr(n.addr) else {
+            done = false
+            continue
         }
-        if newer {
-            for r in pkt.catalog.shards {
-                if r.primary == self_id { row_set_shard_epoch(ratm, r.id, r.epoch) }
-            }
-        }
-        if adopted { ensure_local_col_tables(self_id, role, data_dir, pkt.schemas, c0, c1, c2, c3) }
-        if newer || adopted { FastMeta.bump(fast) }
+        if live_pull_state(meta, fast, ratm, c0, c1, c2, c3, addr) { heard.push(n.id) } else { done = false }
     }
-    reached
+    done
 }

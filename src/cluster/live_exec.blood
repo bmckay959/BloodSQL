@@ -119,7 +119,7 @@ priv fn exec_live_split_sql(
         snap_meta.sync_mode,
     )?
 
-    let done: Result<(), DbError> = try {
+    let done: Result<(CatalogState, Option<SplitMove>), DbError> = try {
         // Compute updated catalog (CommitSplit + optional CommitHandoff to target_id)
         let cat1 = snap_meta.catalog.apply(CatalogOp.CommitSplit {
             old_shard: route.id,
@@ -129,6 +129,7 @@ priv fn exec_live_split_sql(
             expected_epoch: route.epoch,
         })?
 
+        let moving: Option<SplitMove> = .None
         let final_cat = if target_id != snap_meta.node_id {
             let .Some(rr) = cat1.find_shard(right_id) else {
                 fail .ShardNotFound { shard_id: right_id.raw }
@@ -153,49 +154,20 @@ priv fn exec_live_split_sql(
                     right_entries.push(e.clone())
                 }
             }
+            let plan = plan_split_move(c0, c1, c2, c3, split_sc, point, target_addr)?
             rpc_install_shard(target_addr, InstallShardPacket {
                 route: final_right_route,
                 lsn: split.split_lsn,
                 entries: right_entries,
                 schemas: snap_meta.schemas.clone(),
             })?
-            // P4.2: If splitting a Columnar table, migrate existing local rows >= split_val to target node!
-            if find_live_schema(snap_meta.schemas, table_name) is .Some(csc) {
-                if csc.engine is .Columnar {
-                    if split_col_filter(csc, point) is .Some(gf) {
-                        let ge_filter: Vec<PredFilter> = [gf]
-                        let move_rows = col_stripes_select_rows(c0, c1, c2, c3, csc.name, ge_filter, .None)?
-                        if move_rows.len() > 0 {
-                            let raw_batch: Vec<Vec<str>> = Vec.with_capacity(move_rows.len())
-                            for ri in 0..move_rows.len() { raw_batch.push(move_rows[ri].values.clone()) }
-                            let ship_sql = format_col_insert_sql(csc, raw_batch)
-                            let ship_rep = peer_exec_sql(target_addr, ship_sql)?
-                            if !ship_rep.ok { fail .InvalidSplit { msg: ship_rep.message } }
-                            let _ = col_stripes_delete_rows(c0, c1, c2, c3, csc.name, ge_filter)?
-                        }
-                    } else {
-                        let all_local = col_stripes_select_rows(c0, c1, c2, c3, csc.name, [], .None)?
-                        let move_batch: Vec<Vec<str>> = []
-                        let keep_batch: Vec<Vec<str>> = []
-                        for ri in 0..all_local.len() {
-                            if split_moves_cell(csc, point, all_local[ri].values[csc.shard_idx])? {
-                                move_batch.push(all_local[ri].values.clone())
-                            } else {
-                                keep_batch.push(all_local[ri].values.clone())
-                            }
-                        }
-                        if move_batch.len() > 0 {
-                            let ship_sql = format_col_insert_sql(csc, move_batch)
-                            let ship_rep = peer_exec_sql(target_addr, ship_sql)?
-                            if !ship_rep.ok { fail .InvalidSplit { msg: ship_rep.message } }
-                            col_stripes_truncate(c0, c1, c2, c3, csc.name)
-                            if keep_batch.len() > 0 {
-                                let _ = col_stripes_insert_batch(c0, c1, c2, c3, csc.name, keep_batch)?
-                            }
-                        }
-                    }
-                }
+            // The layout is saved before any rows move, so a failed save leaves them untouched.
+            live_stage_catalog(meta_lock, cat2)?
+            if (try plan.ship(meta_lock)) is .Err(e) {
+                meta_lock.with { mut m => m.persist_quietly() }
+                fail e
             }
+            moving = .Some(plan)
             cat2
         } else {
             row_install_durable(
@@ -211,20 +183,31 @@ priv fn exec_live_split_sql(
                 snap_meta.sync_mode,
                 split.entries,
             )?
+            live_stage_catalog(meta_lock, cat1)?
             cat1
         }
-
-        // The new layout must be on disk before any write can reach the new shards.
-        let saved: Result<(), DbError> = meta_lock.with { mut m => try m.publish_catalog(final_cat) }
-        saved?
+        (final_cat, moving)
     }
-    if done is .Err(e) {
-        let wal = live_wal_path(snap_meta.data_dir, snap_meta.node_id, route.id)
-        row_undo_split(rmeta, ratm, rstripes, route, left_id, right_id, wal, split)
-        fail e
+    let (final_cat, moving) = match done {
+        .Ok(v) => v,
+        .Err(e) => {
+            let wal = live_wal_path(snap_meta.data_dir, snap_meta.node_id, route.id)
+            row_undo_split(rmeta, ratm, rstripes, route, left_id, right_id, wal, split)
+            fail e
+        },
+    }
+    // From here on the split stands.
+    let moved: Result<(), DbError> = match moving {
+        .Some(plan) => try plan.finish(c0, c1, c2, c3),
+        .None => .Ok(()),
+    }
+    meta_lock.with { mut m =>
+        m.adopt_catalog(final_cat)
+        m.persist_quietly()
     }
     FastMeta.bump(fast)
     raft_replicate_meta(meta_lock, NodeId { raw: 0 })
+    moved?
     "SPLIT shard ${route.id.raw} -> left=${left_id.raw}(node${snap_meta.node_id.raw}), right=${right_id.raw}(node${target_id.raw})"
 }
 
@@ -739,6 +722,7 @@ pub fn exec_sql_live_cached(
             QueryResult.TxCommitted { writes: writes.len() + col_sqls.len() }
         }
         .CreateTable { name, cols, pk_idx, shard_col, shard_hashed, engine, config } => {
+            let forwarded = false
             let schema = TableSchema.from_create(name, cols, pk_idx, shard_col, shard_hashed, engine, config)?
             let columns = schema.columns.clone()
             let col_types = schema.col_types.clone()
@@ -751,12 +735,15 @@ pub fn exec_sql_live_cached(
                     if !rep.ok {
                         fail .MalformedSql { msg: rep.message }
                     }
+                    // The leader's copy carries the version of this change.
+                    forwarded = live_pull_state(meta_lock, fast, ratm, c0, c1, c2, c3, leader_addr)
                 }
             }
 
             let updated_meta = meta_lock.with { mut m =>
                 if find_live_schema(m.schemas, name).is_none() {
                     m.schemas.push(schema)
+                    if !forwarded { m.schemas_changed() }
                 }
                 LiveMeta {
                     node_id: m.node_id,
@@ -873,6 +860,7 @@ pub fn exec_sql_live_cached(
                             let next_cfg = apply_columnar_options(m.schemas[i].col_config, opts)?
                             validate_dedup_config(m.schemas[i].columns, m.schemas[i].shard_idx, next_cfg)?
                             m.schemas[i].col_config = next_cfg.clone()
+                            m.schemas_changed()
                             break (m.schemas[i].name.clone(), next_cfg)
                         }
                     } else {
@@ -937,6 +925,7 @@ pub fn exec_sql_live_cached(
                     else { kept.push(m.schemas[i].clone()) }
                 }
                 m.schemas = kept
+                if f.is_some() { m.schemas_changed() }
                 let snap = LiveMeta {
                     node_id: m.node_id, role: m.role, self_peer_addr: m.self_peer_addr.clone(),
                     seed_addr: m.seed_addr, data_dir: m.data_dir.clone(), catalog: m.catalog.clone(),
@@ -991,7 +980,10 @@ pub fn exec_sql_live_cached(
             let (found_opt, updated_meta): (Option<(str, bool)>, LiveMeta) = meta_lock.with { mut m =>
                 let res: Option<(str, bool)> = for i in 0..m.schemas.len() {
                     if std.text.ascii_lower_str(m.schemas[i].name) == want {
-                        if find_col_idx(m.schemas[i], col_name).is_none() { m.schemas[i].add_column(col) }
+                        if find_col_idx(m.schemas[i], col_name).is_none() {
+                            m.schemas[i].add_column(col)
+                            m.schemas_changed()
+                        }
                         break .Some((m.schemas[i].name.clone(), m.schemas[i].engine is .Columnar))
                     }
                 } else { .None }
@@ -1038,6 +1030,7 @@ pub fn exec_sql_live_cached(
                             }
                             let new_idx = TableIndex { name: name.clone(), col_idxs: cidxs }
                             m.schemas[i].indexes.push(new_idx.clone())
+                            m.schemas_changed()
                             break (m.schemas[i].clone(), new_idx, std.text.join(cnames, ", "))
                         }
                     } else { fail .TableNotFound { name: table.clone() } }

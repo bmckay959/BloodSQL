@@ -56,6 +56,8 @@ pub enum CatalogOp {
 @derive(Eq)
 pub struct CatalogState {
     pub version: u64,
+    /// Counts schema changes. It travels with the layout but is ordered on its own.
+    pub schema_version: u64 = 0,
     pub next_shard_raw: u64,
     pub next_node_raw: u64,
     pub voters: Vec<NodeId>,

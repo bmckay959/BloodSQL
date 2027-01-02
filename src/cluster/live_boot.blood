@@ -37,16 +37,18 @@ pub fn recover_live_state(
     let fresh = saved.is_none()
     let st = saved.clone() ?? LiveNodeState { node_id: NodeId { raw: 1 }, catalog: CatalogState.single_node(self_peer_addr, 1000), schemas: [] }
     let raft = load_raft_state(data_dir, st.node_id)? ?? RaftState.new_seed(st.node_id, st.catalog, on_disk)
-    if fresh {
-        st.schemas = on_disk
-        if raft_committed_entry(raft) is .Some(e) {
+    if fresh { st.schemas = on_disk }
+    if raft_committed_entry(raft) is .Some(e) {
+        // The saved state is written first, so a resumed node keeps it unless the log is newer.
+        if fresh || e.catalog.version > st.catalog.version {
+            let sv = st.catalog.schema_version
             st.catalog = e.catalog.clone()
-            if e.schemas.len() > st.schemas.len() { st.schemas = e.schemas.clone() }
+            st.catalog.schema_version = sv
         }
-    } else if raft_committed_entry(raft) is .Some(e) && e.catalog.version > st.catalog.version {
-        // The saved state is written first, so it is otherwise the newest copy.
-        st.catalog = e.catalog.clone()
-        if e.schemas.len() >= st.schemas.len() { st.schemas = e.schemas.clone() }
+        if schemas_newer(st.catalog, st.schemas, e.catalog, e.schemas) {
+            st.schemas = e.schemas.clone()
+            st.catalog.schema_version = e.catalog.schema_version
+        }
     }
     st.received = unlisted_shards(st.catalog, st.received)
     if st.catalog.voters.len() <= 1 {
