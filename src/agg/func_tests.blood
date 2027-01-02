@@ -1,0 +1,34 @@
+namespace bloodsql.agg
+
+test "result types follow the input kind" {
+    let i16 = bloodsql.value.SqlType.INT16
+    let f32 = bloodsql.value.SqlType.FLOAT32
+    assert result_type(.CountAll, .Text)? == I64
+    assert result_type(.Count, .Json)? == I64
+    assert result_type(.CountDistinct, .Uuid)? == I64
+    assert result_type(.Sum, i16)? == I64
+    assert result_type(.Sum, dec_type(10, 2)?)? == EXACT_RESULT
+    assert result_type(.Sum, f32)? == F64
+    assert result_type(.Avg, i16)? == EXACT_RESULT
+    assert result_type(.Avg, dec_type(10, 2)?)? == EXACT_RESULT
+    assert result_type(.Avg, f32)? == F64
+    assert result_type(.Min, i16)? == i16
+    assert result_type(.Max, .Date)? == .Date
+}
+
+test "sums and averages reject non-numeric input" {
+    let bad: [bloodsql.value.SqlType; 4] = [.Text, .Bool, .Date, .Json]
+    for ty in bad {
+        assert (try result_type(.Sum, ty)).err() == .Some(.UnsupportedInput { func: .Sum, input: ty })
+        assert (try Accumulator.new(.Avg, ty, STRICT)).err() == .Some(.UnsupportedInput { func: .Avg, input: ty })
+    }
+}
+
+test "function ids round trip" {
+    let all: [Func; 7] = [.CountAll, .Count, .CountDistinct, .Sum, .Min, .Max, .Avg]
+    for f in all { assert func_from_id(func_id(f)) == .Some(f) }
+    assert func_from_id(0).is_none()
+    assert func_from_id(8).is_none()
+    assert Func.CountDistinct.name() == "count"
+    assert Func.Avg.name() == "avg"
+}

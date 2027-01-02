@@ -1,0 +1,34 @@
+namespace bloodsql.agg
+
+test "summaries feed every aggregate but distinct counts" {
+    let s = Summary { count: 4, sum: int(10), min: int(1), max: int(4) }
+    let cases: Vec<(Func, str)> = [(.CountAll, "4"), (.Count, "4"), (.Sum, "10"), (.Avg, "2.5"), (.Min, "1"), (.Max, "4")]
+    for c in cases {
+        assert c.0.accepts_summary()
+        let a = Accumulator.new(c.0, I64, STRICT)?
+        a.add_summary(s)?
+        a.add_summary(Summary { count: 0 })?
+        assert "${a.finish()?}" == c.1
+    }
+    let d = Accumulator.new(.CountDistinct, I64, STRICT)?
+    assert !Func.CountDistinct.accepts_summary()
+    assert (try d.add_summary(s)) is .Err(.InvalidSummary(_))
+}
+
+test "summaries combine with rows and may exceed the input width" {
+    let a = filled(.Sum, bloodsql.value.SqlType.Int(.I8), [int(1)])?
+    a.add_summary(Summary { count: 10, sum: int(1000) })?
+    assert a.finish()? == int(1001)
+    let b = Accumulator.new(.Sum, dec_type(3, 1)?, STRICT)?
+    b.add_summary(Summary { count: 10, sum: int(500) })?
+    assert b.finish()? == dec("500")?
+    let c = filled(.Min, I64, [int(0)])?
+    c.add_summary(Summary { count: 2, min: int(3) })?
+    assert c.finish()? == int(0)
+}
+
+test "a missing statistic is an error" {
+    let a = Accumulator.new(.Max, I64, STRICT)?
+    assert (try a.add_summary(Summary { count: 2, min: int(1) })) is .Err(.InvalidSummary(_))
+    assert a.count() == 0
+}

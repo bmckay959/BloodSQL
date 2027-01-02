@@ -1,0 +1,108 @@
+namespace bloodsql.agg
+
+/// A bound of a `ROWS` frame, counted in rows.
+@derive(Copy, Eq, Show)
+pub enum RowBound { UnboundedPreceding, Preceding(u64), CurrentRow, Following(u64), UnboundedFollowing }
+
+/// A bound of a `RANGE` frame. Offsets are distances in the single ordering column: numbers for
+/// numeric columns and whole days for dates.
+@derive(Eq, Show)
+pub enum RangeBound {
+    UnboundedPreceding,
+    Preceding(bloodsql.value.Value),
+    CurrentRow,
+    Following(bloodsql.value.Value),
+    UnboundedFollowing,
+}
+
+@derive(Eq, Show)
+pub enum Frame {
+    Rows { start: RowBound, end: RowBound = .CurrentRow },
+    Range { start: RangeBound, end: RangeBound = .CurrentRow },
+}
+
+/// Position of a bound's form, used to reject frames that end before they start.
+priv fn row_bound_rank(b: RowBound) -> u8 {
+    match b {
+        .UnboundedPreceding => 0,
+        .Preceding(_) => 1,
+        .CurrentRow => 2,
+        .Following(_) => 3,
+        .UnboundedFollowing => 4,
+    }
+}
+
+priv fn range_bound_rank(b: RangeBound) -> u8 {
+    match b {
+        .UnboundedPreceding => 0,
+        .Preceding(_) => 1,
+        .CurrentRow => 2,
+        .Following(_) => 3,
+        .UnboundedFollowing => 4,
+    }
+}
+
+priv fn check_bound_order(start: u8, end: u8) fails { Error } {
+    if start == 4 { fail invalid_window("frame start cannot be UNBOUNDED FOLLOWING") }
+    if end == 0 { fail invalid_window("frame end cannot be UNBOUNDED PRECEDING") }
+    if start > end { fail invalid_window("frame start cannot follow frame end") }
+}
+
+priv fn check_frame(f: Frame, order_by: [OrderKey], columns: [bloodsql.value.Column]) fails { Error } {
+    match f {
+        .Rows { start, end } => check_bound_order(row_bound_rank(start), row_bound_rank(end))?,
+        .Range { start, end } => {
+            check_bound_order(range_bound_rank(start), range_bound_rank(end))?
+            let _ = resolve_range_bound(start, order_by, columns)?
+            let _ = resolve_range_bound(end, order_by, columns)?
+        },
+    }
+}
+
+/// Half-open span `[lo, hi)` of positions in a sorted partition. Empty when `lo == hi`.
+@derive(Copy, Eq, Show)
+priv struct Span { priv lo: u64 = 0, priv hi: u64 = 0 }
+
+priv fn span_of(lo: u64, hi: u64) -> Span {
+    if lo >= hi { Span { lo: hi, hi } } else { Span { lo, hi } }
+}
+
+priv fn row_start(b: RowBound, p: u64, m: u64) -> u64 {
+    match b {
+        .UnboundedPreceding => 0,
+        .Preceding(n) => p.saturating_sub(n),
+        .CurrentRow => p,
+        .Following(n) => std.num.min(p.saturating_add(n), m),
+        .UnboundedFollowing => m,
+    }
+}
+
+priv fn row_end(b: RowBound, p: u64, m: u64) -> u64 {
+    match b {
+        .UnboundedPreceding => 0,
+        .Preceding(n) => (p + 1).saturating_sub(n),
+        .CurrentRow => p + 1,
+        .Following(n) => std.num.min((p + 1).saturating_add(n), m),
+        .UnboundedFollowing => m,
+    }
+}
+
+/// The frame of every position in a partition.
+priv fn frame_spans(w: Window, part: Partition, columns: [bloodsql.value.Column]) -> Vec<Span> fails { Error } {
+    let m = part.rows.len()
+    let spans: Vec<Span> = Vec.with_capacity(m)
+    match w.frame {
+        .None => {
+            for p in 0..m { spans.push(Span { lo: 0, hi: part.peer_hi[p] }) }
+        },
+        .Some(.Rows { start, end }) => {
+            for p in 0..m { spans.push(span_of(row_start(start, p, m), row_end(end, p, m))) }
+        },
+        .Some(.Range { start, end }) => {
+            let s = resolve_range_bound(start, w.order_by, columns)?
+            let e = resolve_range_bound(end, w.order_by, columns)?
+            return range_spans(s, e, part)?
+        },
+    }
+    spans
+}

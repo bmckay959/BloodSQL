@@ -1,0 +1,34 @@
+namespace bloodsql.agg
+
+/// Every failure aggregates and windows raise.
+@derive(Eq, Show)
+pub enum Error {
+    /// A failure from the value core, including overflow and mismatched kinds.
+    Value(bloodsql.value.Error),
+    /// An aggregate applied to an input type it does not accept, such as `SUM` of text.
+    UnsupportedInput { func: Func, input: bloodsql.value.SqlType },
+    /// A column index outside the input columns.
+    UnknownColumn { index: u64, columns: u64 },
+    /// A row with fewer values than the columns it is read through.
+    ShortRow { expected: u64, got: u64 },
+    /// Two partial states that describe different aggregates.
+    Mismatch { message: str },
+    /// Precomputed statistics that cannot feed this aggregate.
+    InvalidSummary { message: str },
+    /// Bytes that are not a valid encoding of partial state.
+    Malformed { at: u64, message: str },
+    /// An invalid window function, argument, or frame.
+    InvalidWindow { message: str },
+}
+
+priv fn overflow(kind: bloodsql.value.Kind) -> Error {
+    Error.Value(.Overflow { kind })
+}
+
+priv fn invalid_window(move message: str) -> Error {
+    Error.InvalidWindow(message)
+}
+
+priv fn mismatch(move message: str) -> Error {
+    Error.Mismatch(message)
+}

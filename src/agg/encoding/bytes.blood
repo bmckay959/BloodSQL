@@ -1,0 +1,74 @@
+namespace bloodsql.agg
+
+// Little-endian primitives for partial-state encodings.
+
+priv const ENCODING_VERSION: u8 = 1
+
+priv fn malformed(r: std.bytes.Reader, move message: str) -> Error {
+    Error.Malformed { at: r.pos(), message }
+}
+
+priv fn truncated(r: std.bytes.Reader) -> Error { malformed(r, "truncated aggregate state") }
+
+priv fn put_i64(mut out: std.bytes.Bytes, x: i64) { out.push_u64_le(x.to_u64()) }
+priv fn put_f64(mut out: std.bytes.Bytes, x: f64) { out.push_u64_le(x.to_bits()) }
+priv fn put_bool(mut out: std.bytes.Bytes, b: bool) { out.push_byte(if b { 1 } else { 0 }) }
+
+priv fn put_blob(mut out: std.bytes.Bytes, b: [u8]) {
+    out.push_u64_le(b.len())
+    out.push_bytes(b)
+}
+
+priv fn get_u8(mut r: std.bytes.Reader) -> u8 fails { Error } {
+    let .Some(x) = r.u8() else { fail truncated(r) }
+    x
+}
+
+priv fn get_u64(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let .Some(x) = r.u64_le() else { fail truncated(r) }
+    x
+}
+
+priv fn get_i64(mut r: std.bytes.Reader) -> i64 fails { Error } { get_u64(mut r)?.to_i64() }
+priv fn get_f64(mut r: std.bytes.Reader) -> f64 fails { Error } { std.f64.from_bits(get_u64(mut r)?) }
+
+priv fn get_bool(mut r: std.bytes.Reader) -> bool fails { Error } {
+    match get_u8(mut r)? {
+        0 => false,
+        1 => true,
+        _ => fail malformed(r, "invalid boolean byte"),
+    }
+}
+
+priv fn get_bytes(mut r: std.bytes.Reader, n: u64) -> [u8] fails { Error } {
+    let .Some(b) = r.take(n) else { fail truncated(r) }
+    b
+}
+
+priv fn get_text(mut r: std.bytes.Reader) -> str fails { Error } {
+    let n = get_u64(mut r)?
+    let b = get_bytes(mut r, n)?
+    std.text.from_utf8_slice(b) catch { std.Malformed { .. } => fail malformed(r, "invalid UTF-8") }
+}
+
+/// A length prefix for `n` items of at least `min_size` bytes each.
+priv fn get_len(mut r: std.bytes.Reader, min_size: u64) -> u64 fails { Error } {
+    let n = get_u64(mut r)?
+    if n > r.remaining() / min_size { fail truncated(r) }
+    n
+}
+
+priv fn expect_end(r: std.bytes.Reader) fails { Error } {
+    if !r.is_empty() { fail malformed(r, "trailing bytes after aggregate state") }
+}
+
+priv fn expect_header(mut r: std.bytes.Reader, tag: u8) fails { Error } {
+    if get_u8(mut r)? != tag { fail malformed(r, "not an encoded aggregate state") }
+    let version = get_u8(mut r)?
+    if version != ENCODING_VERSION { fail malformed(r, "unsupported aggregate state version $version") }
+}
+
+priv fn put_header(mut out: std.bytes.Bytes, tag: u8) {
+    out.push_byte(tag)
+    out.push_byte(ENCODING_VERSION)
+}

@@ -1,0 +1,40 @@
+namespace bloodsql.agg
+
+priv fn encoded_groups(g: Groups) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    g.encode_into(mut out)
+    out.into_vec()
+}
+
+test "grouped state round trips and merges" {
+    let rows = table(sales_cols(), "a,1,10;NULL,1,5;a,2,20")?
+    let calls = [call(.Sum, 2), call(.CountDistinct, 1), call(.Min, 0)]
+    let layouts: Vec<Vec<u64>> = [[], [0], [0, 1]]
+    for keys in layouts {
+        let g = groups_of(rows, keys, calls)?
+        let raw = encoded_groups(g)
+        let back = Groups.decode(raw, STRICT)?
+        assert encoded_groups(back) == raw
+        let merged = groups_of([], keys, calls)?
+        merged.merge(back)?
+        assert show_rows(merged.finish()?) == show_rows(g.finish()?)
+        for n in 0..raw.len() {
+            assert (try Groups.decode(raw.view_of()[0..n], STRICT)).is_err()
+        }
+    }
+    let empty = groups_of([], [], [])?
+    assert Groups.decode(encoded_groups(empty), STRICT)?.len() == 1
+    let keys_only = groups_of(rows, [0], [])?
+    assert show_rows(Groups.decode(encoded_groups(keys_only), STRICT)?.finish()?) == "a;NULL"
+}
+
+test "decoded groups refuse rows and bad input" {
+    let rows = table(sales_cols(), "a,1,10;b,1,5")?
+    let raw = encoded_groups(groups_of(rows, [0], [])?)
+    let g = Groups.decode(raw, STRICT)?
+    assert (try g.add(rows[0])) is .Err(.Mismatch(_))
+    let dup = raw.clone()
+    dup[dup.len() - 1] = 'a'
+    assert (try Groups.decode(dup, STRICT)) is .Err(.Malformed { .. })
+    assert (try Groups.decode(encoded(filled(.Sum, I64, [])?), STRICT)) is .Err(.Malformed { .. })
+}

@@ -1,0 +1,70 @@
+namespace bloodsql.agg
+
+priv fn sales_cols() -> Vec<bloodsql.value.Column> { [col("tenant", .Text), col("region", I64), col("amt", I64)] }
+priv fn call(func: Func, input: u64) -> Call { Call { func, input } }
+
+test "grouping over several keys" {
+    let cols = sales_cols()
+    let rows = table(cols, "a,1,10;b,1,5;a,1,20;a,2,NULL;NULL,1,7;NULL,1,8")?
+    let calls = [call(.CountAll, 99), call(.Count, 2), call(.Sum, 2), call(.Avg, 2)]
+    let out = group_aggregate(rows, cols, [0, 1], calls, STRICT)?
+    assert show_rows(out) == "a,1,2,2,30,15;b,1,1,1,5,5;a,2,1,0,NULL,NULL;NULL,1,2,2,15,7.5"
+    let one = group_aggregate(rows, cols, [1], [call(.CountDistinct, 0)], STRICT)?
+    assert show_rows(one) == "1,2;2,1"
+    assert show_rows(group_aggregate(rows, cols, [1], [], STRICT)?) == "1;2"
+}
+
+test "ungrouped aggregation always yields one row" {
+    let cols = sales_cols()
+    let calls = [call(.CountAll, 0), call(.Max, 2)]
+    assert show_rows(group_aggregate([], cols, [], calls, STRICT)?) == "0,NULL"
+    assert group_aggregate([], cols, [0], calls, STRICT)?.len() == 0
+    assert show_rows(group_aggregate(table(cols, "a,1,3;b,2,4")?, cols, [], calls, STRICT)?) == "2,4"
+    assert show_rows(group_aggregate([bloodsql.value.Row {}, bloodsql.value.Row {}], [], [], [call(.CountAll, 0)], STRICT)?) == "2"
+}
+
+test "grouping coerces keys to the column kind" {
+    let cols = [col("k", EXACT_RESULT)]
+    let rows = [bloodsql.value.Row { values: [int(1)] }, bloodsql.value.Row { values: [dec("1.0")?] }]
+    assert show_rows(group_aggregate(rows, cols, [0], [call(.CountAll, 0)], STRICT)?) == "1,2"
+}
+
+test "grouping validates its inputs" {
+    let cols = sales_cols()
+    assert (try group_aggregate([], cols, [3], [], STRICT)).err() == .Some(.UnknownColumn { index: 3, columns: 3 })
+    assert (try group_aggregate([], cols, [], [call(.Sum, 5)], STRICT)).err() == .Some(.UnknownColumn { index: 5, columns: 3 })
+    assert (try group_aggregate([], cols, [0], [call(.Sum, 0)], STRICT)) is .Err(.UnsupportedInput { .. })
+    let short = [bloodsql.value.Row { values: [txt("a")] }]
+    assert (try group_aggregate(short, cols, [0], [], STRICT)).err() == .Some(.ShortRow { expected: 3, got: 1 })
+}
+
+test "output columns describe keys and results" {
+    let out = group_columns(sales_cols(), [0], [call(.CountAll, 0), call(.Avg, 2)])?
+    assert out.len() == 3
+    assert out[0].name == "tenant"
+    assert out[1] == bloodsql.value.Column { name: "count", ty: I64, nullable: false }
+    assert out[2] == bloodsql.value.Column { name: "avg", ty: EXACT_RESULT, nullable: true }
+}
+
+priv fn groups_of(rows: [bloodsql.value.Row], keys: [u64], calls: [Call]) -> Groups fails { Error } {
+    let g = Groups.new(sales_cols(), keys, calls, STRICT)?
+    for r in rows { g.add(r)? }
+    g
+}
+
+test "partial groups merge" {
+    let rows = table(sales_cols(), "a,1,10;b,1,5;a,1,20;c,2,NULL;b,1,5")?
+    let calls = [call(.CountDistinct, 2), call(.Sum, 2), call(.Avg, 2)]
+    let layouts: Vec<Vec<u64>> = [[], [0], [0, 1]]
+    for keys in layouts {
+        let left = groups_of(rows.view_of()[0..2], keys, calls)?
+        left.merge(groups_of(rows.view_of()[2..], keys, calls)?)?
+        let whole = groups_of(rows, keys, calls)?
+        assert left.len() == whole.len()
+        assert show_rows(left.finish()?) == show_rows(whole.finish()?)
+    }
+    let g = groups_of([], [0], calls)?
+    assert (try g.merge(groups_of([], [1], calls)?)) is .Err(.Mismatch(_))
+    assert (try g.merge(groups_of([], [0], [])?)) is .Err(.Mismatch(_))
+    assert (try g.merge(groups_of([], [0], [call(.Sum, 2), call(.Sum, 2), call(.Sum, 2)])?)) is .Err(.Mismatch(_))
+}

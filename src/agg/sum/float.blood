@@ -1,0 +1,19 @@
+namespace bloodsql.agg
+
+/// Running float sum. Overflow of finite inputs is remembered and reported with the result.
+@derive(Copy)
+priv struct FloatSum {
+    priv total: f64 = 0.0,
+    priv overflowed: bool = false,
+}
+
+priv fn float_combine(mut s: FloatSum, x: f64) {
+    let next = s.total + x
+    if next.is_infinite() && s.total.is_finite() && x.is_finite() { s.overflowed = true }
+    s.total = next
+}
+
+priv fn float_total(s: FloatSum) -> f64 fails { Error } {
+    if s.overflowed { fail overflow(.Float) }
+    s.total
+}

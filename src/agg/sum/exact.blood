@@ -1,0 +1,173 @@
+namespace bloodsql.agg
+
+/// Exact running sum of integers or decimals: `magnitude * 10^-scale`, negated when `negative`.
+/// The scale is the largest seen, and zero is never negative. Keeping every digit makes the
+/// outcome independent of the order in which values arrive or partial sums merge.
+@derive(Copy, Eq, Show)
+priv struct ExactSum {
+    priv magnitude: Wide = Wide {},
+    priv negative: bool = false,
+    priv scale: u8 = 0,
+}
+
+priv const MAX_SCALE: u64 = 28
+/// Fractional digits an average carries before trimming.
+priv const AVG_SCALE: u64 = 16
+
+priv fn exact_of_int(x: i64) -> ExactSum {
+    ExactSum { magnitude: wide_of(x.unsigned_abs(), 0), negative: x < 0 }
+}
+
+priv fn exact_of_decimal(x: decimal.Decimal) -> ExactSum {
+    ExactSum {
+        magnitude: wide_of(x.mantissa_lo(), x.mantissa_hi().to_u64()),
+        negative: x.is_negative(),
+        scale: x.scale(),
+    }
+}
+
+priv fn exact_raise_scale(mut s: ExactSum, scale: u8) fails { Error } {
+    if scale <= s.scale { return }
+    if !wide_is_zero(s.magnitude) && !wide_scale_up(mut s.magnitude, (scale - s.scale).to_u64()) {
+        fail overflow(.Decimal)
+    }
+    s.scale = scale
+}
+
+/// Adds `other`, or subtracts it when `subtract`. Leaves `s` unchanged on failure.
+priv fn exact_combine(mut s: ExactSum, other: ExactSum, subtract: bool) fails { Error } {
+    let a = s
+    let b = other
+    exact_raise_scale(mut a, b.scale)?
+    exact_raise_scale(mut b, a.scale)?
+    let b_negative = b.negative != subtract
+    if a.negative == b_negative || wide_is_zero(a.magnitude) {
+        if !wide_add(mut a.magnitude, b.magnitude) { fail overflow(.Decimal) }
+        a.negative = b_negative
+    } else if wide_cmp(a.magnitude, b.magnitude) is .Less {
+        a.magnitude = wide_sub(b.magnitude, a.magnitude)
+        a.negative = b_negative
+    } else {
+        a.magnitude = wide_sub(a.magnitude, b.magnitude)
+    }
+    if wide_is_zero(a.magnitude) { a.negative = false }
+    s = a
+}
+
+priv fn exact_to_i64(s: ExactSum) -> i64 fails { Error } {
+    let m = s.magnitude
+    if m.limbs[1] != 0 || m.limbs[2] != 0 || m.limbs[3] != 0 { fail overflow(.Int) }
+    let lo = m.limbs[0]
+    if s.negative {
+        if lo > 0x8000_0000_0000_0000 { fail overflow(.Int) }
+        return lo.wrapping_neg().to_i64()
+    }
+    if lo > 0x7fff_ffff_ffff_ffff { fail overflow(.Int) }
+    lo.to_i64()
+}
+
+priv fn exact_cmp(a: ExactSum, b: ExactSum) -> Ordering fails { Error } {
+    let d = a
+    exact_combine(mut d, b, true)?
+    if wide_is_zero(d.magnitude) { return .Equal }
+    if d.negative { .Less } else { .Greater }
+}
+
+/// Where a discarded fraction lies relative to one half.
+@derive(Copy, Eq)
+priv enum Fraction { Zero, BelowHalf, Half, AboveHalf }
+
+priv fn fraction_of(rem: u64, d: u64, sticky: bool) -> Fraction {
+    if rem == 0 { return if sticky { .BelowHalf } else { .Zero } }
+    let rest = d - rem
+    if rem < rest { return .BelowHalf }
+    if rem > rest || sticky { return .AboveHalf }
+    .Half
+}
+
+priv fn rounds_up(q: Wide, f: Fraction, rounding: bloodsql.value.Rounding) -> bool {
+    match rounding {
+        .TowardZero => false,
+        .HalfAwayFromZero => f is .Half | .AboveHalf,
+        .HalfEven => f is .AboveHalf || (f is .Half && (q.limbs[0] & 1) == 1),
+    }
+}
+
+/// `magnitude / d * 10^(target - scale)`, rounded once. `.None` when it exceeds a 96-bit mantissa.
+/// Requires `d > 0`.
+priv fn exact_quotient(s: ExactSum, d: u64, target: u64, rounding: bloodsql.value.Rounding) -> Option<decimal.Decimal> {
+    let scale = s.scale.to_u64()
+    let q = s.magnitude
+    let rem = wide_div(mut q, d)
+    let divisor = d
+    let sticky = false
+    if target < scale {
+        sticky = rem != 0
+        let left = scale - target - 1
+        while left > 0 {
+            let step = std.num.min(left, 18)
+            if wide_div(mut q, pow10(step)) != 0 { sticky = true }
+            left -= step
+        }
+        rem = wide_div(mut q, 10)
+        divisor = 10
+    } else {
+        for _i in scale..target {
+            let p = std.u64.mul_wide(rem, 10)
+            let (digit, r) = div_rem_128(p.hi, p.lo, d)
+            rem = r
+            if !wide_mul(mut q, 10) || !wide_add(mut q, wide_of(digit, 0)) { return .None }
+        }
+    }
+    if rounds_up(q, fraction_of(rem, divisor, sticky), rounding) {
+        if !wide_add(mut q, wide_of(1, 0)) { return .None }
+    }
+    if !wide_fits_mantissa(q) { return .None }
+    let out: Option<decimal.Decimal> = try decimal.Decimal.from_parts(q.limbs[0], q.limbs[1].to_u32(), s.negative, target.to_u8())
+    out
+}
+
+/// The quotient at `target` scale, or at the largest smaller scale that fits.
+priv fn exact_fit(s: ExactSum, d: u64, target: u64, rounding: bloodsql.value.Rounding) -> decimal.Decimal fails { Error } {
+    let scale = target
+    while true {
+        if exact_quotient(s, d, scale, rounding) is .Some(x) { return x }
+        if scale == 0 { fail overflow(.Decimal) }
+        scale -= 1
+    }
+    fail overflow(.Decimal)
+}
+
+priv fn exact_total(s: ExactSum, rounding: bloodsql.value.Rounding) -> decimal.Decimal fails { Error } {
+    exact_fit(s, 1, s.scale.to_u64(), rounding)?
+}
+
+/// Fractional digits for an average, matching division in the value core: at least 16, more
+/// for magnitudes below 1, and never fewer than the inputs had.
+priv fn average_scale(s: ExactSum, count: u64) -> u64 {
+    let scale = s.scale.to_u64()
+    let q = s.magnitude
+    let rem = wide_div(mut q, count)
+    let digits = wide_digits(q)
+    let extra: u64 = 0
+    if digits > 0 && digits <= scale {
+        extra = scale - digits + 1
+    } else if digits == 0 && rem != 0 {
+        extra = scale + 1
+        while extra < MAX_SCALE {
+            let p = std.u64.mul_wide(rem, 10)
+            let (digit, r) = div_rem_128(p.hi, p.lo, count)
+            if digit != 0 { break }
+            rem = r
+            extra += 1
+        }
+    }
+    std.num.max(scale, std.num.min(AVG_SCALE + extra, MAX_SCALE))
+}
+
+/// Requires `count > 0`. Padding zeros beyond the inputs' scale are dropped.
+priv fn exact_average(s: ExactSum, count: u64, rounding: bloodsql.value.Rounding) -> decimal.Decimal fails { Error } {
+    let q = exact_fit(s, count, average_scale(s, count), rounding)?
+    let trimmed = q.normalize()
+    if trimmed.scale() >= s.scale { trimmed } else { q.trunc_dp(s.scale) }
+}
