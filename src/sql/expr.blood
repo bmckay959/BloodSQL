@@ -605,10 +605,11 @@ test "Analytical SQL: arithmetic expressions, CASE WHEN, DATE_TRUNC, LEFT JOIN, 
             && rows[2].values == ["orphan", "0"]
 
         // 5. 4-core parallel intra-node columnar aggregation over 4 flushed `.bcol` parts
-        let pa = db.col_tables[0].exec_partial_aggregate_parallel(
+        let pa = db.col_tables[0].exec_partial_aggregate_parallel_opts(
             [AggExpr { kind: AggKind.CountAll, col: "", label: "cnt" }, AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }],
             [PredFilter { col: "kind", op: CmpOp.Eq, val: "purchase" }],
             .Some("tenant"),
+            false,
         )?
         let (_, prows) = merge_partial_aggregates([pa], [AggExpr { kind: AggKind.CountAll, col: "", label: "cnt" }, AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }])
         assert prows.len() == 2

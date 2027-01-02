@@ -1348,7 +1348,7 @@ pub fn exec_sql_live_cached(
                     if encode_idx_key_opt(schema, schema.indexes[ii], values) is .Some(ik) {
                         let iroute = cat.locate(ik.view_of())?
                         if iroute.primary == self_id && row_has_shard(rmeta, iroute.id) {
-                            let _ = live_shard_put(rmeta, ratm, rstripes, fast, iroute.id, ik, key.clone())?
+                            let _ = live_shard_put(rmeta, ratm, rstripes, fast, iroute.id, ik, key)?
                         } else if cat.find_node(iroute.primary) is .Some(ipinfo) {
                             if (try resolve_peer_addr(ipinfo.addr)) is .Ok(ipaddr) {
                                 rpc_apply_kv(ipaddr, ApplyKvReq { shard_id: iroute.id, key: ik, val: key.clone(), is_delete: false })?
@@ -1449,7 +1449,7 @@ pub fn exec_sql_live_cached(
                         if encode_idx_key_opt(schema, schema.indexes[ii], vals) is .Some(ik) {
                             let iroute = cat.locate(ik.view_of())?
                             if iroute.primary == self_id && !(self_role is .ReadOnly) && row_has_shard(rmeta, iroute.id) {
-                                let _ = live_shard_put(rmeta, ratm, rstripes, fast, iroute.id, ik, key.clone())?
+                                let _ = live_shard_put(rmeta, ratm, rstripes, fast, iroute.id, ik, key)?
                             } else if cat.find_node(iroute.primary) is .Some(ipinfo) {
                                 let ipaddr = resolve_peer_addr(ipinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
                                 rpc_apply_kv(ipaddr, ApplyKvReq { shard_id: iroute.id, key: ik, val: key.clone(), is_delete: false })?

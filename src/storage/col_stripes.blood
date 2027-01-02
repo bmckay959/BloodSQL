@@ -623,24 +623,6 @@ pub fn col_stripes_exec_agg_opts(
     res
 }
 
-/// Lock-free MVCC snapshot aggregation: copies point-in-time table state in µs, releases stripe mutex,
-/// and executes scans + Zstd decode + R2/S3 HTTP Range I/O completely concurrently!
-pub fn col_stripes_exec_agg(
-    c0: std.sync.Mutex<Vec<ColumnTable>>,
-    c1: std.sync.Mutex<Vec<ColumnTable>>,
-    c2: std.sync.Mutex<Vec<ColumnTable>>,
-    c3: std.sync.Mutex<Vec<ColumnTable>>,
-    table: str,
-    aggs: Vec<AggExpr>,
-    filters: Vec<PredFilter>,
-    group_by: Option<str>
-) -> (Vec<str>, Vec<SqlRow>)
-    needs { std.sys.Fs, ObjectStore }
-    fails { DbError }
-{
-    col_stripes_exec_agg_opts(c0, c1, c2, c3, table, aggs, filters, group_by, false)?
-}
-
 /// Lock-free MVCC snapshot row scan with optional `include_soft_deletes` audit mode.
 pub fn col_stripes_select_rows_opts(
     c0: std.sync.Mutex<Vec<ColumnTable>>,

@@ -28,22 +28,6 @@ pub struct RemoteSqlReply {
     pub rows: Vec<SqlRow>,
 }
 
-/// Reads exactly `need` bytes from a blocking TCP socket into a `Vec<u8>`.
-pub fn tcp_read_exact(fd: std.os.Fd, need: u64) -> Vec<u8>
-    needs { std.sys.Net }
-    fails { DbError }
-{
-    let buf = std.bytes.Bytes.with_capacity(need)
-    while buf.len() < need {
-        let rem = need - buf.len()
-        let got = std.sys.Net.recv_upto(fd, mut buf, rem) catch { e => fail io_err(e) }
-        if got == 0 {
-            fail .Io { msg: "unexpected EOF on TCP socket" }
-        }
-    }
-    std.bytes.Bytes.into_vec(move buf)
-}
-
 /// Writes one length-prefixed RPC frame (`[len: u32_be][payload...]`).
 pub fn tcp_write_frame(fd: std.os.Fd, payload: [u8])
     needs { std.sys.Net }

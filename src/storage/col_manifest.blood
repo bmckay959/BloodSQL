@@ -594,7 +594,6 @@ priv fn load_parts_from_manifest_raw(
         return (0, next_pid, parts)
     }
     // v2 Two-Level Manifest List ("BCML")
-    let ver = std.bytes.load_u16_be(raw, 4)
     let want_crc = std.bytes.load_u32_be(raw, 6)
     let blen = std.bytes.load_u32_be(raw, 10).to_u64()
     if raw.len() != 14 + blen { fail .CorruptWal { at: 10 } }

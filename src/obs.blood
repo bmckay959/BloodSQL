@@ -839,11 +839,6 @@ pub fn explain_sql_plan_with_tiers(
     out
 }
 
-/// P4.3: Generates a human-readable execution plan for `EXPLAIN <sql>`.
-pub fn explain_sql_plan(sql_inner: str, schemas: Vec<TableSchema>, cat: CatalogState) -> Vec<SqlRow> fails { DbError } {
-    explain_sql_plan_with_tiers(sql_inner, schemas, cat, [])?
-}
-
 // --- P4.3: PITR Continuous WAL & Metadata Backup / Restore via ObjectStore (R2/S3) ---
 
 /// Archives all WALs, `schemas.bin`, `raft_state.bin`, and `rbac.bin` from `data_dir` to ObjectStore `_pitr/`.
@@ -909,13 +904,13 @@ test "P4.3 Observability (EXPLAIN, Prometheus /metrics), PITR Backup/Restore & L
         save_schemas_file("p43_src", db.tables)?
 
         // 1. Verify EXPLAIN plans across PointLookup, SecondaryIndexScan, ColumnarZoneMapScan, HashJoin
-        let p_pk = explain_sql_plan("SELECT * FROM accounts WHERE tenant = 'acme' AND id = 1", db.tables, db.cluster.catalog)?
+        let p_pk = explain_sql_plan_with_tiers("SELECT * FROM accounts WHERE tenant = 'acme' AND id = 1", db.tables, db.cluster.catalog, [])?
         assert p_pk.len() >= 2 && (try p_pk[1].values[0].find("PointLookup")).is_ok()
-        let p_idx = explain_sql_plan("SELECT * FROM accounts WHERE bal = 100", db.tables, db.cluster.catalog)?
+        let p_idx = explain_sql_plan_with_tiers("SELECT * FROM accounts WHERE bal = 100", db.tables, db.cluster.catalog, [])?
         assert (try p_idx[1].values[0].find("SecondaryIndexScan")).is_ok()
-        let p_col = explain_sql_plan("SELECT * FROM events WHERE tenant = 'acme' ORDER BY amt DESC LIMIT 5", db.tables, db.cluster.catalog)?
+        let p_col = explain_sql_plan_with_tiers("SELECT * FROM events WHERE tenant = 'acme' ORDER BY amt DESC LIMIT 5", db.tables, db.cluster.catalog, [])?
         assert (try p_col[1].values[0].find("ColumnarZoneMapScan")).is_ok()
-        let p_join = explain_sql_plan("SELECT * FROM events JOIN accounts ON events.tenant = accounts.tenant", db.tables, db.cluster.catalog)?
+        let p_join = explain_sql_plan_with_tiers("SELECT * FROM events JOIN accounts ON events.tenant = accounts.tenant", db.tables, db.cluster.catalog, [])?
         assert (try p_join[0].values[0].find("HashJoin")).is_ok()
         // 1b. Verify EXPLAIN reports HOT / COLD / MIXED / PRUNED storage tiers accurately
         let st_hot = ExplainTierStats { parts_total: 10, parts_hot: 4, parts_pinned: 2, parts_cold: 0, parts_zm_only: 0, hot_rows: 4000, cold_rows: 0, hot_bytes: 8192, cold_bytes: 0, buf_rows: 0, promote_on_read: false, node_summaries: ["node1(2 hot, 0 cold)", "node2(2 hot, 0 cold)"] }
