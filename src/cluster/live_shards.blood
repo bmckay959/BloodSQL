@@ -28,6 +28,12 @@ pub struct LiveMeta {
     pub bg_burst_cpus: u64,
     pub bg_cpu_idle_max_pct: u64,
     pub pipes: PipeState,
+    /// Shards received from another node that `catalog` does not list yet.
+    pub received: Vec<ShardRoute> = [],
+    /// Whether this resumed node still has to compare its state with a peer's.
+    pub catch_up: bool = false,
+    /// Committed writes recovered at startup that their owners have not taken yet.
+    pub pending_replay: Vec<Pending2pcTx> = [],
 }
 
 pub linear struct LiveNode {
@@ -124,6 +130,8 @@ priv fn live_snapshot_lsns(
 ///   - Seed Primary (`seed_addr = .None`)
 ///   - Read-Only Replica (`seed_addr = .Some(addr)`, `role = .ReadOnly`)
 ///   - Sharded Primary Peer (`seed_addr = .Some(addr)`, `role = .PrimaryCapable`)
+///
+/// A primary started on a used data directory resumes its identity and reopens its shards.
 pub fn LiveNode.boot(
     data_dir: str,
     self_peer_addr: str,
@@ -136,7 +144,14 @@ pub fn LiveNode.boot(
     std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
     let _ = replay_group_commit_wal("$data_dir/live_group_commit.wal")?
 
-    if seed_addr is .Some(seed) {
+    let saved = load_live_state(data_dir)?
+    let resume = match saved {
+        .Some(st) => (role is .PrimaryCapable) && live_can_resume(st),
+        .None => false,
+    }
+    let log = read_2pc_log(data_dir, live_tx_seq_mask())?
+
+    if !resume && seed_addr is .Some(seed) {
         let joined = rpc_join_cluster(seed, self_peer_addr, role)?
         let rmeta = std.sync.Mutex.new(Vec.new<LiveShardMeta>())
         let ratm = RowAtomics.new()
@@ -148,19 +163,10 @@ pub fn LiveNode.boot(
                 if joined.catalog.find_node(r.primary) is .Some(pinfo) {
                     let paddr = resolve_peer_addr(pinfo.addr)?
                     let snap = peer_get_snapshot(paddr, r.id)?
-                    row_install_from_snapshot(
-                        rmeta,
-                        ratm,
-                        rstripes,
-                        r.id,
-                        r.start_key,
-                        r.end_key,
-                        snap.epoch,
-                        snap.lsn,
-                        live_wal_path(data_dir, joined.assigned_id, r.id),
-                        1,
-                        snap.entries,
-                    )
+                    let path = live_wal_path(data_dir, joined.assigned_id, r.id)
+                    // A standby copy can be promoted, so it must survive a restart too.
+                    if role is .PrimaryCapable { save_shard_base(path, r.start_key, r.end_key, snap.epoch, snap.lsn, snap.entries)? }
+                    row_install_from_snapshot(rmeta, ratm, rstripes, r.id, r.start_key, r.end_key, snap.epoch, snap.lsn, path, 1, snap.entries)
                 }
             }
             let cv0: Vec<ColumnTable> = []
@@ -183,9 +189,13 @@ pub fn LiveNode.boot(
             open_builtin_sys_tables_into(data_dir, joined.assigned_id, role, mut cv0, mut cv1, mut cv2, mut cv3)?
             let raft_st = RaftState.new_follower(joined.assigned_id, NodeId { raw: 1 }, joined.catalog, joined.schemas)
             save_raft_state(data_dir, raft_st)?
+            if role is .PrimaryCapable {
+                save_live_state(data_dir, LiveNodeState { node_id: joined.assigned_id, catalog: joined.catalog.clone(), schemas: joined.schemas.clone() })?
+            }
             let rbac_st = load_rbac_file(data_dir)? ?? RbacState.open_trust()
             let tf_st = load_pipe_state(data_dir)?
             let fast = FastMeta.new(rbac_st.auth_required, 1, true)
+            fast.tx_seq.store(log.next_id, std.sync.Ordering.Release)
             let meta = LiveMeta {
                 node_id: joined.assigned_id,
                 role: role,
@@ -206,6 +216,8 @@ pub fn LiveNode.boot(
                 bg_burst_cpus: 4,
                 bg_cpu_idle_max_pct: 60,
                 pipes: tf_st,
+                // Decisions a replica coordinated before restarting go out in the background.
+                pending_replay: if role is .ReadOnly { log.pending.clone() } else { [] },
             }
             (meta, fast, cv0, cv1, cv2, cv3)
         }
@@ -229,31 +241,18 @@ pub fn LiveNode.boot(
         }
     }
 
-    let cat = CatalogState.single_node(self_peer_addr, 1000)
-    let n1 = NodeId { raw: 1 }
-    let s0 = ShardId { raw: 0 }
-    let eng = ShardEngine.open(s0, [], [], 1, live_wal_path(data_dir, n1, s0))?
-    let pending_2pc = recover_committed_2pc_txs(data_dir)?
-    for pi in 0..pending_2pc.len() {
-        let p = pending_2pc[pi]
-        for wi in 0..p.writes.len() {
-            let w = p.writes[wi]
-            if w.is_delete {
-                let _ = eng.delete(w.key)?
-            } else {
-                let _ = eng.put(w.key, w.val)?
-            }
-        }
-        log_2pc_done(data_dir, p.tx_id)?
-    }
-    let init_entries = eng.all_entries()?
-    let saved_schemas = load_schemas_file(data_dir)?
+    let resumed = saved.is_some()
+    let (st, raft_seed) = recover_live_state(data_dir, self_peer_addr, saved)?
+    let n1 = st.node_id
+    let init_cat = st.catalog.clone()
+    let init_schemas = st.schemas.clone()
+    let owned = load_owned_shards(data_dir, st)?
     let cv0: Vec<ColumnTable> = []
     let cv1: Vec<ColumnTable> = []
     let cv2: Vec<ColumnTable> = []
     let cv3: Vec<ColumnTable> = []
-    for i in 0..saved_schemas.len() {
-        let sc = saved_schemas[i]
+    for i in 0..init_schemas.len() {
+        let sc = init_schemas[i]
         if sc.engine is .Columnar {
             let cdir = std.path.join(data_dir, "col_${sc.name}")
             let tbl = ColumnTable.open_scoped(sc.name, cdir, sc.columns, sc.col_types, sc.shard_idx, sc.col_config, "n${n1.raw}")?
@@ -265,58 +264,21 @@ pub fn LiveNode.boot(
         }
     }
     open_builtin_sys_tables_into(data_dir, n1, NodeRole.PrimaryCapable, mut cv0, mut cv1, mut cv2, mut cv3)?
-    let saved_raft_opt = load_raft_state(data_dir, n1)?
-    let (init_cat, init_schemas, raft_seed): (CatalogState, Vec<TableSchema>, RaftState) = match saved_raft_opt {
-        .Some(sr) => {
-            let r_cat = if sr.commit_index > sr.snapshot_index && sr.commit_index <= sr.snapshot_index + sr.log.len() {
-                sr.log[sr.commit_index - sr.snapshot_index - 1].catalog.clone()
-            } else {
-                cat.clone()
-            }
-            let r_sch = if sr.commit_index > sr.snapshot_index
-                && sr.commit_index <= sr.snapshot_index + sr.log.len()
-                && sr.log[sr.commit_index - sr.snapshot_index - 1].schemas.len() > saved_schemas.len()
-            {
-                sr.log[sr.commit_index - sr.snapshot_index - 1].schemas.clone()
-            } else {
-                saved_schemas.clone()
-            }
-            if r_cat.voters.len() <= 1 {
-                sr.role = RaftRole.Leader
-                sr.leader_id = .Some(n1)
-            }
-            (r_cat, r_sch, sr)
-        }
-        .None => {
-            let fresh = RaftState.new_seed(n1, cat, saved_schemas)
-            save_raft_state(data_dir, fresh)?
-            (cat, saved_schemas, fresh)
-        }
-    }
     let rbac_seed = load_rbac_file(data_dir)? ?? RbacState.open_trust()
     let tf_seed = load_pipe_state(data_dir)?
     let fast_seed = FastMeta.new(rbac_seed.auth_required, 1, init_cat.nodes.len() > 1)
+    fast_seed.tx_seq.store(log.next_id, std.sync.Ordering.Release)
     let rmeta = std.sync.Mutex.new(Vec.new<LiveShardMeta>())
     let ratm = RowAtomics.new()
     let rstripes = new_row_stripes()
-    row_install_from_snapshot(
-        rmeta,
-        ratm,
-        rstripes,
-        eng.id,
-        eng.start_key,
-        eng.end_key,
-        eng.epoch,
-        eng.applied_lsn,
-        eng.wal.path,
-        eng.wal.sync_mode,
-        init_entries,
-    )
+    for (r, snap) in move owned {
+        row_install_from_snapshot(rmeta, ratm, rstripes, r.id, r.start_key, r.end_key, snap.epoch, snap.lsn, live_wal_path(data_dir, n1, r.id), 1, snap.entries)
+    }
     let meta = LiveMeta {
         node_id: n1,
         role: NodeRole.PrimaryCapable,
         self_peer_addr: self_peer_addr.clone(),
-        seed_addr: .None,
+        seed_addr: seed_addr,
         data_dir: data_dir.clone(),
         catalog: init_cat,
         schemas: init_schemas,
@@ -332,9 +294,21 @@ pub fn LiveNode.boot(
         bg_burst_cpus: 4,
         bg_cpu_idle_max_pct: 60,
         pipes: tf_seed,
+        received: st.received.clone(),
+        catch_up: resumed && st.catalog.nodes.len() > 1,
+    }
+    let meta_lock = std.sync.Mutex.new(move meta)
+    match try live_replay_pending(meta_lock, fast_seed, rmeta, ratm, rstripes, log.pending, false) {
+        .Ok(left) => meta_lock.with { mut m => m.pending_replay = left },
+        .Err(e) => {
+            let _ = std.sync.Mutex.into_inner(move meta_lock)
+            let _ = std.sync.Mutex.into_inner(move rmeta)
+            close_row_stripes(move rstripes)
+            fail e
+        },
     }
     LiveNode {
-        meta: std.sync.Mutex.new(move meta),
+        meta: move meta_lock,
         fast: fast_seed,
         c0: std.sync.Mutex.new(move cv0),
         c1: std.sync.Mutex.new(move cv1),
@@ -389,6 +363,7 @@ priv fn raft_replicate_meta(meta_lock: std.sync.Mutex<LiveMeta>, skip_id: NodeId
     needs { std.sys.Fs, std.sys.Net, PeerAuth, PeerPool }
 {
     let (self_id, is_leader, data_dir, cat, schemas, raft_snap) = meta_lock.with { mut m =>
+        m.persist_quietly()
         let lead = m.raft.role is .Leader
         if lead {
             let _ = m.raft.append_leader_entry(m.catalog, m.schemas, m.catalog.voters)

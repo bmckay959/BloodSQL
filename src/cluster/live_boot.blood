@@ -1,0 +1,84 @@
+namespace bloodsql
+
+// Recovering a live node's identity, catalog and shards from its data directory. A resumed node
+// contacts no peers while it boots: its own port is already bound but unserved, so two nodes
+// restarting together would otherwise wait on each other forever.
+
+/// The catalog and schemas of the newest committed Raft entry still in the log.
+priv fn raft_committed_entry(st: RaftState) -> Option<RaftEntry> {
+    if st.commit_index > st.snapshot_index && st.commit_index <= st.snapshot_index + st.log.len() {
+        return .Some(st.log[st.commit_index - st.snapshot_index - 1].clone())
+    }
+    .None
+}
+
+priv fn knows_same_node(mine: CatalogState, theirs: CatalogState, id: NodeId) -> bool {
+    let .Some(a) = mine.find_node(id) else { return false }
+    let .Some(b) = theirs.find_node(id) else { return false }
+    a.addr == b.addr
+}
+
+/// Whether a node started with `--join` resumes the identity saved in `st`. A node that was
+/// alone in its cluster joins the seed's cluster as new.
+pub fn live_can_resume(st: LiveNodeState) -> bool {
+    st.catalog.nodes.len() > 1 && st.catalog.find_node(st.node_id).is_some()
+}
+
+/// Loads the state this node had before it stopped, or creates it on first start.
+pub fn recover_live_state(
+    data_dir: str,
+    self_peer_addr: str,
+    saved: Option<LiveNodeState>
+) -> (LiveNodeState, RaftState)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let on_disk = load_schemas_file(data_dir)?
+    let fresh = saved.is_none()
+    let st = saved.clone() ?? LiveNodeState { node_id: NodeId { raw: 1 }, catalog: CatalogState.single_node(self_peer_addr, 1000), schemas: [] }
+    let raft = load_raft_state(data_dir, st.node_id)? ?? RaftState.new_seed(st.node_id, st.catalog, on_disk)
+    if fresh { st.schemas = on_disk }
+    if raft_committed_entry(raft) is .Some(e) {
+        // The saved state is written first, so a resumed node keeps it unless the log is newer.
+        if fresh || e.catalog.version > st.catalog.version {
+            let sv = st.catalog.schema_version
+            st.catalog = e.catalog.clone()
+            st.catalog.schema_version = sv
+        }
+        if schemas_newer(st.catalog, st.schemas, e.catalog, e.schemas) {
+            st.schemas = e.schemas.clone()
+            st.catalog.schema_version = e.catalog.schema_version
+        }
+    }
+    st.received = unlisted_shards(st.catalog, st.received)
+    if st.catalog.voters.len() <= 1 {
+        // A lone node may come back on another address.
+        if st.catalog.nodes.len() == 1 && st.catalog.nodes[0].id == st.node_id { st.catalog.nodes[0].addr = self_peer_addr.clone() }
+        raft.role = RaftRole.Leader
+        raft.leader_id = .Some(st.node_id)
+        let logged = raft_committed_entry(raft)
+        let current = match logged {
+            .Some(e) => e.catalog == st.catalog && e.schemas == st.schemas,
+            .None => false,
+        }
+        if !current { let _ = raft.append_leader_entry(st.catalog, st.schemas, st.catalog.voters) }
+    }
+    save_raft_state(data_dir, raft)?
+    save_live_state(data_dir, st)?
+    (st, raft)
+}
+
+/// Reads every shard this node owns from disk.
+pub fn load_owned_shards(data_dir: str, st: LiveNodeState) -> Vec<(ShardRoute, SnapshotPacket)>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let out: Vec<(ShardRoute, SnapshotPacket)> = []
+    for r in st.catalog.shards {
+        if r.primary == st.node_id { out.push((r.clone(), load_live_shard(live_wal_path(data_dir, st.node_id, r.id), r.epoch)?)) }
+    }
+    for r in st.received {
+        out.push((r.clone(), load_live_shard(live_wal_path(data_dir, st.node_id, r.id), r.epoch)?))
+    }
+    out
+}

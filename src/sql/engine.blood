@@ -26,7 +26,7 @@ pub fn BloodSql.single_node(data_dir: str, addr: str, now_ms: u64) -> BloodSql
         col_tables: [],
         session_lsn: Map.new(),
         tx: TxSession.idle(),
-        next_tx_id: 1,
+        next_tx_id: read_2pc_log(data_dir)?.next_id,
     }
 }
 
@@ -35,17 +35,16 @@ pub fn BloodSql.recover_2pc(mut db: BloodSql, now_ms: u64) -> u64
     needs { std.sys.Fs, WalSink }
     fails { DbError }
 {
-    let pending = recover_committed_2pc_txs(db.data_dir)?
+    let log = read_2pc_log(db.data_dir)?
+    if log.next_id > db.next_tx_id { db.next_tx_id = log.next_id }
     let replayed: u64 = 0
-    for i in 0..pending.len() {
-        let p = pending[i]
-        for wi in 0..p.writes.len() {
-            let w = p.writes[wi]
-            let receipt = if w.is_delete {
-                db.cluster.delete(w.key, now_ms)?
-            } else {
-                db.cluster.put(w.key, w.val, now_ms)?
-            }
+    for p in log.pending {
+        let todo: Vec<TxWrite> = []
+        for i in 0..p.writes.len() {
+            let w = p.writes[i]
+            if tx_replay_needed(p.fence(i), db.cluster.latest_lsn_for_key(w.key.view_of())?) { todo.push(w.clone()) }
+        }
+        for receipt in db.cluster.write_batch(todo, now_ms)? {
             db.session_lsn.insert(receipt.shard, receipt.lsn)
         }
         log_2pc_done(db.data_dir, p.tx_id)?
@@ -132,9 +131,9 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
             }
 
             if writes.len() > 0 {
-                log_2pc_prepare(db.data_dir, tid, writes, sync_mode)?
                 // Phase 2 (COMMIT decision — point of no return)
-                log_2pc_commit(db.data_dir, tid, sync_mode)?
+                let now_lsns = db.cluster.snapshot_lsns()
+                log_2pc_prepare_and_commit(db.data_dir, tid, writes, sync_mode, catalog_fences(db.cluster.catalog, writes, now_lsns)?)?
                 for receipt in db.cluster.write_batch(writes, now_ms)? {
                     db.session_lsn.insert(receipt.shard, receipt.lsn)
                 }

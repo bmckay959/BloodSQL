@@ -1,11 +1,11 @@
 namespace bloodsql
 
-priv fn par_exec(n: ParallelNode, mut tx: TxSession, mut seq: u64, sql: str) -> QueryResult
+priv fn par_exec(n: ParallelNode, mut tx: TxSession, sql: str) -> QueryResult
     needs { std.sys.Fs, std.tasks.Tasks, WalSink, ObjectStore }
     fails { DbError }
 {
     let cache: Vec<TableSchema> = []
-    exec_sql_parallel(n.data_dir, n.num_shards, n.tables, n.c0, n.c1, n.c2, n.c3, n.s0, n.s1, n.s2, n.s3, n.s4, n.s5, n.s6, n.s7, mut cache, mut tx, mut seq, sql)?
+    exec_sql_parallel(n.data_dir, n.num_shards, n.tables, n.c0, n.c1, n.c2, n.c3, n.s0, n.s1, n.s2, n.s3, n.s4, n.s5, n.s6, n.s7, mut cache, mut tx, sql)?
 }
 
 /// Checks that each slot holds exactly the index entries of its own rows.
@@ -27,12 +27,11 @@ test "parallel server transactions maintain secondary indexes in each row's slot
         let n = ParallelNode.open("par_tx", 4)?
         defer { ParallelNode.close(move n) }
         let tx = TxSession.idle()
-        let seq: u64 = 1
-        for sql in tx_index_setup() { let _ = par_exec(n, mut tx, mut seq, sql)? }
+        for sql in tx_index_setup() { let _ = par_exec(n, mut tx, sql)? }
         let sc = par_schema(n)?
         for script in [tx_index_script(), tx_index_cleanup_script()] {
             for (sql, want) in script {
-                tx_index_check(sql, par_exec(n, mut tx, mut seq, sql)?, want)?
+                tx_index_check(sql, par_exec(n, mut tx, sql)?, want)?
                 par_check_entries(n, sc)?
             }
         }
@@ -42,15 +41,14 @@ test "parallel server transactions maintain secondary indexes in each row's slot
 test "parallel server recovery replays index entries into each row's slot" {
     provide { std.sys.MemFs, std.tasks.PoolTasks, WalSink.Direct, ObjectStore.Disabled } {
         let tx = TxSession.idle()
-        let seq: u64 = 1
         let staged: Vec<TxWrite> = []
         {
             let n = ParallelNode.open("par_rec", 4)?
             defer { ParallelNode.close(move n) }
-            for sql in tx_index_setup() { let _ = par_exec(n, mut tx, mut seq, sql)? }
-            let _ = par_exec(n, mut tx, mut seq, "BEGIN")?
+            for sql in tx_index_setup() { let _ = par_exec(n, mut tx, sql)? }
+            let _ = par_exec(n, mut tx, "BEGIN")?
             for i in 0..16u64 {
-                let _ = par_exec(n, mut tx, mut seq, "INSERT INTO acct VALUES ($i, 't$i', $i, 'x')")?
+                let _ = par_exec(n, mut tx, "INSERT INTO acct VALUES ($i, 't$i', $i, 'x')")?
             }
             staged = tx.writes.clone()
         }
@@ -60,7 +58,7 @@ test "parallel server recovery replays index entries into each row's slot" {
         tx.reset()
         par_check_entries(n, par_schema(n)?)?
         let sql = "SELECT COUNT(*) FROM acct WHERE tag = 'x'"
-        tx_index_check(sql, par_exec(n, mut tx, mut seq, sql)?, "16")?
+        tx_index_check(sql, par_exec(n, mut tx, sql)?, "16")?
     }
 }
 
@@ -70,11 +68,10 @@ test "parallel server DELETE, TRUNCATE and DROP TABLE append to the WAL once per
             let n = ParallelNode.open("par_wal", 4)?
             defer { ParallelNode.close(move n) }
             let tx = TxSession.idle()
-            let seq: u64 = 1
-            for sql in tx_index_setup() { let _ = par_exec(n, mut tx, mut seq, sql)? }
+            for sql in tx_index_setup() { let _ = par_exec(n, mut tx, sql)? }
             for sql in tx_index_batch_script() {
                 let before = wal_appends()
-                let _ = par_exec(n, mut tx, mut seq, sql)?
+                let _ = par_exec(n, mut tx, sql)?
                 assert wal_appends() == before + 1
             }
         }

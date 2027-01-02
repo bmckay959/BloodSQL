@@ -1,0 +1,87 @@
+namespace bloodsql
+
+// Finishing a live shard split once its halves exist.
+
+/// The columnar rows of one table that a split moves to another node.
+pub struct SplitMove {
+    pub schema: TableSchema,
+    pub target: std.sys.SocketAddr,
+    pub rows: Vec<Vec<str>> = [],
+    /// Selects `rows` when the engine can delete them in place. Otherwise `keep` is rewritten.
+    pub filter: Vec<PredFilter> = [],
+    pub keep: Vec<Vec<str>> = [],
+}
+
+/// Finds the local rows of `sc` at or past `point`. Changes nothing.
+pub fn plan_split_move(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    sc: TableSchema,
+    point: codec.SplitPoint,
+    target: std.sys.SocketAddr
+) -> SplitMove
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let plan = SplitMove { schema: sc.clone(), target }
+    if !(sc.engine is .Columnar) { return plan }
+    if split_col_filter(sc, point) is .Some(f) {
+        plan.filter = [f]
+        for r in col_stripes_select_rows(c0, c1, c2, c3, sc.name, plan.filter, .None)? { plan.rows.push(r.values.clone()) }
+        return plan
+    }
+    for r in col_stripes_select_rows(c0, c1, c2, c3, sc.name, [], .None)? {
+        if split_moves_cell(sc, point, r.values[sc.shard_idx])? {
+            plan.rows.push(r.values.clone())
+        } else {
+            plan.keep.push(r.values.clone())
+        }
+    }
+    plan
+}
+
+/// Copies the planned rows to the target node, after making sure it knows the table.
+pub fn SplitMove.ship(plan: SplitMove, meta: std.sync.Mutex<LiveMeta>) needs { std.sys.Net, PeerAuth, PeerPool } fails { DbError } {
+    if plan.rows.is_empty() { return }
+    let state = meta.with { m => ClusterMetaPacket { catalog: m.catalog.clone(), schemas: m.schemas.clone() } }
+    rpc_sync_cluster_state(plan.target, state)?
+    let rep = peer_exec_sql(plan.target, format_col_insert_sql(plan.schema, plan.rows))?
+    if !rep.ok { fail .InvalidSplit { msg: rep.message } }
+}
+
+/// Removes the shipped rows from this node.
+pub fn SplitMove.finish(
+    plan: SplitMove,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>
+)
+    needs { std.sys.Fs, std.tasks.Tasks, ObjectStore }
+    fails { DbError }
+{
+    if plan.rows.is_empty() { return }
+    let name = plan.schema.name
+    if !plan.filter.is_empty() {
+        let _ = col_stripes_delete_rows(c0, c1, c2, c3, name, plan.filter)?
+        return
+    }
+    col_stripes_truncate(c0, c1, c2, c3, name)
+    if !plan.keep.is_empty() { let _ = col_stripes_insert_batch(c0, c1, c2, c3, name, plan.keep)? }
+}
+
+/// Saves `cat` as the layout a restart loads, without using it yet.
+pub fn live_stage_catalog(meta: std.sync.Mutex<LiveMeta>, cat: CatalogState) needs { std.sys.Fs } fails { DbError } {
+    let saved: Result<(), DbError> = meta.with { mut m =>
+        let before = m.catalog.clone()
+        let received = m.received.clone()
+        m.adopt_catalog(cat)
+        let r: Result<(), DbError> = try m.persist()
+        m.catalog = before
+        m.received = received
+        r
+    }
+    saved?
+}

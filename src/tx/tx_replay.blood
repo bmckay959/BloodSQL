@@ -1,0 +1,19 @@
+namespace bloodsql
+
+// Replaying committed transactions into `ShardEngine`s.
+
+/// The writes at positions `picks` of `p` that `eng` still has to apply.
+pub fn ShardEngine.unapplied(eng: ShardEngine, p: Pending2pcTx, picks: [u64]) -> Vec<TxWrite> {
+    let out: Vec<TxWrite> = []
+    for i in picks {
+        if tx_replay_needed(p.fence(i), eng.latest_lsn_for_key(p.writes[i].key.view_of())) { out.push(p.writes[i].clone()) }
+    }
+    out
+}
+
+/// One fence per write, taken from each write's shard in `cat`.
+pub fn catalog_fences(cat: CatalogState, writes: [TxWrite], snaps: Map<ShardId, Lsn>) -> Vec<u64> fails { DbError } {
+    let out: Vec<u64> = Vec.with_capacity(writes.len())
+    for w in writes { out.push(tx_fence_of(snaps.lookup(cat.locate(w.key.view_of())?.id))) }
+    out
+}

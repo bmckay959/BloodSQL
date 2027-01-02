@@ -47,6 +47,9 @@ pub struct ShardEngine {
     pub latest: Map<Vec<u8>, MvccEntry>, // O(1) latest-version index for current-LSN point reads
     pub prepared: Map<Vec<u8>, u64>,     // Active 2PC Phase-1 key write-locks (key -> tx_id) for atomic FCW
     pub wal: WalLog,
+    /// The next transaction ID, kept on slot 0 of the `--shards` server so every connection
+    /// shares one counter.
+    pub next_tx_id: u64 = 1,
 }
 
 /// Checks if `key` lies within `[start_key, end_key)` (empty end_key = +inf).

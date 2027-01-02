@@ -1,0 +1,116 @@
+namespace bloodsql
+
+// Durable state of a live shard. A shard created by a split or received from another node
+// starts from a snapshot that its own WAL does not hold. That snapshot is saved beside the WAL
+// as the shard's base, and reopening the shard replays the WAL frames written after it.
+
+pub fn shard_base_path(wal_path: str) -> str {
+    "${wal_path[0..wal_path.len() - 4]}.base.bin"
+}
+
+/// Saves the newest version of each key in `[start_key, end_key)` as of `lsn`. Tombstones stay,
+/// so that replaying an older transaction still sees that the key was written.
+pub fn save_shard_base(wal_path: str, start_key: [u8], end_key: [u8], epoch: u64, lsn: Lsn, entries: [MvccEntry])
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let latest: Map<Vec<u8>, MvccEntry> = Map.new()
+    for e in entries {
+        if e.lsn.raw <= lsn.raw && key_in_bounds(e.key.view_of(), start_key, end_key) { update_latest_entry(mut latest, e) }
+    }
+    let b = std.bytes.Bytes.with_capacity(24 + latest.len() * 96)
+    b.push_u64_be(epoch)
+    b.push_u64_be(lsn.raw)
+    b.push_u32_be(latest.len().to_u32())
+    latest.for_each { _k, e =>
+        push_bytes_lp(mut b, e.key.view_of())
+        b.push_u64_be(e.lsn.raw)
+        push_flag(mut b, e.deleted)
+        push_bytes_lp(mut b, e.val.view_of())
+    }
+    write_sealed_file(shard_base_path(wal_path), b.view_of())?
+}
+
+priv fn load_shard_base(wal_path: str, epoch: u64) -> SnapshotPacket needs { std.sys.Fs } fails { DbError } {
+    let .Some(body) = read_sealed_file(shard_base_path(wal_path))? else {
+        return SnapshotPacket { epoch, lsn: Lsn { raw: 0 }, entries: [] }
+    }
+    let r = std.bytes.Reader.new(body.view_of())
+    let saved_epoch = rpc_u64(mut r)?
+    let lsn = Lsn { raw: rpc_u64(mut r)? }
+    let n = rpc_u32(mut r)?
+    let entries: Vec<MvccEntry> = []
+    for _i in 0..n {
+        let key = read_bytes_lp(mut r)?
+        let at = Lsn { raw: rpc_u64(mut r)? }
+        let deleted = rpc_flag(mut r)?
+        let val = read_bytes_lp(mut r)?
+        entries.push(MvccEntry { key, lsn: at, deleted, val })
+    }
+    SnapshotPacket { epoch: if saved_epoch > epoch { saved_epoch } else { epoch }, lsn, entries }
+}
+
+/// Rebuilds a shard from its base and the WAL frames after it.
+pub fn load_live_shard(wal_path: str, epoch: u64) -> SnapshotPacket needs { std.sys.Fs } fails { DbError } {
+    let snap = load_shard_base(wal_path, epoch)?
+    let base = snap.lsn.raw
+    let paths: Vec<str> = [wal_path.clone()]
+    for i in 0..8u64 {
+        let path = stripe_wal_path(wal_path, i)
+        let exists = std.sys.Fs.exists(path) catch { e => fail io_err(e) }
+        if exists { paths.push(path) }
+    }
+    for path in paths {
+        let (_, decoded) = WalLog.open_or_create(path)?
+        for f in move decoded.frames {
+            if f.lsn.raw <= base { continue }
+            if f.lsn.raw > snap.lsn.raw { snap.lsn = f.lsn }
+            if f.epoch > snap.epoch { snap.epoch = f.epoch }
+            match f.kind {
+                .Put { key, val } => snap.entries.push(MvccEntry { key: key.clone(), lsn: f.lsn, deleted: false, val: val.clone() }),
+                .Delete { key } => snap.entries.push(MvccEntry { key: key.clone(), lsn: f.lsn, deleted: true, val: [] }),
+                .SplitMarker { new_epoch, .. } => if new_epoch > snap.epoch { snap.epoch = new_epoch },
+            }
+        }
+    }
+    snap
+}
+
+/// Saves `entries` as the base of shard `sid`, then opens the shard on this node.
+pub fn row_install_durable(
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    sid: ShardId,
+    start_key: Vec<u8>,
+    end_key: Vec<u8>,
+    epoch: u64,
+    lsn: Lsn,
+    wal_path: str,
+    sync_mode: u8,
+    entries: Vec<MvccEntry>
+)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    save_shard_base(wal_path, start_key, end_key, epoch, lsn, entries)?
+    row_install_from_snapshot(rmeta, ratm, rstripes, sid, start_key, end_key, epoch, lsn, wal_path, sync_mode, entries)
+}
+
+/// Puts back the shard `parent` after a split that could not be finished. Its WAL still holds
+/// every write, so memory and disk agree again.
+pub fn row_undo_split(
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    parent: ShardRoute,
+    left: ShardId,
+    right: ShardId,
+    wal_path: str,
+    split: LiveSplitInfo
+) {
+    let sync_mode = ratm.sync_mode.load(std.sync.Ordering.Acquire).to_u8()
+    row_remove_shard(rmeta, rstripes, left)
+    row_remove_shard(rmeta, rstripes, right)
+    row_install_from_snapshot(rmeta, ratm, rstripes, parent.id, split.left_start, split.right_end, split.new_epoch, split.split_lsn, wal_path, sync_mode, split.entries)
+}

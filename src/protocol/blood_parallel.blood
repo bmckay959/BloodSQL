@@ -41,32 +41,19 @@ pub fn ParallelNode.open(data_dir: str, num_shards: u64) -> ParallelNode
     let e6 = ShardEngine.open(ShardId { raw: 6 }, [], [], 1, "$data_dir/p_s6.wal")?
     let e7 = ShardEngine.open(ShardId { raw: 7 }, [], [], 1, "$data_dir/p_s7.wal")?
     // P0.3: Replay any committed-but-unfinished 2PC transactions idempotently on boot
-    let pending_2pc = recover_committed_2pc_txs(data_dir)?
-    for pi in 0..pending_2pc.len() {
-        let p = pending_2pc[pi]
-        for wi in 0..p.writes.len() {
-            let w = p.writes[wi]
-            let slot = write_slot(w, clamped)
-            if w.is_delete {
-                if slot == 0 { let _ = e0.delete(w.key)? }
-                else if slot == 1 { let _ = e1.delete(w.key)? }
-                else if slot == 2 { let _ = e2.delete(w.key)? }
-                else if slot == 3 { let _ = e3.delete(w.key)? }
-                else if slot == 4 { let _ = e4.delete(w.key)? }
-                else if slot == 5 { let _ = e5.delete(w.key)? }
-                else if slot == 6 { let _ = e6.delete(w.key)? }
-                else { let _ = e7.delete(w.key)? }
-            } else {
-                if slot == 0 { let _ = e0.put(w.key, w.val)? }
-                else if slot == 1 { let _ = e1.put(w.key, w.val)? }
-                else if slot == 2 { let _ = e2.put(w.key, w.val)? }
-                else if slot == 3 { let _ = e3.put(w.key, w.val)? }
-                else if slot == 4 { let _ = e4.put(w.key, w.val)? }
-                else if slot == 5 { let _ = e5.put(w.key, w.val)? }
-                else if slot == 6 { let _ = e6.put(w.key, w.val)? }
-                else { let _ = e7.put(w.key, w.val)? }
-            }
-        }
+    let log = read_2pc_log(data_dir)?
+    e0.next_tx_id = log.next_id
+    for p in log.pending {
+        let picks: Vec<Vec<u64>> = Vec.filled(8, [])
+        for i in 0..p.writes.len() { picks[write_slot(p.writes[i], clamped)].push(i) }
+        let _ = e0.write_batch(e0.unapplied(p, picks[0]))?
+        let _ = e1.write_batch(e1.unapplied(p, picks[1]))?
+        let _ = e2.write_batch(e2.unapplied(p, picks[2]))?
+        let _ = e3.write_batch(e3.unapplied(p, picks[3]))?
+        let _ = e4.write_batch(e4.unapplied(p, picks[4]))?
+        let _ = e5.write_batch(e5.unapplied(p, picks[5]))?
+        let _ = e6.write_batch(e6.unapplied(p, picks[6]))?
+        let _ = e7.write_batch(e7.unapplied(p, picks[7]))?
         log_2pc_done(data_dir, p.tx_id)?
     }
     let saved_schemas = load_schemas_file(data_dir)?
@@ -461,7 +448,6 @@ priv fn exec_sql_parallel(
     s7: std.sync.Mutex<ShardEngine>,
     mut schema_cache: Vec<TableSchema>,
     mut tx: TxSession,
-    mut tx_seq: u64,
     sql_clean: str
 ) -> QueryResult
     needs { std.sys.Fs, std.tasks.Tasks, WalSink, ObjectStore }
@@ -475,8 +461,11 @@ priv fn exec_sql_parallel(
                 let lsn_raw = slot_applied_lsn(s0, s1, s2, s3, s4, s5, s6, s7, slot)
                 snaps.insert(ShardId { raw: slot }, Lsn { raw: lsn_raw })
             }
-            tx_seq += 1
-            tx.begin(tx_seq, snaps)?
+            let tid = s0.with { mut eng =>
+                eng.next_tx_id += 1
+                eng.next_tx_id - 1
+            }
+            tx.begin(tid, snaps)?
             QueryResult.TxBegun
         }
         .Rollback => {
@@ -507,14 +496,14 @@ priv fn exec_sql_parallel(
                 }
             }
             if writes.len() > 0 {
-                log_2pc_prepare(data_dir, tid, writes, sync_mode)?
-                log_2pc_commit(data_dir, tid, sync_mode)?
+                let fences: Vec<u64> = [tx_fence_of(tx.snapshot_lsns.lookup(ShardId { raw: write_slot(w, num_shards) })) for w in writes]
+                log_2pc_prepare_and_commit(data_dir, tid, writes, sync_mode, fences)?
                 slots_write(s0, s1, s2, s3, s4, s5, s6, s7, num_shards, writes)?
                 log_2pc_done(data_dir, tid)?
             }
             tx.reset()
             for ci in 0..col_sqls.len() {
-                let _ = exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, mut tx_seq, col_sqls[ci])?
+                let _ = exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, col_sqls[ci])?
             }
             QueryResult.TxCommitted { writes: writes.len() + col_sqls.len() }
         }
@@ -780,11 +769,11 @@ priv fn exec_sql_parallel(
         .SelectJoin { left_table, right_table, on, is_left, proj_cols, filters, order_by, limit, offset } => {
             let .Some(ls) = lookup_schema_cached(mut schema_cache, tables, left_table) else { fail .TableNotFound { name: left_table } }
             let .Some(rs) = lookup_schema_cached(mut schema_cache, tables, right_table) else { fail .TableNotFound { name: right_table } }
-            let lrows = match exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, mut tx_seq, "SELECT * FROM ${ls.name}")? {
+            let lrows = match exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, "SELECT * FROM ${ls.name}")? {
                 .Rows { rows, .. } => rows
                 _ => []
             }
-            let rrows = match exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, mut tx_seq, "SELECT * FROM ${rs.name}")? {
+            let rrows = match exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, "SELECT * FROM ${rs.name}")? {
                 .Rows { rows, .. } => rows
                 _ => []
             }
@@ -799,13 +788,13 @@ priv fn exec_sql_parallel(
                 if scope.is_used_by(cstmt) {
                     for need in scope.missing(cstmt) {
                         if lookup_schema_cached(mut schema_cache, tables, need) is .Some(sc) {
-                            let res = exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, mut tx_seq, "SELECT * FROM ${sc.name}")?
+                            let res = exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, "SELECT * FROM ${sc.name}")?
                             scope.add_base(need, move sc, res)?
                         }
                     }
                     scope.define(cname, cstmt)?
                 } else {
-                    let res = exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, mut tx_seq, csql)?
+                    let res = exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, csql)?
                     for need in stmt_tables(cstmt) {
                         if lookup_schema_cached(mut schema_cache, tables, need) is .Some(sc) { bases.push(sc) }
                     }
@@ -815,7 +804,7 @@ priv fn exec_sql_parallel(
             let mstmt = parse_sql(main_sql)?
             for need in scope.missing(mstmt) {
                 if lookup_schema_cached(mut schema_cache, tables, need) is .Some(sc) {
-                    let res = exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, mut tx_seq, "SELECT * FROM ${sc.name}")?
+                    let res = exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, "SELECT * FROM ${sc.name}")?
                     scope.add_base(need, move sc, res)?
                 }
             }
@@ -1011,7 +1000,6 @@ priv fn handle_blood_conn_parallel(
     let rx = BloodRxBuf.new()
     let schema_cache: Vec<TableSchema> = []
     let tx = TxSession.idle()
-    let tx_seq: u64 = 0
     let ext = BloodExtSession.new()
 
     let rbac_init = rbac.with { r => r.clone() }
@@ -1078,7 +1066,7 @@ priv fn handle_blood_conn_parallel(
                             if is_set { blood_ext_push_cmd_complete(mut ext, "SET") }
                             else { blood_ext_push_rows(mut ext, cols, rows, already_desc) }
                         } else {
-                            let qres = try exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, mut tx_seq, bclean)
+                            let qres = try exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, bclean)
                             match qres {
                                 .Ok(qr) => blood_ext_push_query_result(mut ext, qr, already_desc)
                                 .Err(e) => ext.out_buf.push_bytes(blood_error_response(std.text.show(e)).view_of())
@@ -1271,7 +1259,7 @@ priv fn handle_blood_conn_parallel(
             continue
         }
 
-        let exec_res = try exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, mut tx_seq, sql_clean)
+        let exec_res = try exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, sql_clean)
         let in_tx = tx.active
         match exec_res {
             .Ok(qr) => match qr {
