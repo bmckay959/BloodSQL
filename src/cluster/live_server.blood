@@ -1499,7 +1499,11 @@ priv fn handle_live_peer_req(
                 dropped = gone
                 m.persist_quietly()
             }
-            (resp, m.data_dir.clone(), m.raft.clone(), app, m.node_id, m.role, dropped)
+            let kept: Option<(CatalogState, Vec<TableSchema>)> = match app {
+                .Some((c, _)) => .Some((c, m.schemas.clone())),
+                .None => .None,
+            }
+            (resp, m.data_dir.clone(), m.raft.clone(), kept, m.node_id, m.role, dropped)
         }
         if applied_opt is .Some((new_cat, new_schemas)) {
             sync_local_col_tables(self_id, self_role, data_dir, new_schemas, dropped, c0, c1, c2, c3)
@@ -1529,7 +1533,11 @@ priv fn handle_live_peer_req(
                 m.adopt_catalog(new_cat)
                 m.persist_quietly()
             }
-            (resp, m.data_dir.clone(), m.raft.clone(), app, m.node_id, m.role, dropped)
+            let kept: Option<(CatalogState, Vec<TableSchema>)> = match app {
+                .Some((c, _)) => .Some((c, m.schemas.clone())),
+                .None => .None,
+            }
+            (resp, m.data_dir.clone(), m.raft.clone(), kept, m.node_id, m.role, dropped)
         }
         if applied_opt is .Some((new_cat, new_schemas)) {
             sync_local_col_tables(self_id, self_role, data_dir, new_schemas, dropped, c0, c1, c2, c3)
@@ -2586,7 +2594,7 @@ priv fn live_wal_tailer(
     let wal_hot = true
     let caught_up = meta_lock.with { m => !m.catch_up }
     let heard: Vec<NodeId> = []
-    let swept: u64 = 0
+    let cached: Vec<str> = []
 
     while !stop.load(std.sync.Ordering.Acquire) {
         let do_periodic_sync = (sync_ticks % 5) == 0
@@ -2628,12 +2636,12 @@ priv fn live_wal_tailer(
             if seed_opt is .Some(seed) {
                 let st_res = try rpc_get_cluster_state(seed)
                 if st_res is .Ok(pkt) {
-                    let (cur_schemas, changed_st) = meta_lock.with { mut m =>
-                        let (ch, _) = m.adopt_peer_state(pkt.catalog, pkt.schemas, true)
-                        (m.schemas.clone(), ch)
+                    let (cur_schemas, changed_st, dropped) = meta_lock.with { mut m =>
+                        let (ch, gone) = m.adopt_peer_state(pkt.catalog, pkt.schemas, true)
+                        (m.schemas.clone(), ch, gone)
                     }
                     if changed_st { FastMeta.bump(fast) }
-                    ensure_local_col_tables(self_id, role, data_dir, cur_schemas, c0, c1, c2, c3)
+                    sync_local_col_tables(self_id, role, data_dir, cur_schemas, dropped, c0, c1, c2, c3)
                     synced_state = true
                 }
             }
@@ -2645,12 +2653,12 @@ priv fn live_wal_tailer(
                     if paddr_res is .Ok(paddr) {
                         let st_res = try rpc_get_cluster_state(paddr)
                         if st_res is .Ok(pkt) {
-                            let (cur_schemas, changed_st) = meta_lock.with { mut m =>
-                                let (ch, _) = m.adopt_peer_state(pkt.catalog, pkt.schemas, true)
-                                (m.schemas.clone(), ch)
+                            let (cur_schemas, changed_st, dropped) = meta_lock.with { mut m =>
+                                let (ch, gone) = m.adopt_peer_state(pkt.catalog, pkt.schemas, true)
+                                (m.schemas.clone(), ch, gone)
                             }
                             if changed_st { FastMeta.bump(fast) }
-                            ensure_local_col_tables(self_id, role, data_dir, cur_schemas, c0, c1, c2, c3)
+                            sync_local_col_tables(self_id, role, data_dir, cur_schemas, dropped, c0, c1, c2, c3)
                             break
                         }
                     }
@@ -2658,9 +2666,15 @@ priv fn live_wal_tailer(
             }
         }
         let (cur_cat, cur_schemas) = meta_lock.with { m => (m.catalog.clone(), m.schemas.clone()) }
-        if cur_cat.version != swept {
-            swept = cur_cat.version
-            if row_drop_retired(rmeta, ratm, rstripes, cur_cat) { FastMeta.bump(fast) }
+        if (role is .ReadOnly) && do_periodic_sync {
+            // Forget what was pulled for dropped tables, so a new table of that name starts over.
+            let live = [sc.name.clone() for sc in cur_schemas if sc.engine is .Columnar]
+            let gone = [t.clone() for t in cached if !live.contains(t)]
+            if !gone.is_empty() {
+                col_revs = Map.new()
+                col_cache = Map.new()
+            }
+            cached = live
         }
         if wal_hot || do_periodic_sync {
             let pulled_total: u64 = 0

@@ -29,10 +29,8 @@ pub fn LiveMeta.adopt_peer_state(mut m: LiveMeta, cat: CatalogState, schemas: Ve
     let changed = false
     let dropped: Vec<str> = []
     if schemas_newer(m.catalog, m.schemas, cat, schemas) {
-        if m.role is .PrimaryCapable {
-            for sc in m.schemas {
-                if (sc.engine is .Columnar) && find_live_schema(schemas, sc.name).is_none() { dropped.push(sc.name.clone()) }
-            }
+        for sc in m.schemas {
+            if (sc.engine is .Columnar) && find_live_schema(schemas, sc.name).is_none() { dropped.push(sc.name.clone()) }
         }
         m.schemas = schemas.clone()
         m.catalog.schema_version = cat.schema_version
@@ -43,6 +41,28 @@ pub fn LiveMeta.adopt_peer_state(mut m: LiveMeta, cat: CatalogState, schemas: Ve
         m.adopt_catalog(cat)
     }
     (changed, dropped)
+}
+
+priv fn stripe_forget_table(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str) {
+    bucket.with { mut cts =>
+        cts = [t.clone() for t in cts if std.text.ascii_lower_str(t.name) != want]
+    }
+}
+
+/// Unloads a replica's copy of a table. The files it points at can belong to a primary.
+priv fn forget_col_table(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str
+) {
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    if slot == 0 { stripe_forget_table(c0, want) }
+    else if slot == 1 { stripe_forget_table(c1, want) }
+    else if slot == 2 { stripe_forget_table(c2, want) }
+    else { stripe_forget_table(c3, want) }
 }
 
 /// Brings this node's columnar tables in line with schemas adopted from a peer.
@@ -59,7 +79,9 @@ pub fn sync_local_col_tables(
 )
     needs { std.sys.Fs, ObjectStore }
 {
-    for t in dropped { col_stripes_drop_table(c0, c1, c2, c3, t) }
+    for t in dropped {
+        if role is .PrimaryCapable { col_stripes_drop_table(c0, c1, c2, c3, t) } else { forget_col_table(c0, c1, c2, c3, t) }
+    }
     ensure_local_col_tables(node_id, role, data_dir, schemas, c0, c1, c2, c3)
 }
 

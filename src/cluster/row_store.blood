@@ -475,7 +475,6 @@ pub fn row_install_from_snapshot(
 
 pub fn row_remove_shard(
     rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
-    ratm: RowAtomics,
     rstripes: Vec<std.sync.Mutex<RowStripe>>,
     sid: ShardId
 ) {
@@ -499,7 +498,6 @@ pub fn row_remove_shard(
             stripe.slots = kept
         }
     }
-    release_counter_slot(ratm, sid)
 }
 
 pub fn row_has_shard(rmeta: std.sync.Mutex<Vec<LiveShardMeta>>, sid: ShardId) -> bool {
@@ -531,7 +529,6 @@ pub fn row_set_sync_all(ratm: RowAtomics, mode: u8) {
 
 pub fn row_set_shard_epoch(ratm: RowAtomics, sid: ShardId, new_epoch: u64) {
     let aslot = shard_atomic_slot(ratm, sid)
-    if find_counter_slot(ratm, sid).is_none() && !ratm.shared.load(std.sync.Ordering.Acquire) { return }
     let cur = ratm.epoch_slots[aslot].load(std.sync.Ordering.Acquire)
     if new_epoch > cur {
         ratm.epoch_slots[aslot].store(new_epoch, std.sync.Ordering.Release)
@@ -1784,7 +1781,7 @@ pub fn row_split_shard(
     let old_start = sm.start_key.clone()
     let old_end = sm.end_key.clone()
     save_shard_base(left_wal, old_start, mid_key, next_epoch, split_lsn, snap.entries)?
-    row_remove_shard(rmeta, ratm, rstripes, sid)
+    row_remove_shard(rmeta, rstripes, sid)
     row_install_from_snapshot(
         rmeta,
         ratm,

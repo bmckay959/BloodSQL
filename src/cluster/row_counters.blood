@@ -1,56 +1,43 @@
 namespace bloodsql
 
-// Assigns each open shard its own LSN and epoch counters in `RowAtomics`. Shard IDs grow with
-// every split, so indexing the counters by ID alone would make unrelated shards share them.
+// Assigns each shard its own LSN and epoch counters in `RowAtomics`. Shard IDs grow with every
+// split, so indexing the counters by ID alone would make unrelated shards share them.
 
-pub fn row_counter_slots() -> u64 { 8192 }
-
-/// Marks a slot whose shard was removed. Lookups pass over it and a later shard reuses it.
-priv fn freed_slot() -> u64 { 18446744073709551615 }
+/// Slots are never handed to another shard, so a reader holding a slot of a removed shard
+/// cannot touch a newer shard's counters. This bounds how many shards one process installs.
+pub fn row_counter_slots() -> u64 { 16384 }
 
 priv fn counter_home(sid: ShardId) -> u64 { sid.raw & (row_counter_slots() - 1) }
 
-priv fn probe_slot(home: u64, i: u64) -> u64 { (home + i) & (row_counter_slots() - 1) }
-
-/// The slot `sid` owns, if any. Needs no lock.
-priv fn find_counter_slot(ratm: RowAtomics, sid: ShardId) -> Option<u64> {
+/// The slot holding the counters of `sid`. Slots are claimed when a shard is installed and
+/// stay with it, so a lookup needs no lock.
+priv fn shard_atomic_slot(ratm: RowAtomics, sid: ShardId) -> u64 {
     let want = sid.raw + 1
     let home = counter_home(sid)
     for i in 0..row_counter_slots() {
-        let slot = probe_slot(home, i)
+        let slot = (home + i) & (row_counter_slots() - 1)
         let owner = ratm.owners[slot].load(std.sync.Ordering.Acquire)
-        if owner == want { return .Some(slot) }
-        if owner == 0 { return .None }
+        if owner == want { return slot }
+        if owner == 0 { return home }
     }
-    .None
-}
-
-priv fn shard_atomic_slot(ratm: RowAtomics, sid: ShardId) -> u64 {
-    find_counter_slot(ratm, sid) ?? counter_home(sid)
+    home
 }
 
 /// Claims a slot for `sid`. Returns the slot and whether another shard shares it, which only
-/// happens while every slot holds an open shard.
+/// happens once every slot is taken.
 priv fn claim_counter_slot(ratm: RowAtomics, sid: ShardId) -> (u64, bool) {
-    if find_counter_slot(ratm, sid) is .Some(slot) { return (slot, false) }
     let want = sid.raw + 1
     let home = counter_home(sid)
     for i in 0..row_counter_slots() {
-        let slot = probe_slot(home, i)
+        let slot = (home + i) & (row_counter_slots() - 1)
         let owner = ratm.owners[slot].load(std.sync.Ordering.Acquire)
         if owner == want { return (slot, false) }
-        if owner == 0 || owner == freed_slot() {
-            let (seen, won) = ratm.owners[slot].compare_exchange(owner, want, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if owner == 0 {
+            let (seen, won) = ratm.owners[slot].compare_exchange(0, want, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
             if won || seen == want { return (slot, false) }
         }
     }
     (home, true)
-}
-
-priv fn release_counter_slot(ratm: RowAtomics, sid: ShardId) {
-    if find_counter_slot(ratm, sid) is .Some(slot) {
-        let _ = ratm.owners[slot].compare_exchange(sid.raw + 1, freed_slot(), std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
-    }
 }
 
 priv fn raise_counter(c: std.sync.Atomic<u64>, v: u64) {
@@ -78,21 +65,6 @@ priv fn init_counters(ratm: RowAtomics, sid: ShardId, lsn: u64, epoch: u64) {
     ratm.max_epoch_slots[slot].store(epoch, std.sync.Ordering.Release)
 }
 
-/// Closes the copies of shards that `cat` has replaced through splits. Returns whether any
-/// were open.
-pub fn row_drop_retired(
-    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
-    ratm: RowAtomics,
-    rstripes: Vec<std.sync.Mutex<RowStripe>>,
-    cat: CatalogState
-) -> bool {
-    let gone: Vec<ShardId> = rmeta.with { list =>
-        [sm.id for sm in list if sm.id.raw < cat.next_shard_raw && cat.find_shard(sm.id).is_none()]
-    }
-    for sid in gone { row_remove_shard(rmeta, ratm, rstripes, sid) }
-    !gone.is_empty()
-}
-
 test "shards whose IDs are far apart keep separate LSN counters" {
     let ratm = RowAtomics.new()
     let a = ShardId { raw: 3 }
@@ -106,22 +78,4 @@ test "shards whose IDs are far apart keep separate LSN counters" {
     assert row_applied_lsn_fast(ratm, c).raw == 5
     init_counters(ratm, c, 9, 2)
     assert row_applied_lsn_fast(ratm, c).raw == 9 && row_applied_lsn_fast(ratm, a).raw == 100
-    // Removing a shard frees its slot and leaves the shards probed past it reachable.
-    release_counter_slot(ratm, a)
-    assert row_applied_lsn_fast(ratm, c).raw == 9
-    let d = ShardId { raw: 3 + 2 * row_counter_slots() }
-    init_counters(ratm, d, 1, 1)
-    assert shard_atomic_slot(ratm, d) == 3
-    assert row_applied_lsn_fast(ratm, c).raw == 9 && row_applied_lsn_fast(ratm, d).raw == 1
-}
-
-test "a long run of retired shards never exhausts the counter slots" {
-    let ratm = RowAtomics.new()
-    for i in 0..(row_counter_slots() + 100) {
-        let sid = ShardId { raw: i }
-        init_counters(ratm, sid, i, 1)
-        assert row_applied_lsn_fast(ratm, sid).raw == i
-        release_counter_slot(ratm, sid)
-    }
-    assert !ratm.shared.load(std.sync.Ordering.Acquire)
 }
