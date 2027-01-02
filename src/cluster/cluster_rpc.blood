@@ -486,7 +486,10 @@ pub fn load_schemas_file(data_dir: str) -> Vec<TableSchema>
         fail .CorruptWal { at: 0 }
     }
     let br = std.bytes.Reader.new(body)
-    decode_schemas_from(mut br)?
+    match try decode_schemas_from(mut br) {
+        .Ok(schemas) => schemas,
+        .Err(e) => fail .Io { msg: "cannot read $path ($e). Data written by an older BloodSQL is not supported; start with an empty data directory" },
+    }
 }
 
 /// Client RPC: installs a live-rebalanced shard snapshot on a target primary node over TCP.

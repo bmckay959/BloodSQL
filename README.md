@@ -105,6 +105,16 @@ You can also run single-machine multi-shard parallel mode (up to 8 independent l
 
 ---
 
+## Data Types
+
+Columns accept Postgres type names: `SMALLINT`, `INT`, `BIGINT`, `REAL`, `DOUBLE PRECISION`, `NUMERIC(p, s)` (up to 28 digits; bare `NUMERIC` is `NUMERIC(28, 9)`), `BOOLEAN`, `TEXT`, `BYTEA`, `DATE`, `TIMESTAMP`, `TIMESTAMPTZ`, `UUID`, and `JSONB`, with optional `NOT NULL`.
+
+`INSERT`, `UPDATE`, `COPY`, and pipes reject values that do not fit their column. Filters, sorting, joins, and expressions follow Postgres rules. `DATE_TRUNC` and `TTL` also accept `BIGINT` Unix epoch seconds.
+
+Row tables store typed binary rows. Data directories written before this format cannot be opened, so start from an empty directory and upgrade every node in a cluster together.
+
+---
+
 ## Columnar Tables (`ENGINE = COLUMNAR`) & Cloudflare R2 / S3 Cold Tier
 
 BloodSQL supports compressed, analytics-optimized columnar tables alongside operational row tables in the same database:
@@ -232,6 +242,7 @@ All benchmarks were run on the **same machine** (**Apple M6, 12 cores, 16 GB RAM
 | [blood_ext.blood](blood_ext.blood) | PostgreSQL v3.0 Extended Query Protocol (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Flush`/`Sync`), `$1..$N` param binding, typed OIDs, wire `NULL` (`-1`), `information_schema` / `pg_catalog` shims |
 | [auth.blood](auth.blood) | Password authentication, RBAC (`CREATE ROLE`/`USER`/`GRANT`/`REVOKE`/`SHOW ROLES`/`SHOW GRANTS`, atomic `rbac.bin`), and typed-effect `PeerAuth` (`--cluster-secret`) MAC verification |
 | [query_exec.blood](query_exec.blood) | Rich SQL execution: `BOOL`/`FLOAT64`/`TIMESTAMP`/`UUID`/`JSONB`, `NULL`, `IS NULL`/`IN`/`BETWEEN`/`LIKE`/`!=`/`OR`, `ORDER BY`/`LIMIT`/`OFFSET`/`DISTINCT`, explicit projections, multi-col `GROUP BY` + `HAVING`, secondary indexes, and cross-engine Row×Columnar Hash `JOIN`s |
+| [src/sql/typed/](src/sql/typed/) | Typed schemas, validated writes, `COPY` decoding, bound predicates, index plans, projections, joins, and CTEs shared by every executor |
 | [obs.blood](obs.blood) | Prometheus `/metrics` & `/healthz` HTTP server (`--metrics-port`), `EXPLAIN <sql>`, `SHOW METRICS`, PITR R2/S3 WAL backup/restore (`BACKUP PITR`, `bloodsql restore`), and linearizability chaos tests |
 | [catalog.blood](catalog.blood) | Pure epoch-fenced cluster routing catalog (`CatalogState`, `CatalogOp`, `RemoveNode`) |
 | [cluster.blood](cluster.blood) | In-process multi-node engine with per-shard causal `ReadYourWrites` watermarks & MVCC snapshot reads |

@@ -234,6 +234,11 @@ priv fn run_server(args: Vec<str>)
         write_line("WARNING: binding non-loopback address '$bind_host' without --auth-password and/or --cluster-secret; set BLOODSQL_AUTH_PASSWORD & BLOODSQL_CLUSTER_SECRET in production.")?
     }
 
+    if (try load_schemas_file(data_dir)) is .Err(.Io { msg }) {
+        write_line("BloodSQL cannot start: $msg")?
+        fail .Io { msg }
+    }
+
     // Single-machine multi-shard parallel server mode (when --shards > 1 and standalone)
     if num_shards > 1 && follow_opt.is_none() && join_opt.is_none() {
         if !auth_pw.is_empty() {
