@@ -197,7 +197,7 @@ priv fn exec_live_split_sql(
         }
         cat2
     } else {
-        row_install_from_snapshot(
+        row_install_durable(
             rmeta,
             ratm,
             rstripes,
@@ -209,14 +209,17 @@ priv fn exec_live_split_sql(
             right_wal,
             snap_meta.sync_mode,
             split.entries,
-        )
+        )?
         cat1
     }
 
-    meta_lock.with { mut m =>
+    // The new layout must be on disk before any write can reach the new shards.
+    let saved: Result<(), DbError> = meta_lock.with { mut m =>
         m.catalog = final_cat
+        try m.persist()
     }
     FastMeta.bump(fast)
+    if saved is .Err(e) { fail e }
     raft_replicate_meta(meta_lock, NodeId { raw: 0 })
     "SPLIT shard ${route.id.raw} -> left=${left_id.raw}(node${snap_meta.node_id.raw}), right=${right_id.raw}(node${target_id.raw})"
 }

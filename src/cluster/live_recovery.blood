@@ -1,0 +1,206 @@
+namespace bloodsql
+
+// Replaying committed two-phase transactions into the shards that own their keys.
+
+/// The counter bits of a live transaction ID. The bits above them hold the node ID.
+pub fn live_tx_seq_mask() -> u64 { (1u64 << 40) - 1 }
+
+pub fn rpc_tag_tx_replay() -> u8 { 39 }
+
+/// One fence per write for a prepared transaction. A shard missing from `snaps` is fenced at
+/// its current LSN, which is safe because the transaction holds locks on its keys there.
+pub fn live_tx_fences(
+    cache: ConnMetaCache,
+    ratm: RowAtomics,
+    groups: [ShardWrites],
+    snaps: Map<ShardId, Lsn>,
+    writes: [TxWrite]
+) -> Vec<u64>
+    needs { std.sys.Net, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let at: Map<ShardId, Lsn> = Map.new()
+    for g in groups {
+        let sid = g.route.id
+        if snaps.lookup(sid) is .Some(l) {
+            at.insert(sid, l)
+        } else if g.route.primary == cache.node_id && !(cache.role is .ReadOnly) {
+            at.insert(sid, row_applied_lsn_fast(ratm, sid))
+        } else {
+            for (id, l) in rpc_snapshot_lsns(live_peer_addr(cache.catalog, g.route.primary)?)? {
+                if id == sid { at.insert(sid, l) }
+            }
+        }
+    }
+    catalog_fences(cache.catalog, writes, at)?
+}
+
+/// Applies the writes of transaction `tx_id` that this shard has not applied yet, and releases
+/// any locks the transaction still holds.
+pub fn row_replay_tx(
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    sm: LiveShardMeta,
+    fast: FastMeta,
+    fence: Option<Lsn>,
+    tx_id: u64,
+    writes: [TxWrite]
+)
+    needs { WalSink }
+    fails { DbError }
+{
+    let todo: Vec<TxWrite> = []
+    for w in writes {
+        let latest: Option<Lsn> = rstripes[row_stripe_for_key(w.key.view_of())].with { mut stripe =>
+            let found: Option<Lsn> = .None
+            if stripe_find_slot(stripe, sm.id.raw) is .Some(i) {
+                if stripe.slots[i].data.rows.get_view(w.key) is .Some(se) { found = .Some(se.latest.lsn) }
+                stripe_unprepare_in_data(mut stripe.slots[i].data, w.key.view_of(), tx_id)
+            }
+            found
+        }
+        if tx_replay_needed(tx_fence_of(fence), latest) { todo.push(w.clone()) }
+    }
+    // The fence also guards against a write that lands between the check and the commit.
+    let _ = row_commit_batch_atomic_meta(ratm, rstripes, sm, fast, fence, tx_id, todo)?
+}
+
+priv fn rpc_tx_replay(addr: std.sys.SocketAddr, sid: ShardId, tx_id: u64, fence: Option<Lsn>, writes: [TxWrite])
+    needs { PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let b = std.bytes.Bytes.with_capacity(32 + writes.len() * 64)
+    b.push_byte(rpc_tag_tx_replay())
+    b.push_u64_be(sid.raw)
+    b.push_u64_be(tx_id)
+    push_snap(mut b, fence)
+    b.push_u32_be(writes.len().to_u32())
+    for w in writes {
+        push_flag(mut b, w.is_delete)
+        push_bytes_lp(mut b, w.key.view_of())
+        push_bytes_lp(mut b, w.val.view_of())
+    }
+    let _ = rpc_reply_body(cluster_rpc_call(addr, b.view_of())?, "TxReplay")?
+}
+
+/// Serves a replay request on the shard's primary.
+pub fn handle_live_replay_rpc(
+    cache: ConnMetaCache,
+    fast: FastMeta,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    req: [u8]
+) -> Vec<u8> needs { WalSink } {
+    let .Ok(q) = try decode_tx_commit_remote_shard_req(req) else { return [0u8] }
+    let .Some(route) = cache.catalog.find_shard(q.shard_id) else { return [0u8] }
+    let .Ok(.Some(sm)) = try live_local_writer(cache, rmeta, route) else { return [0u8] }
+    if (try row_replay_tx(ratm, rstripes, sm, fast, q.snap_lsn, q.tx_id, q.writes)) is .Err(_) { return [0u8] }
+    [1u8]
+}
+
+/// The writes of one pending transaction for one shard that share a fence.
+priv struct ReplayGroup {
+    route: ShardRoute,
+    fence: u64,
+    writes: Vec<TxWrite> = [],
+}
+
+priv fn replay_groups(cat: CatalogState, p: Pending2pcTx) -> Vec<ReplayGroup> fails { DbError } {
+    let out: Vec<ReplayGroup> = []
+    let slots: Map<(u64, u64), u64> = Map.new()
+    for i in 0..p.writes.len() {
+        let route = cat.locate(p.writes[i].key.view_of())?
+        let fence = p.fence(i)
+        let slot = (route.id.raw, fence)
+        if slots.lookup(slot) is .Some(s) {
+            out[s].writes.push(p.writes[i].clone())
+        } else {
+            slots.insert(slot, out.len())
+            out.push(ReplayGroup { route, fence, writes: [p.writes[i].clone()] })
+        }
+    }
+    out
+}
+
+priv fn replay_group(
+    cache: ConnMetaCache,
+    fast: FastMeta,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    tx_id: u64,
+    g: ReplayGroup
+)
+    needs { WalSink, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let fence: Option<Lsn> = if g.fence == tx_no_fence() { .None } else { .Some(Lsn { raw: g.fence }) }
+    if live_local_writer(cache, rmeta, g.route)? is .Some(sm) {
+        row_replay_tx(ratm, rstripes, sm, fast, fence, tx_id, g.writes)?
+        return
+    }
+    rpc_tx_replay(live_peer_addr(cache.catalog, g.route.primary)?, g.route.id, tx_id, fence, g.writes)?
+}
+
+/// Replays `pending` in order. Returns the writes that were not delivered, which a later call
+/// retries. Writes for other nodes wait unless `remote` is set. A shard that fails holds back
+/// every later write to it, so order is kept.
+pub fn live_replay_pending(
+    meta: std.sync.Mutex<LiveMeta>,
+    fast: FastMeta,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    pending: [Pending2pcTx],
+    remote: bool
+) -> Vec<Pending2pcTx>
+    needs { std.sys.Fs, WalSink, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let left: Vec<Pending2pcTx> = []
+    if pending.is_empty() { return left }
+    let cache = ConnMetaCache.empty()
+    cache.refresh_if_needed(fast, meta, rmeta)
+    let blocked: Set<u64> = Set.new()
+    for p in pending {
+        let rest = Pending2pcTx { tx_id: p.tx_id, writes: [] }
+        for g in replay_groups(cache.catalog, p)? {
+            let sid = g.route.id.raw
+            if !blocked.contains(sid) {
+                // A local shard that cannot take its writes would serve stale data, so that fails.
+                if g.route.primary == cache.node_id && !(cache.role is .ReadOnly) {
+                    replay_group(cache, fast, rmeta, ratm, rstripes, p.tx_id, g)?
+                    continue
+                }
+                if remote && (try replay_group(cache, fast, rmeta, ratm, rstripes, p.tx_id, g)) is .Ok(_) { continue }
+                let _ = blocked.insert(sid)
+            }
+            for w in g.writes {
+                rest.writes.push(w.clone())
+                rest.fences.push(g.fence)
+            }
+        }
+        if rest.writes.is_empty() {
+            log_2pc_done(cache.data_dir, p.tx_id)?
+        } else {
+            left.push(rest)
+        }
+    }
+    left
+}
+
+/// Delivers the recovered writes that other nodes own.
+pub fn live_retry_replay(
+    meta: std.sync.Mutex<LiveMeta>,
+    fast: FastMeta,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>
+) needs { std.sys.Fs, WalSink, PeerAuth, PeerPool } {
+    let pending = meta.with { m => m.pending_replay.clone() }
+    if pending.is_empty() { return }
+    if (try live_replay_pending(meta, fast, rmeta, ratm, rstripes, pending, true)) is .Ok(left) {
+        meta.with { mut m => m.pending_replay = left }
+    }
+}

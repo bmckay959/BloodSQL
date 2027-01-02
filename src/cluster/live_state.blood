@@ -1,0 +1,56 @@
+namespace bloodsql
+
+// The identity and routing state a live node keeps on disk. The Raft log alone is not enough
+// to recover it: the saved commit index can trail the catalog in use, a follower's split is
+// not in its own log, and an installed Raft snapshot leaves the log empty.
+
+pub struct LiveNodeState {
+    pub node_id: NodeId,
+    pub catalog: CatalogState,
+    pub schemas: Vec<TableSchema>,
+    /// Shards received from another node that `catalog` does not list yet.
+    pub received: Vec<ShardRoute> = [],
+}
+
+priv fn live_state_path(data_dir: str) -> str {
+    std.path.join(data_dir, "live_node.bin")
+}
+
+/// The received shards that `cat` has not caught up with.
+pub fn unlisted_shards(cat: CatalogState, received: [ShardRoute]) -> Vec<ShardRoute> {
+    [r.clone() for r in received if r.id.raw >= cat.next_shard_raw]
+}
+
+pub fn save_live_state(data_dir: str, st: LiveNodeState) needs { std.sys.Fs } fails { DbError } {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(st.node_id.raw)
+    encode_catalog_into(mut b, st.catalog)
+    encode_schemas_into(mut b, st.schemas)
+    let received = unlisted_shards(st.catalog, st.received)
+    b.push_u32_be(received.len().to_u32())
+    for r in received { encode_shard_route(mut b, r) }
+    write_sealed_file(live_state_path(data_dir), b.view_of())?
+}
+
+pub fn load_live_state(data_dir: str) -> Option<LiveNodeState> needs { std.sys.Fs } fails { DbError } {
+    let .Some(body) = read_sealed_file(live_state_path(data_dir))? else { return .None }
+    let r = std.bytes.Reader.new(body.view_of())
+    let node_id = NodeId { raw: rpc_u64(mut r)? }
+    let catalog = decode_catalog_from(mut r)?
+    let schemas = decode_schemas_from(mut r)?
+    let received: Vec<ShardRoute> = []
+    for _i in 0..rpc_u32(mut r)? { received.push(decode_shard_route(mut r)?) }
+    .Some(LiveNodeState { node_id, catalog, schemas, received })
+}
+
+/// Saves this node's current state. Call with `meta_lock` held so saves keep their order.
+pub fn LiveMeta.persist(mut m: LiveMeta) needs { std.sys.Fs } fails { DbError } {
+    if m.role is .ReadOnly { return }
+    m.received = unlisted_shards(m.catalog, m.received)
+    save_live_state(m.data_dir, LiveNodeState { node_id: m.node_id, catalog: m.catalog.clone(), schemas: m.schemas.clone(), received: m.received.clone() })?
+}
+
+/// Saves this node's state after a change that was already applied in memory.
+pub fn LiveMeta.persist_quietly(mut m: LiveMeta) needs { std.sys.Fs } {
+    let _ = try m.persist()
+}

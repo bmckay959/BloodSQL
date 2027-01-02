@@ -1,0 +1,312 @@
+namespace bloodsql
+
+// The two-phase commit log. `tx_2pc.wal` holds durable PREPARE, COMMIT and ABORT records.
+// `tx_2pc_done.wal` holds DONE records, which are written without a sync. Keeping them apart
+// means a DONE record torn by a crash cannot hide the commit decisions logged after it.
+//
+// A COMMIT record carries one fence per write: the LSN of that write's shard when the
+// transaction was validated. Validation proved the key had no newer version then, so a newer
+// version found during recovery is this transaction's write or a later one. Replay skips such
+// keys, which makes it safe to replay a transaction whose DONE record was lost.
+
+priv fn tx_tag_prepare() -> u8 { 1 }
+priv fn tx_tag_commit() -> u8 { 2 }
+priv fn tx_tag_abort() -> u8 { 3 }
+priv fn tx_tag_done() -> u8 { 4 }
+
+/// The fence of a write that replay always applies.
+pub fn tx_no_fence() -> u64 { std.u64.MAX }
+
+pub fn tx_fence_of(snap: Option<Lsn>) -> u64 {
+    match snap {
+        .Some(l) => l.raw,
+        .None => tx_no_fence(),
+    }
+}
+
+/// Whether replay should still apply a write whose key was last written at `latest`.
+pub fn tx_replay_needed(fence: u64, latest: Option<Lsn>) -> bool {
+    if fence == tx_no_fence() { return true }
+    match latest {
+        .Some(l) => l.raw <= fence,
+        .None => true,
+    }
+}
+
+pub fn tx_2pc_log_path(data_dir: str) -> str {
+    std.path.join(data_dir, "tx_2pc.wal")
+}
+
+pub fn tx_2pc_done_path(data_dir: str) -> str {
+    std.path.join(data_dir, "tx_2pc_done.wal")
+}
+
+priv fn append_2pc_bytes(data_dir: str, path: str, bytes: [u8], sync_mode: u8)
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    if (try WalSink.append_bytes(path, bytes, sync_mode)) is .Ok(_) { return }
+    std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
+    WalSink.append_bytes(path, bytes, sync_mode)?
+}
+
+priv fn push_2pc_frame(mut out: std.bytes.Bytes, payload: [u8]) {
+    out.push_u32_be(std.hash.crc32c(payload))
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(payload)
+}
+
+priv fn append_2pc_frame(data_dir: str, path: str, payload: [u8], sync_mode: u8)
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    let out = std.bytes.Bytes.with_capacity(8 + payload.len())
+    push_2pc_frame(mut out, payload)
+    append_2pc_bytes(data_dir, path, out.view_of(), sync_mode)?
+}
+
+priv fn tx_log_header(tag: u8, tx_id: u64, cap: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(9 + cap)
+    b.push_byte(tag)
+    b.push_u64_be(tx_id)
+    b
+}
+
+priv fn encode_2pc_prepare_payload(tx_id: u64, writes: [TxWrite]) -> Vec<u8> {
+    let b = tx_log_header(tx_tag_prepare(), tx_id, 4 + writes.len() * 64)
+    b.push_u32_be(writes.len().to_u32())
+    for w in writes {
+        push_str_lp(mut b, w.table)
+        push_bytes_lp(mut b, w.key.view_of())
+        push_flag(mut b, w.is_delete)
+        push_bytes_lp(mut b, w.val.view_of())
+        push_bytes_lp(mut b, w.owner.view_of())
+    }
+    b.into_vec()
+}
+
+/// Fences are stored as a table of distinct values followed by each write's index in it.
+priv fn encode_2pc_commit_payload(tx_id: u64, fences: [u64]) -> Vec<u8> {
+    let b = tx_log_header(tx_tag_commit(), tx_id, 8 + fences.len() * 4)
+    if fences.is_empty() { return b.into_vec() }
+    let table: Vec<u64> = []
+    let slots: Map<u64, u64> = Map.new()
+    let picks: Vec<u64> = Vec.with_capacity(fences.len())
+    for f in fences {
+        if slots.lookup(f) is .Some(i) {
+            picks.push(i)
+        } else {
+            slots.insert(f, table.len())
+            picks.push(table.len())
+            table.push(f)
+        }
+    }
+    b.push_u32_be(table.len().to_u32())
+    for f in table { b.push_u64_be(f) }
+    b.push_u32_be(picks.len().to_u32())
+    for i in picks { b.push_u32_be(i.to_u32()) }
+    b.into_vec()
+}
+
+priv fn decode_2pc_writes(mut r: std.bytes.Reader) -> Vec<TxWrite> fails { DbError } {
+    let n = rpc_u32(mut r)?
+    let ws: Vec<TxWrite> = []
+    for _i in 0..n {
+        let table = read_str_lp(mut r)?
+        let key = read_bytes_lp(mut r)?
+        let is_delete = rpc_flag(mut r)?
+        let val = read_bytes_lp(mut r)?
+        let owner = read_bytes_lp(mut r)?
+        ws.push(TxWrite { table, key, val, is_delete, owner })
+    }
+    ws
+}
+
+priv fn decode_2pc_fences(mut r: std.bytes.Reader) -> Vec<u64> fails { DbError } {
+    let out: Vec<u64> = []
+    if r.remaining() == 0 { return out }
+    let table: Vec<u64> = []
+    for _i in 0..rpc_u32(mut r)? { table.push(rpc_u64(mut r)?) }
+    for _i in 0..rpc_u32(mut r)? {
+        let i = rpc_u32(mut r)?
+        if i >= table.len() { fail .CorruptWal { at: 0 } }
+        out.push(table[i])
+    }
+    out
+}
+
+/// Phase 1: durably records `PREPARE(tx_id, writes)` in `tx_2pc.wal`.
+pub fn log_2pc_prepare(data_dir: str, tx_id: u64, writes: [TxWrite], sync_mode: u8)
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    append_2pc_frame(data_dir, tx_2pc_log_path(data_dir), encode_2pc_prepare_payload(tx_id, writes), sync_mode)?
+}
+
+/// Records `PREPARE` and `COMMIT` in one WAL append. `fences` holds one fence per write.
+pub fn log_2pc_prepare_and_commit(data_dir: str, tx_id: u64, writes: [TxWrite], sync_mode: u8, fences: Vec<u64> = [])
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    let p = encode_2pc_prepare_payload(tx_id, writes)
+    let c = encode_2pc_commit_payload(tx_id, fences)
+    let out = std.bytes.Bytes.with_capacity(16 + p.len() + c.len())
+    push_2pc_frame(mut out, p.view_of())
+    push_2pc_frame(mut out, c.view_of())
+    append_2pc_bytes(data_dir, tx_2pc_log_path(data_dir), out.view_of(), sync_mode)?
+}
+
+/// Phase 2: durably records `COMMIT(tx_id)` decision (point of no return).
+pub fn log_2pc_commit(data_dir: str, tx_id: u64, sync_mode: u8)
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    append_2pc_frame(data_dir, tx_2pc_log_path(data_dir), encode_2pc_commit_payload(tx_id, []), sync_mode)?
+}
+
+/// Records `ABORT(tx_id)` if Phase 1 fails before commit decision.
+pub fn log_2pc_abort(data_dir: str, tx_id: u64, sync_mode: u8)
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    append_2pc_frame(data_dir, tx_2pc_log_path(data_dir), tx_log_header(tx_tag_abort(), tx_id, 0).view_of(), sync_mode)?
+}
+
+/// Records `DONE(tx_id)` once every shard has applied the transaction. It needs no sync,
+/// because replaying a fenced transaction that was already applied changes nothing.
+pub fn log_2pc_done(data_dir: str, tx_id: u64)
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    append_2pc_frame(data_dir, tx_2pc_done_path(data_dir), tx_log_header(tx_tag_done(), tx_id, 0).view_of(), 0)?
+}
+
+pub struct Pending2pcTx {
+    pub tx_id: u64,
+    pub writes: Vec<TxWrite>,
+    /// One fence per write, or empty when the decision was logged without fences.
+    pub fences: Vec<u64> = [],
+}
+
+pub fn Pending2pcTx.fence(p: Pending2pcTx, i: u64) -> u64 {
+    if i < p.fences.len() { p.fences[i] } else { tx_no_fence() }
+}
+
+/// What the two-phase commit log holds at startup.
+pub struct TxLogState {
+    /// Committed transactions without a DONE record, in commit order.
+    pub pending: Vec<Pending2pcTx> = [],
+    /// The first transaction ID above every logged one.
+    pub next_id: u64 = 1,
+}
+
+priv fn TxLogState.note(mut st: TxLogState, tx_id: u64, mask: u64) {
+    let seq = tx_id & mask
+    if seq >= st.next_id { st.next_id = seq + 1 }
+}
+
+priv fn read_tx_log_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { DbError } {
+    let exists = std.sys.Fs.exists(path) catch { e => fail io_err(e) }
+    if !exists { return [] }
+    std.sys.Fs.read(path) catch { e => fail io_err(e) }
+}
+
+/// Reads the transaction IDs of the DONE log, stepping over records a crash tore.
+priv fn read_done_ids(data_dir: str) -> Set<u64> needs { std.sys.Fs } fails { DbError } {
+    let raw = read_tx_log_file(tx_2pc_done_path(data_dir))?
+    let v = raw.view_of()
+    let done: Set<u64> = Set.new()
+    let pos: u64 = 0
+    while pos + 17 <= v.len() {
+        let body = v[pos + 8..pos + 17]
+        if std.bytes.load_u32_be(v, pos + 4) == 9 && body[0] == tx_tag_done()
+            && std.hash.crc32c(body) == std.bytes.load_u32_be(v, pos)
+        {
+            let r = std.bytes.Reader.new(body[1..9])
+            let _ = done.insert(rpc_u64(mut r)?)
+            pos += 17
+        } else {
+            pos += 1
+        }
+    }
+    done
+}
+
+/// Reads the log. Transactions with PREPARE and COMMIT but no DONE are pending; those with only
+/// PREPARE, or with ABORT, are dropped. `mask` selects the counter bits of a transaction ID.
+pub fn read_2pc_log(data_dir: str, mask: u64 = std.u64.MAX) -> TxLogState needs { std.sys.Fs } fails { DbError } {
+    let finished = read_done_ids(data_dir)?
+    let st = TxLogState {}
+    for id in finished.items_view() { st.note(id, mask) }
+    let path = tx_2pc_log_path(data_dir)
+    let raw = read_tx_log_file(path)?
+    let r = std.bytes.Reader.new(raw.view_of())
+    let whole: u64 = 0
+    let prepared: Map<u64, Vec<TxWrite>> = Map.new()
+    let committed: Vec<Pending2pcTx> = []
+    while r.remaining() >= 8 {
+        let .Some(crc) = r.u32_be() else { break }
+        let .Some(len) = r.u32_be() else { break }
+        let .Some(payload) = r.take(len.to_u64()) else { break }
+        if std.hash.crc32c(payload) != crc { break }
+        let pr = std.bytes.Reader.new(payload)
+        let .Some(tag) = pr.u8() else { break }
+        let .Some(tx_id) = pr.u64_be() else { break }
+        whole = raw.len() - r.remaining()
+        st.note(tx_id, mask)
+        if tag == tx_tag_prepare() {
+            if (try decode_2pc_writes(mut pr)) is .Ok(ws) { prepared.insert(tx_id, ws) }
+        } else if tag == tx_tag_commit() {
+            let fences = decode_2pc_fences(mut pr)?
+            // A repeated group commit replay can log the same decision twice.
+            if prepared.remove(tx_id) is .Some(writes) { committed.push(Pending2pcTx { tx_id, writes, fences }) }
+        } else if tag == tx_tag_abort() {
+            let _ = finished.insert(tx_id)
+        }
+    }
+    if whole < raw.len() {
+        // Records appended after a torn one would be unreadable.
+        std.sys.Fs.write_atomic(path, raw.view_of()[0..whole]) catch { e => fail io_err(e) }
+    }
+    let seen: Set<u64> = Set.new()
+    for p in move committed {
+        if !finished.contains(p.tx_id) && seen.insert(p.tx_id) { st.pending.push(p) }
+    }
+    st
+}
+
+/// The committed transactions that still need replay.
+pub fn recover_committed_2pc_txs(data_dir: str) -> Vec<Pending2pcTx>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    read_2pc_log(data_dir)?.pending
+}
+
+test "2PC crash recovery: uncommitted PREPARE aborts, committed PREPARE+COMMIT replays, DONE skipped" {
+    provide { std.sys.MemFs, WalSink.Direct } {
+        let w1: Vec<TxWrite> = [TxWrite { table: "acct", key: std.bytes.of_str("t/acct/a/1"), val: std.bytes.of_str("100"), is_delete: false }]
+        let w2: Vec<TxWrite> = [
+            TxWrite { table: "acct", key: std.bytes.of_str("t/acct/a/1"), val: std.bytes.of_str("50"), is_delete: false },
+            TxWrite { table: "acct", key: std.bytes.of_str("t/acct/z/2"), val: std.bytes.of_str("150"), is_delete: false },
+        ]
+        let w3: Vec<TxWrite> = [TxWrite { table: "acct", key: std.bytes.of_str("t/acct/a/3"), val: std.bytes.of_str("999"), is_delete: false }]
+
+        // Tx 1: Prepare + Commit + Done (already finished)
+        log_2pc_prepare("tx_data", 1, w1, 0)?
+        log_2pc_commit("tx_data", 1, 0)?
+        log_2pc_done("tx_data", 1)?
+
+        // Tx 2: Prepare + Commit, CRASH before Done -> MUST replay!
+        log_2pc_prepare("tx_data", 2, w2, 0)?
+        log_2pc_commit("tx_data", 2, 0)?
+
+        // Tx 3: Prepare only, CRASH before Commit -> MUST abort (not returned)!
+        log_2pc_prepare("tx_data", 3, w3, 0)?
+
+        let pending = recover_committed_2pc_txs("tx_data")?
+        assert pending.len() == 1
+        assert pending[0].tx_id == 2
+        assert pending[0].writes.len() == 2
+    }
+}

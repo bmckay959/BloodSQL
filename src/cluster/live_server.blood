@@ -1273,6 +1273,7 @@ priv fn handle_live_peer_req(
                 if pkt.schemas.len() >= m.schemas.len() {
                     m.schemas = pkt.schemas
                 }
+                m.persist_quietly()
                 (m.node_id, m.role, m.data_dir.clone(), m.schemas.clone(), m.catalog.nodes.len() > 1)
             }
             if has_p { fast.has_peers.store(true, std.sync.Ordering.Release) }
@@ -1286,25 +1287,20 @@ priv fn handle_live_peer_req(
     if tag == rpc_tag_install_shard() {
         let dec = try decode_install_shard_req(req)
         let .Ok(pkt) = dec else { return ([0u8], false) }
-        let (self_id, data_dir, sync_mode) = meta_lock.with { mut m =>
-            if pkt.schemas.len() >= m.schemas.len() {
-                m.schemas = pkt.schemas
-            }
-            (m.node_id, m.data_dir.clone(), m.sync_mode)
+        let (self_id, data_dir, sync_mode) = meta_lock.with { m => (m.node_id, m.data_dir.clone(), m.sync_mode) }
+        let path = live_wal_path(data_dir, self_id, pkt.route.id)
+        if (try save_shard_base(path, pkt.route.start_key, pkt.route.end_key, pkt.route.epoch, pkt.lsn, pkt.entries)) is .Err(_) {
+            return ([0u8], false)
         }
-        row_install_from_snapshot(
-            rmeta,
-            ratm,
-            rstripes,
-            pkt.route.id,
-            pkt.route.start_key,
-            pkt.route.end_key,
-            pkt.route.epoch,
-            pkt.lsn,
-            live_wal_path(data_dir, self_id, pkt.route.id),
-            sync_mode,
-            pkt.entries,
-        )
+        let saved: Result<(), DbError> = meta_lock.with { mut m =>
+            if pkt.schemas.len() >= m.schemas.len() {
+                m.schemas = pkt.schemas.clone()
+            }
+            m.received.push(pkt.route.clone())
+            try m.persist()
+        }
+        if saved is .Err(_) { return ([0u8], false) }
+        row_install_from_snapshot(rmeta, ratm, rstripes, pkt.route.id, pkt.route.start_key, pkt.route.end_key, pkt.route.epoch, pkt.lsn, path, sync_mode, pkt.entries)
         FastMeta.bump(fast)
         return ([1u8], false)
     }
@@ -1437,6 +1433,11 @@ priv fn handle_live_peer_req(
         }
     }
 
+    if tag == rpc_tag_tx_replay() {
+        peer_cache.refresh_if_needed(fast, meta_lock, rmeta)
+        return (handle_live_replay_rpc(peer_cache, fast, rmeta, ratm, rstripes, req), false)
+    }
+
     if tag == rpc_tag_scan_kv_at() || tag == rpc_tag_get_kv_batch_at() || tag == rpc_tag_tx_prepare_batch() {
         peer_cache.refresh_if_needed(fast, meta_lock, rmeta)
         return (handle_live_tx_rpc(peer_cache, rmeta, ratm, rstripes, req), false)
@@ -1503,6 +1504,7 @@ priv fn handle_live_peer_req(
                 if new_schemas.len() >= m.schemas.len() {
                     m.schemas = new_schemas.clone()
                 }
+                m.persist_quietly()
             }
             (resp, m.data_dir.clone(), m.raft.clone(), app, m.node_id, m.role)
         }
@@ -1530,6 +1532,7 @@ priv fn handle_live_peer_req(
             if app is .Some((new_cat, new_schemas)) {
                 m.catalog = new_cat.clone()
                 m.schemas = new_schemas.clone()
+                m.persist_quietly()
             }
             (resp, m.data_dir.clone(), m.raft.clone(), app, m.node_id, m.role)
         }
@@ -2586,6 +2589,7 @@ priv fn live_wal_tailer(
     let disk_sec_ticks: u64 = 0
     let sync_ticks: u64 = 0
     let wal_hot = true
+    let caught_up = meta_lock.with { m => (m.role is .ReadOnly) || m.catalog.nodes.len() <= 1 }
 
     while !stop.load(std.sync.Ordering.Acquire) {
         let do_periodic_sync = (sync_ticks % 5) == 0
@@ -2609,6 +2613,10 @@ priv fn live_wal_tailer(
                     }
                 }
             }
+        }
+        if do_periodic_sync {
+            if !caught_up { caught_up = live_catch_up(meta_lock, fast, ratm) }
+            live_retry_replay(meta_lock, fast, rmeta, ratm, rstripes)
         }
         let (self_id, role, seed_opt, data_dir, cat) = meta_lock.with { m =>
             (m.node_id, m.role, m.seed_addr, m.data_dir.clone(), m.catalog.clone())
@@ -2665,19 +2673,12 @@ priv fn live_wal_tailer(
                         if !row_has_shard(rmeta, r.id) {
                             let snap_res = try peer_get_snapshot(paddr, r.id)
                             if snap_res is .Ok(snap) {
-                                row_install_from_snapshot(
-                                    rmeta,
-                                    ratm,
-                                    rstripes,
-                                    r.id,
-                                    r.start_key,
-                                    r.end_key,
-                                    snap.epoch,
-                                    snap.lsn,
-                                    live_wal_path(data_dir, self_id, r.id),
-                                    fast.sync_mode.load(std.sync.Ordering.Acquire).to_u8(),
-                                    snap.entries,
-                                )
+                                let path = live_wal_path(data_dir, self_id, r.id)
+                                let durable = !(role is .PrimaryCapable)
+                                    || (try save_shard_base(path, r.start_key, r.end_key, snap.epoch, snap.lsn, snap.entries)) is .Ok(_)
+                                if !durable { continue }
+                                let smode = fast.sync_mode.load(std.sync.Ordering.Acquire).to_u8()
+                                row_install_from_snapshot(rmeta, ratm, rstripes, r.id, r.start_key, r.end_key, snap.epoch, snap.lsn, path, smode, snap.entries)
                                 FastMeta.bump(fast)
                                 pulled_total += 1
                             }

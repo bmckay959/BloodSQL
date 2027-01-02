@@ -213,7 +213,7 @@ pub fn live_commit_2pc(
             live_prepare_shard(cache, rmeta, rstripes, g, snaps.lookup(g.route.id), tx_id)?
             prepared += 1
         }
-        log_2pc_prepare_and_commit(cache.data_dir, tx_id, writes, sync_mode)?
+        log_2pc_prepare_and_commit(cache.data_dir, tx_id, writes, sync_mode, live_tx_fences(cache, ratm, groups, snaps, writes)?)?
     }
     if res is .Err(e) {
         for i in 0..prepared { live_unprepare_shard(cache, rstripes, groups[i], tx_id) }

@@ -1,0 +1,24 @@
+namespace bloodsql
+
+// Small metadata files written atomically as `[crc32c][len][body]`.
+
+pub fn write_sealed_file(path: str, body: [u8]) needs { std.sys.Fs } fails { DbError } {
+    let out = std.bytes.Bytes.with_capacity(8 + body.len())
+    out.push_u32_be(std.hash.crc32c(body))
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(body)
+    std.sys.Fs.write_atomic(path, out.view_of()) catch { e => fail io_err(e) }
+}
+
+/// The body of the file at `path`, or `.None` when there is no such file.
+pub fn read_sealed_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { DbError } {
+    let exists = std.sys.Fs.exists(path) catch { e => fail io_err(e) }
+    if !exists { return .None }
+    let raw = std.sys.Fs.read(path) catch { e => fail io_err(e) }
+    if raw.len() < 8 { fail .CorruptWal { at: 0 } }
+    let len = std.bytes.load_u32_be(raw.view_of(), 4).to_u64()
+    if raw.len() != 8 + len { fail .CorruptWal { at: 4 } }
+    let body = raw.view_of()[8..raw.len()]
+    if std.hash.crc32c(body) != std.bytes.load_u32_be(raw.view_of(), 0) { fail .CorruptWal { at: 0 } }
+    .Some(body.to_vec())
+}

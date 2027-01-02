@@ -1,0 +1,425 @@
+namespace bloodsql
+
+// Restart and crash recovery of a live node, with and without split shards.
+
+priv fn rec_boot(dir: str) -> LiveNode
+    needs { std.sys.Fs, std.sys.Net, WalSink, ObjectStore, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let n = LiveNode.boot(dir, "127.0.0.1:7991", .None, NodeRole.PrimaryCapable)?
+    row_set_sync_all(n.ratm, 0)
+    n.fast.sync_mode.store(0, std.sync.Ordering.Release)
+    n
+}
+
+priv fn rec_run(n: LiveNode, mut tx: TxSession, script: [str])
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    for sql in script {
+        if sql.starts_with("SPLIT") {
+            let _ = exec_live_split_sql(n.meta, n.fast, n.c0, n.c1, n.c2, n.c3, n.rmeta, n.ratm, n.rstripes, sql)?
+        } else {
+            let _ = live_exec(n, mut tx, sql)?
+        }
+    }
+}
+
+priv fn rec_expect(n: LiveNode, sql: str, want: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let tx = TxSession.idle()
+    let res = live_exec(n, mut tx, sql)?
+    if !(res is .Rows { .. }) { fail .MalformedSql { msg: "$sql returned no rows" } }
+    tx_index_check(sql, res, want)?
+}
+
+priv fn rec_all() -> str { "SELECT id, bal FROM acct ORDER BY id" }
+
+/// Fails unless exactly the catalog's shards are open and each holds only its own keys.
+priv fn rec_check_layout(n: LiveNode) needs { PeerAuth, PeerPool } fails { DbError } {
+    let cat = live_cache(n).catalog
+    let open = n.rmeta.with { l => l.clone() }
+    if open.len() != cat.shards.len() { fail .MalformedSql { msg: "${open.len()} shards open, catalog has ${cat.shards.len()}" } }
+    for r in cat.shards {
+        let .Some(sm) = row_get_meta(n.rmeta, r.id) else { fail .ShardNotFound { shard_id: r.id.raw } }
+        if sm.start_key != r.start_key || sm.end_key != r.end_key { fail .MalformedSql { msg: "shard ${r.id.raw} has the wrong bounds" } }
+    }
+    live_check_entries(n, live_schema(n)?)?
+}
+
+/// Writes rows before and after `layout`, restarts twice, and checks that all of them survive.
+priv fn rec_restart_case(dir: str, layout: [str], shards: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let tx = TxSession.idle()
+    let before = CatalogState.single_node("", 0)
+    {
+        let n = rec_boot(dir)?
+        defer { LiveNode.close(move n) }
+        live_setup(n, false)?
+        rec_run(n, mut tx, [
+            "CREATE TABLE other (id BIGINT, tenant TEXT) SHARD BY tenant",
+            "INSERT INTO acct VALUES (1, 'a', 10, 'x'), (2, 'p', 20, 'x'), (3, 'z', 30, 'x'), (4, 'z', 40, 'x')",
+            "INSERT INTO other VALUES (1, 'a'), (2, 'z')",
+        ])?
+        rec_run(n, mut tx, layout)?
+        before = live_cache(n).catalog
+        if before.shards.len() != shards { fail .MalformedSql { msg: "expected $shards shards" } }
+        rec_run(n, mut tx, [
+            "UPDATE acct SET bal = 11 WHERE tenant = 'a' AND id = 1",
+            "DELETE FROM acct WHERE tenant = 'z' AND id = 4",
+            "BEGIN",
+            "UPDATE acct SET bal = 21 WHERE tenant = 'p' AND id = 2",
+            "INSERT INTO acct VALUES (5, 'z', 50, 'y')",
+            "COMMIT",
+        ])?
+    }
+    let want = "1|11 2|21 3|30 5|50"
+    for _round in 0..2u64 {
+        let n = rec_boot(dir)?
+        defer { LiveNode.close(move n) }
+        if live_cache(n).catalog != before { fail .MalformedSql { msg: "catalog changed across restart" } }
+        rec_check_layout(n)?
+        rec_expect(n, rec_all(), want)?
+        rec_expect(n, "SELECT bal FROM acct WHERE tenant = 'z' AND id = 3", "30")?
+        rec_expect(n, "SELECT id FROM acct WHERE bal = 21", "2")?
+        rec_expect(n, "SELECT id FROM other ORDER BY id", "1 2")?
+        // Writes after the restart land in the reopened shards and survive the next one.
+        rec_run(n, mut tx, ["INSERT INTO acct VALUES (6, 'a', 60, 'w'), (7, 'z', 70, 'w')"])?
+        rec_expect(n, "SELECT id FROM acct WHERE bal >= 60 ORDER BY id", "6 7")?
+        rec_run(n, mut tx, ["DELETE FROM acct WHERE tenant = 'a' AND id = 6", "DELETE FROM acct WHERE tenant = 'z' AND id = 7"])?
+    }
+    // A shard reopened from disk can be split again.
+    {
+        let n = rec_boot(dir)?
+        defer { LiveNode.close(move n) }
+        rec_run(n, mut tx, ["SPLIT TABLE acct AT 'x' TO node1"])?
+    }
+    let n = rec_boot(dir)?
+    defer { LiveNode.close(move n) }
+    if live_cache(n).catalog.shards.len() != shards + 1 { fail .MalformedSql { msg: "split after restart was lost" } }
+    rec_check_layout(n)?
+    rec_expect(n, rec_all(), want)?
+}
+
+test "recovery: rows survive a restart without splits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Direct, ObjectStore.Disabled, PeerAuth.Open, PeerPool.Direct } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodsql_rec_one_")?
+        defer { let _ = try tmp.close() }
+        rec_restart_case(std.path.join(tmp.path(), "n"), [], 1)?
+    }
+}
+
+test "recovery: rows and shards survive a restart after SPLIT TABLE" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Direct, ObjectStore.Disabled, PeerAuth.Open, PeerPool.Direct } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodsql_rec_split_")?
+        defer { let _ = try tmp.close() }
+        rec_restart_case(std.path.join(tmp.path(), "n"), ["SPLIT TABLE acct AT 'm' TO node1"], 2)?
+    }
+}
+
+test "recovery: rows and shards survive a restart after PRESPLIT TABLE" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Direct, ObjectStore.Disabled, PeerAuth.Open, PeerPool.Direct } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodsql_rec_pre_")?
+        defer { let _ = try tmp.close() }
+        rec_restart_case(std.path.join(tmp.path(), "n"), ["PRESPLIT TABLE acct AT ('m', 't')"], 3)?
+    }
+}
+
+priv fn rec_transfer() -> Vec<str> {
+    [
+        "BEGIN",
+        "UPDATE acct SET bal = 500 WHERE tenant = 'a' AND id = 1",
+        "UPDATE acct SET bal = 600 WHERE tenant = 'z' AND id = 2",
+        "DELETE FROM acct WHERE tenant = 'z' AND id = 3",
+        "INSERT INTO acct VALUES (4, 'z', 700, 'y')",
+    ]
+}
+
+/// Crashes a cross-shard commit after `keep` WAL appends and checks that recovery finishes it.
+priv fn rec_crash_case(dir: str, layout: str, keep: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let tx = TxSession.idle()
+    {
+        let n = rec_boot(dir)?
+        defer { LiveNode.close(move n) }
+        live_setup(n, false)?
+        rec_run(n, mut tx, ["INSERT INTO acct VALUES (1, 'a', 100, 'x'), (2, 'z', 200, 'x'), (3, 'z', 300, 'x')", layout.clone()])?
+        rec_run(n, mut tx, rec_transfer())?
+        provide { WalSink.CrashAfter("$dir/crash", keep) } { rec_run(n, mut tx, ["COMMIT"])? }
+    }
+    if recover_committed_2pc_txs(dir)?.len() != 1 { fail .MalformedSql { msg: "expected one pending transaction" } }
+    for _round in 0..2u64 {
+        let n = rec_boot(dir)?
+        defer { LiveNode.close(move n) }
+        rec_check_layout(n)?
+        rec_expect(n, rec_all(), "1|500 2|600 4|700")?
+        rec_expect(n, "SELECT id FROM acct WHERE bal >= 500 ORDER BY id", "1 2 4")?
+        if !recover_committed_2pc_txs(dir)?.is_empty() { fail .MalformedSql { msg: "transaction still pending" } }
+    }
+    // Nothing was replayed into the retired first shard.
+    let old = load_live_shard(live_wal_path(dir, NodeId { raw: 1 }, ShardId { raw: 0 }), 1)?
+    for e in old.entries {
+        if e.deleted { fail .MalformedSql { msg: "replay wrote into the retired shard" } }
+    }
+}
+
+test "recovery: a crashed two-phase commit replays into the shards that own its keys" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Direct, ObjectStore.Disabled, PeerAuth.Open, PeerPool.Direct } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodsql_rec_2pc_")?
+        defer { let _ = try tmp.close() }
+        // Only the decision reached disk, or the decision and the first shard.
+        rec_crash_case(std.path.join(tmp.path(), "a"), "SPLIT TABLE acct AT 'm' TO node1", 1)?
+        rec_crash_case(std.path.join(tmp.path(), "b"), "PRESPLIT TABLE acct AT ('m', 't')", 2)?
+    }
+}
+
+test "recovery: a two-phase commit logged for an unsplit table replays" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Direct, ObjectStore.Disabled, PeerAuth.Open, PeerPool.Direct } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodsql_rec_flat_")?
+        defer { let _ = try tmp.close() }
+        let dir = std.path.join(tmp.path(), "n")
+        let tx = TxSession.idle()
+        {
+            let n = rec_boot(dir)?
+            defer { LiveNode.close(move n) }
+            live_setup(n, false)?
+            rec_run(n, mut tx, ["INSERT INTO acct VALUES (1, 'a', 100, 'x'), (2, 'z', 200, 'x'), (3, 'z', 300, 'x')"])?
+            rec_run(n, mut tx, rec_transfer())?
+            // Commits on one shard skip the log, so record the decision directly.
+            let fences = catalog_fences(live_cache(n).catalog, tx.writes, tx.snapshot_lsns)?
+            log_2pc_prepare_and_commit(dir, tx.tx_id, tx.writes, 0, fences)?
+            tx.reset()
+        }
+        let n = rec_boot(dir)?
+        defer { LiveNode.close(move n) }
+        rec_check_layout(n)?
+        rec_expect(n, rec_all(), "1|500 2|600 4|700")?
+    }
+}
+
+test "recovery: transaction IDs continue after a restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Direct, ObjectStore.Disabled, PeerAuth.Open, PeerPool.Direct } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodsql_rec_ids_")?
+        defer { let _ = try tmp.close() }
+        let dir = std.path.join(tmp.path(), "n")
+        let tx = TxSession.idle()
+        let used: u64 = 0
+        {
+            let n = rec_boot(dir)?
+            defer { LiveNode.close(move n) }
+            live_setup(n, true)?
+            rec_run(n, mut tx, ["BEGIN", "INSERT INTO acct VALUES (1, 'a', 100, 'x'), (2, 'z', 200, 'x'), (3, 'z', 300, 'x')"])?
+            used = tx.tx_id
+            rec_run(n, mut tx, ["COMMIT"])?
+        }
+        {
+            let n = rec_boot(dir)?
+            defer { LiveNode.close(move n) }
+            rec_run(n, mut tx, rec_transfer())?
+            assert tx.tx_id > used
+            provide { WalSink.CrashAfter("$dir/crash", 1) } { rec_run(n, mut tx, ["COMMIT"])? }
+        }
+        let n = rec_boot(dir)?
+        defer { LiveNode.close(move n) }
+        rec_expect(n, rec_all(), "1|500 2|600 4|700")?
+    }
+}
+
+test "recovery: a lost DONE record does not replay over newer writes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Direct, ObjectStore.Disabled, PeerAuth.Open, PeerPool.Direct } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodsql_rec_done_")?
+        defer { let _ = try tmp.close() }
+        for resplit in [false, true] {
+            let dir = std.path.join(tmp.path(), "n$resplit")
+            let tx = TxSession.idle()
+            {
+                let n = rec_boot(dir)?
+                defer { LiveNode.close(move n) }
+                live_setup(n, true)?
+                rec_run(n, mut tx, ["INSERT INTO acct VALUES (1, 'a', 100, 'x'), (2, 'z', 200, 'x'), (3, 'z', 300, 'x')"])?
+                rec_run(n, mut tx, rec_transfer())?
+                provide { WalSink.LoseDone } { rec_run(n, mut tx, ["COMMIT"])? }
+                rec_run(n, mut tx, [
+                    "UPDATE acct SET bal = 900 WHERE tenant = 'a' AND id = 1",
+                    "INSERT INTO acct VALUES (3, 'z', 350, 'q')",
+                    "DELETE FROM acct WHERE tenant = 'z' AND id = 4",
+                ])?
+                // The fences still hold after the shard splits and its tombstones move to a base.
+                if resplit { rec_run(n, mut tx, ["SPLIT TABLE acct AT 't' TO node1"])? }
+            }
+            assert recover_committed_2pc_txs(dir)?.len() == 1
+            let n = rec_boot(dir)?
+            defer { LiveNode.close(move n) }
+            rec_check_layout(n)?
+            rec_expect(n, rec_all(), "1|900 2|600 3|350")?
+        }
+    }
+}
+
+/// Serves a node until it is shut down. Its ports close with it, so peers see it as down.
+priv fn rec_serve(dir: str, port: u16, seed: Option<std.sys.SocketAddr>, ready: std.sync.Channel<bool>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth, PeerPool }
+{
+    let res: Result<(), DbError> = try {
+        let blood = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { e => fail io_err(e) }
+        defer { std.sys.Net.close_quiet(move blood) }
+        let peer = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {}) catch { e => fail io_err(e) }
+        defer { std.sys.Net.close_quiet(move peer) }
+        let n = LiveNode.boot(dir, "127.0.0.1:$port", seed, NodeRole.PrimaryCapable)?
+        let _ = ready.send(true)
+        serve_live_node(blood, peer, move n, 1)
+    }
+    if res is .Err(_) { let _ = ready.send(false) }
+}
+
+priv fn rec_free_port() -> u16 needs { std.sys.Net } fails { DbError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { e => fail io_err(e) }
+    defer { std.sys.Net.close_quiet(move l) }
+    std.sys.Net.local_port(l) catch { e => fail io_err(e) }
+}
+
+/// Logs a committed transaction on `n` that sets `bal` on both rows, without applying it.
+priv fn rec_log_only(n: LiveNode, dir: str, bal: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let tx = TxSession.idle()
+    rec_run(n, mut tx, ["BEGIN", "UPDATE acct SET bal = $bal WHERE tenant = 'a' AND id = 1", "UPDATE acct SET bal = $bal WHERE tenant = 'z' AND id = 2"])?
+    let fences = catalog_fences(live_cache(n).catalog, tx.writes, tx.snapshot_lsns)?
+    log_2pc_prepare_and_commit(dir, tx.tx_id, tx.writes, 0, fences)?
+}
+
+priv fn rec_remote_rows(addr: std.sys.SocketAddr, sid: u64) -> u64 needs { PeerAuth, PeerPool } fails { DbError } {
+    remote_scan([(addr, ShardId { raw: sid })], encode_table_prefix("acct"))?.len()
+}
+
+test "recovery: a joined node resumes its shards and receives replayed writes" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        WalSink.Direct,
+        ObjectStore.Disabled,
+        PeerAuth.Open,
+        PeerPool.Direct,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodsql_rec_nodes_")?
+        defer { let _ = try tmp.close() }
+        let d1 = std.path.join(tmp.path(), "n1")
+        let d2 = std.path.join(tmp.path(), "n2")
+        let p1 = rec_free_port()?
+        let p2 = rec_free_port()?
+        let ready = std.sync.Channel.new<bool>(1)
+        defer { std.sync.Channel.release(move ready) }
+        let a1 = std.sys.SocketAddr.localhost(p1)
+        let a2 = std.sys.SocketAddr.localhost(p2)
+        let seed: Option<std.sys.SocketAddr> = .Some(a1)
+
+        scope {
+            let s1 = fork { rec_serve(d1, p1, .None, ready) }
+            defer {
+                let _ = try peer_shutdown(a1)
+                std.tasks.Task.join_ok(move s1)
+            }
+            assert ready.recv()?
+            for sql in tx_index_setup() { assert peer_exec_sql(a1, sql)?.ok }
+            assert peer_exec_sql(a1, "INSERT INTO acct VALUES (1, 'a', 100, 'x'), (2, 'z', 200, 'x')")?.ok
+            let s2 = fork { rec_serve(d2, p2, seed, ready) }
+            defer {
+                let _ = try peer_shutdown(a2)
+                std.tasks.Task.join_ok(move s2)
+            }
+            assert ready.recv()?
+            assert peer_exec_sql(a1, "SPLIT TABLE acct AT 'm' TO node2")?.ok
+            assert peer_exec_sql(a1, "INSERT INTO acct VALUES (3, 'z', 300, 'x')")?.ok
+        }
+
+        // Node 2 comes back as node 2 with the rows it received and the ones written since.
+        {
+            let n2 = LiveNode.boot(d2, "127.0.0.1:$p2", seed, NodeRole.PrimaryCapable)?
+            defer { LiveNode.close(move n2) }
+            assert live_cache(n2).node_id.raw == 2
+            assert live_cache(n2).catalog.nodes.len() == 2
+            rec_expect(n2, "SELECT id, bal FROM acct WHERE tenant = 'z' ORDER BY id", "2|200 3|300")?
+        }
+
+        // Node 1 logs a decision that spans both nodes, then crashes before applying it.
+        scope {
+            let s2 = fork { rec_serve(d2, p2, seed, ready) }
+            defer {
+                let _ = try peer_shutdown(a2)
+                std.tasks.Task.join_ok(move s2)
+            }
+            assert ready.recv()?
+            assert rec_remote_rows(a2, 2)? == 2
+            let n1 = LiveNode.boot(d1, "127.0.0.1:$p1", .None, NodeRole.PrimaryCapable)?
+            defer { LiveNode.close(move n1) }
+            rec_log_only(n1, d1, 500)?
+        }
+        let logged = recover_committed_2pc_txs(d1)?
+        assert logged.len() == 1
+
+        // While node 2 is away, node 1 applies its own part and keeps the rest.
+        {
+            let n1 = LiveNode.boot(d1, "127.0.0.1:$p1", .None, NodeRole.PrimaryCapable)?
+            defer { LiveNode.close(move n1) }
+            rec_expect(n1, "SELECT bal FROM acct WHERE tenant = 'a' AND id = 1", "500")?
+            assert n1.meta.with { m => m.pending_replay.len() } == 1
+            assert !live_catch_up(n1.meta, n1.fast, n1.ratm)
+            live_retry_replay(n1.meta, n1.fast, n1.rmeta, n1.ratm, n1.rstripes)
+            assert n1.meta.with { m => m.pending_replay.len() } == 1
+            assert recover_committed_2pc_txs(d1)?.len() == 1
+        }
+
+        scope {
+            let s2 = fork { rec_serve(d2, p2, seed, ready) }
+            defer {
+                let _ = try peer_shutdown(a2)
+                std.tasks.Task.join_ok(move s2)
+            }
+            assert ready.recv()?
+            assert rec_remote_rows(a2, 2)? == 2
+            {
+                let n1 = LiveNode.boot(d1, "127.0.0.1:$p1", .None, NodeRole.PrimaryCapable)?
+                defer { LiveNode.close(move n1) }
+                // Boot never waits on a peer; the background retry delivers the rest.
+                assert n1.meta.with { m => m.pending_replay.len() } == 1
+                assert live_catch_up(n1.meta, n1.fast, n1.ratm)
+                live_retry_replay(n1.meta, n1.fast, n1.rmeta, n1.ratm, n1.rstripes)
+                assert n1.meta.with { m => m.pending_replay.is_empty() }
+                assert recover_committed_2pc_txs(d1)?.is_empty()
+                rec_expect(n1, "SELECT bal FROM acct WHERE tenant = 'z' AND id = 2", "500")?
+                // Node 1 is not serving here, so apply the newer write directly.
+                let tx = TxSession.idle()
+                rec_run(n1, mut tx, ["BEGIN", "UPDATE acct SET bal = 800 WHERE tenant = 'z' AND id = 2"])?
+                let cache = live_cache(n1)
+                let _ = live_apply_writes(cache, n1.fast, n1.rmeta, n1.ratm, n1.rstripes, tx.writes)?
+            }
+            // Replaying again after a newer write on node 2 leaves that write alone.
+            let empty: Vec<u8> = []
+            std.sys.Fs.write(tx_2pc_done_path(d1), empty)?
+            let n1 = LiveNode.boot(d1, "127.0.0.1:$p1", .None, NodeRole.PrimaryCapable)?
+            defer { LiveNode.close(move n1) }
+            rec_expect(n1, "SELECT bal FROM acct WHERE tenant = 'z' AND id = 2", "800")?
+            rec_expect(n1, "SELECT id FROM acct WHERE bal = 800", "2")?
+            // A deferred copy of the same decision is just as harmless.
+            std.sys.Fs.write(tx_2pc_done_path(d1), empty)?
+            n1.meta.with { mut m => m.pending_replay = logged.clone() }
+            live_retry_replay(n1.meta, n1.fast, n1.rmeta, n1.ratm, n1.rstripes)
+            assert n1.meta.with { m => m.pending_replay.is_empty() }
+            assert recover_committed_2pc_txs(d1)?.is_empty()
+            rec_expect(n1, "SELECT bal FROM acct WHERE tenant = 'z' AND id = 2", "800")?
+        }
+    }
+}

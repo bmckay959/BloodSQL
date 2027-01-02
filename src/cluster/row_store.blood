@@ -1748,7 +1748,7 @@ pub fn row_split_shard(
     left_wal: str,
     sync_mode: u8
 ) -> LiveSplitInfo
-    needs { WalSink }
+    needs { std.sys.Fs, WalSink }
     fails { DbError }
 {
     let .Some(sm) = row_get_meta(rmeta, sid) else {
@@ -1788,6 +1788,7 @@ pub fn row_split_shard(
     let snap = row_get_snapshot(rmeta, ratm, rstripes, sid) ?? SnapshotPacket { epoch: next_epoch, lsn: split_lsn, entries: [] }
     let old_start = sm.start_key.clone()
     let old_end = sm.end_key.clone()
+    save_shard_base(left_wal, old_start, mid_key, next_epoch, split_lsn, snap.entries)?
     row_remove_shard(rmeta, rstripes, sid)
     row_install_from_snapshot(
         rmeta,

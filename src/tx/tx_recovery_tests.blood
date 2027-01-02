@@ -1,0 +1,140 @@
+namespace bloodsql
+
+// Restart and crash recovery of two-phase transactions in the embedded and `--shards` engines.
+
+/// Keeps the first `keep` WAL appends and drops the rest, like a crash at that point. `log`
+/// counts the appends seen.
+pub layer WalSink.CrashAfter(log: str, keep: u64): WalSink needs { WalSink, std.sys.Fs } {
+    fn append_bytes(path: str, data: [u8], sync_mode: u8) fails { DbError } {
+        let seen = wal_appends(log)
+        WalSink.append_bytes(log, [1u8], 0)?
+        if seen < keep { WalSink.append_bytes(path, data, sync_mode)? }
+    }
+}
+
+/// Loses every DONE record, as a power failure may.
+pub layer WalSink.LoseDone: WalSink needs { WalSink } {
+    fn append_bytes(path: str, data: [u8], sync_mode: u8) fails { DbError } {
+        if path.ends_with("tx_2pc_done.wal") { return }
+        WalSink.append_bytes(path, data, sync_mode)?
+    }
+}
+
+priv fn recovery_write(key: str) -> TxWrite {
+    TxWrite.put("t", std.bytes.of_str(key), std.bytes.of_str("v"))
+}
+
+test "the transaction log keeps fences, skips reused IDs and survives a torn DONE record" {
+    provide { std.sys.MemFs, WalSink.Direct } {
+        let ws = [recovery_write("a"), recovery_write("b"), recovery_write("c")]
+        assert read_2pc_log("log")?.next_id == 1
+        log_2pc_prepare_and_commit("log", 7, ws, 1, [3, 9, 3])?
+        log_2pc_abort("log", 12, 1)?
+        let st = read_2pc_log("log")?
+        assert st.next_id == 13
+        assert st.pending.len() == 1 && st.pending[0].fences == [3u64, 9, 3]
+
+        // A torn DONE record hides neither the decisions nor the DONE records after it.
+        log_2pc_prepare_and_commit("log", 13, ws, 1)?
+        log_2pc_prepare_and_commit("log", 14, ws, 1)?
+        log_2pc_done("log", 13)?
+        WalSink.append_bytes(tx_2pc_done_path("log"), [0u8, 1, 2, 3, 4], 0)?
+        log_2pc_done("log", 14)?
+        let pending = recover_committed_2pc_txs("log")?
+        assert pending.len() == 1 && pending[0].tx_id == 7
+
+        // A torn decision is cut off, so the decisions logged after it stay readable.
+        log_2pc_prepare_and_commit("torn", 1, ws, 1)?
+        WalSink.append_bytes(tx_2pc_log_path("torn"), [0u8, 1, 2, 3, 0, 0, 0, 40, 9], 0)?
+        assert read_2pc_log("torn")?.next_id == 2
+        log_2pc_prepare_and_commit("torn", 2, ws, 1)?
+        assert recover_committed_2pc_txs("torn")?.len() == 2
+
+        // Live IDs carry the node in their high bits.
+        log_2pc_abort("live", (5u64 << 40) | 20, 1)?
+        assert read_2pc_log("live", live_tx_seq_mask())?.next_id == 21
+    }
+}
+
+priv fn embedded_run(mut db: BloodSql, script: [str]) needs { std.sys.Fs, WalSink, ObjectStore } fails { DbError } {
+    for sql in script { let _ = db.exec(sql, 1000)? }
+}
+
+test "embedded recovery resumes transaction IDs and never replays over newer writes" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Disabled } {
+        let create = "CREATE TABLE acct (id BIGINT, tenant TEXT, bal BIGINT, tag TEXT) SHARD BY tenant"
+        let db = BloodSql.single_node("emb_rec", "127.0.0.1:7990", 1000)?
+        embedded_run(mut db, [create.clone(), "BEGIN", "INSERT INTO acct VALUES (1, 'a', 10, 'x')", "COMMIT"])?
+        let first = db.next_tx_id
+
+        let again = BloodSql.single_node("emb_rec", "127.0.0.1:7990", 1000)?
+        assert again.next_tx_id == first
+        assert again.recover_2pc(1000)? == 0
+        embedded_run(mut again, [create.clone(), "BEGIN", "UPDATE acct SET bal = 20 WHERE tenant = 'a' AND id = 1"])?
+        provide { WalSink.CrashAfter("emb_crash", 1) } { embedded_run(mut again, ["COMMIT"])? }
+
+        let third = BloodSql.single_node("emb_rec", "127.0.0.1:7990", 1000)?
+        assert third.recover_2pc(1000)? == 1
+        embedded_run(mut third, [create.clone()])?
+        let sql = "SELECT bal FROM acct"
+        tx_index_check(sql, third.exec(sql, 1000)?, "20")?
+
+        embedded_run(mut third, ["BEGIN", "UPDATE acct SET bal = 30 WHERE tenant = 'a' AND id = 1"])?
+        provide { WalSink.LoseDone } { embedded_run(mut third, ["COMMIT"])? }
+        embedded_run(mut third, ["UPDATE acct SET bal = 40 WHERE tenant = 'a' AND id = 1"])?
+        let fourth = BloodSql.single_node("emb_rec", "127.0.0.1:7990", 1000)?
+        assert fourth.recover_2pc(1000)? == 1
+        embedded_run(mut fourth, [create.clone()])?
+        tx_index_check(sql, fourth.exec(sql, 1000)?, "40")?
+    }
+}
+
+priv fn par_run(n: ParallelNode, mut tx: TxSession, script: [str])
+    needs { std.sys.Fs, std.tasks.Tasks, WalSink, ObjectStore }
+    fails { DbError }
+{
+    for sql in script { let _ = par_exec(n, mut tx, sql)? }
+}
+
+test "parallel server recovery resumes transaction IDs and never replays over newer writes" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, WalSink.Direct, ObjectStore.Disabled } {
+        let a = TxSession.idle()
+        let b = TxSession.idle()
+        let used: u64 = 0
+        {
+            let n = ParallelNode.open("par_ids", 4)?
+            defer { ParallelNode.close(move n) }
+            par_run(n, mut a, tx_index_setup())?
+            par_run(n, mut a, ["BEGIN", "INSERT INTO acct VALUES (1, 'a', 10, 'x'), (2, 'z', 20, 'x')"])?
+            par_run(n, mut b, ["BEGIN"])?
+            // Concurrent connections get distinct IDs.
+            assert a.tx_id != b.tx_id
+            used = a.tx_id
+            par_run(n, mut b, ["ROLLBACK"])?
+            par_run(n, mut a, ["COMMIT"])?
+        }
+        {
+            let n = ParallelNode.open("par_ids", 4)?
+            defer { ParallelNode.close(move n) }
+            par_run(n, mut a, ["BEGIN", "UPDATE acct SET bal = 11 WHERE tenant = 'a' AND id = 1"])?
+            assert a.tx_id > used
+            provide { WalSink.CrashAfter("par_crash", 1) } { par_run(n, mut a, ["COMMIT"])? }
+        }
+        let sql = "SELECT bal FROM acct ORDER BY id"
+        {
+            let n = ParallelNode.open("par_ids", 4)?
+            defer { ParallelNode.close(move n) }
+            tx_index_check(sql, par_exec(n, mut a, sql)?, "11 20")?
+            par_check_entries(n, par_schema(n)?)?
+            par_run(n, mut a, ["BEGIN", "UPDATE acct SET bal = 12 WHERE tenant = 'a' AND id = 1", "DELETE FROM acct WHERE tenant = 'z' AND id = 2"])?
+            provide { WalSink.LoseDone } { par_run(n, mut a, ["COMMIT"])? }
+            par_run(n, mut a, ["UPDATE acct SET bal = 13 WHERE tenant = 'a' AND id = 1", "INSERT INTO acct VALUES (2, 'z', 21, 'y')"])?
+            assert recover_committed_2pc_txs("par_ids")?.len() == 1
+        }
+        let n = ParallelNode.open("par_ids", 4)?
+        defer { ParallelNode.close(move n) }
+        tx_index_check(sql, par_exec(n, mut a, sql)?, "13 21")?
+        par_check_entries(n, par_schema(n)?)?
+        assert recover_committed_2pc_txs("par_ids")?.is_empty()
+    }
+}
