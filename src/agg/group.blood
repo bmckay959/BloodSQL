@@ -132,3 +132,29 @@ pub fn Groups.finish(g: Groups) -> Vec<bloodsql.value.Row> fails { Error } {
     }
     out
 }
+
+/// Empty state for each call, to fill and pass to `merge_group`.
+pub fn Groups.empty_states(g: Groups) -> Vec<Accumulator> { g.templates.clone() }
+
+/// Folds one group's partial state into `g`. `key` and `states` follow the layout of `g`.
+pub fn Groups.merge_group(mut g: Groups, key: [bloodsql.value.Value], states: [Accumulator]) fails { Error } {
+    let n = g.templates.len()
+    if key.len() != g.key_types.len() || states.len() != n {
+        fail mismatch("cannot merge a group with a different shape")
+    }
+    for i in 0..n {
+        if !same_aggregate(g.templates[i], states[i]) {
+            fail mismatch("cannot merge a group with different calls")
+        }
+    }
+    let slot: u64 = 0
+    if key.len() > 0 {
+        let coerced: Vec<bloodsql.value.Value> = Vec.with_capacity(key.len())
+        for i in 0..key.len() { coerced.push(coerce(key[i], g.key_types[i], g.sem)?) }
+        slot = match g.index.index_of_slice_opt(coerced) {
+            .Some(s) => s,
+            .None => open_group(mut g, coerced),
+        }
+    }
+    for i in 0..n { g.states[slot * n + i].merge(states[i])? }
+}

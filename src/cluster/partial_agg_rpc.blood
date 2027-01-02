@@ -1,0 +1,62 @@
+namespace bloodsql
+
+// Partial aggregate state exchanged between nodes.
+
+priv const PARTIAL_AGG_SKIP: u8 = 0
+priv const PARTIAL_AGG_OK: u8 = 1
+priv const PARTIAL_AGG_FAILED: u8 = 2
+
+/// What a peer answered to a partial aggregate request.
+pub enum PartialAggReply {
+    /// The peer does not hold the table.
+    Skipped,
+    Groups(agg.Groups),
+    Failed(str),
+}
+
+/// The reply for a peer's result. A missing table is skipped, as in a plain scan.
+pub fn encode_partial_agg_reply(res: Result<agg.Groups, DbError>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    match res {
+        .Ok(g) => {
+            b.push_byte(PARTIAL_AGG_OK)
+            g.encode_into(mut b)
+        },
+        .Err(.TableNotFound { .. }) => b.push_byte(PARTIAL_AGG_SKIP),
+        .Err(e) => {
+            b.push_byte(PARTIAL_AGG_FAILED)
+            b.push_str("$e")
+        },
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_partial_agg_reply(raw: [u8]) -> PartialAggReply fails { DbError } {
+    if raw.is_empty() { fail .Agg(.Malformed { at: 0, message: "empty partial aggregate reply" }) }
+    let body = raw[1..]
+    if raw[0] == PARTIAL_AGG_SKIP { return .Skipped }
+    if raw[0] == PARTIAL_AGG_OK { return .Groups(lift_agg(try agg.Groups.decode(body, sql_semantics()))?) }
+    if raw[0] == PARTIAL_AGG_FAILED {
+        return .Failed(std.bytes.to_str(body) ?? "partial aggregate failed on a peer")
+    }
+    fail .Agg(.Malformed { at: 0, message: "unknown partial aggregate reply" })
+}
+
+/// Computes this node's share of a grouped query for a coordinator.
+pub fn serve_partial_agg(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    sc: TableSchema,
+    filters: str,
+    query: AggQuery,
+    include_soft_deletes: bool,
+) -> agg.Groups
+    needs { std.sys.Fs, ObjectStore, std.tasks.Tasks }
+    fails { DbError }
+{
+    let plan = AggPlan.for_table(sc, query)?
+    let scan = RowFilter.bind(filters, sc.cols)?.col_scan(sc)
+    col_stripes_partial_groups(c0, c1, c2, c3, plan, scan, include_soft_deletes)?
+}

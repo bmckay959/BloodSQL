@@ -68,3 +68,18 @@ test "partial groups merge" {
     assert (try g.merge(groups_of([], [0], [])?)) is .Err(.Mismatch(_))
     assert (try g.merge(groups_of([], [0], [call(.Sum, 2), call(.Sum, 2), call(.Sum, 2)])?)) is .Err(.Mismatch(_))
 }
+
+test "single groups merge" {
+    let g = groups_of(table(sales_cols(), "a,1,10")?, [0], [call(.Sum, 2)])?
+    let states = g.empty_states()
+    states[0].add(int(5))?
+    g.merge_group([txt("a")], states)?
+    g.merge_group([txt("b")], states)?
+    assert show_rows(g.finish()?) == "a,15;b,5"
+    assert (try g.merge_group([], states)) is .Err(.Mismatch(_))
+    assert (try g.merge_group([txt("a")], [])) is .Err(.Mismatch(_))
+    assert (try g.merge_group([txt("a")], [Accumulator.new(.Max, I64, STRICT)?])) is .Err(.Mismatch(_))
+    let all = groups_of([], [], [call(.Sum, 2)])?
+    all.merge_group([], states)?
+    assert show_rows(all.finish()?) == "5"
+}

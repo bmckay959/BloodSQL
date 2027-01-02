@@ -28,6 +28,8 @@ priv enum Ast {
     /// One-based parameter number.
     Param(u64),
     Col(Vec<Ident>),
+    /// A column already resolved to its index.
+    Slot(u64),
     Neg(Ast),
     Plus(Ast),
     Not(Ast),
@@ -52,7 +54,7 @@ priv enum Ast {
 priv fn max_param(ast: Ast) -> u64 {
     match ast {
         .Param(n) => n,
-        .Null | .Bool(_) | .Num(_) | .Str(_) | .Col(_) => 0,
+        .Null | .Bool(_) | .Num(_) | .Str(_) | .Col(_) | .Slot(_) => 0,
         .Neg(a) | .Plus(a) | .Not(a) | .IsNull { arg: a, .. } | .IsBool { arg: a, .. } | .Cast { arg: a, .. } => max_param(a),
         .And(xs) | .Or(xs) | .Call { args: xs, .. } => max_param_all(xs),
         .Concat(a, b) | .Arith { left: a, right: b, .. } | .Cmp { left: a, right: b, .. }

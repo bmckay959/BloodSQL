@@ -155,8 +155,8 @@ priv fn local_explain_tier_rows_inner(
         .Select { table, filters, include_soft_deletes, .. } => {
             push_local_explain_tier_row(mut out, node_lbl, schemas, c0, c1, c2, c3, table, filters, false, include_soft_deletes)
         }
-        .SelectAgg { table, filters, group_by, having, include_soft_deletes, .. } => {
-            let chk_zm = group_by.is_none() && having.is_none()
+        .SelectAgg { table, filters, query, include_soft_deletes } => {
+            let chk_zm = query.group_by.is_empty() && query.having.is_none()
             push_local_explain_tier_row(mut out, node_lbl, schemas, c0, c1, c2, c3, table, filters, chk_zm, include_soft_deletes)
         }
         .SelectJoin { left_table, right_table, .. } => {
@@ -1448,14 +1448,11 @@ priv fn handle_live_peer_req(
         let .Ok(sql_raw) = s_res else { return ([0u8], false) }
         let st_res = try parse_sql(sql_raw)
         let .Ok(stmt) = st_res else { return ([0u8], false) }
-        if stmt is .SelectAgg { table, aggs, filters, group_by, include_soft_deletes, .. } {
+        if stmt is .SelectAgg { table, filters, query, include_soft_deletes } {
             let sc_opt = meta_lock.with { m => find_live_schema(m.schemas, table) }
             let .Some(sc) = sc_opt else { return ([0u8], false) }
-            let .Ok(filters) = (try col_command_filters(sc, filters)) else { return ([0u8], false) }
-            let pa_res = try col_stripes_exec_partial_agg_parallel_opts(c0, c1, c2, c3, table, aggs, filters, group_by, include_soft_deletes)
-            if pa_res is .Ok(pa) {
-                return (encode_partial_agg_result(pa), false)
-            }
+            let res = try serve_partial_agg(c0, c1, c2, c3, sc, filters, query, include_soft_deletes)
+            return (encode_partial_agg_reply(res), false)
         }
         return ([0u8], false)
     }

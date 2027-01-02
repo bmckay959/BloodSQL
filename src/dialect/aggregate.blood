@@ -1,0 +1,9 @@
+namespace bloodsql.dialect
+
+/// Whether `MIN` and `MAX` accept values of `ty`. Postgres has neither for `boolean`, `uuid`,
+/// or `jsonb`.
+pub fn Dialect.has_min_max(d: Dialect, ty: bloodsql.value.SqlType) -> bool {
+    match d {
+        .Blood => !(ty is .Bool | .Uuid | .Json),
+    }
+}

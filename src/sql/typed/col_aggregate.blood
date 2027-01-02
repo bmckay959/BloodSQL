@@ -1,0 +1,194 @@
+namespace bloodsql
+
+// Grouped aggregation over columnar tables. This is the only place aggregates touch columnar
+// storage.
+
+/// The same aggregation in the terms of the integer aggregate engine.
+priv struct IntAggPushdown {
+    aggs: Vec<AggExpr> = [],
+    group_by: Option<str> = .None,
+    key_type: value.SqlType = .Text,
+}
+
+priv fn is_stored_int(tbl: ColumnTable, plan: AggPlan, i: u64) -> bool {
+    plan.inputs[i].ty is .Int(_) && tbl.col_types[i] is .Int64
+}
+
+priv fn int_agg_pushdown(tbl: ColumnTable, plan: AggPlan, scan: ColScan) -> Option<IntAggPushdown> {
+    if scan.recheck.is_some() || !plan.extra.is_empty() || plan.group_by.len() > 1 { return .None }
+    if tbl.columns.len() != plan.inputs.len() { return .None }
+    let out: IntAggPushdown = IntAggPushdown {}
+    if plan.group_by.len() == 1 {
+        let k = plan.group_by[0]
+        let ty = plan.inputs[k].ty
+        let stored_int = tbl.col_types[k] is .Int64
+        if stored_int != (ty is .Int(_)) || !text_equality_holds(ty) { return .None }
+        out.group_by = .Some(tbl.columns[k].clone())
+        out.key_type = ty
+    }
+    for c in plan.calls {
+        if c.func is .CountAll {
+            out.aggs.push(AggExpr { kind: .CountAll, col: "", label: "" })
+            continue
+        }
+        if !is_stored_int(tbl, plan, c.input) { return .None }
+        let kind: AggKind = match c.func {
+            .CountAll => .CountAll,
+            // Every integer aggregate carries the count of non-NULL values.
+            .Count | .Sum => .Sum,
+            .Min => .Min,
+            .Max => .Max,
+            .Avg => .Avg,
+            .CountDistinct => return .None,
+        }
+        out.aggs.push(AggExpr { kind, col: tbl.columns[c.input].clone(), label: "" })
+    }
+    .Some(out)
+}
+
+priv fn feed_int_stats(mut a: agg.Accumulator, s: AggAccum) fails { DbError } {
+    if s.count == 0 { return }
+    let f = a.func()
+    if f.is_count() {
+        lift_agg(try a.add_count(s.count))?
+    } else if (f is .Sum | .Avg) && !s.sum.fits_i64() {
+        lift_agg(try a.add_wide_sum(s.count, s.sum.carry, s.sum.low))?
+    } else {
+        let summary = agg.Summary { count: s.count, nulls: 0, sum: .Int(s.sum.low), min: .Int(s.min_v), max: .Int(s.max_v) }
+        lift_agg(try a.add_summary(summary))?
+    }
+}
+
+priv fn groups_from_int_stats(plan: AggPlan, push: IntAggPushdown, stats: PartialAggResult) -> agg.Groups fails { DbError } {
+    let groups = plan.new_groups()?
+    let empty = groups.empty_states()
+    for g in stats.groups {
+        let states = empty.clone()
+        for i in 0..states.len() { feed_int_stats(mut states[i], g.accs[i])? }
+        let key: Vec<value.Value> = if push.group_by.is_some() { [cell_value(g.key, push.key_type)?] } else { [] }
+        lift_agg(try groups.merge_group(key, states))?
+    }
+    groups
+}
+
+/// The input columns `plan` reads.
+priv fn agg_read_columns(plan: AggPlan) -> Vec<u64> {
+    let width = plan.inputs.len() - plan.extra.len()
+    let out: Vec<u64> = []
+    for k in plan.group_by { if k < width { out.push(k) } }
+    for c in plan.calls {
+        if !(c.func is .CountAll) && c.input < width { out.push(c.input) }
+    }
+    for e in plan.extra {
+        for i in e.referenced_columns() { out.push(i) }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+priv fn stream_col_rows(
+    mut tbl: ColumnTable,
+    plan: AggPlan,
+    scan: ColScan,
+    include_soft_deletes: bool,
+    read: [u64],
+    mut groups: agg.Groups,
+)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let width = plan.inputs.len() - plan.extra.len()
+    let row = value.Row { values: Vec.filled(width, value.Value.Null) }
+    for r in tbl.select_rows_opts(scan.filters, .None, include_soft_deletes, scan.recheck)? {
+        for i in read {
+            row.values[i] = if i < r.values.len() { cell_value(r.values[i], plan.inputs[i].ty)? } else { .Null }
+        }
+        plan.add_row(mut groups, row)?
+    }
+}
+
+priv const STREAM_CHUNK_ROWS: u64 = 65536
+
+/// Feeds scanned rows to `plan`, a few parts at a time when parts can be read independently.
+priv fn stream_col_groups(mut tbl: ColumnTable, plan: AggPlan, scan: ColScan, include_soft_deletes: bool) -> agg.Groups
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let groups = plan.new_groups()?
+    let read = agg_read_columns(plan)
+    let total: u64 = 0
+    for part in tbl.parts { total += part.total_rows() }
+    let whole = total <= STREAM_CHUNK_ROWS || tbl.config.promote_on_read
+        || (!include_soft_deletes && tbl.has_dirty_dedup_parts())
+    if whole {
+        stream_col_rows(mut tbl, plan, scan, include_soft_deletes, read, mut groups)?
+        return groups
+    }
+    let n = tbl.parts.len()
+    let lo: u64 = 0
+    while true {
+        let hi = lo
+        let size: u64 = 0
+        while hi < n && size < STREAM_CHUNK_ROWS {
+            size += tbl.parts[hi].total_rows()
+            hi += 1
+        }
+        let chunk = slice_column_table_parts(tbl, lo, hi, hi == n)
+        chunk.access_seq = tbl.access_seq
+        stream_col_rows(mut chunk, plan, scan, include_soft_deletes, read, mut groups)?
+        tbl.access_seq = chunk.access_seq
+        for i in lo..hi { tbl.parts[i].last_used_seq = chunk.parts[i - lo].last_used_seq }
+        if hi == n { break }
+        lo = hi
+    }
+    groups
+}
+
+/// Partial aggregate state for the rows of `tbl` that `scan` selects.
+pub fn ColumnTable.col_partial_groups(mut tbl: ColumnTable, plan: AggPlan, scan: ColScan, include_soft_deletes: bool) -> agg.Groups
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if int_agg_pushdown(tbl, plan, scan) is .Some(push) {
+        let stats = tbl.exec_partial_aggregate_opts(push.aggs, scan.filters, push.group_by, include_soft_deletes)?
+        return groups_from_int_stats(plan, push, stats)?
+    }
+    stream_col_groups(mut tbl, plan, scan, include_soft_deletes)?
+}
+
+/// `col_partial_groups` over a snapshot of the table `plan` reads, using several cores.
+pub fn col_stripes_partial_groups(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    plan: AggPlan,
+    scan: ColScan,
+    include_soft_deletes: bool,
+) -> agg.Groups
+    needs { std.sys.Fs, ObjectStore, std.tasks.Tasks }
+    fails { DbError }
+{
+    let want = std.text.ascii_lower_str(plan.table)
+    let slot = col_stripe_slot(plan.table)
+    let snap_opt = if slot == 0 {
+        stripe_take_snapshot_pinned(c0, want)
+    } else if slot == 1 {
+        stripe_take_snapshot_pinned(c1, want)
+    } else if slot == 2 {
+        stripe_take_snapshot_pinned(c2, want)
+    } else {
+        stripe_take_snapshot_pinned(c3, want)
+    }
+    let .Some((snap, rgen)) = snap_opt else { fail .TableNotFound { name: plan.table.clone() } }
+    defer { col_stripes_release_reader(c0, c1, c2, c3, want, slot, rgen) }
+    let groups = if int_agg_pushdown(snap, plan, scan) is .Some(push) {
+        let stats = snap.exec_partial_aggregate_parallel_opts(push.aggs, scan.filters, push.group_by, include_soft_deletes)?
+        groups_from_int_stats(plan, push, stats)?
+    } else {
+        stream_col_groups(mut snap, plan, scan, include_soft_deletes)?
+    }
+    col_stripes_sync_read_touches(c0, c1, c2, c3, want, slot, snap)
+    groups
+}

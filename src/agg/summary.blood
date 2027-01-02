@@ -47,3 +47,16 @@ priv fn summary_value(a: Accumulator, v: bloodsql.value.Value, what: str, ty: bl
     if v.is_null() { fail .InvalidSummary("${a.func.name()} needs the summary's $what") }
     coerce(v, ty, a.sem)?
 }
+
+/// Adds `count` integers whose total is `carry * 2^64 + low`, for totals beyond 64 bits.
+pub fn Accumulator.add_wide_sum(mut a: Accumulator, count: u64, carry: i64, low: i64) fails { Error } {
+    if !(a.func is .Sum | .Avg) || !(a.input is .Int(_)) {
+        fail .InvalidSummary("${a.func.name()}(${a.input}) cannot use a wide integer sum")
+    }
+    if count == 0 { return }
+    let next = grown_count(a.count, count)?
+    let total = ExactSum { magnitude: wide_of(0, carry.unsigned_abs()), negative: carry < 0 }
+    exact_combine(mut total, exact_of_int(low), false)?
+    exact_combine(mut a.exact, total, false)?
+    a.count = next
+}

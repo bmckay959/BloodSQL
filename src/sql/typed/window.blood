@@ -1,126 +1,50 @@
 namespace bloodsql
 
-// Evaluates window inputs with typed expressions and runs the text-based window engine on them.
+// `SELECT` queries with window functions.
 
-/// How one input is handed to the window engine.
-@derive(Copy, Eq)
-priv enum WinFeed {
-    /// Text that is equal for equal values and sorts in value order.
-    Key,
-    /// Text the engine reads as an integer.
-    Number,
-    /// Client text, returned unchanged.
-    Cell,
+/// Whether `text` contains a window call.
+pub fn has_window_over(text: str) -> bool { expr.has_window(text) }
+
+/// Whether any select item contains a window call.
+pub fn has_any_window_proj(proj: [str]) -> bool {
+    for p in proj {
+        if has_window_over(p) { return true }
+    }
+    false
 }
 
-priv fn win_feed_column(e: expr.Expr, rows: [value.Row], feed: WinFeed) -> Vec<str> fails { DbError } {
-    let ty = e.result_type()
-    let out: Vec<str> = Vec.with_capacity(rows.len())
-    for r in rows {
-        let v = eval_bound(e, r.values)?
-        out.push(match feed {
-            _ if v.is_null() => sql_null_sentinel(),
-            .Key => codec.key_component(v),
-            .Number => v.to_text() ?? "",
-            .Cell => cell_text(v, ty),
-        })
-    }
-    out
-}
-
-priv struct BoundWindow {
-    spec: WindowSpec,
-    partition: Vec<expr.Expr>,
-    order: Vec<expr.Expr>,
-    arg: Option<expr.Expr>,
-    fallback: Option<expr.Expr>,
-    ty: value.SqlType,
-}
-
-priv fn bind_window(move spec: WindowSpec, cols: [value.Column]) -> BoundWindow fails { DbError } {
-    let partition: Vec<expr.Expr> = []
-    for p in spec.partition_by { partition.push(bind_col_or_expr(p, cols)?) }
-    let order: Vec<expr.Expr> = []
-    for i in 0..spec.order_by.len() {
-        let (o, desc) = spec.order_by[i]
-        let term = lift_expr(try expr.parse_order_term(o))?
-        order.push(bind_col_or_expr(term.expr, cols)?)
-        spec.order_by[i] = (term.expr, desc || term.order.direction is .Desc)
-    }
-    let arg: Option<expr.Expr> = if spec.arg_expr.is_empty() { .None } else { .Some(bind_col_or_expr(spec.arg_expr, cols)?) }
-    let arg_ty = match arg {
-        .Some(a) => a.result_type(),
-        .None => value.SqlType.INT64,
-    }
-    let fallback: Option<expr.Expr> = match spec.default_expr {
-        .Some(d) => .Some(bind_sql(d, cols, .Assign(arg_ty))?),
-        .None => .None,
-    }
-    let ty = match spec.fn_kind {
-        .Lag | .Lead | .FirstValue | .LastValue | .Min | .Max => arg_ty,
-        .Avg => agg_result_type(.Avg),
-        _ => value.SqlType.INT64,
-    }
-    BoundWindow { spec, partition, order, arg, fallback, ty }
-}
-
-priv fn run_window(w: BoundWindow, rows: [value.Row]) -> Vec<value.Value> fails { DbError } {
-    let inputs = WindowInputs {}
-    for p in w.partition { inputs.partition.push(win_feed_column(p, rows, .Key)?) }
-    for o in w.order {
-        inputs.order.push(win_feed_column(o, rows, .Key)?)
-    }
-    let feed: WinFeed = match w.spec.fn_kind {
-        .Sum | .Avg | .Count => .Number,
-        .Min | .Max => .Key,
-        _ => .Cell,
-    }
-    inputs.arg_int = feed is .Number
-    if w.arg is .Some(a) { inputs.arg = win_feed_column(a, rows, feed)? }
-    if w.fallback is .Some(d) { inputs.fallback = .Some(win_feed_column(d, rows, .Cell)?) }
-    let cells = eval_window_column(w.spec, rows.len(), inputs)?
-    let out: Vec<value.Value> = Vec.with_capacity(cells.len())
-    for c in cells {
-        if feed is .Key && !is_sql_null(c) {
-            out.push(lift_codec(try codec.decode_key_component(c, w.ty))?)
-        } else {
-            out.push(cell_value(c, w.ty)?)
+/// Adds `calls` and returns the index of the window each one reads. With `reuse`, a call equal
+/// to an earlier one reads that one's result.
+priv fn add_row_windows(mut st: WindowStage, mut shapes: Vec<WindowShape>, calls: [expr.WindowCall], cols: [value.Column], prefix: str, reuse: bool = false) -> Vec<u64> fails { DbError } {
+    let ids: Vec<u64> = []
+    for call in calls {
+        let operands = window_operands(call)?
+        let bound: Vec<expr.Expr> = []
+        let keys: Vec<expr.Shape> = []
+        for o in operands {
+            let target = window_operand_target(call, operands, bound)
+            bound.push(if target is .Any { bind_col_or_expr(o, cols)? } else { bind_sql(o, cols, target)? })
+            keys.push(expr_shape(o, cols)?)
         }
+        let shape = window_shape(call, keys)?
+        let at = if reuse { first_window(shapes, shape) } else { shapes.len() }
+        ids.push(at)
+        if at < shapes.len() { continue }
+        add_window(mut st, call, bound, window_name(prefix, at))?
+        shapes.push(shape)
     }
-    out
+    ids
 }
 
-/// Replaces each window call in `body` with a column appended to `scope` and `rows`.
-priv fn extract_windows(body: str, cols: [value.Column], mut scope: Vec<value.Column>, mut rows: Vec<value.Row>) -> str fails { DbError } {
-    let cur = own_text(body)
-    while find_first_over_clause(cur) is .Some((over_start, lparen, rparen)) {
-        let (fn_start, fn_name, args_raw) = locate_preceding_window_call(cur, over_start)?
-        let w = bind_window(parse_window_spec(fn_name, args_raw, cur[lparen + 1..rparen])?, cols)?
-        let results = run_window(w, rows)?
-        let name = "__win_${scope.len()}"
-        scope.push(value.Column { name: name.clone(), ty: w.ty })
-        let i: u64 = 0
-        for v in move results {
-            rows[i].values.push(v)
-            i += 1
-        }
-        cur = "${cur[..fn_start]}$name${cur[rparen + 1..]}"
+/// `term` rewritten as the position of the select item that computes the same thing, if any.
+priv fn distinct_window_term(term: str, items: [ProjItem], scope: [value.Column]) -> str fails { DbError } {
+    if output_position(term, items, true)?.is_some() { return own_text(term) }
+    let _ = bind_col_or_expr(term, scope)?
+    let want = expr_shape(term, scope)?
+    for i in 0..items.len() {
+        if expr_shape(items[i].text, scope)? == want { return "${i + 1}" }
     }
-    cur
-}
-
-/// Splits off `AS alias` or a bare alias after the closing parenthesis.
-priv fn split_window_alias(raw: str) -> (str, Option<str>) {
-    let (body, alias) = split_expr_alias(raw)
-    if alias.is_some() { return (body, alias) }
-    let cut: Option<u64> = try body.rfind(")")
-    if cut is .Some(c) && c + 1 < body.len() {
-        let tail = body[c + 1..].trim()
-        if !tail.is_empty() && (is_plain_col_expr(tail) || tail.starts_with("\"")) && !std.text.eq_ignore_ascii_case(tail, "end") {
-            return (own_text(body[..c + 1]), .Some(own_text(tail)))
-        }
-    }
-    (body, .None)
+    own_text(term)
 }
 
 priv fn select_with_windows(
@@ -132,23 +56,52 @@ priv fn select_with_windows(
     offset: u64,
     limit: Option<u64>,
 ) -> Relation fails { DbError } {
-    let scope = cols.to_vec()
-    let items: Vec<ProjItem> = []
+    let st = WindowStage { cols: cols.to_vec() }
+    let parsed: Vec<Option<expr.Item>> = []
+    let labels: Vec<str> = []
+    let prefix = window_prefix(cols, proj, order_by)
+    let shapes: Vec<WindowShape> = []
     for raw in proj {
-        let (body, alias) = split_window_alias(raw)
-        if !has_window_over(body) {
-            items.push(bind_proj_item(raw, cols)?)
-            continue
+        if has_window_over(raw) {
+            let (item, split) = split_window_item(raw, prefix, st.windows.len())?
+            let _ = add_row_windows(mut st, mut shapes, split.calls, cols, prefix)?
+            labels.push(item.alias.clone() ?? written_expr(raw, item, split))
+            parsed.push(.Some(item))
+        } else {
+            labels.push("")
+            parsed.push(.None)
         }
-        let rewritten = extract_windows(body, cols, mut scope, mut rows)?
-        let source = bind_col_or_expr(rewritten, scope)?
-        let ty = source.result_type()
-        let aliased = alias.is_some()
-        let name = match alias {
-            .Some(a) => unquote_ident(a),
-            .None => body.clone(),
-        }
-        items.push(ProjItem { source, col: value.Column { name, ty }, aliased, text: body })
     }
-    run_projection(scope, move rows, items, false, distinct, order_by, offset, limit)?
+    let terms: Vec<expr.OrderTerm> = []
+    for t in order_by {
+        if has_window_over(t.expr) {
+            let split = lift_expr(try expr.split_windows(t.expr, prefix, st.windows.len()))?
+            let ids = add_row_windows(mut st, mut shapes, split.calls, cols, prefix, true)?
+            terms.push(expr.OrderTerm { expr: split.renamed(prefix, ids), order: t.order })
+        } else {
+            terms.push(t.clone())
+        }
+    }
+    let scope = window_scope(st)?
+    let items: Vec<ProjItem> = []
+    for i in 0..proj.len() {
+        match parsed[i] {
+            .Some(item) => {
+                let source = bind_sql(item.expr, scope)?
+                let ty = source.result_type()
+                items.push(ProjItem {
+                    source,
+                    col: value.Column { name: labels[i].clone(), ty },
+                    aliased: item.alias.is_some(),
+                    text: item.expr.clone(),
+                })
+            },
+            .None => items.push(bind_proj_item(proj[i], cols)?),
+        }
+    }
+    if distinct {
+        for i in 0..terms.len() { terms[i].expr = distinct_window_term(terms[i].expr, items, scope)? }
+    }
+    run_windows(st, mut rows)?
+    run_projection(scope, move rows, items, false, distinct, terms, offset, limit)?
 }

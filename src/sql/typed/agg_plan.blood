@@ -1,0 +1,215 @@
+namespace bloodsql
+
+// Binds the clauses of a grouped query.
+
+/// `name` as an expression that reads exactly that column.
+priv fn quote_ident(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+/// Expression text for `raw`, which may be a stored name the expression parser cannot read.
+priv fn agg_text(raw: str, cols: [value.Column]) -> str {
+    if plain_col_index(cols, raw).is_some() { quote_ident(raw) } else { own_text(raw) }
+}
+
+priv struct AggItem {
+    text: str,
+    alias: Option<str>,
+    label: str,
+    handle: u64 = 0,
+}
+
+priv struct PendingWindow {
+    call: expr.WindowCall,
+    operands: Vec<str>,
+    handles: Vec<u64>,
+    shape: WindowShape,
+}
+
+@derive(Copy)
+priv enum OrderSource { Output(u64), Handle(u64) }
+
+/// Replaces window calls in `text` and collects their operands. With `reuse`, a call equal to
+/// an earlier one reads that one's result.
+priv fn collect_windows(mut g: expr.Grouping, mut pending: Vec<PendingWindow>, prefix: str, text: str, reuse: bool = false) -> str fails { DbError } {
+    if !has_window_over(text) { return own_text(text) }
+    let split = lift_expr(try expr.split_windows(text, prefix, pending.len()))?
+    let ids: Vec<u64> = []
+    for call in split.calls {
+        let operands = window_operands(call)?
+        let handles: Vec<u64> = []
+        for o in operands { handles.push(lift_expr(try g.collect(o))?) }
+        let shape = window_shape(call, [g.shape(h) for h in handles])?
+        let at = if reuse { first_window([w.shape.clone() for w in pending], shape) } else { pending.len() }
+        ids.push(at)
+        if at < pending.len() { continue }
+        g.add_later(window_name(prefix, at))
+        pending.push(PendingWindow { call: call.clone(), operands, handles, shape })
+    }
+    split.renamed(prefix, ids)
+}
+
+priv fn parse_agg_item(raw: str, cols: [value.Column], prefix: str, first_window: u64) -> AggItem fails { DbError } {
+    if plain_col_index(cols, raw).is_some() {
+        return AggItem { text: quote_ident(raw), alias: .None, label: own_text(raw) }
+    }
+    if has_window_over(raw) {
+        let (item, split) = split_window_item(raw, prefix, first_window)?
+        let label = item.alias.clone() ?? written_expr(raw, item, split)
+        return AggItem { text: item.expr, alias: item.alias, label }
+    }
+    let item = lift_expr(try expr.parse_item(raw))?
+    let label = item.alias.clone() ?? item.expr.clone()
+    if item.alias.is_none() && expr.is_column_ref(item.expr) {
+        let found: Option<u64> = try expr.find_column(cols, item.expr)
+        if found is .Some(i) { label = cols[i].name.clone() }
+    }
+    AggItem { text: item.expr, alias: item.alias, label }
+}
+
+priv fn agg_input(mut p: AggPlan, e: expr.Expr) -> u64 {
+    if e.column_index() is .Some(i) { return i }
+    p.inputs.push(value.Column { name: "", ty: e.result_type() })
+    p.extra.push(e.clone())
+    p.inputs.len() - 1
+}
+
+/// The output an `ORDER BY` term names by position or alias.
+priv fn agg_order_output(term: str, items: [AggItem], aliases: [expr.Alias], owners: [u64]) -> Option<u64> fails { DbError } {
+    if has_window_over(term) { return .None }
+    if lift_expr(try expr.output_ordinal(term, items.len(), "ORDER BY"))? is .Some(i) { return .Some(i) }
+    if expr.find_alias(term, aliases) is .Some(a) { return .Some(owners[a]) }
+    .None
+}
+
+priv fn plan_aggregate(name: str, cols: [value.Column], q: AggQuery, unique: Option<u64>) -> AggPlan fails { DbError } {
+    let g = expr.Grouping.new(cols, sql_semantics(), bind_options(), unique)
+    let items: Vec<AggItem> = []
+    let pending: Vec<PendingWindow> = []
+    if q.items.is_empty() {
+        for c in cols { items.push(AggItem { text: quote_ident(c.name), alias: .None, label: c.name.clone() }) }
+    }
+    let windowed: Vec<bool> = []
+    let windows_seen: u64 = 0
+    let prefix = window_prefix(cols, q.items, q.order_by)
+    for raw in q.items {
+        let item = parse_agg_item(raw, cols, prefix, windows_seen)?
+        let has = has_window_over(raw)
+        if has { windows_seen += lift_expr(try expr.split_windows(raw, prefix))?.calls.len() }
+        windowed.push(has)
+        items.push(item)
+    }
+    if q.items.is_empty() { windowed = [false for _c in cols] }
+    let aliases: Vec<expr.Alias> = []
+    let owners: Vec<u64> = []
+    let key_aliases: Vec<expr.Alias> = []
+    for i in 0..items.len() {
+        if items[i].alias is .Some(a) {
+            let alias = expr.Alias { name: a.clone(), expr: items[i].text.clone() }
+            if !windowed[i] { key_aliases.push(alias.clone()) }
+            aliases.push(alias)
+            owners.push(i)
+        }
+    }
+
+    for key in q.group_by {
+        if has_window_over(key) { fail window_error("window functions are not allowed in GROUP BY") }
+        if lift_expr(try expr.output_ordinal(key, items.len(), "GROUP BY"))? is .Some(i) {
+            if windowed[i] { fail window_error("window functions are not allowed in GROUP BY") }
+            lift_expr(try g.add_key(items[i].text))?
+        } else {
+            lift_expr(try g.add_key(agg_text(key, cols), key_aliases))?
+        }
+    }
+    for i in 0..q.items.len() {
+        if windowed[i] { let _ = collect_windows(mut g, mut pending, prefix, q.items[i])? }
+    }
+
+    for i in 0..items.len() { items[i].handle = lift_expr(try g.collect(items[i].text))? }
+    let having: Option<u64> = .None
+    if q.having is .Some(h) {
+        if has_window_over(h) { fail window_error("window functions are not allowed in HAVING") }
+        having = .Some(lift_expr(try g.collect(h, key_aliases))?)
+    }
+    let order: Vec<OrderSource> = []
+    for t in q.order_by {
+        if agg_order_output(t.expr, items, aliases, owners)? is .Some(i) {
+            order.push(.Output(i))
+            continue
+        }
+        let text = collect_windows(mut g, mut pending, prefix, agg_text(t.expr, cols), true)?
+        let h = lift_expr(try g.collect(text, aliases))?
+        let same: Option<u64> = for i in 0..items.len() {
+            if g.same(items[i].handle, h) { break .Some(i) }
+        } else { .None }
+        order.push(match same {
+            .Some(i) => .Output(i),
+            .None => .Handle(h),
+        })
+    }
+
+    let p = AggPlan { table: own_text(name), inputs: cols.to_vec(), distinct: q.distinct, offset: q.offset, limit: q.limit }
+    let grouped: Vec<value.Column> = []
+    for k in g.keys() {
+        p.group_by.push(agg_input(mut p, k))
+        grouped.push(value.Column { name: "", ty: k.result_type() })
+    }
+    let results: Vec<value.SqlType> = []
+    for c in g.calls() {
+        let call = match c.arg {
+            .Some(arg) => {
+                let func = agg_func(c.name, false, c.distinct, arg.result_type())?
+                results.push(lift_agg(try agg.result_type(func, arg.result_type()))?)
+                agg.Call { func, input: agg_input(mut p, arg) }
+            },
+            .None => {
+                results.push(value.SqlType.INT64)
+                agg.Call { func: .CountAll }
+            },
+        }
+        p.calls.push(call)
+    }
+    for t in results { grouped.push(value.Column { name: "", ty: t }) }
+
+    p.windows = WindowStage { cols: grouped.clone() }
+    for w in pending {
+        let bound: Vec<expr.Expr> = []
+        for h in w.handles {
+            let target = window_operand_target(w.call, w.operands, bound)
+            bound.push(lift_expr(try g.bind_early(h, results, target))?)
+        }
+        let wname = window_name(prefix, p.windows.windows.len())
+        add_window(mut p.windows, w.call, bound, wname)?
+    }
+    let scope = window_scope(p.windows)?
+    let width = p.windows.cols.len()
+    lift_expr(try g.seal(results, scope.view_of()[grouped.len()..width], scope.view_of()[width..]))?
+
+    p.identity = pending.is_empty() && items.len() == grouped.len()
+    for i in 0..items.len() {
+        let source = lift_expr(try g.bind(items[i].handle))?
+        if source.column_index() != .Some(i) { p.identity = false }
+        let ty = source.result_type()
+        p.items.push(ProjItem {
+            source,
+            col: value.Column { name: items[i].label.clone(), ty },
+            aliased: items[i].alias.is_some(),
+            text: items[i].text.clone(),
+        })
+    }
+    if having is .Some(h) { p.having = .Some(lift_expr(try g.bind(h, .Predicate))?) }
+    for i in 0..order.len() {
+        let dir = q.order_by[i].order
+        if q.distinct {
+            let .Output(o) = order[i] else {
+                fail .MalformedSql { msg: "for SELECT DISTINCT, ORDER BY expressions must appear in select list" }
+            }
+            p.distinct_order.push(expr.SortKey { column: o, order: dir })
+        } else {
+            let key = match order[i] {
+                .Output(o) => p.items[o].source.clone(),
+                .Handle(h) => lift_expr(try g.bind(h))?,
+            }
+            p.order_by.push(expr.SortExpr { expr: key, order: dir })
+        }
+    }
+    p
+}

@@ -1,0 +1,359 @@
+namespace bloodsql.expr
+
+// Binding expressions over the output of a grouped aggregation.
+
+/// One aggregate call found in a grouped query.
+pub struct AggCall {
+    /// Lowercase function name.
+    pub name: str,
+    /// The argument over the input columns, or `.None` for `*`.
+    pub arg: Option<Expr>,
+    pub distinct: bool,
+}
+
+/// An output alias that a bare name may stand for.
+@derive(Eq, Show)
+pub struct Alias {
+    pub name: str,
+    pub expr: str,
+}
+
+/// Collects the keys and aggregate calls of one query, then binds its expressions over rows
+/// that hold the keys followed by one result per call.
+pub struct Grouping {
+    priv columns: Vec<bloodsql.value.Column>,
+    priv sem: bloodsql.value.Semantics,
+    priv opts: Options,
+    /// An input column whose value determines every other column of its row.
+    priv unique: Option<u64>,
+    priv key_asts: Vec<Ast> = [],
+    priv keys: Vec<Expr> = [],
+    priv call_asts: Vec<Ast> = [],
+    priv calls: Vec<AggCall> = [],
+    priv pending: Vec<Ast> = [],
+    priv output: Vec<bloodsql.value.Column> = [],
+    /// Columns computed after grouping, such as window results.
+    priv later: Vec<str> = [],
+    priv sealed: bool = false,
+    priv later_at: u64 = 0,
+}
+
+/// Whether `text` calls an aggregate function other than as a window function.
+pub fn has_aggregate(text: str) -> bool {
+    if !text.contains("(") { return false }
+    let toks: Option<Vec<Token>> = try tokenize(text)
+    let .Some(ts) = toks else { return false }
+    for i in 0..ts.len() - 1 {
+        if ts[i].kind is .Word && ts[i + 1].kind is .LParen && is_aggregate(ts[i].text) {
+            let depth: u64 = 0
+            let j = i + 1
+            while j < ts.len() {
+                if ts[j].kind is .LParen { depth += 1 }
+                if ts[j].kind is .RParen {
+                    depth -= 1
+                    if depth == 0 { break }
+                }
+                j += 1
+            }
+            if !is_over(ts, j + 1) { return true }
+        }
+    }
+    false
+}
+
+/// The target that reads an untyped argument of `SUM` or `AVG` as a number.
+pub fn aggregate_arg_target(name: str, arg: str) -> Target {
+    let ast: Option<Ast> = try parse_ast(arg)
+    match ast {
+        .Some(a) => arg_target(name, a),
+        .None => .Any,
+    }
+}
+
+priv fn arg_target(name: str, arg: Ast) -> Target {
+    match arg {
+        .Null if name == "sum" => .Assign(.Int(.I64)),
+        .Null if name == "avg" => .Assign(decimal_type()),
+        .Str(_) if name == "sum" || name == "avg" => .Assign(bloodsql.value.SqlType.FLOAT64),
+        _ => .Any,
+    }
+}
+
+/// The zero-based position a bare integer `GROUP BY` or `ORDER BY` term names. As in SQL, a
+/// negative integer is an invalid position.
+pub fn output_ordinal(text: str, width: u64, clause: str) -> Option<u64> fails { Error } {
+    let ast = parse_ast(text)?
+    let .Num(digits) = ast else { return .None }
+    if digits.contains(".") || digits.contains("e") || digits.contains("E") { return .None }
+    let n = std.num.parse_u64(digits) ?? 0
+    if n == 0 || n > width { fail invalid(clause, "position $digits is not in select list") }
+    .Some(n - 1)
+}
+
+/// The index in `aliases` of the alias a bare name refers to.
+pub fn find_alias(text: str, aliases: [Alias]) -> Option<u64> {
+    let ast: Option<Ast> = try parse_ast(text)
+    let .Some(.Col(parts)) = ast else { return .None }
+    if parts.len() != 1 { return .None }
+    alias_index(parts[0], aliases)
+}
+
+priv fn alias_index(id: Ident, aliases: [Alias]) -> Option<u64> {
+    for i in 0..aliases.len() {
+        if ident_matches(id, aliases[i].name) { return .Some(i) }
+    }
+    .None
+}
+
+/// `unique` names an input column that identifies rows, such as a primary key. Grouping by it
+/// lets expressions read any other input column.
+pub fn Grouping.new(columns: [bloodsql.value.Column], sem: bloodsql.value.Semantics, opts: Options = Options {}, unique: Option<u64> = .None) -> Grouping {
+    Grouping { columns: columns.to_vec(), sem, opts: opts.clone(), unique }
+}
+
+priv fn bind_as(g: Grouping, ast: Ast, columns: [bloodsql.value.Column], target: Target) -> Expr fails { Error } {
+    let opts = g.opts.clone()
+    opts.target = target
+    bind_root(ast, columns, g.sem, opts)?
+}
+
+/// Adds a `GROUP BY` key. A bare name that is no input column may name one of `aliases`.
+pub fn Grouping.add_key(mut g: Grouping, text: str, aliases: [Alias] = []) fails { Error } {
+    let ast = parse_ast(text)?
+    if ast is .Col(parts) && parts.len() == 1 && alias_index(parts[0], aliases) is .Some(a) {
+        let found = try resolve_column(g.columns, parts, g.opts.table)
+        if found is .Err(.UnknownColumn { .. }) { ast = parse_ast(aliases[a].expr)? }
+    }
+    let norm = normalize(g, ast, [])?
+    if !g.pending.is_empty() { fail invalid("GROUP BY", "keys must be added before expressions are collected") }
+    let _ = push_key(mut g, norm)?
+}
+
+priv fn push_key(mut g: Grouping, move norm: Ast) -> u64 fails { Error } {
+    for i in 0..g.key_asts.len() {
+        if g.key_asts[i] == norm { return i }
+    }
+    let e = bind_as(g, norm, g.columns, .Any)?
+    g.keys.push(e)
+    g.key_asts.push(norm)
+    g.keys.len() - 1
+}
+
+/// Records the aggregate calls in `text` and returns a handle for `bind`. Bare names that are
+/// no input column may name one of `aliases`.
+pub fn Grouping.collect(mut g: Grouping, text: str, aliases: [Alias] = []) -> u64 fails { Error } {
+    let norm = normalize(g, parse_ast(text)?, aliases)?
+    let grouped = regroup(mut g, norm)?
+    g.pending.push(grouped)
+    g.pending.len() - 1
+}
+
+/// The `GROUP BY` keys over the input columns.
+pub fn Grouping.keys(g: Grouping) -> Vec<Expr> { g.keys.clone() }
+
+pub fn Grouping.calls(g: Grouping) -> Vec<AggCall> { g.calls.clone() }
+
+/// Declares a column computed after grouping, which collected expressions may read by `name`.
+pub fn Grouping.add_later(mut g: Grouping, name: str) {
+    g.later.push(own(name))
+}
+
+/// Fixes the result type of each call and the columns that follow the results. Collect every
+/// expression first. `later` holds one column per declared name, in order, after `hidden`.
+pub fn Grouping.seal(
+    mut g: Grouping,
+    results: [bloodsql.value.SqlType],
+    hidden: [bloodsql.value.Column] = [],
+    later: [bloodsql.value.Column] = [],
+) fails { Error } {
+    if g.sealed { fail invalid("GROUP BY", "grouping is already sealed") }
+    if results.len() != g.calls.len() { fail invalid("GROUP BY", "each aggregate needs one result type") }
+    if later.len() != g.later.len() { fail invalid("GROUP BY", "each later column needs one type") }
+    g.sealed = true
+    for k in g.keys { g.output.push(bloodsql.value.Column { name: "", ty: k.result_type() }) }
+    for t in results { g.output.push(bloodsql.value.Column { name: "", ty: t }) }
+    g.later_at = g.output.len() + hidden.len()
+    for c in hidden { g.output.push(c.clone()) }
+    for c in later { g.output.push(c.clone()) }
+    let placed: Vec<Ast> = []
+    for i in 0..g.pending.len() {
+        let ast = g.pending[i].clone()
+        placed.push(walk(ast, .Place, mut g, [])?)
+    }
+    g.pending = placed
+}
+
+/// Marks a call's result until every key is known.
+priv const CALL_SLOT: u64 = 0x1_0000_0000
+priv const LATER_SLOT: u64 = 0x2_0000_0000
+
+/// Binds a collected expression over grouped rows before `seal`.
+pub fn Grouping.bind_early(g: Grouping, handle: u64, results: [bloodsql.value.SqlType], target: Target = .Any) -> Expr fails { Error } {
+    let copy = g.clone()
+    copy.later = []
+    copy.seal(results)?
+    copy.bind(handle, target)?
+}
+
+/// Whether two collected expressions compute the same thing.
+pub fn Grouping.same(g: Grouping, a: u64, b: u64) -> bool { g.pending[a] == g.pending[b] }
+
+/// Binds a collected expression over grouped rows.
+pub fn Grouping.bind(g: Grouping, handle: u64, target: Target = .Any) -> Expr fails { Error } {
+    bind_as(g, g.pending[handle], g.output, target)?
+}
+
+priv fn push_call(mut g: Grouping, ast: Ast) -> u64 fails { Error } {
+    for i in 0..g.call_asts.len() {
+        if g.call_asts[i] == ast { return i }
+    }
+    let .Call { name, args, star, distinct, .. } = ast else { fail invalid("GROUP BY", "expected an aggregate call") }
+    let arg: Option<Expr> = .None
+    if star {
+        if name != "count" { fail .WrongArity { name: name.clone(), got: 0 } }
+    } else {
+        check_arity(name, args.len(), 1, 1)?
+        let target = arg_target(name, args[0])
+        arg = .Some(bind_as(g, args[0], g.columns, target)?)
+    }
+    g.calls.push(AggCall { name: name.clone(), arg, distinct })
+    g.call_asts.push(ast.clone())
+    g.calls.len() - 1
+}
+
+priv fn determined(g: Grouping) -> bool {
+    let .Some(u) = g.unique else { return false }
+    g.key_asts.contains(Ast.Slot(u))
+}
+
+/// Replaces keys and aggregate calls with slots in the grouped row.
+priv fn regroup(mut g: Grouping, ast: Ast) -> Ast fails { Error } {
+    for i in 0..g.key_asts.len() {
+        if g.key_asts[i] == ast { return .Slot(i) }
+    }
+    match ast {
+        .Slot(i) => {
+            if i >= LATER_SLOT { return .Slot(i) }
+            if determined(g) { return .Slot(push_key(mut g, .Slot(i))?) }
+            fail .NotGrouped { name: g.columns[i].name.clone() }
+        },
+        .Call { name, .. } if is_aggregate(name) => {
+            let c = push_call(mut g, ast)?
+            return .Slot(CALL_SLOT + c)
+        },
+        _ => (),
+    }
+    map_children(ast, .Regroup, mut g, [])?
+}
+
+priv fn normalize(g: Grouping, ast: Ast, aliases: [Alias]) -> Ast fails { Error } {
+    let copy = Grouping.new(g.columns, g.sem, g.opts)
+    copy.later = g.later.clone()
+    resolve_all(mut copy, ast, aliases)?
+}
+
+priv fn resolve_all(mut g: Grouping, ast: Ast, aliases: [Alias]) -> Ast fails { Error } {
+    if ast is .Col(parts) {
+        if parts.len() == 1 && parts[0].quoted {
+            for i in 0..g.later.len() {
+                if g.later[i] == parts[0].name { return .Slot(LATER_SLOT + i) }
+            }
+        }
+        let found = try resolve_column(g.columns, parts, g.opts.table)
+        match move found {
+            .Ok(i) => return .Slot(i),
+            .Err(e) => {
+                if e is .UnknownColumn { .. } && parts.len() == 1 && alias_index(parts[0], aliases) is .Some(a) {
+                    return resolve_all(mut g, parse_ast(aliases[a].expr)?, [])?
+                }
+                fail e
+            },
+        }
+    }
+    if ast is .Call { name, .. } && is_aggregate(name) { return map_children(ast, .Resolve, mut g, [])? }
+    map_children(ast, .Resolve, mut g, aliases)?
+}
+
+@derive(Copy, Eq)
+priv enum Pass { Resolve, Regroup, Place }
+
+priv fn walk(ast: Ast, pass: Pass, mut g: Grouping, aliases: [Alias]) -> Ast fails { Error } {
+    match pass {
+        .Resolve => resolve_all(mut g, ast, aliases)?,
+        .Regroup => regroup(mut g, ast)?,
+        .Place => {
+            if ast is .Slot(i) && i >= LATER_SLOT { return .Slot(g.later_at + (i - LATER_SLOT)) }
+            if ast is .Slot(i) && i >= CALL_SLOT { return .Slot(g.keys.len() + (i - CALL_SLOT)) }
+            map_children(ast, .Place, mut g, [])?
+        },
+    }
+}
+
+priv fn walk_all(xs: [Ast], pass: Pass, mut g: Grouping, aliases: [Alias]) -> Vec<Ast> fails { Error } {
+    let out: Vec<Ast> = Vec.with_capacity(xs.len())
+    for x in xs { out.push(walk(x, pass, mut g, aliases)?) }
+    out
+}
+
+priv fn walk_opt(x: Option<Ast>, pass: Pass, mut g: Grouping, aliases: [Alias]) -> Option<Ast> fails { Error } {
+    match x {
+        .Some(a) => .Some(walk(a, pass, mut g, aliases)?),
+        .None => .None,
+    }
+}
+
+/// `ast` with each direct child rewritten by `pass`. Call keys are dropped so that equal calls
+/// compare equal.
+priv fn map_children(ast: Ast, pass: Pass, mut g: Grouping, al: [Alias]) -> Ast fails { Error } {
+    match ast {
+        .Null | .Bool(_) | .Num(_) | .Str(_) | .Param(_) | .Col(_) | .Slot(_) => ast.clone(),
+        .Neg(a) => .Neg(walk(a, pass, mut g, al)?),
+        .Plus(a) => .Plus(walk(a, pass, mut g, al)?),
+        .Not(a) => .Not(walk(a, pass, mut g, al)?),
+        .And(xs) => .And(walk_all(xs, pass, mut g, al)?),
+        .Or(xs) => .Or(walk_all(xs, pass, mut g, al)?),
+        .Arith { op, left, right } => {
+            let l = walk(left, pass, mut g, al)?
+            .Arith { op, left: l, right: walk(right, pass, mut g, al)? }
+        },
+        .Concat(a, b) => {
+            let l = walk(a, pass, mut g, al)?
+            .Concat(l, walk(b, pass, mut g, al)?)
+        },
+        .Cmp { op, left, right } => {
+            let l = walk(left, pass, mut g, al)?
+            .Cmp { op, left: l, right: walk(right, pass, mut g, al)? }
+        },
+        .IsNull { arg, negated } => .IsNull { arg: walk(arg, pass, mut g, al)?, negated },
+        .IsBool { arg, want, negated } => .IsBool { arg: walk(arg, pass, mut g, al)?, want, negated },
+        .Distinct { left, right, negated } => {
+            let l = walk(left, pass, mut g, al)?
+            .Distinct { left: l, right: walk(right, pass, mut g, al)?, negated }
+        },
+        .Between { arg, lo, hi, negated, symmetric } => {
+            let a = walk(arg, pass, mut g, al)?
+            let l = walk(lo, pass, mut g, al)?
+            .Between { arg: a, lo: l, hi: walk(hi, pass, mut g, al)?, negated, symmetric }
+        },
+        .In { arg, list, negated } => {
+            let a = walk(arg, pass, mut g, al)?
+            .In { arg: a, list: walk_all(list, pass, mut g, al)?, negated }
+        },
+        .Like { arg, pattern, escape, ci, negated } => {
+            let a = walk(arg, pass, mut g, al)?
+            let p = walk(pattern, pass, mut g, al)?
+            .Like { arg: a, pattern: p, escape: walk_opt(escape, pass, mut g, al)?, ci, negated }
+        },
+        .Cast { arg, target } => .Cast { arg: walk(arg, pass, mut g, al)?, target: target.clone() },
+        .Case { operand, whens, otherwise } => {
+            let o = walk_opt(operand, pass, mut g, al)?
+            let ws: Vec<When> = []
+            for w in whens {
+                let c = walk(w.cond, pass, mut g, al)?
+                ws.push(When { cond: c, then: walk(w.then, pass, mut g, al)? })
+            }
+            .Case { operand: o, whens: ws, otherwise: walk_opt(otherwise, pass, mut g, al)? }
+        },
+        .Call { name, args, star, distinct, .. } => .Call { name: name.clone(), args: walk_all(args, pass, mut g, al)?, key: "", star, distinct },
+    }
+}

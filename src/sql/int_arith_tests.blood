@@ -101,11 +101,11 @@ test "integer overflow in SQL queries is an error on row and columnar tables" {
             assert arith_test_rows(mut db, "SELECT x + 1 FROM $t ORDER BY id LIMIT 1")? == ["2"]
             assert arith_test_rows(mut db, "SELECT MAX(x) OVER () FROM $t LIMIT 1")? == ["9223372036854775807"]
             assert arith_test_rows(mut db, "SELECT id FROM $t ORDER BY id LIMIT 18446744073709551615 OFFSET 1")? == ["2"]
-            assert arith_test_rows(mut db, "SELECT LEAD(x, 18446744073709551615, 0) OVER (ORDER BY id) FROM $t")? == ["0", "0"]
+            assert arith_test_rows(mut db, "SELECT LEAD(x, 9223372036854775807, 0) OVER (ORDER BY id) FROM $t")? == ["0", "0"]
             assert arith_test_rows(mut db, "SELECT COUNT(*) OVER (ORDER BY id ROWS BETWEEN 18446744073709551615 PRECEDING AND 18446744073709551615 FOLLOWING) FROM $t")? == ["2", "2"]
         }
         assert arith_test_rows(mut db, "SELECT AVG(x) FROM r")? == ["4611686018427387904"]
-        assert arith_test_rows(mut db, "SELECT AVG(x) FROM c")? == ["4611686018427387904.00"]
-        assert arith_test_rows(mut db, "SELECT AVG(x) OVER () FROM r LIMIT 1")? == ["4611686018427387904.00"]
+        assert arith_test_rows(mut db, "SELECT AVG(x) FROM c")? == ["4611686018427387904"]
+        assert arith_test_rows(mut db, "SELECT AVG(x) OVER () FROM r LIMIT 1")? == ["4611686018427387904"]
     }
 }

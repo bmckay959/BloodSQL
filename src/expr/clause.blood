@@ -77,9 +77,16 @@ pub struct OrderTerm {
 
 /// Parses `<expr> [ASC | DESC] [NULLS FIRST | LAST]`.
 pub fn parse_order_term(text: str) -> OrderTerm fails { Error } {
-    let p = Parser { toks: tokenize(text)? }
+    let p = Parser { toks: if has_window(text) { tokenize(mask_windows(text)?)? } else { tokenize(text)? } }
+    let term = p_order_term(mut p, text)?
+    p_end(p)?
+    term
+}
+
+priv fn p_order_term(mut p: Parser, text: str) -> OrderTerm fails { Error } {
+    let from = p.pos
     let _ = p_expr(mut p)?
-    let expr = span(text, p.toks, 0, p.pos)
+    let expr = span(text, p.toks, from, p.pos)
     let order = bloodsql.value.SortOrder {}
     if p_eat_word(mut p, "desc") {
         order.direction = .Desc
@@ -95,7 +102,6 @@ pub fn parse_order_term(text: str) -> OrderTerm fails { Error } {
             fail p_unexpected(p)
         }
     }
-    p_end(p)?
     OrderTerm { expr, order }
 }
 

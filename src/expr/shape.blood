@@ -1,0 +1,18 @@
+namespace bloodsql.expr
+
+/// The structure of an expression with its columns resolved. Two expressions that compute the
+/// same thing over the same columns have equal shapes.
+@derive(Eq)
+pub struct Shape { priv ast: Ast }
+
+/// The shape of `text` over `columns`. When a column cannot be resolved here, the shape keeps
+/// the names as written and leaves any error to `bind`.
+pub fn shape(text: str, columns: [bloodsql.value.Column], sem: bloodsql.value.Semantics) -> Shape fails { Error } {
+    let g = Grouping.new(columns, sem)
+    let ast = parse_ast(text)?
+    let resolved: Option<Ast> = try resolve_all(mut g, ast, [])
+    Shape { ast: resolved ?? ast }
+}
+
+/// The shape of a collected expression.
+pub fn Grouping.shape(g: Grouping, handle: u64) -> Shape { Shape { ast: g.pending[handle].clone() } }

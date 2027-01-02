@@ -119,6 +119,11 @@ test "3-node live cluster over TCP: primary + read-only replica + live split to 
             let ins_z = peer_exec_sql(p1_addr, "INSERT INTO users VALUES ('3', 'zeta', 'Zed')")?
             assert ins_z.ok
 
+            for tenant in ["acme", "zeta"] {
+                let miss = peer_exec_sql(p1_addr, "UPDATE users SET name = 'x' WHERE tenant = '$tenant' AND id = '404'")?
+                assert miss.ok && miss.message == "UPDATE 0"
+            }
+
             // Query Node 3 directly for 'zeta' -> sees both Zara (migrated) and Zed (new)!
             let q3 = peer_exec_sql(p3_addr, "SELECT * FROM users WHERE tenant = 'zeta'")?
             assert q3.ok
@@ -163,7 +168,7 @@ test "3-node live cluster over TCP: primary + read-only replica + live split to 
             assert loc3.ok && loc3.rows[0].values[0] == "2"
 
             // Distributed Partial Aggregation across Node 1 + Node 3:
-            // Total count=5, sum(amount)=1000, min(lat)=10, max(lat)=100, avg(amount)=200.00!
+            // Total count=5, sum(amount)=1000, min(lat)=10, max(lat)=100, avg(amount)=200!
             let dist_agg = peer_exec_sql(p1_addr, "SELECT COUNT(*), SUM(amount), MIN(latency_ms), MAX(latency_ms), AVG(amount) FROM events")?
             assert dist_agg.ok
             assert dist_agg.rows.len() == 1
@@ -171,7 +176,7 @@ test "3-node live cluster over TCP: primary + read-only replica + live split to 
             assert dist_agg.rows[0].values[1] == "1000"
             assert dist_agg.rows[0].values[2] == "10"
             assert dist_agg.rows[0].values[3] == "100"
-            assert dist_agg.rows[0].values[4] == "200.00"
+            assert dist_agg.rows[0].values[4] == "200"
 
             // Distributed GROUP BY across Node 1 + Node 3 (kind='buy' exists on BOTH nodes: 2 on n1, 2 on n3 -> 4 total, sum=1000!)
             let dist_gb = peer_exec_sql(p1_addr, "SELECT kind, COUNT(*), SUM(amount) FROM events GROUP BY kind")?
@@ -184,9 +189,15 @@ test "3-node live cluster over TCP: primary + read-only replica + live split to 
             } else { false }
             assert buy_ok
 
+            // Aggregates the integer engine cannot push down also merge across nodes.
+            let dist_typed = peer_exec_sql(p1_addr, "SELECT COUNT(DISTINCT kind), MAX(tenant), SUM(amount * 2) + 1 FROM events")?
+            assert dist_typed.ok && dist_typed.rows[0].values == ["2", "zeta", "2001"]
+            let dist_err = peer_exec_sql(p1_addr, "SELECT SUM(100 / (id - 5)) FROM events")?
+            assert !dist_err.ok && dist_err.message.contains("division by zero")
+
             // Distributed UPDATE + DELETE across both primaries:
             // UPDATE id=3 (on n1): amount 0 -> 500 (sum 1000 -> 1500)
-            // DELETE id=5 (on n3, lat=100, amount=400): remaining count=4, sum=1100, avg=275.00!
+            // DELETE id=5 (on n3, lat=100, amount=400): remaining count=4, sum=1100, avg=275!
             let upd_ev = peer_exec_sql(p1_addr, "UPDATE events SET amount = 500 WHERE kind = 'click'")?
             assert upd_ev.ok
             let del_ev = peer_exec_sql(p1_addr, "DELETE FROM events WHERE latency_ms >= 100")?
@@ -195,7 +206,7 @@ test "3-node live cluster over TCP: primary + read-only replica + live split to 
             assert after_del.ok
             assert after_del.rows[0].values[0] == "4"
             assert after_del.rows[0].values[1] == "1100"
-            assert after_del.rows[0].values[2] == "275.00"
+            assert after_del.rows[0].values[2] == "275"
 
             // Read-Only Replica (Node 2) syncs replicated columnar rows from BOTH Primaries and answers locally!
             let ro_col_ok = for _attempt in 0..200 {
@@ -203,7 +214,7 @@ test "3-node live cluster over TCP: primary + read-only replica + live split to 
                 if q_ro_col.ok && q_ro_col.rows.len() == 1
                     && q_ro_col.rows[0].values[0] == "4"
                     && q_ro_col.rows[0].values[1] == "1100"
-                    && q_ro_col.rows[0].values[2] == "275.00"
+                    && q_ro_col.rows[0].values[2] == "275"
                 {
                     break true
                 }
@@ -468,6 +479,12 @@ test "live Blood wire dispatch routes UNDISMISS ADVISOR and UNPIN TABLE past the
             assert upd_tag == "UPDATE 1"
             let (rows, _) = blood_test_query(cli, "SELECT * FROM users WHERE tenant = 'acme'")?
             assert rows.len() == 1 && rows[0][2] == "Alicia"
+            let (_, miss_tag) = blood_test_query(cli, "UPDATE users SET name = 'x' WHERE tenant = 'acme' AND id = '404'")?
+            assert miss_tag == "UPDATE 0"
+            let _ = blood_test_query(cli, "BEGIN")?
+            let (_, tx_miss_tag) = blood_test_query(cli, "UPDATE users SET name = 'x' WHERE tenant = 'acme' AND id = '404'")?
+            assert tx_miss_tag == "UPDATE 0"
+            let _ = blood_test_query(cli, "COMMIT")?
         }
     }
 }
