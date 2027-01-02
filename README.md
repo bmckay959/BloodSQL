@@ -71,7 +71,7 @@ blood build --release -o ./bloodsql
 
 ### Run a Live 3-Node Cluster Locally
 ```bash
-# Terminal 1 — Primary Seed (Node 1; default PG wire port is 12080 — 120/80!)
+# Terminal 1 — Primary Seed (Node 1; default Blood wire port is 12080 — 120/80!)
 ./bloodsql start --data ./n1 --blood-port 12080 --peer-port 7401
 
 # Terminal 2 — Read-Only Replica (Node 2, auto-snapshots + background WAL tailing)
@@ -238,7 +238,7 @@ All benchmarks were run on the **same machine** (**Apple M6, 12 cores, 16 GB RAM
 | [sql.blood](sql.blood) | SQL parser/executor (row & columnar DDL/DML, `DROP`/`TRUNCATE`/`ALTER ADD COLUMN`, `CREATE INDEX`, `JOIN`, `BEGIN`/`COMMIT`/`ROLLBACK`) |
 | [net_peer.blood](net_peer.blood) | Length-prefixed TCP peer RPC (`PullWal`, `GetSnapshot`, `ExecSql`, `Shutdown`) with `PeerAuth` & 2s connect timeouts |
 | [cluster_rpc.blood](cluster_rpc.blood) | Multi-node RPC codecs (`JoinCluster`, `SyncClusterState`, `InstallShard`, `ApplyKv`, `ColPartialAgg`, `ColSync`) + `schemas.bin` R2/S3 persistence |
-| [live_node.blood](live_node.blood) | Concurrent multi-process `LiveNode` (8 peer RPC workers + 16 PG workers), hot-standby WAL & columnar replication, Raft heartbeat/election/failover/compaction, follower DDL forwarding, live `SPLIT TABLE` (Row + Columnar migration), `REMOVE NODE`, `SHOW RAFT`/`METRICS` |
+| [live_node.blood](live_node.blood) | Concurrent multi-process `LiveNode` (8 peer RPC workers + 16 Blood workers), hot-standby WAL & columnar replication, Raft heartbeat/election/failover/compaction, follower DDL forwarding, live `SPLIT TABLE` (Row + Columnar migration), `REMOVE NODE`, `SHOW RAFT`/`METRICS` |
 | [bloodwire.blood](bloodwire.blood) | PostgreSQL v3.0 wire protocol server (Simple + Extended Query + `COPY FROM STDIN`, auth & RBAC) + 16-worker `ParallelNode` |
 | [verify_model.blood](verify_model.blood) | Exhaustive `verify.spec` finite-state safety proof + fault-injection tests |
 | [main.blood](main.blood) | CLI entrypoint (`demo`, `start` with `--auth-*`/`--cluster-secret`/`--metrics-port`/`--auto-split-mb`/`--r2-account-id`/`--s3-*`, `restore`, `sql`, `stop`) |

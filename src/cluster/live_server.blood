@@ -1,6 +1,6 @@
 namespace bloodsql
 
-// Live cluster TCP peer RPC handler, PG wire connection worker, WAL tailer, Raft ticker, and server loop.
+// Live cluster TCP peer RPC handler, Blood wire connection worker, WAL tailer, Raft ticker, and server loop.
 
 priv fn parse_show_target_table(sql_clean: str, prefix_len: u64) -> Option<str> {
     if sql_clean.len() <= prefix_len { return .None }

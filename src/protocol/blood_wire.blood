@@ -246,7 +246,7 @@ priv fn send_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { DbErro
     std.sys.Net.send(fd, data) catch { e => fail io_err(e) }
 }
 
-/// Zero-alloc direct PG wire writers into a reusable per-connection `std.bytes.Bytes` buffer!
+/// Zero-alloc direct Blood wire writers into a reusable per-connection `std.bytes.Bytes` buffer!
 pub fn blood_push_ready_for_query_into(mut out: std.bytes.Bytes, in_tx: bool) {
     out.push_byte(90) // 'Z'
     out.push_u32_be(5)
@@ -523,7 +523,7 @@ priv fn handle_blood_connection(
     while !handshake_done {
         let total_len = rx.read_u32_be(fd)?.to_u64()
         if total_len < 8 {
-            fail .MalformedSql { msg: "invalid pg startup length" }
+            fail .MalformedSql { msg: "invalid blood startup length" }
         }
         let body = rx.read_bytes(fd, total_len - 4)?
         let code = std.bytes.load_u32_be(body.view_of(), 0)
@@ -533,7 +533,7 @@ priv fn handle_blood_connection(
         } else if code == blood_v3_protocol_code() {
             handshake_done = true
         } else {
-            fail .MalformedSql { msg: "unsupported pg protocol version $code" }
+            fail .MalformedSql { msg: "unsupported blood protocol version $code" }
         }
     }
 

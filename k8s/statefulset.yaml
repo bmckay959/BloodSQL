@@ -9,7 +9,7 @@ spec:
   selector:
     app: bloodsql
   ports:
-    - name: postgres
+    - name: blood
       port: 12080
       targetPort: 12080
     - name: peer-rpc
@@ -43,7 +43,7 @@ spec:
           image: ghcr.io/your-org/bloodsql:latest
           ports:
             - containerPort: 12080
-              name: postgres
+              name: blood
             - containerPort: 7401
               name: peer-rpc
             - containerPort: 9100

@@ -143,7 +143,7 @@ pub fn blood_perform_auth_handshake(
     while !handshake_done {
         let total_len = rx.read_u32_be(fd)?.to_u64()
         if total_len < 8 {
-            fail .MalformedSql { msg: "invalid pg startup length" }
+            fail .MalformedSql { msg: "invalid blood startup length" }
         }
         let body = rx.read_bytes(fd, total_len - 4)?
         let code = std.bytes.load_u32_be(body.view_of(), 0)
@@ -154,7 +154,7 @@ pub fn blood_perform_auth_handshake(
             conn_user = parse_blood_startup_user(body.view_of())
             handshake_done = true
         } else {
-            fail .MalformedSql { msg: "unsupported pg protocol $code" }
+            fail .MalformedSql { msg: "unsupported blood protocol $code" }
         }
     }
 

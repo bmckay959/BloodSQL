@@ -138,13 +138,13 @@ priv fn read_cstr(mut r: std.bytes.Reader) -> str fails { DbError } {
         let .Some(ch) = r.u8() else { break }
         if ch == 0 {
             return std.bytes.to_str(b.view_of()) catch {
-                _ => fail .MalformedSql { msg: "invalid utf8 in pg cstring" }
+                _ => fail .MalformedSql { msg: "invalid utf8 in blood cstring" }
             }
         }
         b.push_byte(ch)
     }
     std.bytes.to_str(b.view_of()) catch {
-        _ => fail .MalformedSql { msg: "invalid utf8 in pg cstring" }
+        _ => fail .MalformedSql { msg: "invalid utf8 in blood cstring" }
     }
 }
 

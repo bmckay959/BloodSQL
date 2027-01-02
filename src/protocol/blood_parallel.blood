@@ -1599,7 +1599,7 @@ priv fn blood_client_read_until_ready(fd: std.os.Fd) -> (Vec<Vec<str>>, str)
             rows.push(row)
         }
         if tag == 69 { // 'E' ErrorResponse
-            fail .MalformedSql { msg: "pg server returned ErrorResponse" }
+            fail .MalformedSql { msg: "blood server returned ErrorResponse" }
         }
     }
     (rows, tag_out)

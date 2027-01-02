@@ -382,7 +382,7 @@ priv fn blood_test_query(fd: std.os.Fd, sql: str) -> (Vec<Vec<str>>, str)
     blood_client_read_until_ready(fd)?
 }
 
-test "live PG wire dispatch routes UNDISMISS ADVISOR and UNPIN TABLE past the UPDATE fast path" {
+test "live Blood wire dispatch routes UNDISMISS ADVISOR and UNPIN TABLE past the UPDATE fast path" {
     provide {
         std.sys.Host,
         std.tasks.PoolTasks,
