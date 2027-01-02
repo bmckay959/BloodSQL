@@ -568,7 +568,7 @@ pub fn col_stripes_exec_agg_parallel_opts(
     fails { DbError }
 {
     let pa = col_stripes_exec_partial_agg_parallel_opts(c0, c1, c2, c3, table, aggs, filters, group_by, include_soft_deletes)?
-    merge_partial_aggregates([pa], aggs)
+    merge_partial_aggregates([pa], aggs)?
 }
 
 /// Multi-core parallel lock-free MVCC snapshot global/grouped aggregation.

@@ -852,6 +852,7 @@ priv fn exec_sql_parallel(
                 let cstmt = parse_sql(csql)?
                 let (ccols, crows): (Vec<str>, Vec<SqlRow>) = match try exec_stmt_on_virtual_tables(cstmt, vschemas, vrows) {
                     .Ok(res) => res
+                    .Err(.IntOverflow { msg }) => fail .IntOverflow { msg }
                     .Err(_) => match exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, mut tx_seq, csql)? {
                         .Rows { columns, rows, .. } => (columns, rows)
                         _ => ([], [])

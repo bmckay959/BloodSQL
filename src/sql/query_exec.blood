@@ -514,8 +514,13 @@ pub fn apply_select_post(
                 pcols.push(alias_opt ?? body)
             }
         }
-        let prows: Vec<SqlRow> = Vec.with_capacity(rows.len())
-        for ri in 0..rows.len() {
+        // Skip rows LIMIT will drop, so an overflow in one of them cannot fail the query.
+        let proj_n = match limit {
+            .Some(lim) if !distinct && !order_needs_projected && offset <= rows.len() && lim < rows.len() - offset => offset + lim
+            _ => rows.len()
+        }
+        let prows: Vec<SqlRow> = Vec.with_capacity(proj_n)
+        for ri in 0..proj_n {
             let rv: Vec<str> = Vec.with_capacity(expr_bodies.len())
             for ii in 0..expr_bodies.len() {
                 match plain_idxs[ii] {
@@ -524,7 +529,7 @@ pub fn apply_select_post(
                         else { rv.push(sql_null_sentinel()) }
                     }
                     .None => {
-                        rv.push(eval_sql_expr(expr_bodies[ii], cols, col_types, rows[ri].values))
+                        rv.push(eval_sql_expr(expr_bodies[ii], cols, col_types, rows[ri].values)?)
                     }
                 }
             }
@@ -570,7 +575,7 @@ pub fn apply_select_post(
     // 4. OFFSET + LIMIT
     let start = if offset < deduped.len() { offset } else { deduped.len() }
     let end = match limit {
-        .Some(lim) => if start + lim < deduped.len() { start + lim } else { deduped.len() }
+        .Some(lim) => if lim < deduped.len() - start { start + lim } else { deduped.len() }
         .None => deduped.len()
     }
     let final_rows: Vec<SqlRow> = Vec.with_capacity(end - start)
@@ -709,14 +714,14 @@ pub fn exec_rows_aggregate(
                     } else {
                         let ev = match agg_col_idxs[ai] {
                             .Some(ci) => if ci < r.values.len() { r.values[ci].clone() } else { sql_null_sentinel() }
-                            .None => eval_sql_expr(aggs[ai].col, schema.columns, schema.col_types, r.values)
+                            .None => eval_sql_expr(aggs[ai].col, schema.columns, schema.col_types, r.values)?
                         }
                         if !is_sql_null(ev) { accs[ai].count += 1 }
                     }
                 } else {
                     let ev = match agg_col_idxs[ai] {
                         .Some(ci) => if ci < r.values.len() { r.values[ci].clone() } else { sql_null_sentinel() }
-                        .None => eval_sql_expr(aggs[ai].col, schema.columns, schema.col_types, r.values)
+                        .None => eval_sql_expr(aggs[ai].col, schema.columns, schema.col_types, r.values)?
                     }
                     if !is_sql_null(ev) {
                         let pv: Option<i64> = try std.num.parse_i64(ev.trim())
@@ -726,7 +731,7 @@ pub fn exec_rows_aggregate(
             }
         }
         let vals: Vec<str> = []
-        for ai in 0..aggs.len() { vals.push(format_agg_accum(aggs[ai].kind, accs[ai])) }
+        for ai in 0..aggs.len() { vals.push(format_agg_accum(aggs[ai].kind, accs[ai])?) }
         return (out_cols, [SqlRow { values: vals }])
     }
 
@@ -741,7 +746,7 @@ pub fn exec_rows_aggregate(
         for gi in 0..gb_exprs.len() {
             let gv = match gb_plain_idxs[gi] {
                 .Some(ci) => if ci < r.values.len() { r.values[ci].clone() } else { sql_null_sentinel() }
-                .None => eval_sql_expr(gb_exprs[gi], schema.columns, schema.col_types, r.values)
+                .None => eval_sql_expr(gb_exprs[gi], schema.columns, schema.col_types, r.values)?
             }
             kv.push(gv)
         }
@@ -766,14 +771,14 @@ pub fn exec_rows_aggregate(
                 } else {
                     let ev = match agg_col_idxs[ai] {
                         .Some(ci) => if ci < r.values.len() { r.values[ci].clone() } else { sql_null_sentinel() }
-                        .None => eval_sql_expr(aggs[ai].col, schema.columns, schema.col_types, r.values)
+                        .None => eval_sql_expr(aggs[ai].col, schema.columns, schema.col_types, r.values)?
                     }
                     if !is_sql_null(ev) { gaccs[gidx][ai].count += 1 }
                 }
             } else {
                 let ev = match agg_col_idxs[ai] {
                     .Some(ci) => if ci < r.values.len() { r.values[ci].clone() } else { sql_null_sentinel() }
-                    .None => eval_sql_expr(aggs[ai].col, schema.columns, schema.col_types, r.values)
+                    .None => eval_sql_expr(aggs[ai].col, schema.columns, schema.col_types, r.values)?
                 }
                 if !is_sql_null(ev) {
                     let pv: Option<i64> = try std.num.parse_i64(ev.trim())
@@ -787,19 +792,19 @@ pub fn exec_rows_aggregate(
     for gi in 0..gkeys.len() {
         let rv: Vec<str> = []
         for ki in 0..gkey_vals[gi].len() { rv.push(gkey_vals[gi][ki].clone()) }
-        for ai in 0..aggs.len() { rv.push(format_agg_accum(aggs[ai].kind, gaccs[gi][ai])) }
+        for ai in 0..aggs.len() { rv.push(format_agg_accum(aggs[ai].kind, gaccs[gi][ai])?) }
         out_rows.push(SqlRow { values: rv })
     }
     (out_cols, out_rows)
 }
 
-priv fn format_agg_accum(kind: AggKind, a: AggAccum) -> str {
+priv fn format_agg_accum(kind: AggKind, a: AggAccum) -> str fails { DbError } {
     match kind {
         .CountAll => "${a.count}"
-        .Sum => "${a.sum}"
+        .Sum => "${a.checked_sum()?}"
         .Min => if a.count == 0 { sql_null_sentinel() } else { "${a.min_v}" }
         .Max => if a.count == 0 { sql_null_sentinel() } else { "${a.max_v}" }
-        .Avg => if a.count == 0 { sql_null_sentinel() } else { "${a.sum / a.count.to_i64()}" }
+        .Avg => if a.count == 0 { sql_null_sentinel() } else { "${a.sum.avg_trunc(a.count)}" }
     }
 }
 

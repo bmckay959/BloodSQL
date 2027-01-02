@@ -233,7 +233,7 @@ priv fn find_col_for_eval(cols: Vec<str>, name: str) -> Option<u64> {
 }
 
 /// Evaluates `DATE_TRUNC('<unit>', <val>)` for both Unix epoch integer seconds and ISO-8601 strings!
-pub fn eval_date_trunc(unit_raw: str, val_raw: str) -> str {
+pub fn eval_date_trunc(unit_raw: str, val_raw: str) -> str fails { DbError } {
     if is_sql_null(val_raw) { return sql_null_sentinel() }
     let unit = std.text.ascii_lower_str(unit_raw.trim())
     let p_int: Option<i64> = try std.num.parse_i64(val_raw.trim())
@@ -247,7 +247,7 @@ pub fn eval_date_trunc(unit_raw: str, val_raw: str) -> str {
             else if unit == "week" { 604800 }
             else { 3600 }
         let rem = ts % step
-        let trunc = if rem < 0 { ts - (rem + step) } else { ts - rem }
+        let trunc = if rem < 0 { sql_int_sub(ts, rem + step)? } else { ts - rem }
         return "$trunc"
     }
     // ISO-8601 timestamp string, e.g. `2026-01-15T14:37:22Z` or `2026-01-15 14:37:22`
@@ -269,7 +269,7 @@ pub fn eval_date_trunc(unit_raw: str, val_raw: str) -> str {
     v.clone()
 }
 
-priv fn eval_case_preds(preds: Vec<PredFilter>, cols: Vec<str>, col_types: Vec<ColType>, vals: Vec<str>) -> bool {
+priv fn eval_case_preds(preds: Vec<PredFilter>, cols: Vec<str>, col_types: Vec<ColType>, vals: Vec<str>) -> bool fails { DbError } {
     for fi in 0..preds.len() {
         let f = preds[fi]
         let (cell_v, is_int): (str, bool) = match find_col_for_eval(cols, f.col) {
@@ -279,7 +279,7 @@ priv fn eval_case_preds(preds: Vec<PredFilter>, cols: Vec<str>, col_types: Vec<C
                 (v, ii)
             }
             .None => {
-                let ev = eval_sql_expr(f.col, cols, col_types, vals)
+                let ev = eval_sql_expr(f.col, cols, col_types, vals)?
                 let pn: Option<i64> = try std.num.parse_i64(ev)
                 (ev, pn.is_some())
             }
@@ -290,20 +290,20 @@ priv fn eval_case_preds(preds: Vec<PredFilter>, cols: Vec<str>, col_types: Vec<C
 }
 
 /// Evaluates a predicate condition string against a single row (used by `CASE WHEN <cond>`).
-priv fn eval_case_cond(cond_raw: str, cols: Vec<str>, col_types: Vec<ColType>, vals: Vec<str>) -> bool {
+priv fn eval_case_cond(cond_raw: str, cols: Vec<str>, col_types: Vec<ColType>, vals: Vec<str>) -> bool fails { DbError } {
     let parsed_res = try parse_where_expr(cond_raw)
     let .Ok((and_fs, or_brs)) = parsed_res else { return false }
     if or_brs.len() > 0 {
         for bi in 0..or_brs.len() {
-            if eval_case_preds(or_brs[bi], cols, col_types, vals) { return true }
+            if eval_case_preds(or_brs[bi], cols, col_types, vals)? { return true }
         }
         return false
     }
-    eval_case_preds(and_fs, cols, col_types, vals)
+    eval_case_preds(and_fs, cols, col_types, vals)?
 }
 
 /// Evaluates `CASE WHEN <cond> THEN <expr> [WHEN ...] [ELSE <expr>] END`.
-priv fn eval_case_expr(s: str, cols: Vec<str>, col_types: Vec<ColType>, vals: Vec<str>) -> str {
+priv fn eval_case_expr(s: str, cols: Vec<str>, col_types: Vec<ColType>, vals: Vec<str>) -> str fails { DbError } {
     // Strip leading `CASE` and trailing `END`
     let inner = s[4..s.len() - 3].trim()
     let pos: u64 = 0
@@ -324,12 +324,12 @@ priv fn eval_case_expr(s: str, cols: Vec<str>, col_types: Vec<ColType>, vals: Ve
                 (.None, .Some(e)) => e
                 (.None, .None) => inner.len()
             }
-            if eval_case_cond(cond_s, cols, col_types, vals) {
-                return eval_sql_expr(inner[val_start..val_end], cols, col_types, vals)
+            if eval_case_cond(cond_s, cols, col_types, vals)? {
+                return eval_sql_expr(inner[val_start..val_end], cols, col_types, vals)?
             }
             pos = val_end
         } else if low.starts_with("else ") {
-            return eval_sql_expr(inner[pos + 5..inner.len()], cols, col_types, vals)
+            return eval_sql_expr(inner[pos + 5..inner.len()], cols, col_types, vals)?
         } else {
             break
         }
@@ -375,7 +375,7 @@ priv fn find_last_arith_op(s: str, low_prec: bool) -> Option<(u64, u8)> {
 /// Evaluates an arbitrary SQL scalar expression over a single row.
 /// Supports column refs, literals, `NULL`, arithmetic (`+ - * / %`), `CASE WHEN ... END`,
 /// `DATE_TRUNC('unit', expr)`, `COALESCE(...)`, `ABS(x)`, `LOWER(s)`, `UPPER(s)`, `LENGTH(s)`.
-pub fn eval_sql_expr(expr_raw: str, cols: Vec<str>, col_types: Vec<ColType>, vals: Vec<str>) -> str {
+pub fn eval_sql_expr(expr_raw: str, cols: Vec<str>, col_types: Vec<ColType>, vals: Vec<str>) -> str fails { DbError } {
     let s = strip_outer_parens(expr_raw)
     if s.is_empty() { return sql_null_sentinel() }
     let low = std.text.ascii_lower_str(s)
@@ -390,43 +390,46 @@ pub fn eval_sql_expr(expr_raw: str, cols: Vec<str>, col_types: Vec<ColType>, val
     // 1. CASE WHEN ... END (at top level without outer binary op)
     if low.starts_with("case ") && low.ends_with(" end") {
         // Ensure no trailing binary op outside CASE..END
-        return eval_case_expr(s, cols, col_types, vals)
+        return eval_case_expr(s, cols, col_types, vals)?
     }
 
     // 2. Binary arithmetic: lowest precedence (`+`, `-`) split first so `*`, `/`, `%` bind tighter!
     if find_last_arith_op(s, true) is .Some((op_pos, op_b)) {
-        let lv = eval_sql_expr(s[0..op_pos], cols, col_types, vals)
-        let rv = eval_sql_expr(s[op_pos + 1..s.len()], cols, col_types, vals)
+        let lv = eval_sql_expr(s[0..op_pos], cols, col_types, vals)?
+        let rv = eval_sql_expr(s[op_pos + 1..s.len()], cols, col_types, vals)?
         if is_sql_null(lv) || is_sql_null(rv) { return sql_null_sentinel() }
         let li: Option<i64> = try std.num.parse_i64(lv.trim())
         let ri: Option<i64> = try std.num.parse_i64(rv.trim())
         if li is .Some(a) && ri is .Some(b) {
-            let res = if op_b == 43 { a + b } else { a - b }
+            let res = if op_b == 43 { sql_int_add(a, b)? } else { sql_int_sub(a, b)? }
             return "$res"
         }
         if op_b == 43 { return "$lv$rv" }
         return sql_null_sentinel()
     }
     if find_last_arith_op(s, false) is .Some((op_pos, op_b)) {
-        let lv = eval_sql_expr(s[0..op_pos], cols, col_types, vals)
-        let rv = eval_sql_expr(s[op_pos + 1..s.len()], cols, col_types, vals)
+        let lv = eval_sql_expr(s[0..op_pos], cols, col_types, vals)?
+        let rv = eval_sql_expr(s[op_pos + 1..s.len()], cols, col_types, vals)?
         if is_sql_null(lv) || is_sql_null(rv) { return sql_null_sentinel() }
         let li: Option<i64> = try std.num.parse_i64(lv.trim())
         let ri: Option<i64> = try std.num.parse_i64(rv.trim())
         if li is .Some(a) && ri is .Some(b) {
-            if op_b == 42 { return "${a * b}" }
+            if op_b == 42 { return "${sql_int_mul(a, b)?}" }
             if b == 0 { return sql_null_sentinel() }
-            if op_b == 47 { return "${a / b}" }
-            return "${a % b}"
+            if op_b == 47 { return "${sql_int_div(a, b)?}" }
+            return "${sql_int_rem(a, b)}"
         }
         return sql_null_sentinel()
     }
 
     // Unary minus
     if s.starts_with("-") && s.len() > 1 {
-        let iv = eval_sql_expr(s[1..s.len()], cols, col_types, vals)
+        // Parse negative literals whole so the smallest `i64` is accepted.
+        let lit: Option<i64> = try std.num.parse_i64(s)
+        if lit is .Some(n) { return "$n" }
+        let iv = eval_sql_expr(s[1..s.len()], cols, col_types, vals)?
         let pi: Option<i64> = try std.num.parse_i64(iv.trim())
-        if pi is .Some(n) { return "${-n}" }
+        if pi is .Some(n) { return "${sql_int_neg(n)?}" }
     }
 
     // 3. Built-in scalar functions: DATE_TRUNC, COALESCE, ABS, LOWER, UPPER, LENGTH
@@ -435,33 +438,33 @@ pub fn eval_sql_expr(expr_raw: str, cols: Vec<str>, col_types: Vec<ColType>, val
             let fname = std.text.ascii_lower_str(s[0..op].trim())
             let args = split_top_level_commas_balanced(s[op + 1..s.len() - 1])
             if fname == "date_trunc" && args.len() >= 2 {
-                let unit = eval_sql_expr(args[0], cols, col_types, vals)
-                let target = eval_sql_expr(args[1], cols, col_types, vals)
-                return eval_date_trunc(unit, target)
+                let unit = eval_sql_expr(args[0], cols, col_types, vals)?
+                let target = eval_sql_expr(args[1], cols, col_types, vals)?
+                return eval_date_trunc(unit, target)?
             }
             if fname == "coalesce" {
                 for ai in 0..args.len() {
-                    let av = eval_sql_expr(args[ai], cols, col_types, vals)
+                    let av = eval_sql_expr(args[ai], cols, col_types, vals)?
                     if !is_sql_null(av) { return av }
                 }
                 return sql_null_sentinel()
             }
             if fname == "abs" && args.len() >= 1 {
-                let av = eval_sql_expr(args[0], cols, col_types, vals)
+                let av = eval_sql_expr(args[0], cols, col_types, vals)?
                 let pn: Option<i64> = try std.num.parse_i64(av.trim())
-                if pn is .Some(n) { return if n < 0 { "${-n}" } else { "$n" } }
+                if pn is .Some(n) { return "${sql_int_abs(n)?}" }
                 return sql_null_sentinel()
             }
             if fname == "lower" && args.len() >= 1 {
-                let av = eval_sql_expr(args[0], cols, col_types, vals)
+                let av = eval_sql_expr(args[0], cols, col_types, vals)?
                 return if is_sql_null(av) { sql_null_sentinel() } else { std.text.ascii_lower_str(av) }
             }
             if fname == "upper" && args.len() >= 1 {
-                let av = eval_sql_expr(args[0], cols, col_types, vals)
+                let av = eval_sql_expr(args[0], cols, col_types, vals)?
                 return if is_sql_null(av) { sql_null_sentinel() } else { ascii_upper_str(av) }
             }
             if fname == "length" && args.len() >= 1 {
-                let av = eval_sql_expr(args[0], cols, col_types, vals)
+                let av = eval_sql_expr(args[0], cols, col_types, vals)?
                 return if is_sql_null(av) { sql_null_sentinel() } else { "${av.len()}" }
             }
         }
@@ -590,7 +593,7 @@ test "Analytical SQL: arithmetic expressions, CASE WHEN, DATE_TRUNC, LEFT JOIN, 
             && rows[2].values == ["2026-01-15T12:00:00Z", "2", "600"]
 
         // Unix epoch DATE_TRUNC('hour', ts)
-        assert eval_date_trunc("hour", "1700000100") == "1699999200"
+        assert eval_date_trunc("hour", "1700000100")? == "1699999200"
 
         // 3. LEFT JOIN preserves unmatched 'orphan' account with NULL right columns + COALESCE
         let q3 = db.exec("SELECT accounts.tenant, COALESCE(events.kind, 'none') AS kind FROM accounts LEFT JOIN events ON accounts.tenant = events.tenant WHERE accounts.tenant = 'orphan'", 1000)?
@@ -611,7 +614,7 @@ test "Analytical SQL: arithmetic expressions, CASE WHEN, DATE_TRUNC, LEFT JOIN, 
             .Some("tenant"),
             false,
         )?
-        let (_, prows) = merge_partial_aggregates([pa], [AggExpr { kind: AggKind.CountAll, col: "", label: "cnt" }, AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }])
+        let (_, prows) = merge_partial_aggregates([pa], [AggExpr { kind: AggKind.CountAll, col: "", label: "cnt" }, AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }])?
         assert prows.len() == 2
         let acme_ok = for i in 0..prows.len() { if prows[i].values == ["acme", "4", "1400"] { break true } } else { false }
         let beta_ok = for i in 0..prows.len() { if prows[i].values == ["beta", "1", "250"] { break true } } else { false }

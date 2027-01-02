@@ -1688,7 +1688,7 @@ pub fn exec_sql_live_cached(
                 partials.push(rp.clone())
                 served_by.push(nid)
             }
-            let (cols, rows) = merge_partial_aggregates(partials, aggs)
+            let (cols, rows) = merge_partial_aggregates(partials, aggs)?
             let (fcols, frows) = apply_agg_post(cols, rows, having, order_by, limit)?
             if !is_system_table_name(schema.name) {
                 let dur_ms = qtimer.elapsed_ms()
@@ -1730,6 +1730,7 @@ pub fn exec_sql_live_cached(
                 let cstmt = parse_sql(csql)?
                 let (ccols, crows): (Vec<str>, Vec<SqlRow>) = match try exec_stmt_on_virtual_tables(cstmt, vschemas, vrows) {
                     .Ok(res) => res
+                    .Err(.IntOverflow { msg }) => fail .IntOverflow { msg }
                     .Err(_) => match exec_sql_live_cached(meta_lock, fast, mut cache, c0, c1, c2, c3, rmeta, ratm, rstripes, mut tx, csql, local_only)? {
                         .Rows { columns, rows, .. } => (columns, rows)
                         _ => ([], [])

@@ -48,6 +48,7 @@ pub enum DbError {
     TableNotFound { name: str },
     InvalidSplit { msg: str },
     WriteConflict { key: str },
+    IntOverflow { msg: str },
 }
 
 pub fn io_err(e: std.sys.IoError) -> DbError {

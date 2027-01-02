@@ -679,10 +679,7 @@ pub fn ColumnTable.deduplicate_parts(mut tbl: ColumnTable, force_full: bool) -> 
                     for c in 0..tbl.columns.len() {
                         if tbl.col_types[c] is .Int64 {
                             let iv = tbl.parts[pi].int_cols[c][row]
-                            if iv != col_i64_null_sentinel() {
-                                tbl.parts[pi].zones[c].live_sum_i64 -= iv
-                                tbl.parts[pi].zones[c].deleted_sum_i64 += iv
-                            }
+                            tbl.parts[pi].zones[c].transfer_to_deleted(iv)
                         }
                     }
                 }
@@ -787,7 +784,7 @@ pub fn ColumnTable.purge_soft_deletes(mut tbl: ColumnTable, filters: Vec<PredFil
                 for c in 0..tbl.columns.len() {
                     if tbl.col_types[c] is .Int64 {
                         let iv = part.int_cols[c][row]
-                        vals.push(if iv == col_i64_null_sentinel() { sql_null_sentinel() } else { "$iv" })
+                        vals.push(col_i64_to_cell(iv))
                     } else {
                         let did = part.dict_cols[c].ids[row].to_u64()
                         vals.push(part.dict_cols[c].dict[did].clone())
@@ -855,8 +852,7 @@ pub fn ColumnTable.purge_soft_deletes(mut tbl: ColumnTable, filters: Vec<PredFil
                         if tbl.col_types[c] is .Int64 {
                             let parsed: Option<i64> = try std.num.parse_i64(kept_rows[kr][c].trim())
                             if parsed is .Some(iv) {
-                                repl_part.zones[c].live_sum_i64 -= iv
-                                repl_part.zones[c].deleted_sum_i64 += iv
+                                repl_part.zones[c].transfer_to_deleted(iv)
                             }
                         }
                     }
