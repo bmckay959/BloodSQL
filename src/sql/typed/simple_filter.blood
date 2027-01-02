@@ -1,0 +1,108 @@
+namespace bloodsql
+
+// A shortcut for the common `col op literal [AND ...]` clause over integer and text columns.
+// Anything it does not recognize goes to the general binder, so it never reports errors.
+
+priv fn simple_holds(a: value.Value, op: value.CompareOp, b: value.Value) -> bool {
+    match (a, b) {
+        (.Int(x), .Int(y)) => op.holds(x.cmp(y)),
+        (.Text(x), .Text(y)) => op.holds(std.bytes.cmp(x, y)),
+        _ => false,
+    }
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn skip_blanks(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && s.byte(i) == ' ' { i += 1 }
+    i
+}
+
+priv fn word_end(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && is_word_byte(s.byte(i)) { i += 1 }
+    i
+}
+
+/// The end of a simple literal starting at `from`, or `from` when it is not one.
+priv fn simple_literal_end(s: str, from: u64) -> u64 {
+    let n = s.len()
+    if from >= n { return from }
+    if s.byte(from) == '\'' {
+        let i = from + 1
+        while i < n && s.byte(i) != '\'' {
+            if s.byte(i) == '\\' || s.byte(i) == 0 { return from }
+            i += 1
+        }
+        if i >= n || (i + 1 < n && s.byte(i + 1) == '\'') { return from }
+        return i + 1
+    }
+    let i = if s.byte(from) == '-' { from + 1 } else { from }
+    let digits = i
+    while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    if i == digits || i - digits > 18 { return from }
+    i
+}
+
+/// The value of a simple literal compared with or stored in a column of type `ty`.
+priv fn simple_literal(lit: str, ty: value.SqlType) -> Option<value.Value> {
+    let quoted = lit.byte(0) == '\''
+    match ty {
+        .Text => if quoted { .Some(.Text(own_text(lit[1..lit.len() - 1]))) } else { .None },
+        .Int(w) if !quoted => {
+            let parsed: Option<i64> = try std.num.parse_i64(lit)
+            match parsed {
+                .Some(n) if n >= w.min() && n <= w.max() => .Some(.Int(n)),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn bind_simple_filter(s: str, cols: [value.Column]) -> Option<RowFilter> {
+    let filters: Vec<expr.ColumnFilter> = []
+    let n = s.len()
+    let i = skip_blanks(s, 0)
+    while true {
+        let we = word_end(s, i)
+        if we == i { return .None }
+        let .Some(col) = plain_col_index(cols, s[i..we]) else { return .None }
+        i = skip_blanks(s, we)
+        if i >= n { return .None }
+        let a = s.byte(i)
+        let b: u8 = if i + 1 < n { s.byte(i + 1) } else { 0 }
+        let op: value.CompareOp = .Eq
+        let width: u64 = 2
+        if a == '<' && b == '>' || a == '!' && b == '=' {
+            op = .Ne
+        } else if a == '<' && b == '=' {
+            op = .Le
+        } else if a == '>' && b == '=' {
+            op = .Ge
+        } else if a == '<' {
+            op = .Lt
+            width = 1
+        } else if a == '>' {
+            op = .Gt
+            width = 1
+        } else if a == '=' {
+            width = 1
+        } else {
+            return .None
+        }
+        i = skip_blanks(s, i + width)
+        let le = simple_literal_end(s, i)
+        if le == i { return .None }
+        let .Some(operand) = simple_literal(s[i..le], cols[col].ty) else { return .None }
+        filters.push(expr.ColumnFilter { column: col, op, operand })
+        i = skip_blanks(s, le)
+        if i == n { break }
+        if i == le || word_end(s, i) != i + 3 || !std.text.eq_ignore_ascii_case(s[i..i + 3], "and") { return .None }
+        i = skip_blanks(s, i + 3)
+    }
+    .Some(RowFilter { filters, exact: true })
+}

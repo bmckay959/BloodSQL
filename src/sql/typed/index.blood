@@ -1,0 +1,120 @@
+namespace bloodsql
+
+// Secondary index keys and scan planning.
+
+/// The index entry for `row`: its indexed values followed by its shard and primary key.
+/// `.None` when an indexed value is NULL.
+pub fn encode_idx_key_opt(sc: TableSchema, idx: TableIndex, row: value.Row) -> Option<Vec<u8>> {
+    if idx.col_idxs.is_empty() { return .None }
+    let parts: Vec<value.Value> = Vec.with_capacity(idx.col_idxs.len() + 2)
+    for ci in idx.col_idxs {
+        if ci >= row.values.len() || row.values[ci].is_null() { return .None }
+        parts.push(row.values[ci].clone())
+    }
+    parts.push(row.values[sc.shard_idx].clone())
+    parts.push(row.values[sc.pk_idx].clone())
+    .Some(codec.index_entry_key(sc.name, idx.name, parts))
+}
+
+pub fn encode_idx_table_prefix(table: str) -> Vec<u8> { codec.index_table_prefix(table) }
+
+pub fn index_cols_changed(idx: TableIndex, old_row: value.Row, new_row: value.Row) -> bool {
+    for ci in idx.col_idxs {
+        if old_row.values[ci] != new_row.values[ci] { return true }
+    }
+    false
+}
+
+/// A scan of one index: equality on its leading columns and an optional range on the next.
+pub struct IndexScanPlan {
+    pub index_name: str,
+    pub prefix: Vec<u8>,
+    pub range_lo: Option<Vec<u8>>,
+    pub range_hi: Option<Vec<u8>>,
+    pub lo_inclusive: bool,
+    pub hi_inclusive: bool,
+    pub matched_cols: Vec<str>,
+    pub is_range: bool,
+    /// Whether every row the scan returns satisfies the whole filter.
+    pub exact: bool,
+}
+
+priv fn index_bound(v: value.Value) -> Option<Vec<u8>> { .Some(std.bytes.of_str(codec.key_component(v))) }
+
+/// Picks the index that uses the most conditions of `filter`.
+pub fn find_best_index_plan(sc: TableSchema, filter: RowFilter) -> Option<IndexScanPlan> {
+    if filter.filters.is_empty() { return .None }
+    let best_score: u64 = 0
+    let best: Option<IndexScanPlan> = .None
+    for idx in sc.indexes {
+        let eq: Vec<value.Value> = []
+        let matched: Vec<str> = []
+        let used: u64 = 0
+        for ci in idx.col_idxs {
+            let .Some(v) = filter.eq_value(ci) else { break }
+            eq.push(v)
+            matched.push(sc.cols[ci].name.clone())
+            used += 1
+        }
+        let lo: Option<Vec<u8>> = .None
+        let hi: Option<Vec<u8>> = .None
+        let lo_inc = true
+        let hi_inc = true
+        if eq.len() < idx.col_idxs.len() {
+            let ci = idx.col_idxs[eq.len()]
+            for c in filter.filters {
+                if c.column != ci { continue }
+                match c.op {
+                    .Gt | .Ge if lo.is_none() => {
+                        lo = index_bound(c.operand)
+                        lo_inc = c.op is .Ge
+                        used += 1
+                    },
+                    .Lt | .Le if hi.is_none() => {
+                        hi = index_bound(c.operand)
+                        hi_inc = c.op is .Le
+                        used += 1
+                    },
+                    _ => (),
+                }
+            }
+            if lo.is_some() || hi.is_some() { matched.push("${sc.cols[ci].name}(range)") }
+        }
+        let is_range = lo.is_some() || hi.is_some()
+        let score = eq.len() * 2 + (if is_range { 1u64 } else { 0u64 })
+        if score > best_score {
+            best_score = score
+            best = .Some(IndexScanPlan {
+                index_name: idx.name.clone(),
+                prefix: codec.index_entry_key(sc.name, idx.name, eq),
+                range_lo: lo,
+                range_hi: hi,
+                lo_inclusive: lo_inc,
+                hi_inclusive: hi_inc,
+                matched_cols: matched,
+                is_range,
+                exact: filter.exact && used == filter.filters.len(),
+            })
+        }
+    }
+    best
+}
+
+/// Checks an index key against the plan's range without decoding the row.
+pub fn idx_key_in_plan_range(key: [u8], plan: IndexScanPlan) -> bool {
+    if !plan.is_range { return true }
+    let start = plan.prefix.len()
+    if key.len() <= start { return false }
+    let end = start
+    while end < key.len() && key[end] != '/' { end += 1 }
+    let seg = key[start..end]
+    if plan.range_lo is .Some(lo) {
+        let ord = std.bytes.cmp(seg, lo.view_of())
+        if ord is .Less || (!plan.lo_inclusive && ord is .Equal) { return false }
+    }
+    if plan.range_hi is .Some(hi) {
+        let ord = std.bytes.cmp(seg, hi.view_of())
+        if ord is .Greater || (!plan.hi_inclusive && ord is .Equal) { return false }
+    }
+    true
+}

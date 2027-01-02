@@ -29,7 +29,7 @@ pub enum ReadMode {
     Eventual,
 }
 
-@derive(Eq, Show)
+@derive(Eq)
 pub enum DbError {
     NotPrimary { leader_id: u64 },
     StaleRoute { epoch: u64 },
@@ -49,6 +49,42 @@ pub enum DbError {
     InvalidSplit { msg: str },
     WriteConflict { key: str },
     IntOverflow { msg: str },
+    /// A value that is invalid, out of range, or of the wrong type.
+    Value(value.Error),
+    Dialect(dialect.Error),
+    Expr(expr.Error),
+    Codec(codec.Error),
+}
+
+/// Typed-value failures print their client message. The other variants keep the derived layout
+/// that clients already match on.
+impl std.Show for DbError {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .NotPrimary { leader_id } => s.push("DbError.NotPrimary { leader_id: $leader_id }"),
+            .StaleRoute { epoch } => s.push("DbError.StaleRoute { epoch: $epoch }"),
+            .LeaseExpired { shard_id } => s.push("DbError.LeaseExpired { shard_id: $shard_id }"),
+            .LeaseStillActive { until_ms } => s.push("DbError.LeaseStillActive { until_ms: $until_ms }"),
+            .FencedEpoch { seen, got } => s.push("DbError.FencedEpoch { seen: $seen, got: $got }"),
+            .ReplicaLag { want, have } => s.push("DbError.ReplicaLag { want: $want, have: $have }"),
+            .NonMonotonicLsn { expected, got } => s.push("DbError.NonMonotonicLsn { expected: $expected, got: $got }"),
+            .KeyOutOfBounds => s.push("DbError.KeyOutOfBounds"),
+            .ShardNotFound { shard_id } => s.push("DbError.ShardNotFound { shard_id: $shard_id }"),
+            .NodeNotFound { node_id } => s.push("DbError.NodeNotFound { node_id: $node_id }"),
+            .CorruptWal { at } => s.push("DbError.CorruptWal { at: $at }"),
+            .Io { msg } => s.push("DbError.Io { msg: $msg }"),
+            .MalformedSql { msg } => s.push("DbError.MalformedSql { msg: $msg }"),
+            .TableExists { name } => s.push("DbError.TableExists { name: $name }"),
+            .TableNotFound { name } => s.push("DbError.TableNotFound { name: $name }"),
+            .InvalidSplit { msg } => s.push("DbError.InvalidSplit { msg: $msg }"),
+            .WriteConflict { key } => s.push("DbError.WriteConflict { key: $key }"),
+            .IntOverflow { msg } => s.push("DbError.IntOverflow { msg: $msg }"),
+            .Value(v) => s.push(dialect.Dialect.Blood.error_message(v)),
+            .Dialect(d) => s.push(d.message()),
+            .Expr(x) => s.push(x.message()),
+            .Codec(c) => s.push("$c"),
+        }
+    }
 }
 
 pub fn io_err(e: std.sys.IoError) -> DbError {

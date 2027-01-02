@@ -47,7 +47,9 @@ priv fn bind_call(mut b: Binder, name: str, args: [Ast]) -> Node fails { Error }
         },
         .Lower | .Upper => node(.Text, .Call { func: f, args: [expect(mut b, args[0], .Text)?] }),
         .Length | .OctetLength => {
-            let n = adopt_default(mut b, bind_operand(mut b, args[0])?, .Text)?
+            let o = bind_operand(mut b, args[0])?
+            if is_tentative(o) { return guess(mut b, const_node(.Int(.I32), .Null)) }
+            let n = adopt_default(mut b, move o, .Text)?
             let arg = if n.ty is .Bytes && (name == "length" || f is .OctetLength) { n } else { require_kind(b, move n, .Text)? }
             node(.Int(.I32), .Call { func: f, args: [arg] })
         },
@@ -79,12 +81,16 @@ priv fn bind_call(mut b: Binder, name: str, args: [Ast]) -> Node fails { Error }
 }
 
 priv fn expect_number(mut b: Binder, ast: Ast, fallback: bloodsql.value.SqlType) -> Node fails { Error } {
-    let n = adopt_default(mut b, bind_operand(mut b, ast)?, fallback)?
+    let o = bind_operand(mut b, ast)?
+    if is_tentative(o) { return guess(mut b, const_node(fallback, .Null)) }
+    let n = adopt_default(mut b, move o, fallback)?
     require_number(b, move n)?
 }
 
 priv fn expect_int(mut b: Binder, ast: Ast) -> Node fails { Error } {
-    let n = adopt_default(mut b, bind_operand(mut b, ast)?, .Int(.I32))?
+    let o = bind_operand(mut b, ast)?
+    if is_tentative(o) { return guess(mut b, const_node(.Int(.I64), .Null)) }
+    let n = adopt_default(mut b, move o, .Int(.I32))?
     if n.ty.is_numeric() { return convert_to(b, move n, .Int(.I64))? }
     require_kind(b, move n, .Int)?
 }
@@ -92,6 +98,7 @@ priv fn expect_int(mut b: Binder, ast: Ast) -> Node fails { Error } {
 priv fn bind_date_trunc(mut b: Binder, unit: Ast, arg: Ast) -> Node fails { Error } {
     let u = expect(mut b, unit, .Text)?
     let o = bind_operand(mut b, arg)?
+    if is_tentative(o) { return guess(mut b, const_node(.Timestamp, .Null)) }
     let target = adopt_default(mut b, move o, .Timestamp)?
     let n = require_truncatable(b, move target)?
     let ty: bloodsql.value.SqlType = match n.ty {

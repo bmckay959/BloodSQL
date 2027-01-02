@@ -762,8 +762,9 @@ pub fn explain_sql_plan_with_tiers(
     let stmt = parse_sql(sql_inner)?
     let lines: Vec<str> = []
     match stmt {
-        .Select { table, proj_cols, distinct, filters, or_branches, order_by, limit, offset, include_soft_deletes } => {
+        .Select { table, proj_cols, distinct, filters, order_by, limit, offset, include_soft_deletes } => {
             let .Some(sc) = find_schema_ci(schemas, table) else { fail .TableNotFound { name: table } }
+            let filter = RowFilter.bind(filters, sc.cols)?
             let eng = if sc.engine is .Columnar { "COLUMNAR" } else { "ROW" }
             let smode = if sc.shard_hashed { "HASH(${sc.columns[sc.shard_idx]})" } else { sc.columns[sc.shard_idx].clone() }
             lines.push("Table: ${sc.name} (ENGINE=$eng, SHARD BY=$smode)")
@@ -780,18 +781,15 @@ pub fn explain_sql_plan_with_tiers(
                     lines.push("  -> ClusteredSortOrder: ${sc.col_config.sort_by}")
                 }
             } else {
-                let sv_opt: Option<str> = if or_branches.len() == 0 { find_eq_pred_val(filters, sc.columns[sc.shard_idx]) } else { .None }
-                let pk_opt: Option<str> = if or_branches.len() == 0 { find_eq_pred_val(filters, sc.columns[sc.pk_idx]) } else { .None }
-                if sv_opt is .Some(sv) && pk_opt is .Some(pkv) {
-                    let k = encode_row_key(sc.name, shard_key_token(sc, sv), pkv)
+                if filter.point_key(sc) is .Some(k) {
                     let route = cat.locate(k.view_of())?
                     lines.push("  -> PointLookup (PK+ShardKey) on shard=${route.id.raw} primary=node${route.primary.raw}")
-                } else if or_branches.len() == 0 && find_best_index_plan(sc, filters) is .Some(iplan) {
+                } else if find_best_index_plan(sc, filter) is .Some(iplan) {
                     let kind = if iplan.is_range { "CompositeIndexRangeScan" } else { "SecondaryIndexScan" }
                     let mcols = std.text.join(iplan.matched_cols, ", ")
                     lines.push("  -> $kind ${iplan.index_name} on ${sc.name} ($mcols)")
-                } else if sv_opt is .Some(sv) {
-                    let routes = cat.shards_for_prefix(encode_shard_prefix(sc.name, shard_key_token(sc, sv)).view_of())
+                } else if filter.eq_value(sc.shard_idx).is_some() {
+                    let routes = cat.shards_for_prefix(filter.scan_prefix(sc).view_of())
                     lines.push("  -> SingleShardPrefixScan (pruned to ${routes.len()} shard(s))")
                 } else {
                     let routes = cat.shards_for_prefix(encode_table_prefix(sc.name).view_of())
@@ -799,8 +797,10 @@ pub fn explain_sql_plan_with_tiers(
                 }
                 lines.push("  -> StorageTier: HOT (local row-store MVCC/SSTable)")
             }
-            if filters.len() > 0 { lines.push("  -> Filter: ${filters.len()} AND predicate(s)") }
-            if or_branches.len() > 0 { lines.push("  -> Filter: ${or_branches.len()} OR branch(es)") }
+            if !filter.is_all() {
+                if filter.exact { lines.push("  -> Filter: ${filter.filters.len()} AND predicate(s)") }
+                else { lines.push("  -> Filter: $filters") }
+            }
             if order_by.len() > 0 {
                 lines.push("  -> MergeSort: ORDER BY ${format_order_by_list(order_by)}")
             }
@@ -828,30 +828,34 @@ pub fn explain_sql_plan_with_tiers(
                 lines.push("  -> RowTableScan + HashAggregate (${aggs.len()} agg(s))")
                 lines.push("  -> StorageTier: HOT (local row-store MVCC/SSTable)")
             }
-            if filters.len() > 0 { lines.push("  -> Filter: ${filters.len()} predicate(s)") }
+            let filter = RowFilter.bind(filters, sc.cols)?
+            if !filter.is_all() {
+                if filter.exact { lines.push("  -> Filter: ${filter.filters.len()} predicate(s)") }
+                else { lines.push("  -> Filter: $filters") }
+            }
             if group_by is .Some(gb) { lines.push("  -> GroupBy: $gb") }
-            if having is .Some(hf) { lines.push("  -> Having: ${hf.col}") }
+            if having is .Some(hf) { lines.push("  -> Having: $hf") }
             if order_by.len() > 0 { lines.push("  -> Sort: ${format_order_by_list(order_by)}") }
             if limit is .Some(l) { lines.push("  -> Limit: $l") }
         }
-        .SelectJoin { left_table, right_table, left_col, right_col, is_left, filters, order_by, limit, .. } => {
+        .SelectJoin { left_table, right_table, on, is_left, filters, order_by, limit, .. } => {
             let jkind = if is_left { "LEFT JOIN" } else { "INNER JOIN" }
-            lines.push("HashJoin ($jkind): $left_table $jkind $right_table ON $left_col = $right_col")
-            lines.push("  -> BuildHashTable: $right_table ($right_col)")
+            lines.push("HashJoin ($jkind): $left_table $jkind $right_table ON $on")
+            lines.push("  -> BuildHashTable: $right_table")
             if find_explain_tier(tier_stats, right_table) is .Some(rst) {
                 let tlines = format_explain_tier_lines("RightStorageTier($right_table)", rst)
                 for ti in 0..tlines.len() { lines.push(tlines[ti].clone()) }
             } else if find_schema_ci(schemas, right_table) is .Some(rsc) && !(rsc.engine is .Columnar) {
                 lines.push("  -> RightStorageTier($right_table): HOT (local row-store MVCC/SSTable)")
             }
-            lines.push("  -> ProbeStream: $left_table ($left_col)")
+            lines.push("  -> ProbeStream: $left_table")
             if find_explain_tier(tier_stats, left_table) is .Some(lst) {
                 let tlines = format_explain_tier_lines("LeftStorageTier($left_table)", lst)
                 for ti in 0..tlines.len() { lines.push(tlines[ti].clone()) }
             } else if find_schema_ci(schemas, left_table) is .Some(lsc) && !(lsc.engine is .Columnar) {
                 lines.push("  -> LeftStorageTier($left_table): HOT (local row-store MVCC/SSTable)")
             }
-            if filters.len() > 0 { lines.push("  -> PostJoinFilter: ${filters.len()} predicate(s)") }
+            if filters.len() > 0 { lines.push("  -> PostJoinFilter: $filters") }
             if order_by.len() > 0 { lines.push("  -> Sort: ${format_order_by_list(order_by)}") }
             if limit is .Some(l) { lines.push("  -> Limit: $l") }
         }
@@ -995,8 +999,8 @@ test "P4.3 Observability (EXPLAIN, Prometheus /metrics), PITR Backup/Restore & L
             let _ = db.exec("BEGIN", 1000 + round)?
             let _ = db.exec("UPDATE accounts SET bal = ${200 + round} WHERE tenant = 'acme' AND id = 1", 1000 + round)?
             // Interleaved concurrent winner writes same key directly before BEGIN's COMMIT
-            let ck = encode_row_key("accounts", "acme", "1")
-            let _ = db.cluster.put(ck, encode_row_values(["1", "acme", "${500 + round}"]), 1000 + round)?
+            let ck = codec.row_key("accounts", .Text("acme"), .Int(1), false)
+            let _ = db.cluster.put(ck, encode_stored_row(value.Row { values: [.Int(1), .Text("acme"), .Int((500 + round).to_i64())] }), 1000 + round)?
             let cr = try db.exec("COMMIT", 1000 + round)
             if cr is .Err(.WriteConflict { .. }) {
                 conflicts += 1

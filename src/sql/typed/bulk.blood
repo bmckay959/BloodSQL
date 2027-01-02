@@ -1,0 +1,83 @@
+namespace bloodsql
+
+// Typed rows for bulk loads through `COPY` and pipes.
+
+/// Decodes a stream of `COPY` data into typed rows, one record at a time.
+pub struct CopyLoader {
+    priv cols: Vec<value.Column>,
+    priv opts: dialect.CopyOptions,
+    priv carry: std.bytes.Bytes,
+    priv skip_header: bool,
+    /// Where scanning resumes in `carry`.
+    priv scan: u64 = 0,
+    priv quoted: bool = false,
+    priv ended: bool = false,
+}
+
+pub fn CopyLoader.new(cols: [value.Column], opts: dialect.CopyOptions) -> CopyLoader {
+    CopyLoader { cols: cols.to_vec(), opts: opts.clone(), carry: std.bytes.Bytes.with_capacity(16384), skip_header: opts.header }
+}
+
+/// Appends every record that `chunk` completes.
+pub fn CopyLoader.feed(mut l: CopyLoader, chunk: [u8], mut out: Vec<value.Row>) fails { DbError } {
+    if l.ended { return }
+    l.carry.push_bytes(chunk)
+    let total = l.carry.len()
+    let csv = l.opts.format is .Csv
+    let start: u64 = 0
+    let i = l.scan
+    while i < total {
+        let b = l.carry.byte(i)
+        if b == '\n' && !l.quoted {
+            copy_record(mut l, start, i, mut out)?
+            start = i + 1
+            if l.ended { return }
+        } else if csv {
+            if b == '"' { l.quoted = !l.quoted }
+        } else if b == '\\' {
+            // A backslash escapes the next byte, a raw newline included.
+            if i + 1 == total { break }
+            i += 1
+        }
+        i += 1
+    }
+    l.scan = i - start
+    if start == total {
+        l.carry.clear()
+    } else if start > 0 {
+        l.carry.consume(start)
+    }
+}
+
+/// Appends a final record that had no trailing newline.
+pub fn CopyLoader.finish(mut l: CopyLoader, mut out: Vec<value.Row>) fails { DbError } {
+    if l.ended || l.carry.len() == 0 { return }
+    copy_record(mut l, 0, l.carry.len(), mut out)?
+    l.carry.clear()
+    l.scan = 0
+}
+
+priv fn copy_record(mut l: CopyLoader, start: u64, end: u64, mut out: Vec<value.Row>) fails { DbError } {
+    let line = std.bytes.to_str(l.carry.view_range(start, end)) catch {
+        _ => fail .MalformedSql { msg: "invalid utf8 in COPY data" }
+    }
+    if l.opts.format is .Text && dialect.is_copy_end(line) {
+        l.ended = true
+        return
+    }
+    if l.skip_header {
+        l.skip_header = false
+        return
+    }
+    out.push(lift_dialect(try dialect.decode_copy_line(line, l.cols, l.opts))?)
+}
+
+/// Converts the cells of one bulk-loaded row, checking types and `NOT NULL`.
+pub fn bulk_row(sc: TableSchema, cells: [str]) -> value.Row fails { DbError } {
+    if cells.len() != sc.cols.len() {
+        fail .MalformedSql { msg: "expected ${sc.cols.len()} values per row, got ${cells.len()}" }
+    }
+    let row = cells_row(cells, sc.cols)?
+    for i in 0..sc.cols.len() { require_present(sc.cols[i], row.values[i])? }
+    row
+}

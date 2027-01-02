@@ -659,7 +659,8 @@ pub fn col_stripes_select_rows_opts(
     table: str,
     filters: Vec<PredFilter>,
     limit: Option<u64>,
-    include_soft_deletes: bool
+    include_soft_deletes: bool,
+    recheck: Option<ColRecheck> = .None
 ) -> Vec<SqlRow>
     needs { std.sys.Fs, ObjectStore }
     fails { DbError }
@@ -679,7 +680,7 @@ pub fn col_stripes_select_rows_opts(
         fail .TableNotFound { name: table.clone() }
     }
     defer { col_stripes_release_reader(c0, c1, c2, c3, want, slot, rgen) }
-    let res = snap.select_rows_opts(filters, limit, include_soft_deletes)?
+    let res = snap.select_rows_opts(filters, limit, include_soft_deletes, recheck)?
     col_stripes_sync_read_touches(c0, c1, c2, c3, want, slot, snap)
     res
 }
@@ -975,7 +976,7 @@ pub fn col_stripes_insert_batch_and_flush(
     else { stripe_insert_batch_and_flush(c3, want, table, rows)? }
 }
 
-priv fn stripe_update_rows(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, sets: Vec<WhereFilter>, filters: Vec<PredFilter>) -> u64
+priv fn stripe_update_rows(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, sets: Vec<WhereFilter>, filters: Vec<PredFilter>, recheck: Option<ColRecheck>) -> u64
     needs { std.sys.Fs, std.tasks.Tasks, ObjectStore }
     fails { DbError }
 {
@@ -984,7 +985,7 @@ priv fn stripe_update_rows(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, 
         try {
             for i in 0..cts.len() {
                 if std.text.ascii_lower_str(cts[i].name) == want {
-                    break cts[i].update_rows(sets, filters)?
+                    break cts[i].update_rows(sets, filters, recheck)?
                 }
             } else {
                 fail .TableNotFound { name: table.clone() }
@@ -1001,20 +1002,21 @@ pub fn col_stripes_update_rows(
     c3: std.sync.Mutex<Vec<ColumnTable>>,
     table: str,
     sets: Vec<WhereFilter>,
-    filters: Vec<PredFilter>
+    filters: Vec<PredFilter>,
+    recheck: Option<ColRecheck> = .None
 ) -> u64
     needs { std.sys.Fs, std.tasks.Tasks, ObjectStore }
     fails { DbError }
 {
     let want = std.text.ascii_lower_str(table)
     let slot = col_stripe_slot(table)
-    if slot == 0 { stripe_update_rows(c0, want, table, sets, filters)? }
-    else if slot == 1 { stripe_update_rows(c1, want, table, sets, filters)? }
-    else if slot == 2 { stripe_update_rows(c2, want, table, sets, filters)? }
-    else { stripe_update_rows(c3, want, table, sets, filters)? }
+    if slot == 0 { stripe_update_rows(c0, want, table, sets, filters, recheck)? }
+    else if slot == 1 { stripe_update_rows(c1, want, table, sets, filters, recheck)? }
+    else if slot == 2 { stripe_update_rows(c2, want, table, sets, filters, recheck)? }
+    else { stripe_update_rows(c3, want, table, sets, filters, recheck)? }
 }
 
-priv fn stripe_delete_rows(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, filters: Vec<PredFilter>) -> u64
+priv fn stripe_delete_rows(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, filters: Vec<PredFilter>, recheck: Option<ColRecheck>) -> u64
     needs { std.sys.Fs, std.tasks.Tasks, ObjectStore }
     fails { DbError }
 {
@@ -1023,7 +1025,7 @@ priv fn stripe_delete_rows(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, 
         try {
             for i in 0..cts.len() {
                 if std.text.ascii_lower_str(cts[i].name) == want {
-                    break cts[i].delete_rows(filters)?
+                    break cts[i].delete_rows(filters, recheck)?
                 }
             } else {
                 fail .TableNotFound { name: table.clone() }
@@ -1039,17 +1041,18 @@ pub fn col_stripes_delete_rows(
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>,
     table: str,
-    filters: Vec<PredFilter>
+    filters: Vec<PredFilter>,
+    recheck: Option<ColRecheck> = .None
 ) -> u64
     needs { std.sys.Fs, std.tasks.Tasks, ObjectStore }
     fails { DbError }
 {
     let want = std.text.ascii_lower_str(table)
     let slot = col_stripe_slot(table)
-    if slot == 0 { stripe_delete_rows(c0, want, table, filters)? }
-    else if slot == 1 { stripe_delete_rows(c1, want, table, filters)? }
-    else if slot == 2 { stripe_delete_rows(c2, want, table, filters)? }
-    else { stripe_delete_rows(c3, want, table, filters)? }
+    if slot == 0 { stripe_delete_rows(c0, want, table, filters, recheck)? }
+    else if slot == 1 { stripe_delete_rows(c1, want, table, filters, recheck)? }
+    else if slot == 2 { stripe_delete_rows(c2, want, table, filters, recheck)? }
+    else { stripe_delete_rows(c3, want, table, filters, recheck)? }
 }
 
 priv fn stripe_flush(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str) -> QueryResult

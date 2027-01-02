@@ -1,0 +1,256 @@
+namespace bloodsql
+
+// Adapts typed rows and expressions to the text-based aggregate implementations.
+
+/// Returns `true` when `SelectAgg` uses multi-column GROUP BY, computed GROUP BY expressions
+/// (e.g. `DATE_TRUNC`, `CASE`), or computed aggregate expressions (`SUM(amt * 2)`, `COUNT(expr)`).
+pub fn agg_needs_row_eval(aggs: Vec<AggExpr>, group_by: Option<str>) -> bool {
+    if group_by is .Some(gb) {
+        if gb.contains("\u{001e}") || gb.contains(",") { return true }
+        let (body, alias_opt) = split_expr_alias(gb)
+        if alias_opt.is_some() || !is_plain_col_expr(body) { return true }
+    }
+    for a in aggs {
+        if a.kind is .CountAll {
+            if !a.col.is_empty() { return true }
+        } else if !is_plain_col_expr(a.col) {
+            return true
+        }
+    }
+    false
+}
+
+/// The filters to push into a columnar aggregate, or `.None` when rows must be aggregated here.
+pub fn col_agg_filters(sc: TableSchema, aggs: Vec<AggExpr>, group_by: Option<str>, filter: RowFilter) -> Option<Vec<PredFilter>> {
+    if !(sc.engine is .Columnar) || agg_needs_row_eval(aggs, group_by) { return .None }
+    let scan = filter.col_scan(sc)
+    if scan.recheck.is_none() { .Some(scan.filters) } else { .None }
+}
+
+priv struct AggPlan {
+    keys: Vec<ProjItem>,
+    /// One per aggregate. `.None` for `COUNT(*)`.
+    args: Vec<Option<expr.Expr>>,
+    out: Vec<value.Column>,
+}
+
+priv fn agg_result_type(kind: AggKind) -> value.SqlType {
+    if kind is .Avg { value.Kind.Decimal.widest() } else { value.SqlType.INT64 }
+}
+
+priv fn group_items(group_by: Option<str>) -> Vec<str> {
+    let .Some(gb) = group_by else { return [] }
+    if gb.contains("\u{001e}") { return [p.trim().clone() for p in gb.split("\u{001e}")] }
+    split_top_level_commas_balanced(gb)
+}
+
+priv fn plan_agg(cols: [value.Column], aggs: [AggExpr], group_by: Option<str>) -> AggPlan fails { DbError } {
+    let keys: Vec<ProjItem> = []
+    for item in group_items(group_by) { keys.push(bind_proj_item(item, cols)?) }
+    let args: Vec<Option<expr.Expr>> = []
+    let out = [k.col.clone() for k in keys]
+    for a in aggs {
+        if a.kind is .CountAll && a.col.is_empty() {
+            args.push(.None)
+        } else {
+            args.push(.Some(bind_col_or_expr(a.col, cols)?))
+        }
+        out.push(value.Column { name: a.label.clone(), ty: agg_result_type(a.kind) })
+    }
+    AggPlan { keys, args, out }
+}
+
+/// The output columns of an aggregate query.
+pub fn agg_output_cols(cols: [value.Column], aggs: [AggExpr], group_by: Option<str>) -> Vec<value.Column> fails { DbError } {
+    plan_agg(cols, aggs, group_by)?.out
+}
+
+priv fn feed_accums(plan: AggPlan, aggs: [AggExpr], row: [value.Value], mut accs: Vec<AggAccum>) fails { DbError } {
+    for i in 0..aggs.len() {
+        let .Some(arg) = plan.args[i] else {
+            accs[i].count += 1
+            continue
+        }
+        let v = eval_bound(arg, row)?
+        if v.is_null() { continue }
+        if aggs[i].kind is .CountAll {
+            accs[i].count += 1
+        } else if v is .Int(n) {
+            accs[i].add(n)
+        } else {
+            let parsed: Option<i64> = try std.num.parse_i64((v.to_text() ?? "").trim())
+            if parsed is .Some(n) { accs[i].add(n) }
+        }
+    }
+}
+
+priv fn finish_accums(aggs: [AggExpr], accs: [AggAccum], move values: Vec<value.Value>) -> value.Row fails { DbError } {
+    for i in 0..aggs.len() {
+        let a = accs[i]
+        let v: value.Value = match aggs[i].kind {
+            .CountAll => .Int(a.count.to_i64()),
+            .Sum => .Int(a.checked_sum()?),
+            .Min => if a.count == 0 { .Null } else { .Int(a.min_v) },
+            .Max => if a.count == 0 { .Null } else { .Int(a.max_v) },
+            .Avg => if a.count == 0 { .Null } else { cell_value("${a.sum.avg_trunc(a.count)}", agg_result_type(.Avg))? },
+        }
+        values.push(v)
+    }
+    value.Row { values }
+}
+
+priv fn aggregate_rows(plan: AggPlan, aggs: [AggExpr], rows: [value.Row]) -> Vec<value.Row> fails { DbError } {
+    let fresh = [AggAccum.empty() for _a in aggs]
+    if plan.keys.is_empty() {
+        let accs = fresh
+        for r in rows { feed_accums(plan, aggs, r.values, mut accs)? }
+        return [finish_accums(aggs, accs, [])?]
+    }
+    let sources = [k.source.clone() for k in plan.keys]
+    let index: Map<str, u64> = Map.new()
+    let keys: Vec<value.Row> = []
+    let groups: Vec<Vec<AggAccum>> = []
+    for r in rows {
+        let key = lift_expr(try expr.project_row(sources, r.values, []))?
+        let token = codec.index_key(key.values)
+        let g = match index.lookup(token) {
+            .Some(g) => g,
+            .None => {
+                let g = keys.len()
+                index.insert(token, g)
+                keys.push(key)
+                groups.push(fresh.clone())
+                g
+            },
+        }
+        feed_accums(plan, aggs, r.values, mut groups[g])?
+    }
+    let out: Vec<value.Row> = Vec.with_capacity(keys.len())
+    let g: u64 = 0
+    for k in move keys {
+        out.push(finish_accums(aggs, groups[g], k.values)?)
+        g += 1
+    }
+    out
+}
+
+priv fn agg_call_text(a: AggExpr) -> str {
+    let name = match a.kind {
+        .CountAll => "COUNT",
+        .Sum => "SUM",
+        .Min => "MIN",
+        .Max => "MAX",
+        .Avg => "AVG",
+    }
+    let arg = if a.col.is_empty() { "*" } else { a.col.clone() }
+    "$name($arg)"
+}
+
+/// Applies `HAVING`, `ORDER BY`, and `LIMIT`. Both clauses may name outputs by label, position,
+/// or the expression that produced them.
+priv fn finish_agg(
+    plan: AggPlan,
+    aggs: [AggExpr],
+    move rows: Vec<value.Row>,
+    having: Option<str>,
+    order_by: [expr.OrderTerm],
+    limit: Option<u64>,
+) -> Relation fails { DbError } {
+    if having.is_none() && order_by.is_empty() {
+        return Relation { cols: plan.out.clone(), rows: expr.slice_rows(move rows, 0, limit) }
+    }
+    let width = plan.out.len()
+    let scope = plan.out.clone()
+    let mirrors: Vec<u64> = []
+    for i in 0..width {
+        let text = if i < plan.keys.len() { plan.keys[i].text.clone() } else { agg_call_text(aggs[i - plan.keys.len()]) }
+        if plain_col_index(scope, text).is_none() {
+            scope.push(value.Column { name: text, ty: plan.out[i].ty })
+            mirrors.push(i)
+        }
+    }
+    for r in mut rows {
+        for i in mirrors {
+            let v = r.values[i].clone()
+            r.values.push(v)
+        }
+    }
+    if having is .Some(h) {
+        let cond = bind_sql(h, scope, .Predicate)?
+        rows = lift_expr(try expr.filter_rows(move rows, cond, []))?
+    }
+    let sem = sql_semantics()
+    let keys: Vec<expr.SortExpr> = []
+    for t in order_by {
+        let key = match order_position(t.expr, width)? {
+            .Some(i) => expr.column_expr(i, plan.out[i].ty, sem),
+            .None => bind_col_or_expr(t.expr, scope)?,
+        }
+        keys.push(expr.SortExpr { expr: key, order: t.order })
+    }
+    if !keys.is_empty() { lift_expr(try expr.sort_rows_by(mut rows, keys, [], sem))? }
+    let kept = expr.slice_rows(move rows, 0, limit)
+    for r in mut kept { r.values.truncate(width) }
+    Relation { cols: plan.out.clone(), rows: kept }
+}
+
+pub fn aggregate_relation(
+    cols: [value.Column],
+    rows: [value.Row],
+    aggs: [AggExpr],
+    group_by: Option<str>,
+    having: Option<str>,
+    order_by: [expr.OrderTerm],
+    limit: Option<u64>,
+) -> Relation fails { DbError } {
+    let plan = plan_agg(cols, aggs, group_by)?
+    let grouped = aggregate_rows(plan, aggs, rows)?
+    finish_agg(plan, aggs, move grouped, having, order_by, limit)?
+}
+
+pub fn exec_rows_aggregate(
+    sc: TableSchema,
+    rows: [value.Row],
+    aggs: [AggExpr],
+    group_by: Option<str>,
+    having: Option<str>,
+    order_by: [expr.OrderTerm],
+    limit: Option<u64>,
+) -> (Vec<str>, Vec<SqlRow>) fails { DbError } {
+    aggregate_relation(sc.cols, rows, aggs, group_by, having, order_by, limit)?.render()
+}
+
+/// Reads an aggregate output row. The columnar engine writes the word NULL for an empty
+/// `MIN`, `MAX`, or `AVG`.
+priv fn read_agg_row(cells: [str], cols: [value.Column], first_agg: u64) -> value.Row fails { DbError } {
+    let values: Vec<value.Value> = Vec.with_capacity(cols.len())
+    for i in 0..cols.len() {
+        let cell = if i < cells.len() { cells[i] } else { "" }
+        values.push(if i >= first_agg && cell == "NULL" { .Null } else { cell_value(cell, cols[i].ty)? })
+    }
+    value.Row { values }
+}
+
+/// Applies `HAVING`, `ORDER BY`, and `LIMIT` to the output of a columnar aggregate.
+pub fn apply_agg_post(
+    sc: TableSchema,
+    aggs: [AggExpr],
+    group_by: Option<str>,
+    cols: Vec<str>,
+    rows: Vec<SqlRow>,
+    having: Option<str>,
+    order_by: [expr.OrderTerm],
+    limit: Option<u64>,
+) -> (Vec<str>, Vec<SqlRow>) fails { DbError } {
+    if having.is_none() && order_by.is_empty() {
+        if limit is .Some(lim) && rows.len() > lim {
+            return (cols.clone(), rows.view_of()[..lim].to_vec())
+        }
+        return (cols.clone(), rows.clone())
+    }
+    let plan = plan_agg(sc.cols, aggs, group_by)?
+    let typed: Vec<value.Row> = Vec.with_capacity(rows.len())
+    for r in rows { typed.push(read_agg_row(r.values, plan.out, plan.keys.len())?) }
+    let done = finish_agg(plan, aggs, move typed, having, order_by, limit)?
+    (cols.clone(), render_rows(done.rows, done.cols))
+}

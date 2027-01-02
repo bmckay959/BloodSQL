@@ -1,0 +1,160 @@
+namespace bloodsql
+
+// Binding SQL expressions with the dialect's input rules, and the bound `WHERE` clause.
+
+priv fn hook_parse_type(move name: str) -> Result<value.SqlType, value.Error> {
+    match try dialect.Dialect.Blood.parse_type(name) {
+        .Ok(ty) => .Ok(ty),
+        .Err(.Value(e)) => .Err(e),
+        .Err(e) => .Err(.InvalidType { message: e.message() }),
+    }
+}
+
+priv fn hook_parse_input(move text: str, move ty: value.SqlType) -> Result<value.Value, value.Error> {
+    match try dialect.Dialect.Blood.parse_input(text, ty) {
+        .Ok(v) => .Ok(v),
+        .Err(.Value(e)) => .Err(e),
+        .Err(_) => {
+            let cut = if text.len() > 128 { text.floor_char_boundary(128) } else { text.len() }
+            .Err(.InvalidInput { kind: ty.kind(), input: own_text(text[..cut]) })
+        },
+    }
+}
+
+pub fn bind_sql(text: str, cols: [value.Column], target: expr.Target = .Any) -> expr.Expr fails { DbError } {
+    let opts = expr.Options { target, parse_type: .Some(hook_parse_type), parse_input: .Some(hook_parse_input) }
+    lift_expr(try expr.bind_with(text, cols, sql_semantics(), opts))?
+}
+
+pub fn eval_bound(e: expr.Expr, row: [value.Value]) -> value.Value fails { DbError } {
+    lift_expr(try e.eval(row, []))?
+}
+
+/// The index of the column `name` refers to.
+pub fn resolve_col(cols: [value.Column], name: str) -> u64 fails { DbError } {
+    if plain_col_index(cols, name) is .Some(i) { return i }
+    lift_expr(try expr.find_column(cols, name))?
+}
+
+/// Exact match for a plain stored name, skipping the expression parser.
+priv fn plain_col_index(cols: [value.Column], name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..cols.len() {
+        if cols[i].name == name {
+            if found.is_some() { return .None }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// A bound `WHERE` clause.
+pub struct RowFilter {
+    priv pred: Option<expr.Expr> = .None,
+    /// Comparisons every matching row satisfies.
+    pub filters: Vec<expr.ColumnFilter> = [],
+    /// Whether `filters` covers the whole clause.
+    pub exact: bool = true,
+}
+
+pub fn RowFilter.bind(clause: str, cols: [value.Column]) -> RowFilter fails { DbError } {
+    if clause.is_empty() { return RowFilter {} }
+    if bind_simple_filter(clause, cols) is .Some(f) { return f }
+    let pred = bind_sql(clause, cols, .Predicate)?
+    let scan = pred.scan_filters()
+    let filters = scan.comparisons()
+    let exact = scan.exact && filters.len() == scan.filters.len()
+    RowFilter { pred: .Some(pred), filters, exact }
+}
+
+pub fn RowFilter.is_all(f: RowFilter) -> bool { f.pred.is_none() && f.filters.is_empty() }
+
+pub fn RowFilter.matches(f: RowFilter, row: [value.Value]) -> bool fails { DbError } {
+    if f.pred is .Some(pred) { return lift_expr(try pred.matches(row, []))? }
+    for c in f.filters {
+        if c.column >= row.len() { return false }
+        if !simple_holds(row[c.column], c.op, c.operand) { return false }
+    }
+    true
+}
+
+/// Keeps the rows that match, stopping after `limit` of them.
+pub fn RowFilter.apply(f: RowFilter, move rows: Vec<value.Row>, limit: Option<u64> = .None) -> Vec<value.Row> fails { DbError } {
+    if f.is_all() { return expr.slice_rows(move rows, 0, limit) }
+    let out: Vec<value.Row> = []
+    for r in move rows {
+        if limit is .Some(n) && out.len() >= n { break }
+        if f.matches(r.values)? { out.push(r) }
+    }
+    out
+}
+
+/// The value column `col` must equal.
+pub fn RowFilter.eq_value(f: RowFilter, col: u64) -> Option<value.Value> {
+    for c in f.filters {
+        if c.column == col && c.op is .Eq { return .Some(c.operand.clone()) }
+    }
+    .None
+}
+
+/// Whether the clause has conditions beyond one equality each on the shard and primary key
+/// columns. A repeated equality counts, since `id = 1 AND id = 2` matches nothing.
+pub fn RowFilter.has_residual(f: RowFilter, sc: TableSchema) -> bool {
+    if !f.exact { return true }
+    let shard_seen = false
+    let pk_seen = false
+    for c in f.filters {
+        if !(c.op is .Eq) { return true }
+        if c.column == sc.shard_idx && !shard_seen {
+            shard_seen = true
+        } else if c.column == sc.pk_idx && c.column != sc.shard_idx && !pk_seen {
+            pk_seen = true
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// The key of the single row the clause names, when it fixes both the shard and primary key.
+pub fn RowFilter.point_key(f: RowFilter, sc: TableSchema) -> Option<Vec<u8>> {
+    let .Some(sv) = f.eq_value(sc.shard_idx) else { return .None }
+    let .Some(pk) = f.eq_value(sc.pk_idx) else { return .None }
+    .Some(codec.row_key(sc.name, sv, pk, sc.shard_hashed))
+}
+
+/// The narrowest key prefix covering every row the clause can match.
+pub fn RowFilter.scan_prefix(f: RowFilter, sc: TableSchema) -> Vec<u8> {
+    match f.eq_value(sc.shard_idx) {
+        .Some(sv) => codec.shard_prefix(sc.name, sv, sc.shard_hashed),
+        .None => codec.table_prefix(sc.name),
+    }
+}
+
+/// The key a point `UPDATE` or `DELETE` targets.
+pub fn RowFilter.require_point_key(f: RowFilter, sc: TableSchema, verb: str) -> Vec<u8> fails { DbError } {
+    let .Some(sv) = f.eq_value(sc.shard_idx) else { fail .MalformedSql { msg: "$verb must filter by shard key" } }
+    let .Some(pk) = f.eq_value(sc.pk_idx) else { fail .MalformedSql { msg: "$verb must filter by primary key" } }
+    codec.row_key(sc.name, sv, pk, sc.shard_hashed)
+}
+
+/// ` WHERE <clause>`, or nothing when there is no clause.
+pub fn where_suffix(clause: str) -> str {
+    if clause.is_empty() { "" } else { " WHERE $clause" }
+}
+
+priv fn scan_filters_of(f: RowFilter) -> expr.ScanFilters {
+    if f.pred is .Some(pred) { return pred.scan_filters() }
+    expr.ScanFilters {
+        filters: [expr.ScanFilter { column: c.column, cond: .Compare { op: c.op, operand: c.operand.clone() } } for c in f.filters],
+    }
+}
+
+/// The columns the clause reads.
+pub fn RowFilter.columns(f: RowFilter) -> Vec<u64> {
+    if f.pred is .Some(pred) { return pred.referenced_columns() }
+    let out: Vec<u64> = [c.column for c in f.filters]
+    out.sort()
+    out.dedup()
+    out
+}

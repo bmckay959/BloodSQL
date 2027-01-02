@@ -68,7 +68,7 @@ priv fn run_demo() needs { std.sys.Fs, std.sys.Stdio, WalSink, ObjectStore } fai
     let n3 = db.cluster.add_primary_node("127.0.0.1:7403")?
     let (left_id, right_id) = db.cluster.split_and_rebalance(
         ShardId { raw: 0 },
-        encode_shard_prefix("users", "m"),
+        codec.shard_prefix("users", .Text("m"), false),
         n3,
         1200,
     )?
@@ -232,6 +232,11 @@ priv fn run_server(args: Vec<str>)
 
     if !is_loopback_bind(bind_host) && (auth_pw.is_empty() || cluster_secret.is_empty()) {
         write_line("WARNING: binding non-loopback address '$bind_host' without --auth-password and/or --cluster-secret; set BLOODSQL_AUTH_PASSWORD & BLOODSQL_CLUSTER_SECRET in production.")?
+    }
+
+    if (try load_schemas_file(data_dir)) is .Err(.Io { msg }) {
+        write_line("BloodSQL cannot start: $msg")?
+        fail .Io { msg }
     }
 
     // Single-machine multi-shard parallel server mode (when --shards > 1 and standalone)

@@ -1,0 +1,203 @@
+namespace bloodsql
+
+// Projection, `ORDER BY`, `DISTINCT`, `OFFSET`, and `LIMIT` over typed rows.
+
+/// Typed rows with their columns.
+pub struct Relation {
+    pub cols: Vec<value.Column> = [],
+    pub rows: Vec<value.Row> = [],
+}
+
+pub fn Relation.render(r: Relation) -> (Vec<str>, Vec<SqlRow>) {
+    (legacy_col_names(r.cols), render_rows(r.rows, r.cols))
+}
+
+priv struct ProjItem {
+    source: expr.Expr,
+    col: value.Column,
+    aliased: bool,
+    /// The expression as written.
+    text: str,
+}
+
+priv fn column_item(cols: [value.Column], i: u64) -> ProjItem {
+    ProjItem {
+        source: expr.column_expr(i, cols[i].ty, sql_semantics()),
+        col: value.Column { name: cols[i].name.clone(), ty: cols[i].ty },
+        aliased: false,
+        text: cols[i].name.clone(),
+    }
+}
+
+priv fn bind_proj_item(raw: str, cols: [value.Column]) -> ProjItem fails { DbError } {
+    if plain_col_index(cols, raw) is .Some(i) { return column_item(cols, i) }
+    let item = lift_expr(try expr.parse_item(raw))?
+    let source = bind_sql(item.expr, cols)?
+    let ty = source.result_type()
+    let aliased = item.alias.is_some()
+    let text = item.expr.clone()
+    let name = match item.alias {
+        .Some(a) => a,
+        .None => match source.column_index() {
+            .Some(i) => cols[i].name.clone(),
+            .None => item.expr,
+        },
+    }
+    ProjItem { source, col: value.Column { name, ty }, aliased, text }
+}
+
+priv fn bind_projection(items: [str], cols: [value.Column]) -> Vec<ProjItem> fails { DbError } {
+    if items.is_empty() { return [column_item(cols, i) for i in 0..cols.len()] }
+    let out: Vec<ProjItem> = Vec.with_capacity(items.len())
+    for raw in items { out.push(bind_proj_item(raw, cols)?) }
+    out
+}
+
+/// The name an identifier stands for, without surrounding double quotes.
+priv fn unquote_ident(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") {
+        return own_text(s[1..s.len() - 1]).replace("\"\"", "\"")
+    }
+    own_text(s)
+}
+
+/// The zero-based output position an integer `ORDER BY` term names.
+priv fn order_position(term: str, width: u64) -> Option<u64> fails { DbError } {
+    if term.is_empty() || term.byte(0) < '0' || term.byte(0) > '9' { return .None }
+    let pos: Option<u64> = try std.num.parse_u64(term)
+    let .Some(n) = pos else { return .None }
+    if n == 0 || n > width { fail .MalformedSql { msg: "ORDER BY position $n is not in select list" } }
+    .Some(n - 1)
+}
+
+/// The output column an `ORDER BY` term names by position, alias, or label.
+priv fn output_position(term: str, items: [ProjItem], distinct: bool) -> Option<u64> fails { DbError } {
+    if order_position(term, items.len())? is .Some(i) { return .Some(i) }
+    let bare = unquote_ident(term)
+    for i in 0..items.len() {
+        if items[i].aliased && std.text.eq_ignore_ascii_case(items[i].col.name, bare) { return .Some(i) }
+    }
+    for i in 0..items.len() {
+        if !items[i].aliased && (distinct || items[i].source.column_index().is_none()) && items[i].col.name == bare { return .Some(i) }
+    }
+    .None
+}
+
+priv fn bind_col_or_expr(text: str, cols: [value.Column]) -> expr.Expr fails { DbError } {
+    if plain_col_index(cols, text) is .Some(i) { return expr.column_expr(i, cols[i].ty, sql_semantics()) }
+    bind_sql(text, cols)?
+}
+
+/// Runs the clauses of a `SELECT` that follow `WHERE`.
+pub fn select_relation(
+    cols: [value.Column],
+    move rows: Vec<value.Row>,
+    proj: [str],
+    distinct: bool,
+    order_by: [expr.OrderTerm],
+    offset: u64,
+    limit: Option<u64>,
+) -> Relation fails { DbError } {
+    if has_any_window_proj(proj) {
+        return select_with_windows(cols, move rows, proj, distinct, order_by, offset, limit)?
+    }
+    run_projection(cols, move rows, bind_projection(proj, cols)?, proj.is_empty(), distinct, order_by, offset, limit)?
+}
+
+priv fn run_projection(
+    cols: [value.Column],
+    move rows: Vec<value.Row>,
+    items: [ProjItem],
+    identity: bool,
+    distinct: bool,
+    order_by: [expr.OrderTerm],
+    offset: u64,
+    limit: Option<u64>,
+) -> Relation fails { DbError } {
+    let out_cols = [it.col.clone() for it in items]
+    let sem = sql_semantics()
+    let sources = [it.source.clone() for it in items]
+
+    if distinct {
+        let keys: Vec<expr.SortKey> = []
+        for t in order_by {
+            let at = match output_position(t.expr, items, true)? {
+                .Some(i) => i,
+                .None => {
+                    let want = bind_col_or_expr(t.expr, cols)?.column_index()
+                    for i in 0..items.len() {
+                        if want.is_some() && items[i].source.column_index() == want { break i }
+                    } else {
+                        fail .MalformedSql { msg: "for SELECT DISTINCT, ORDER BY expressions must appear in select list" }
+                    }
+                },
+            }
+            keys.push(expr.SortKey { column: at, order: t.order })
+        }
+        let projected = expr.distinct_rows(lift_expr(try expr.project_rows(sources, rows, []))?)
+        expr.sort_rows(mut projected, keys, sem)
+        return Relation { cols: out_cols, rows: expr.slice_rows(move projected, offset, limit) }
+    }
+
+    if !order_by.is_empty() {
+        let keys: Vec<expr.SortExpr> = []
+        for t in order_by {
+            let key = match output_position(t.expr, items, false)? {
+                .Some(i) => items[i].source.clone(),
+                .None => bind_col_or_expr(t.expr, cols)?,
+            }
+            keys.push(expr.SortExpr { expr: key, order: t.order })
+        }
+        lift_expr(try expr.sort_rows_by(mut rows, keys, [], sem))?
+    }
+    // Slice first so an error in a row that `LIMIT` drops cannot fail the query.
+    let kept = expr.slice_rows(move rows, offset, limit)
+    if identity { return Relation { cols: out_cols, rows: kept } }
+    Relation { cols: out_cols, rows: lift_expr(try expr.project_rows(sources, kept, []))? }
+}
+
+pub fn apply_select_post(
+    cols: [value.Column],
+    move rows: Vec<value.Row>,
+    proj: [str],
+    distinct: bool,
+    order_by: [expr.OrderTerm],
+    offset: u64,
+    limit: Option<u64>,
+) -> (Vec<str>, Vec<SqlRow>) fails { DbError } {
+    if !distinct && order_by.is_empty() && !has_any_window_proj(proj) {
+        let kept = expr.slice_rows(move rows, offset, limit)
+        if proj.is_empty() { return (legacy_col_names(cols), render_rows(kept, cols)) }
+        let idxs: Vec<u64> = Vec.with_capacity(proj.len())
+        for p in proj {
+            if plain_col_index(cols, p) is .Some(i) { idxs.push(i) } else { break }
+        }
+        if idxs.len() == proj.len() {
+            let out: Vec<SqlRow> = Vec.with_capacity(kept.len())
+            for r in kept { out.push(SqlRow { values: [cell_text(r.values[i], cols[i].ty) for i in idxs] }) }
+            return ([cols[i].name.clone() for i in idxs], out)
+        }
+        return select_relation(cols, move kept, proj, false, order_by, 0, .None)?.render()
+    }
+    select_relation(cols, move rows, proj, distinct, order_by, offset, limit)?.render()
+}
+
+/// The number of matching rows a scan needs, or `.None` when later clauses need them all.
+pub fn scan_row_limit(proj: [str], distinct: bool, order_by: [expr.OrderTerm], offset: u64, limit: Option<u64>) -> Option<u64> {
+    if distinct || !order_by.is_empty() || offset > 0 || has_any_window_proj(proj) { .None } else { limit }
+}
+
+pub fn format_order_by_list(order_by: [expr.OrderTerm]) -> str {
+    let parts: Vec<str> = []
+    for t in order_by {
+        let dir = if t.order.direction is .Desc { "DESC" } else { "ASC" }
+        let nulls = match t.order.nulls {
+            .Some(.First) => " NULLS FIRST",
+            .Some(.Last) => " NULLS LAST",
+            .None => "",
+        }
+        parts.push("${t.expr} $dir$nulls")
+    }
+    std.text.join(parts, ", ")
+}

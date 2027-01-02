@@ -1,0 +1,77 @@
+namespace bloodsql
+
+// Split points for `SPLIT TABLE` and `PRESPLIT TABLE`.
+
+priv fn shard_type(sc: TableSchema) -> value.SqlType { sc.cols[sc.shard_idx].ty }
+
+/// Reads one split point as written in SQL.
+pub fn table_split_point(sc: TableSchema, raw: str) -> codec.SplitPoint fails { DbError } {
+    lift_codec(try codec.parse_split_literal(raw, shard_type(sc), sc.shard_hashed, sql_semantics()))?
+}
+
+/// The points for `PRESPLIT TABLE`, in key order. An empty `points` asks for automatic ones.
+pub fn table_presplit_points(sc: TableSchema, shards: u64, points: Vec<str>) -> Vec<codec.SplitPoint> fails { DbError } {
+    let ty = shard_type(sc)
+    if !points.is_empty() {
+        return lift_codec(try codec.parse_split_list(std.text.join(points, ", "), ty, sc.shard_hashed, sql_semantics()))?
+    }
+    if sc.shard_hashed || ty is .Text | .Bytes | .Uuid {
+        return lift_codec(try codec.presplit_points(ty, sc.shard_hashed, shards))?
+    }
+    fallback_presplit_points(ty, std.num.min(shards, codec.MAX_PRESPLIT_SHARDS))?
+}
+
+/// Automatic points for range-sharded columns with no natural spread, so `PRESPLIT ... INTO n`
+/// always succeeds: evenly over 0..1,000,000 for numbers and over 2020..2040 for dates.
+priv fn fallback_presplit_points(ty: value.SqlType, shards: u64) -> Vec<codec.SplitPoint> fails { DbError } {
+    let out: Vec<codec.SplitPoint> = []
+    if ty is .Bool {
+        if shards > 1 { out.push(.At(.Bool(true))) }
+        return out
+    }
+    if ty is .Json {
+        fail .InvalidSplit { msg: "cannot choose split points for a json column; list them with AT (...) or use SHARD BY HASH" }
+    }
+    let span: u64 = match ty {
+        .Int(w) => std.num.min(w.max().to_u64(), 1000000),
+        .Decimal(spec) if !spec.is_unconstrained() => {
+            let digits = spec.precision().to_u64() - spec.scale().to_u64()
+            let limit: u64 = 1
+            for _ in 0..std.num.min(digits, 6) { limit *= 10 }
+            limit
+        },
+        _ => 1000000,
+    }
+    let start = lift_value(try value.Date.from_ymd(2020, 1, 1))?
+    for k in 1..std.num.max(shards, 1) {
+        let v: value.Value = if ty.kind().is_temporal() {
+            let d = lift_value(try start.add_days(((k * 7305) / shards).to_i64()))?
+            lift_value(try value.Value.Date(d).cast(ty, sql_semantics()))?
+        } else {
+            lift_value(try value.Value.Int(((k * span) / shards).to_i64()).cast(ty, sql_semantics()))?
+        }
+        let p: codec.SplitPoint = .At(v)
+        if out.is_empty() || out[out.len() - 1].token() != p.token() { out.push(p) }
+    }
+    out
+}
+
+/// A split point as a SQL literal that `table_split_point` reads back.
+pub fn split_point_literal(p: codec.SplitPoint) -> str {
+    match p {
+        .Bucket(_) => quote_cell(p.token()),
+        .At(v) => quote_cell(v.to_text() ?? ""),
+    }
+}
+
+/// Whether a row whose shard column holds `cell` lies at or after `p`.
+pub fn split_moves_cell(sc: TableSchema, p: codec.SplitPoint, cell: str) -> bool fails { DbError } {
+    let v = cell_value(cell, shard_type(sc))?
+    !(std.bytes.cmp(codec.shard_token(v, sc.shard_hashed), p.token()) is .Less)
+}
+
+/// A columnar filter selecting the rows `p` moves, when the engine can apply one exactly.
+pub fn split_col_filter(sc: TableSchema, p: codec.SplitPoint) -> Option<PredFilter> {
+    let .At(v) = p else { return .None }
+    col_filter(expr.ScanFilter { column: sc.shard_idx, cond: .Compare { op: .Ge, operand: v.clone() } }, sc.cols[sc.shard_idx])
+}

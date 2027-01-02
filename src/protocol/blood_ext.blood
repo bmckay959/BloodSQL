@@ -10,30 +10,6 @@ pub fn is_sql_null(s: str) -> bool {
     s == sql_null_sentinel()
 }
 
-pub fn blood_oid_for_col_type(ct: ColType) -> u32 {
-    match ct {
-        .Int64 => 20      // INT8
-        .Text => 25       // TEXT
-        .Bool => 16       // BOOL
-        .Float64 => 701   // FLOAT8
-        .Timestamp => 1184 // TIMESTAMPTZ
-        .Uuid => 2950     // UUID
-        .Jsonb => 3802    // JSONB
-    }
-}
-
-pub fn col_type_sql_name(ct: ColType) -> str {
-    match ct {
-        .Int64 => "bigint"
-        .Text => "text"
-        .Bool => "boolean"
-        .Float64 => "double precision"
-        .Timestamp => "timestamp with time zone"
-        .Uuid => "uuid"
-        .Jsonb => "jsonb"
-    }
-}
-
 pub fn blood_ext_frame(tag: u8, body: [u8]) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(5 + body.len())
     b.push_byte(tag)
@@ -76,7 +52,13 @@ pub fn blood_row_description_oids(columns: Vec<str>, oids: Vec<u32>) -> Vec<u8> 
     b.push_u16_be(columns.len().to_u16())
     for i in 0..columns.len() {
         let oid = if i < oids.len() { oids[i] } else { 25u32 }
-        let tsize: u16 = if oid == 20 { 8 } else if oid == 16 { 1 } else if oid == 701 { 8 } else { 65535 }
+        let tsize: u16 = match dialect.type_from_oid(oid) {
+            .Some(ty) => {
+                let sz = dialect.type_size(ty)
+                if sz < 0 { 65535u16 } else { sz.to_u16() }
+            },
+            .None => 65535u16,
+        }
         b.push_str(columns[i])
         b.push_byte(0)
         b.push_u32_be(0)                // table OID
@@ -220,15 +202,37 @@ priv fn is_plain_number(s: str) -> bool {
     let start: u64 = if bs[0] == 45 { 1 } else { 0 } // '-'
     if start >= bs.len() { return false }
     let seen_dot = false
+    let digits: u64 = 0
     for i in start..bs.len() {
         let b = bs[i]
         if b == 46 && !seen_dot {
             seen_dot = true
         } else if !is_ascii_digit(b) {
             return false
+        } else {
+            digits += 1
         }
     }
-    true
+    digits > 0
+}
+
+/// Whether the placeholder at `s[from..to]` stands alone on the right of a comparison. Quoting a
+/// number there lets it take the compared column's type, as an untyped parameter does.
+priv fn is_comparison_operand(s: str, from: u64, to: u64) -> bool {
+    let i = from
+    while i > 0 && s.byte(i - 1) == ' ' { i -= 1 }
+    if i == 0 { return false }
+    let before = s.byte(i - 1)
+    if before != '=' && before != '<' && before != '>' { return false }
+    let j = to
+    while j < s.len() && s.byte(j) == ' ' { j += 1 }
+    if j == s.len() { return true }
+    let after = s.byte(j)
+    if after == ')' || after == ',' || after == ';' { return true }
+    let k = j
+    while k < s.len() && std.text.is_ascii_alpha(s.byte(k)) { k += 1 }
+    let word = std.text.ascii_lower_str(own_text(s[j..k]))
+    word == "and" || word == "or" || word == "order" || word == "group" || word == "limit" || word == "offset" || word == "having"
 }
 
 /// Safely substitutes `$1`, `$2`, ..., `$N` placeholders outside string literals!
@@ -259,7 +263,9 @@ pub fn bind_sql_params(template: str, params: Vec<Option<str>>) -> str fails { D
             match params[idx - 1] {
                 .None => out.push_str("NULL")
                 .Some(val) => {
-                    if is_plain_number(val) {
+                    if is_plain_number(val) && !is_comparison_operand(template, i, j) {
+                        // Keep a negative number apart from a preceding minus sign.
+                        if val.byte(0) == '-' && i > 0 && bs[i - 1] == '-' { out.push_byte(' ') }
                         out.push_str(val)
                     } else {
                         out.push_byte(39)
@@ -375,7 +381,7 @@ pub fn handle_pg_compat_sql(sql_clean: str, schemas: Vec<TableSchema>) -> Option
         for i in 0..schemas.len() {
             let s = schemas[i]
             for ci in 0..s.columns.len() {
-                let tname = if ci < s.col_types.len() { col_type_sql_name(s.col_types[ci]) } else { "text" }
+                let tname = if ci < s.cols.len() { sql_dialect().type_name(s.cols[ci].ty) } else { "text" }
                 rows.push(SqlRow {
                     values: ["public", s.name.clone(), s.columns[ci].clone(), "${ci + 1}", tname],
                 })
@@ -397,13 +403,7 @@ priv fn infer_describe_cols(sql_raw: str, schemas: Vec<TableSchema>) -> Option<(
         let want = std.text.ascii_lower_str(tname)
         for i in 0..schemas.len() {
             if std.text.ascii_lower_str(schemas[i].name) == want {
-                let oids: Vec<u32> = []
-                for ci in 0..schemas[i].columns.len() {
-                    let oid = if ci < schemas[i].col_types.len() {
-                        blood_oid_for_col_type(schemas[i].col_types[ci])
-                    } else { 25u32 }
-                    oids.push(oid)
-                }
+                let oids: Vec<u32> = [dialect.oid(c.ty) for c in schemas[i].cols]
                 return .Some((schemas[i].columns.clone(), oids))
             }
         }
@@ -563,7 +563,7 @@ test "P2.1 Extended Query Protocol codecs, $1/$2 param binding, NULL wire encodi
     // 5-byte hdr + 2-byte ncols + 4-byte len(1) + 1-byte '1' = offset 12 -> next 4 bytes are 0xFFFFFFFF!
     assert std.bytes.load_u32_be(dr.view_of(), 12) == 4294967295
 
-    let sc = TableSchema {
+    let sc = with_typed_cols(TableSchema {
         name: "events",
         columns: ["id", "tenant"],
         col_types: [ColType.Int64, ColType.Text],
@@ -573,7 +573,7 @@ test "P2.1 Extended Query Protocol codecs, $1/$2 param binding, NULL wire encodi
         engine: TableEngine.Columnar,
         col_config: ColumnarConfig.default(),
         indexes: [],
-    }
+    })
     let cat_res = handle_pg_compat_sql("SELECT * FROM information_schema.tables", [sc.clone()])
     assert cat_res is .Some(_)
     let col_res = handle_pg_compat_sql("SELECT * FROM information_schema.columns", [sc])

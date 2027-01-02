@@ -1,0 +1,140 @@
+namespace bloodsql
+
+// Evaluates a typed `WHERE` clause over columnar rows inside scans, updates, and deletes.
+
+/// Scratch state for checking one row at a time. Inactive when there is nothing to recheck.
+priv struct RowChecker {
+    recheck: Option<ColRecheck> = .None,
+    used: Vec<u64> = [],
+    vals: Vec<value.Value> = [],
+    /// Decoded dictionary entries of the current part, per used column.
+    decoded: Vec<Vec<Option<value.Value>>> = [],
+}
+
+priv fn row_checker(tbl: ColumnTable, recheck: Option<ColRecheck>) -> RowChecker fails { DbError } {
+    let .Some(r) = recheck else { return RowChecker {} }
+    if r.cols.len() != tbl.columns.len() {
+        fail .MalformedSql { msg: "columnar table '${tbl.name}' does not match its schema" }
+    }
+    RowChecker { recheck: recheck.clone(), used: r.filter.columns(), vals: [.Null for _ in r.cols] }
+}
+
+priv fn recheck_int(v: i64, ty: value.SqlType) -> value.Value fails { DbError } {
+    if is_col_i64_null(v) { return .Null }
+    if ty is .Int(_) { return .Int(v) }
+    cell_value("$v", ty)?
+}
+
+priv fn checker_holds(c: RowChecker) -> bool fails { DbError } {
+    if c.recheck is .Some(r) { return r.filter.matches(c.vals)? }
+    true
+}
+
+/// Prepares `c` for a part whose used columns are loaded.
+priv fn checker_enter(mut c: RowChecker, part: ColumnPart, types: Vec<ColType>) {
+    c.decoded = [if types[col] is .Int64 { [] } else { [.None for _ in part.dict_cols[col].dict] } for col in c.used]
+}
+
+priv fn checker_part_hit(mut c: RowChecker, part: ColumnPart, types: Vec<ColType>, row: u64) -> bool fails { DbError } {
+    let .Some(r) = c.recheck else { return true }
+    for k in 0..c.used.len() {
+        let col = c.used[k]
+        if types[col] is .Int64 {
+            c.vals[col] = recheck_int(part.int_cols[col][row], r.cols[col].ty)?
+        } else {
+            let did = part.dict_cols[col].ids[row].to_u64()
+            if c.decoded[k][did].is_none() {
+                c.decoded[k][did] = .Some(cell_value(part.dict_cols[col].dict[did], r.cols[col].ty)?)
+            }
+            if c.decoded[k][did] is .Some(v) { c.vals[col] = v.clone() }
+        }
+    }
+    checker_holds(c)?
+}
+
+priv fn checker_buf_hit(mut c: RowChecker, tbl: ColumnTable, row: u64) -> bool fails { DbError } {
+    let .Some(r) = c.recheck else { return true }
+    for col in c.used {
+        c.vals[col] = if tbl.col_types[col] is .Int64 {
+            recheck_int(tbl.buf_ints[col][row], r.cols[col].ty)?
+        } else {
+            cell_value(tbl.buf_strs[col][row], r.cols[col].ty)?
+        }
+    }
+    checker_holds(c)?
+}
+
+/// Which rows satisfy a `ColRecheck`, found before an `UPDATE` or `DELETE` changes any.
+priv struct RecheckMask {
+    active: bool = false,
+    parts: Vec<Vec<bool>> = [],
+    buf: Vec<bool> = [],
+}
+
+priv fn recheck_part_hit(m: RecheckMask, pi: u64, row: u64) -> bool {
+    !m.active || (row < m.parts[pi].len() && m.parts[pi][row])
+}
+
+priv fn recheck_buf_hit(m: RecheckMask, row: u64) -> bool { !m.active || m.buf[row] }
+
+priv fn part_passes(part: ColumnPart, compiled: Vec<CompiledFilter>, row: u64) -> bool {
+    for cf in compiled {
+        if cf.is_int {
+            if !cmp_i64_op(part.int_cols[cf.col_idx][row], cf.op, cf.i64_val, cf.str_val) { return false }
+        } else {
+            let did = part.dict_cols[cf.col_idx].ids[row].to_u64()
+            if !cmp_str_op(part.dict_cols[cf.col_idx].dict[did], cf.op, cf.str_val) { return false }
+        }
+    }
+    true
+}
+
+priv fn buf_passes(tbl: ColumnTable, compiled: Vec<CompiledFilter>, row: u64) -> bool {
+    for cf in compiled {
+        if cf.is_int {
+            if !cmp_i64_op(tbl.buf_ints[cf.col_idx][row], cf.op, cf.i64_val, cf.str_val) { return false }
+        } else if !cmp_str_op(tbl.buf_strs[cf.col_idx][row], cf.op, cf.str_val) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn recheck_mask(mut tbl: ColumnTable, filters: Vec<PredFilter>, compiled: Vec<CompiledFilter>, recheck: Option<ColRecheck>) -> RecheckMask
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if recheck.is_none() { return RecheckMask {} }
+    let c = row_checker(tbl, recheck)?
+    let mask = RecheckMask { active: true }
+    for pi in 0..tbl.parts.len() {
+        if tbl.parts[pi].live_count == 0 || (compiled.len() > 0 && !part_may_match_filters(tbl, tbl.parts[pi], filters)?) {
+            mask.parts.push([])
+            continue
+        }
+        for cf in compiled {
+            ensure_part_column_loaded(mut tbl.parts[pi], cf.col_idx, tbl.col_types[cf.col_idx])?
+        }
+        for col in c.used {
+            ensure_part_column_loaded(mut tbl.parts[pi], col, tbl.col_types[col])?
+        }
+        mask.parts.push(part_hits_of(mut c, tbl.parts[pi], tbl.col_types, compiled)?)
+        if !tbl.config.cache_columns { evict_part_columns(mut tbl.parts[pi]) }
+    }
+    for row in 0..tbl.buf_rows {
+        let live = !(tbl.buf_deleted_count > 0 && tbl.buf_deleted[row])
+        mask.buf.push(live && buf_passes(tbl, compiled, row) && checker_buf_hit(mut c, tbl, row)?)
+    }
+    mask
+}
+
+priv fn part_hits_of(mut c: RowChecker, part: ColumnPart, types: Vec<ColType>, compiled: Vec<CompiledFilter>) -> Vec<bool> fails { DbError } {
+    checker_enter(mut c, part, types)
+    let rc = part.total_rows()
+    let hits: Vec<bool> = Vec.filled(rc, false)
+    for row in 0..rc {
+        if (part.deleted_count > 0 && part.deleted[row]) || !part_passes(part, compiled, row) { continue }
+        hits[row] = checker_part_hit(mut c, part, types, row)?
+    }
+    hits
+}

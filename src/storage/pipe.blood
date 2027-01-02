@@ -634,25 +634,24 @@ priv fn parse_ndjson_line_for_schema(line: str, schema: TableSchema) -> Vec<str>
 }
 
 /// Parses CSV/TSV/NDJSON object bytes into typed row batches.
-pub fn parse_pipe_rows(raw: [u8], spec: PipeSpec, schema: TableSchema) -> Vec<Vec<str>> fails { DbError } {
+pub fn parse_pipe_rows(raw: [u8], spec: PipeSpec, schema: TableSchema) -> Vec<value.Row> fails { DbError } {
     if spec.format is .Ndjson {
         let txt = std.bytes.to_str(raw) catch { _ => fail .MalformedSql { msg: "invalid utf8 in ndjson file" } }
         let lines = txt.split("\n")
-        let out: Vec<Vec<str>> = []
+        let out: Vec<value.Row> = []
         for i in 0..lines.len() {
             let ln = lines[i].trim()
             if !ln.is_empty() {
-                out.push(parse_ndjson_line_for_schema(ln, schema))
+                out.push(bulk_row(schema, parse_ndjson_line_for_schema(ln, schema))?)
             }
         }
         return out
     }
     let delim: u8 = if spec.format is .Tsv { 9 } else { 44 } // '\t' or ','
-    let carry = std.bytes.Bytes.with_capacity(4096)
-    let skip_hdr = spec.has_header
-    let out: Vec<Vec<str>> = []
-    feed_copy_chunk(mut carry, raw, delim, mut skip_hdr, mut out)?
-    finish_copy_carry(mut carry, delim, mut skip_hdr, mut out)?
+    let loader = CopyLoader.new(schema.cols, dialect.CopyOptions { delimiter: delim, header: spec.has_header, ..dialect.CopyOptions.csv() })
+    let out: Vec<value.Row> = []
+    loader.feed(raw, mut out)?
+    loader.finish(mut out)?
     out
 }
 
@@ -819,12 +818,12 @@ pub fn run_pipe_local(
                             // Zero-copy verification pass: check every row's shard key against `self_id`
                             let any_foreign = false
                             for ri in 0..rows.len() {
-                                let sp = encode_shard_prefix(schema.name, shard_key_token(schema, rows[ri][schema.shard_idx]))
+                                let sp = schema.shard_prefix(rows[ri])
                                 let route = cat.locate(sp.view_of())?
                                 if route.primary != self_id {
                                     if spec.verify_shard is .Strict {
                                         fail DbError.MalformedSql {
-                                            msg: "verify_shard=strict failed in '$obj_key': row #${ri + 1} shard key '${rows[ri][schema.shard_idx]}' belongs to node${route.primary.raw}, not node${self_id.raw}",
+                                            msg: "verify_shard=strict failed in '$obj_key': row #${ri + 1} shard key '${cell_text(rows[ri].values[schema.shard_idx], schema.cols[schema.shard_idx].ty)}' belongs to node${route.primary.raw}, not node${self_id.raw}",
                                         }
                                     }
                                     any_foreign = true
@@ -835,7 +834,7 @@ pub fn run_pipe_local(
                         }
                         if !do_route_split {
                             // Zero-hop, zero-copy direct-to-local columnar ingest + direct `.bcol` flush!
-                            let n = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, schema.name, rows)?
+                            let n = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, schema.name, rows_cells(rows, schema.cols))?
                             (n, 0u64)
                         } else {
                             // Auto mode or verify_shard='reroute' with stragglers: keep local rows zero-hop & forward stragglers!
@@ -843,20 +842,20 @@ pub fn run_pipe_local(
                             let remote_ids: Vec<NodeId> = []
                             let remote_batches: Vec<Vec<Vec<str>>> = []
                             for ri in 0..rows.len() {
-                                let vs = rows[ri]
-                                let sp = encode_shard_prefix(schema.name, shard_key_token(schema, vs[schema.shard_idx]))
+                                let vs = row_cells(rows[ri], schema.cols)
+                                let sp = schema.shard_prefix(rows[ri])
                                 let route = cat.locate(sp.view_of())?
                                 if route.primary == self_id {
-                                    local_rows.push(vs.clone())
+                                    local_rows.push(vs)
                                 } else {
                                     let slot_opt: Option<u64> = for j in 0..remote_ids.len() {
                                         if remote_ids[j] == route.primary { break .Some(j) }
                                     } else { .None }
                                     match slot_opt {
-                                        .Some(j) => remote_batches[j].push(vs.clone())
+                                        .Some(j) => remote_batches[j].push(vs)
                                         .None => {
                                             remote_ids.push(route.primary)
-                                            remote_batches.push([vs.clone()])
+                                            remote_batches.push([vs])
                                         }
                                     }
                                 }
@@ -895,15 +894,15 @@ pub fn run_pipe_local(
                         let rerouted_r: u64 = 0
                         for ri in 0..rows.len() {
                             let vs = rows[ri]
-                            let k = encode_row_key(schema.name, shard_key_token(schema, vs[schema.shard_idx]), vs[schema.pk_idx])
+                            let k = schema.row_key(vs)
                             let route = cat.locate(k.view_of())?
-                            let enc = encode_row_values(vs)
+                            let enc = encode_stored_row(vs)
                             if route.primary == self_id {
                                 let _ = live_shard_put(rmeta, ratm, rstripes, fast, route.id, k, enc)?
                             } else {
                                 if !(spec.shard_mode is .Auto) && (spec.verify_shard is .Strict) {
                                     fail DbError.MalformedSql {
-                                        msg: "verify_shard=strict failed in '$obj_key': row #${ri + 1} shard key '${vs[schema.shard_idx]}' belongs to node${route.primary.raw}, not node${self_id.raw}",
+                                        msg: "verify_shard=strict failed in '$obj_key': row #${ri + 1} shard key '${cell_text(vs.values[schema.shard_idx], schema.cols[schema.shard_idx].ty)}' belongs to node${route.primary.raw}, not node${self_id.raw}",
                                     }
                                 }
                                 let .Some(pinfo) = cat.find_node(route.primary) else {

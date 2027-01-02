@@ -108,14 +108,16 @@ priv fn push_local_explain_tier_row(
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>,
     table: str,
-    filters: Vec<PredFilter>,
-    or_branches: Vec<Vec<PredFilter>>,
+    clause: str,
     check_zm_agg: bool,
     include_soft_deletes: bool
 ) {
     let .Some(sc) = find_schema_ci(schemas, table) else { return }
     if !(sc.engine is .Columnar) { return }
-    let st = col_stripes_explain_tier(c0, c1, c2, c3, sc.name, filters, or_branches, check_zm_agg, include_soft_deletes)
+    let bound: Option<RowFilter> = try RowFilter.bind(clause, sc.cols)
+    let .Some(filter) = bound else { return }
+    let cs = filter.col_scan(sc)
+    let st = col_stripes_explain_tier(c0, c1, c2, c3, sc.name, cs.filters, [], check_zm_agg && cs.recheck.is_none(), include_soft_deletes)
     let prom_s = if st.promote_on_read { "1" } else { "0" }
     out.push(SqlRow {
         values: [
@@ -150,16 +152,16 @@ priv fn local_explain_tier_rows_inner(
     if depth > 4 { return }
     let .Ok(stmt) = (try parse_sql(inner_sql)) else { return }
     match stmt {
-        .Select { table, filters, or_branches, include_soft_deletes, .. } => {
-            push_local_explain_tier_row(mut out, node_lbl, schemas, c0, c1, c2, c3, table, filters, or_branches, false, include_soft_deletes)
+        .Select { table, filters, include_soft_deletes, .. } => {
+            push_local_explain_tier_row(mut out, node_lbl, schemas, c0, c1, c2, c3, table, filters, false, include_soft_deletes)
         }
         .SelectAgg { table, filters, group_by, having, include_soft_deletes, .. } => {
             let chk_zm = group_by.is_none() && having.is_none()
-            push_local_explain_tier_row(mut out, node_lbl, schemas, c0, c1, c2, c3, table, filters, [], chk_zm, include_soft_deletes)
+            push_local_explain_tier_row(mut out, node_lbl, schemas, c0, c1, c2, c3, table, filters, chk_zm, include_soft_deletes)
         }
         .SelectJoin { left_table, right_table, .. } => {
-            push_local_explain_tier_row(mut out, node_lbl, schemas, c0, c1, c2, c3, left_table, [], [], false, false)
-            push_local_explain_tier_row(mut out, node_lbl, schemas, c0, c1, c2, c3, right_table, [], [], false, false)
+            push_local_explain_tier_row(mut out, node_lbl, schemas, c0, c1, c2, c3, left_table, "", false, false)
+            push_local_explain_tier_row(mut out, node_lbl, schemas, c0, c1, c2, c3, right_table, "", false, false)
         }
         .WithCte { ctes, main_sql } => {
             for ci in 0..ctes.len() {
@@ -530,8 +532,8 @@ priv fn gather_local_columns_rows(
                     let kvs_res = try live_shard_scan(rmeta, rstripes, r.id, tp.view_of())
                     if kvs_res is .Ok(kvs) {
                         for k in 0..kvs.len() {
-                            if (try decode_row_values(kvs[k].val.view_of())) is .Ok(vs) {
-                                decoded.push(vs)
+                            if (try decode_stored_row(sc, kvs[k].val.view_of())) is .Ok(vs) {
+                                decoded.push(row_cells(vs, sc.cols))
                             }
                         }
                     }
@@ -574,7 +576,7 @@ priv fn gather_local_columns_rows(
                     values: [
                         sc.name.clone(),
                         sc.columns[ci].clone(),
-                        col_type_name(sc.col_types[ci]),
+                        column_type_label(sc.cols[ci].ty),
                         "row (uncompressed)",
                         "$segs",
                         "$raw_b",
@@ -629,10 +631,11 @@ priv fn idx_key_tuple_bytes(key: Vec<u8>, prefix_len: u64) -> Vec<u8> {
     if key.len() <= prefix_len { return [] }
     let seps_found: u64 = 0
     let end_pos: u64 = key.len()
-    let pos: u64 = key.len()
+    // Every component ends in '/', so skip the terminator of the last one.
+    let pos: u64 = key.len() - 1
     while pos > prefix_len {
         pos -= 1
-        if key[pos] == 31u8 {
+        if key[pos] == '/' {
             seps_found += 1
             if seps_found == 2 {
                 end_pos = pos
@@ -721,7 +724,7 @@ priv fn gather_local_indexes_rows(
             // 2. Secondary indexes (`i/<table>/<idx_name>/`)
             for ii in 0..sc.indexes.len() {
                 let idx = sc.indexes[ii]
-                let ip = encode_idx_prefix_for(sc.name, idx.name, [])
+                let ip = codec.index_entry_key(sc.name, idx.name, [])
                 let ip_len = ip.len()
                 let entries: u64 = 0
                 let idx_shards: u64 = 0
@@ -1456,6 +1459,9 @@ priv fn handle_live_peer_req(
         let st_res = try parse_sql(sql_raw)
         let .Ok(stmt) = st_res else { return ([0u8], false) }
         if stmt is .SelectAgg { table, aggs, filters, group_by, include_soft_deletes, .. } {
+            let sc_opt = meta_lock.with { m => find_live_schema(m.schemas, table) }
+            let .Some(sc) = sc_opt else { return ([0u8], false) }
+            let .Ok(filters) = (try col_command_filters(sc, filters)) else { return ([0u8], false) }
             let pa_res = try col_stripes_exec_partial_agg_parallel_opts(c0, c1, c2, c3, table, aggs, filters, group_by, include_soft_deletes)
             if pa_res is .Ok(pa) {
                 return (encode_partial_agg_result(pa), false)
@@ -2350,9 +2356,8 @@ priv fn live_blood_conn(
                 continue
             }
             send_all(fd, blood_copy_in_response(schema.columns.len()).view_of())?
-            let carry = std.bytes.Bytes.with_capacity(65536)
-            let skip_hdr = cspec.has_header
-            let batch: Vec<Vec<str>> = []
+            let loader = CopyLoader.new(schema.cols, cspec.options)
+            let batch: Vec<value.Row> = []
             let total_rows: u64 = 0
             let copy_err: Option<str> = .None
             let single_primary = cat.shards.len() <= 1 && !(self_role is .ReadOnly)
@@ -2370,13 +2375,13 @@ priv fn live_blood_conn(
                 let done_now = false
                 if ctag == 100 { // 'd' CopyData
                     if copy_err.is_none() {
-                        let fr = try feed_copy_chunk(mut carry, rx.buf.view_range(cstart, cstart + plen), cspec.delimiter, mut skip_hdr, mut batch)
+                        let fr = try loader.feed(rx.buf.view_range(cstart, cstart + plen), mut batch)
                         if fr is .Err(e) { copy_err = .Some(std.text.show(e)) }
                         if batch.len() >= 8192 { flush_now = true }
                     }
                 } else if ctag == 99 { // 'c' CopyDone
                     if copy_err.is_none() {
-                        let fr = try finish_copy_carry(mut carry, cspec.delimiter, mut skip_hdr, mut batch)
+                        let fr = try loader.finish(mut batch)
                         if fr is .Err(e) { copy_err = .Some(std.text.show(e)) }
                     }
                     flush_now = batch.len() > 0
@@ -2388,7 +2393,7 @@ priv fn live_blood_conn(
                 if flush_now && copy_err.is_none() {
                     if schema.engine is .Columnar {
                         if single_primary {
-                            let ir = try col_stripes_insert_batch(c0, c1, c2, c3, schema.name, batch)
+                            let ir = try col_stripes_insert_batch(c0, c1, c2, c3, schema.name, rows_cells(batch, schema.cols))
                             match ir {
                                 .Ok(n) => total_rows += n
                                 .Err(e) => copy_err = .Some(std.text.show(e))
@@ -2399,20 +2404,20 @@ priv fn live_blood_conn(
                                 let remote_ids: Vec<NodeId> = []
                                 let remote_batches: Vec<Vec<Vec<str>>> = []
                                 for ri in 0..batch.len() {
-                                    let vs = batch[ri]
-                                    let sp = encode_shard_prefix(schema.name, shard_key_token(schema, vs[schema.shard_idx]))
+                                    let vs = row_cells(batch[ri], schema.cols)
+                                    let sp = schema.shard_prefix(batch[ri])
                                     let route = cat.locate(sp.view_of())?
                                     if route.primary == self_id && !(self_role is .ReadOnly) {
-                                        local_rows.push(vs.clone())
+                                        local_rows.push(vs)
                                     } else {
                                         let slot_opt: Option<u64> = for j in 0..remote_ids.len() {
                                             if remote_ids[j] == route.primary { break .Some(j) }
                                         } else { .None }
                                         match slot_opt {
-                                            .Some(j) => remote_batches[j].push(vs.clone())
+                                            .Some(j) => remote_batches[j].push(vs)
                                             .None => {
                                                 remote_ids.push(route.primary)
-                                                remote_batches.push([vs.clone()])
+                                                remote_batches.push([vs])
                                             }
                                         }
                                     }
@@ -2446,8 +2451,8 @@ priv fn live_blood_conn(
                                 let pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec.with_capacity(batch.len())
                                 for ri in 0..batch.len() {
                                     let vs = batch[ri]
-                                    let k = encode_row_key(schema.name, shard_key_token(schema, vs[schema.shard_idx]), vs[schema.pk_idx])
-                                    let enc = encode_row_values(vs)
+                                    let k = schema.row_key(vs)
+                                    let enc = encode_stored_row(vs)
                                     pairs.push((k, enc))
                                 }
                                 row_put_batch(rmeta, ratm, rstripes, fast, sid0, pairs)?
@@ -2457,9 +2462,9 @@ priv fn live_blood_conn(
                                 let shard_pairs: Vec<Vec<(Vec<u8>, Vec<u8>)>> = []
                                 for ri in 0..batch.len() {
                                     let vs = batch[ri]
-                                    let k = encode_row_key(schema.name, shard_key_token(schema, vs[schema.shard_idx]), vs[schema.pk_idx])
+                                    let k = schema.row_key(vs)
                                     let route = cat.locate(k.view_of())?
-                                    let enc = encode_row_values(vs)
+                                    let enc = encode_stored_row(vs)
                                     let slot_opt: Option<u64> = for j in 0..shard_ids.len() {
                                         if shard_ids[j] == route.id { break .Some(j) }
                                     } else { .None }

@@ -934,9 +934,9 @@ test "tcp peer transport: real socket SQL writes + WAL replication to read-only 
             assert ro_shard.applied_lsn.raw == 2
 
             // Verify Read-Only Replica holds both rows locally!
-            let k2 = encode_row_key("users", "zeta", "2")
+            let k2 = codec.row_key("users", .Text("zeta"), .Int(2), false)
             let raw_row = ro_shard.get_at(k2.view_of(), ro_shard.applied_lsn)?
-            assert raw_row is .Some(bytes) && decode_row_values(bytes.view_of())?[2] == "Zara"
+            assert raw_row is .Some(bytes) && codec.decode_row(bytes.view_of())?.values[2] == .Text("Zara")
         }
     }
 }
