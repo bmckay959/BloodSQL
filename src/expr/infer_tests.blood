@@ -38,3 +38,24 @@ test "inference ignores operand order" {
     let opts = Options { params: [.Some(bloodsql.value.SqlType.INT32)] }
     assert bind_with("$1 = score", schema(), sem(), opts)?.param_types() == [bloodsql.value.SqlType.INT32]
 }
+
+test "inference survives failures caused by guesses" {
+    let bad = "(CASE WHEN date_trunc('day', $1) > 0 THEN 1 ELSE 2 END)"
+    for text in [
+        "COALESCE($bad, CASE WHEN $1 = ts THEN 3 END)",
+        "GREATEST($bad, CASE WHEN $1 = ts THEN 3 END)",
+        "NULLIF($bad, CASE WHEN $1 = ts THEN 3 END)",
+        "$bad + CASE WHEN $1 = ts THEN 3 END",
+        "$bad = CASE WHEN $1 = ts THEN 3 END",
+        "CASE WHEN date_trunc('day', $1) > 0 THEN 1 WHEN $1 = ts THEN 2 END",
+        "CASE WHEN active THEN $bad ELSE CASE WHEN $1 = ts THEN 3 END END",
+        "CASE date_trunc('day', $1) WHEN ts THEN 1 WHEN $1 THEN 2 END",
+        "concat(date_trunc('day', $1) + 1, CASE WHEN $1 = ts THEN 'x' END)",
+        "substr(CASE WHEN date_trunc('day', $1) > 0 THEN 'a' END, CASE WHEN $1 = ts THEN 1 END)",
+        "date_trunc('day', $1) > 0 AND $1 = ts",
+    ] {
+        let got = ptypes(text) catch { e => "error: ${e.message()}" }
+        assert "$text: $got" == "$text: int64"
+    }
+    assert err("COALESCE($bad, 1)") == Option.Some(incompatible(.Timestamp, .Int))
+}

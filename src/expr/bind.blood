@@ -77,22 +77,14 @@ priv fn bind_list(mut b: Binder, items: [Ast]) -> Vec<Operand> fails { Error } {
 
 priv fn bind_bool(mut b: Binder, ast: Ast) -> Node fails { Error } {
     let o = bind_operand(mut b, ast)?
+    if is_tentative(o) { return guess(mut b, bool_node(.Const(.Null))) }
     require_bool(mut b, move o)?
 }
 
 priv fn bind_bools(mut b: Binder, items: [Ast]) -> Vec<Node> fails { Error } {
     let out: Vec<Node> = Vec.with_capacity(items.len())
     for item in items {
-        if b.settle {
-            let n = bind_bool(mut b, item)?
-            out.push(n)
-            continue
-        }
-        // A guess can fail here; keep looking for context in the remaining conditions.
-        let before = b.guesses
-        let n = bind_bool(mut b, item) catch {
-            e => if b.guesses > before { bool_node(.Const(.Null)) } else { fail e },
-        }
+        let n = bind_bool(mut b, item)?
         out.push(n)
     }
     out
@@ -105,6 +97,16 @@ priv fn bind_pair(mut b: Binder, left: Ast, right: Ast) -> (Node, Node) fails { 
 }
 
 priv fn bind_operand(mut b: Binder, ast: Ast) -> Operand fails { Error } {
+    if b.settle { return bind_node(mut b, ast)? }
+    let before = b.guesses
+    // A failure that follows a guess may come from the guess, so keep looking for context in
+    // the rest of the expression. The settling pass reports real failures.
+    bind_node(mut b, ast) catch {
+        e => if b.guesses > before { .Null } else { fail e },
+    }
+}
+
+priv fn bind_node(mut b: Binder, ast: Ast) -> Operand fails { Error } {
     let before = b.guesses
     let n: Node = match ast {
         .Null => return .Null,

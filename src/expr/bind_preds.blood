@@ -26,7 +26,10 @@ priv fn compare_group(mut b: Binder, move ops: Vec<Operand>) -> Vec<Node> fails 
             },
             .None => adopt_default(mut b, move o, .Text)?,
         }
-        if !out.is_empty() { check_comparable(b, out[0].ty, n.ty)? }
+        if !out.is_empty() {
+            let subject = if out[0].tentative { ctx ?? out[0].ty } else { out[0].ty }
+            if !n.tentative { check_comparable(b, subject, n.ty)? }
+        }
         out.push(n)
     }
     out

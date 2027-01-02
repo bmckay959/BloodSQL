@@ -138,6 +138,7 @@ priv fn require_kind(b: Binder, move n: Node, kind: bloodsql.value.Kind) -> Node
 
 priv fn expect(mut b: Binder, ast: Ast, kind: bloodsql.value.Kind) -> Node fails { Error } {
     let o = bind_operand(mut b, ast)?
+    if is_tentative(o) { return guess(mut b, const_node(kind.widest(), .Null)) }
     let n = adopt(mut b, move o, kind.widest())?
     require_kind(b, move n, kind)?
 }
