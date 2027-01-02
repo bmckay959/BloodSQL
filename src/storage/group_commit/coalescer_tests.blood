@@ -1,0 +1,94 @@
+namespace bloodsql.group_commit
+
+priv const SLOW: u64 = 300000
+
+priv fn flush_of(count: u64, nanos: u64) -> Flushed {
+    Flushed { count, nanos, rotated: false }
+}
+
+priv fn warmed(nanos: u64) -> Coalescer {
+    let c = Coalescer.new()
+    c.flushed(flush_of(4, nanos), 1000000)
+    c
+}
+
+/// Runs `rounds` batches of eight writers. With waiting, a batch takes `with_wait` writes in
+/// `SLOW + 100000` ns; without, four writes in `SLOW` ns. Returns how many rounds waited.
+priv fn simulate(mut c: Coalescer, mut now: u64, rounds: u64, with_wait: u64) -> u64 {
+    let waited: u64 = 0
+    for _ in 0..rounds {
+        let plan = c.plan(4, true, now)
+        let count = if plan.wait_ns > 0 { with_wait } else { 4 }
+        c.gathered(plan, count)
+        if plan.wait_ns > 0 {
+            waited += 1
+            now += 100000
+        }
+        now += SLOW
+        c.flushed(flush_of(count, SLOW), now)
+    }
+    waited
+}
+
+test "cheap flushes never wait" {
+    let c = warmed(20000)
+    assert c.plan(4, true, 1000000) == Plan { target: 4, wait_ns: 0 }
+}
+
+test "a lone writer never waits" {
+    let c = Coalescer.new()
+    let now: u64 = 1000000
+    for _ in 0..200u64 {
+        now += 50000
+        let plan = c.plan(1, false, now)
+        assert plan.wait_ns == 0
+        c.gathered(plan, 1)
+        now += SLOW
+        c.flushed(flush_of(1, SLOW), now)
+    }
+}
+
+test "slow flushes wait for the writers the last flush released" {
+    let c = warmed(SLOW)
+    assert c.plan(4, true, 1000000) == Plan { target: 8, wait_ns: 100000 }
+    assert c.plan(8, false, 1000000).wait_ns == 0
+    let slowest = warmed(5000000)
+    assert slowest.plan(4, true, 1000000).wait_ns == MAX_WAIT_NS
+    let medium = warmed(120000)
+    assert medium.plan(4, true, 1000000).wait_ns == MIN_WAIT_NS
+}
+
+test "one outlier flush does not start waiting" {
+    let c = warmed(20000)
+    c.flushed(flush_of(4, 50000000), 1000000)
+    c.flushed(Flushed { count: 4, nanos: 50000000, rotated: true }, 1000000)
+    assert c.plan(4, true, 1000000).wait_ns == 0
+}
+
+test "waiting continues when it raises throughput" {
+    let c = warmed(SLOW)
+    let now: u64 = 1000000
+    let _ = simulate(mut c, mut now, 400, 8)
+    assert simulate(mut c, mut now, 400, 8) > 300
+}
+
+test "waiting stops when it lowers throughput" {
+    let c = warmed(SLOW)
+    let now: u64 = 1000000
+    assert simulate(mut c, mut now, 400, 5) > 0
+    assert simulate(mut c, mut now, 400, 5) < 100
+}
+
+test "the choice is revisited when the workload changes" {
+    let c = warmed(SLOW)
+    let now: u64 = 1000000
+    let _ = simulate(mut c, mut now, 600, 5)
+    let _ = simulate(mut c, mut now, 2000, 8)
+    assert simulate(mut c, mut now, 400, 8) > 300
+}
+
+test "a long idle gap forgets earlier writers" {
+    let c = warmed(SLOW)
+    assert c.plan(4, true, 1000000).wait_ns > 0
+    assert c.plan(1, false, 1000000 + 2 * IDLE_RESET_NS).wait_ns == 0
+}

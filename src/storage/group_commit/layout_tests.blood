@@ -1,0 +1,21 @@
+namespace bloodsql.group_commit
+
+test "segment names sit beside the log and parse back" {
+    let l = layout_of("/data//live_group_commit.wal")
+    assert l.dir == "/data"
+    assert segment_path(l, 12) == "/data/live_group_commit.12.wal"
+    assert segment_slot(l, "live_group_commit.12.wal") == .Some(12)
+    for name in ["live_group_commit.wal", "live_group_commit..wal", "live_group_commit.01.wal", "live_group_commit.+1.wal", "live_group_commit.1.bin", "other.1.wal"] {
+        assert segment_slot(l, name).is_none()
+    }
+    assert segment_path(layout_of("/log.wal"), 0) == "/log.0.wal"
+    assert segment_path(layout_of("log.wal"), 0) == "log.0.wal"
+}
+
+test "targets beside the log are stored by name" {
+    let l = layout_of("data//log.wal")
+    assert target_of(l, "data/s0.wal") == Target.Sibling("s0.wal")
+    assert target_of(l, "data//s0.wal") == Target.Sibling("s0.wal")
+    assert target_of(l, "data/sub/s0.wal") == Target.Elsewhere("data/sub/s0.wal")
+    assert target_path(l, Target.Sibling("s0.wal")) == "data/s0.wal"
+}

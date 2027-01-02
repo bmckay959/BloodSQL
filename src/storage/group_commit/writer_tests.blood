@@ -1,0 +1,89 @@
+namespace bloodsql.group_commit
+
+test "segments are created on the first flush, zero-filled, and grow to the limit" {
+    provide { std.sys.MemFs } {
+        test_dir()?
+        let w = Writer.new("db/log.wal", SMALL)
+        defer { Writer.close(move w) }
+        assert w.flush()?.count == 0
+        assert std.sys.Fs.list("db")?.is_empty()
+
+        assert commit(mut w, "db/a.wal", "x")?.rotated
+        let raw = std.sys.Fs.read("db/log.0.wal")?
+        assert raw.len() == 512
+        assert raw[511] == 0
+        assert !commit(mut w, "db/a.wal", "y")?.rotated
+
+        for t in numbered(80) { let _ = commit(mut w, "db/a.wal", t)? }
+        let inv = inventory()?
+        assert inv.active[0].size == 512
+        assert inv.active[1].size == 1024
+        assert inv.active[2].size == 1024
+    }
+}
+
+test "later writes to a known target carry only a small id" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("a/long/directory/name")?
+        let w = Writer.new("a/long/directory/name/log.wal", SMALL)
+        defer { Writer.close(move w) }
+        let _ = commit(mut w, "a/long/directory/name/shard_number_one.wal", "payload")?
+        let before = w.log.at
+        let _ = commit(mut w, "a/long/directory/name/shard_number_one.wal", "payload")?
+        assert w.log.at - before == BATCH_HEADER_SIZE + 2 + 7
+    }
+}
+
+test "a batch larger than a segment gets its own segment, which is not kept" {
+    provide { std.sys.MemFs } {
+        test_dir()?
+        let w = Writer.new("db/log.wal", SMALL)
+        defer { Writer.close(move w) }
+        let _ = commit(mut w, "db/a.wal", "x")?
+        w.push("db/a.wal", std.Vec.filled<u8>(3000, 65), .Ordered)
+        assert w.flush()?.rotated
+        let _ = commit(mut w, "db/a.wal", "y")?
+        assert replay("db/log.wal", SMALL)? == 3
+        assert std.sys.Fs.read("db/a.wal")?.len() == 3002
+        let inv = inventory()?
+        assert inv.spares.len() == 2
+        assert inv.spares[0].size == 512
+        assert inv.spares[1].size == 1024
+    }
+}
+
+test "a writer leaves unreplayed segments alone" {
+    provide { std.sys.MemFs } {
+        test_dir()?
+        commit_all("db/a.wal", ["one"])?
+        commit_all("db/a.wal", ["two"])?
+        assert replay("db/log.wal", SMALL)? == 2
+        assert contents("db/a.wal")? == "onetwo"
+    }
+}
+
+test "one stable write makes its whole batch stable" {
+    provide { std.sys.MemFs } {
+        test_dir()?
+        let w = Writer.new("db/log.wal", SMALL)
+        defer { Writer.close(move w) }
+        w.push("db/a.wal", [1], .Stable)
+        let _ = commit(mut w, "db/a.wal", "x")?
+        let _ = commit(mut w, "db/a.wal", "y")?
+        let raw = std.sys.Fs.read("db/log.0.wal")?
+        let .Some(first) = find_batch(raw.view_of(), HEADER_SIZE, 1) else { assert false; return }
+        assert first.header.mode is .Stable
+        let .Some(second) = find_batch(raw.view_of(), first.end, 1) else { assert false; return }
+        assert second.header.mode is .Ordered
+    }
+}
+
+test "after a failed flush the writer refuses further writes" {
+    provide { std.sys.MemFs } {
+        let w = Writer.new("db/log.wal", SMALL)
+        defer { Writer.close(move w) }
+        assert (try commit(mut w, "db/a.wal", "x")) is .Err(.Io { .. })
+        test_dir()?
+        assert (try commit(mut w, "db/a.wal", "y")) is .Err(.Failed)
+    }
+}
