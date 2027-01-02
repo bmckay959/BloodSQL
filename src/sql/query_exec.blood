@@ -355,7 +355,15 @@ pub fn format_order_by_list(order_by: Vec<(str, bool)>) -> str {
 }
 
 pub fn find_col_in_list(cols: Vec<str>, name: str) -> Option<u64> {
-    let want = std.text.ascii_lower_str(name.trim())
+    let trimmed = name.trim()
+    let tn = trimmed.len()
+    for i in 0..cols.len() {
+        let c = cols[i]
+        if c.len() == tn && (c == trimmed || starts_with_ci(c, trimmed)) {
+            return .Some(i)
+        }
+    }
+    let want = std.text.ascii_lower_str(trimmed)
     for i in 0..cols.len() {
         let cl = std.text.ascii_lower_str(cols[i])
         if cl == want { return .Some(i) }

@@ -65,9 +65,10 @@ priv fn BloodSql.find_table(db: BloodSql, name: str) -> Option<TableSchema> {
 }
 
 pub fn find_col_idx(schema: TableSchema, col_name: str) -> Option<u64> {
-    let want = std.text.ascii_lower_str(col_name)
+    let n = col_name.len()
     for i in 0..schema.columns.len() {
-        if std.text.ascii_lower_str(schema.columns[i]) == want {
+        let c = schema.columns[i]
+        if c.len() == n && (c == col_name || starts_with_ci(c, col_name)) {
             return .Some(i)
         }
     }
@@ -75,10 +76,13 @@ pub fn find_col_idx(schema: TableSchema, col_name: str) -> Option<u64> {
 }
 
 pub fn find_eq_pred_val(filters: Vec<PredFilter>, col_name: str) -> Option<str> {
-    let want = std.text.ascii_lower_str(col_name)
+    let n = col_name.len()
     for i in 0..filters.len() {
-        if (filters[i].op is .Eq) && std.text.ascii_lower_str(filters[i].col) == want {
-            return .Some(filters[i].val.clone())
+        if filters[i].op is .Eq {
+            let fc = filters[i].col
+            if fc.len() == n && (fc == col_name || starts_with_ci(fc, col_name)) {
+                return .Some(filters[i].val.clone())
+            }
         }
     }
     .None

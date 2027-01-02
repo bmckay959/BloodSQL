@@ -582,6 +582,9 @@ pub fn rpc_tag_tx_unprepare_key() -> u8 { 29 }
 pub fn rpc_tag_apply_kv_batch() -> u8 { 30 }
 pub fn rpc_tag_get_kv_batch() -> u8 { 31 }
 pub fn rpc_tag_get_kv_multi() -> u8 { 32 }
+pub fn rpc_tag_get_kv_at() -> u8 { 33 }
+pub fn rpc_tag_apply_kv_ops() -> u8 { 34 }
+pub fn rpc_tag_tx_commit_remote_shard() -> u8 { 35 }
 
 pub struct ApplyKvBatchReq {
     pub shard_id: ShardId,
@@ -752,6 +755,189 @@ pub fn rpc_get_kv_multi(target_addr: std.sys.SocketAddr, items: Vec<GetKvMultiIt
         }
     }
     out
+}
+
+pub struct GetKvAtReq {
+    pub shard_id: ShardId,
+    pub snap_lsn: Option<Lsn>,
+    pub key: Vec<u8>,
+}
+
+pub fn decode_get_kv_at_req(raw: [u8]) -> GetKvAtReq fails { DbError } {
+    let r = std.bytes.Reader.new(raw)
+    let _ = r.skip(1)
+    let .Some(sid) = r.u64_be() else { fail .CorruptWal { at: 1 } }
+    let .Some(has_s) = r.u8() else { fail .CorruptWal { at: 9 } }
+    let .Some(slsn) = r.u64_be() else { fail .CorruptWal { at: 10 } }
+    let .Some(klen) = r.u32_be() else { fail .CorruptWal { at: 18 } }
+    let .Some(kb) = r.take(klen.to_u64()) else { fail .CorruptWal { at: 22 } }
+    GetKvAtReq {
+        shard_id: ShardId { raw: sid },
+        snap_lsn: if has_s != 0 { .Some(Lsn { raw: slsn }) } else { .None },
+        key: kb.to_vec(),
+    }
+}
+
+pub fn encode_get_kv_at_resp(val: Option<Vec<u8>>) -> Vec<u8> {
+    match val {
+        .Some(v) => {
+            let b = std.bytes.Bytes.with_capacity(5 + v.len())
+            b.push_byte(1)
+            b.push_u32_be(v.len().to_u32())
+            b.push_bytes(v.view_of())
+            std.bytes.Bytes.into_vec(move b)
+        }
+        .None => [0u8]
+    }
+}
+
+/// Client RPC: binary single-key MVCC point lookup on a remote shard primary (zero SQL parsing!).
+pub fn rpc_get_kv_at(
+    target_addr: std.sys.SocketAddr,
+    shard_id: ShardId,
+    key: [u8],
+    snap_lsn: Option<Lsn>
+) -> Option<Vec<u8>>
+    needs { std.sys.Net, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let b = std.bytes.Bytes.with_capacity(22 + key.len())
+    b.push_byte(rpc_tag_get_kv_at())
+    b.push_u64_be(shard_id.raw)
+    match snap_lsn {
+        .Some(sl) => { b.push_byte(1); b.push_u64_be(sl.raw) }
+        .None => { b.push_byte(0); b.push_u64_be(0) }
+    }
+    b.push_u32_be(key.len().to_u32())
+    b.push_bytes(key)
+    let resp = cluster_rpc_call(target_addr, b.view_of())?
+    if resp.len() == 0 || resp[0] == 0 {
+        return .None
+    }
+    let r = std.bytes.Reader.new(resp.view_of())
+    let _ = r.skip(1)
+    let .Some(vlen) = r.u32_be() else { return .None }
+    let .Some(vb) = r.take(vlen.to_u64()) else { return .None }
+    .Some(vb.to_vec())
+}
+
+pub struct ApplyKvOpsReq {
+    pub shard_id: ShardId,
+    pub writes: Vec<TxWrite>,
+}
+
+pub fn decode_apply_kv_ops_req(raw: [u8]) -> ApplyKvOpsReq fails { DbError } {
+    let r = std.bytes.Reader.new(raw)
+    let _ = r.skip(1)
+    let .Some(sid) = r.u64_be() else { fail .CorruptWal { at: 1 } }
+    let .Some(cnt) = r.u32_be() else { fail .CorruptWal { at: 9 } }
+    let ws: Vec<TxWrite> = Vec.with_capacity(cnt.to_u64())
+    for _i in 0..cnt.to_u64() {
+        let .Some(del_b) = r.u8() else { fail .CorruptWal { at: 13 } }
+        let .Some(klen) = r.u32_be() else { fail .CorruptWal { at: 14 } }
+        let .Some(kb) = r.take(klen.to_u64()) else { fail .CorruptWal { at: 18 } }
+        let .Some(vlen) = r.u32_be() else { fail .CorruptWal { at: 18 } }
+        let .Some(vb) = r.take(vlen.to_u64()) else { fail .CorruptWal { at: 22 } }
+        ws.push(TxWrite { table: "", key: kb.to_vec(), val: vb.to_vec(), is_delete: del_b != 0 })
+    }
+    ApplyKvOpsReq { shard_id: ShardId { raw: sid }, writes: ws }
+}
+
+/// Client RPC: atomically applies a mixed batch of puts/deletes to a single remote shard in 1 RPC + 1 WAL write!
+pub fn rpc_apply_kv_ops(target_addr: std.sys.SocketAddr, shard_id: ShardId, writes: Vec<TxWrite>)
+    needs { std.sys.Net, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    if writes.len() == 0 { return }
+    let b = std.bytes.Bytes.with_capacity(16 + writes.len() * 64)
+    b.push_byte(rpc_tag_apply_kv_ops())
+    b.push_u64_be(shard_id.raw)
+    b.push_u32_be(writes.len().to_u32())
+    for i in 0..writes.len() {
+        let w = writes[i]
+        b.push_byte(if w.is_delete { 1 } else { 0 })
+        b.push_u32_be(w.key.len().to_u32())
+        b.push_bytes(w.key.view_of())
+        b.push_u32_be(w.val.len().to_u32())
+        b.push_bytes(w.val.view_of())
+    }
+    let resp = cluster_rpc_call(target_addr, b.view_of())?
+    if resp.len() == 0 || resp[0] == 0 {
+        fail .Io { msg: "ApplyKvOps rejected by remote shard primary" }
+    }
+}
+
+pub struct TxCommitRemoteShardReq {
+    pub shard_id: ShardId,
+    pub tx_id: u64,
+    pub snap_lsn: Option<Lsn>,
+    pub writes: Vec<TxWrite>,
+}
+
+pub fn decode_tx_commit_remote_shard_req(raw: [u8]) -> TxCommitRemoteShardReq fails { DbError } {
+    let r = std.bytes.Reader.new(raw)
+    let _ = r.skip(1)
+    let .Some(sid) = r.u64_be() else { fail .CorruptWal { at: 1 } }
+    let .Some(tid) = r.u64_be() else { fail .CorruptWal { at: 9 } }
+    let .Some(has_s) = r.u8() else { fail .CorruptWal { at: 17 } }
+    let .Some(slsn) = r.u64_be() else { fail .CorruptWal { at: 18 } }
+    let .Some(cnt) = r.u32_be() else { fail .CorruptWal { at: 26 } }
+    let ws: Vec<TxWrite> = Vec.with_capacity(cnt.to_u64())
+    for _i in 0..cnt.to_u64() {
+        let .Some(del_b) = r.u8() else { fail .CorruptWal { at: 30 } }
+        let .Some(klen) = r.u32_be() else { fail .CorruptWal { at: 31 } }
+        let .Some(kb) = r.take(klen.to_u64()) else { fail .CorruptWal { at: 35 } }
+        let .Some(vlen) = r.u32_be() else { fail .CorruptWal { at: 35 } }
+        let .Some(vb) = r.take(vlen.to_u64()) else { fail .CorruptWal { at: 39 } }
+        ws.push(TxWrite { table: "", key: kb.to_vec(), val: vb.to_vec(), is_delete: del_b != 0 })
+    }
+    TxCommitRemoteShardReq {
+        shard_id: ShardId { raw: sid },
+        tx_id: tid,
+        snap_lsn: if has_s != 0 { .Some(Lsn { raw: slsn }) } else { .None },
+        writes: ws,
+    }
+}
+
+/// Client RPC: atomically checks MVCC FCW and commits a multi-key transaction targeting ONE remote shard
+/// in 1 single RPC + 1 combined WAL write (eliminates 2PC WAL + 4 serial prepare/apply RPCs)!
+pub fn rpc_tx_commit_remote_shard(
+    target_addr: std.sys.SocketAddr,
+    shard_id: ShardId,
+    tx_id: u64,
+    snap_lsn: Option<Lsn>,
+    writes: Vec<TxWrite>
+)
+    needs { std.sys.Net, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let b = std.bytes.Bytes.with_capacity(32 + writes.len() * 64)
+    b.push_byte(rpc_tag_tx_commit_remote_shard())
+    b.push_u64_be(shard_id.raw)
+    b.push_u64_be(tx_id)
+    match snap_lsn {
+        .Some(sl) => { b.push_byte(1); b.push_u64_be(sl.raw) }
+        .None => { b.push_byte(0); b.push_u64_be(0) }
+    }
+    b.push_u32_be(writes.len().to_u32())
+    for i in 0..writes.len() {
+        let w = writes[i]
+        b.push_byte(if w.is_delete { 1 } else { 0 })
+        b.push_u32_be(w.key.len().to_u32())
+        b.push_bytes(w.key.view_of())
+        b.push_u32_be(w.val.len().to_u32())
+        b.push_bytes(w.val.view_of())
+    }
+    let resp = cluster_rpc_call(target_addr, b.view_of())?
+    if resp.len() == 0 || resp[0] == 0 {
+        fail .Io { msg: "TxCommitRemoteShard failed on remote primary" }
+    }
+    if resp[0] == 2 {
+        let kstr = if resp.len() > 1 {
+            std.bytes.to_str(resp.view_of()[1..resp.len()]) ?? "<key>"
+        } else { "<key>" }
+        fail .WriteConflict { key: kstr }
+    }
 }
 
 pub struct TxPrepareKeyReq {

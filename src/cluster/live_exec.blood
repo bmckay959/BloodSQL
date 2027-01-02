@@ -525,6 +525,70 @@ priv fn fanout_get_kv_multi(
     out
 }
 
+priv fn sets_touch_any_index(schema: TableSchema, sets: Vec<WhereFilter>) -> bool {
+    if schema.indexes.len() == 0 { return false }
+    for si in 0..sets.len() {
+        let scol = sets[si].col
+        for ii in 0..schema.indexes.len() {
+            let idxs = schema.indexes[ii].col_idxs
+            for k in 0..idxs.len() {
+                let ci = idxs[k]
+                if ci < schema.columns.len() {
+                    let cname = schema.columns[ci]
+                    if cname == scol || (cname.len() == scol.len() && starts_with_ci(cname, scol)) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn proj_matches_schema_exact(schema_cols: Vec<str>, proj_cols: Vec<str>) -> bool {
+    if proj_cols.len() == 0 { return true }
+    if proj_cols.len() != schema_cols.len() { return false }
+    for i in 0..proj_cols.len() {
+        let p = proj_cols[i]
+        let s = schema_cols[i]
+        if p != s {
+            if p.len() != s.len() || !starts_with_ci(p, s) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn finish_point_select_row(
+    schema: TableSchema,
+    raw_opt: Option<Vec<u8>>,
+    filters: Vec<PredFilter>,
+    or_branches: Vec<Vec<PredFilter>>,
+    proj_cols: Vec<str>,
+    distinct: bool,
+    order_by: Vec<(str, bool)>,
+    offset: u64,
+    limit: Option<u64>,
+    served_by: NodeId
+) -> QueryResult
+    fails { DbError }
+{
+    let rows: Vec<SqlRow> = []
+    if raw_opt is .Some(raw) {
+        let vals = decode_row_values(raw.view_of())?
+        let skip_where = or_branches.len() == 0 && filters.len() == 2
+        if skip_where || row_matches_where(schema, vals, filters, or_branches) {
+            rows.push(SqlRow { values: vals })
+        }
+    }
+    if !distinct && order_by.len() == 0 && offset == 0 && limit.is_none() && proj_matches_schema_exact(schema.columns, proj_cols) {
+        return QueryResult.Rows { columns: schema.columns.clone(), rows: rows, served_by: [served_by] }
+    }
+    let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, rows, proj_cols, distinct, order_by, offset, limit)?
+    QueryResult.Rows { columns: fcols, rows: frows, served_by: [served_by] }
+}
+
 /// Executes a SQL statement against a LiveNode using a temporary `ConnMetaCache`.
 pub fn exec_sql_live(
     meta_lock: std.sync.Mutex<LiveMeta>,
@@ -641,24 +705,40 @@ pub fn exec_sql_live_cached(
                 routes.push(cat.locate(writes[wi].key.view_of())?)
                 order.push(wi)
             }
-            // Fast path: all writes target a SINGLE local primary shard -> atomic stripe batch commit!
-            if writes.len() > 0 && !(self_role is .ReadOnly) {
+            // Fast path: all writes target ONE shard (local OR remote!) -> atomic 1-shard batch commit (0 2PC WAL)!
+            if writes.len() > 0 {
                 let first_r = routes[0]
-                let all_same_local = first_r.primary == self_id
-                if all_same_local {
-                    for wi in 1..routes.len() {
-                        if routes[wi].id != first_r.id || routes[wi].primary != self_id {
-                            all_same_local = false
-                            break
-                        }
+                let all_same_shard = true
+                for wi in 1..routes.len() {
+                    if routes[wi].id != first_r.id {
+                        all_same_shard = false
+                        break
                     }
                 }
-                if all_same_local {
+                if all_same_shard && first_r.primary == self_id && !(self_role is .ReadOnly) {
                     if cache.get_shard_meta(first_r.id) is .Some(sm) {
                         let snap_opt = tx.snapshot_lsns.lookup(first_r.id)
                         let batch_res = try row_commit_batch_atomic_meta(ratm, rstripes, sm, fast, snap_opt, tid, writes)
                         tx.reset()
                         if batch_res is .Err(e) { fail e }
+                        for ci in 0..col_sqls.len() {
+                            let _ = exec_sql_live_cached(meta_lock, fast, mut cache, c0, c1, c2, c3, rmeta, ratm, rstripes, mut tx, col_sqls[ci], local_only)?
+                        }
+                        return QueryResult.TxCommitted { writes: writes.len() + col_sqls.len() }
+                    }
+                }
+                if all_same_shard && (first_r.primary != self_id || (self_role is .ReadOnly)) {
+                    if cat.find_node(first_r.primary) is .Some(pinfo) {
+                        let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch {
+                            _ => fail .Io { msg: "bad primary addr" }
+                        }
+                        let snap_opt = tx.snapshot_lsns.lookup(first_r.id)
+                        let rem_res = try rpc_tx_commit_remote_shard(paddr, first_r.id, tid, snap_opt, writes)
+                        tx.reset()
+                        if rem_res is .Err(e) { fail e }
+                        if self_role is .ReadOnly {
+                            let _ = sync_one_replica_shard(paddr, fast, rmeta, ratm, rstripes, first_r.id)
+                        }
                         for ci in 0..col_sqls.len() {
                             let _ = exec_sql_live_cached(meta_lock, fast, mut cache, c0, c1, c2, c3, rmeta, ratm, rstripes, mut tx, col_sqls[ci], local_only)?
                         }
@@ -1727,16 +1807,16 @@ pub fn exec_sql_live_cached(
                     tx.stage_write(TxWrite { table: schema.name, key: key, val: encode_row_values(updated), is_delete: false })
                     return QueryResult.Updated { shard: sid0, primary: self_id, lsn: Lsn { raw: 0 } }
                 }
+                if !sets_touch_any_index(schema, sets) {
+                    let lsn = row_rmw_update_meta(ratm, rstripes, sm, fast, schema, key, sets)?
+                    return QueryResult.Updated { shard: sid0, primary: self_id, lsn: lsn }
+                }
                 let .Some(raw) = row_get_at_meta(rstripes, sm, key.view_of(), .None) else {
                     fail .MalformedSql { msg: "row not found for UPDATE" }
                 }
                 let existing = decode_row_values(raw.view_of())?
                 let updated = apply_row_updates(schema, existing, sets)?
                 let enc_new = encode_row_values(updated)
-                if schema.indexes.len() == 0 {
-                    let lsn = row_put_meta(ratm, rstripes, sm, fast, key, enc_new)?
-                    return QueryResult.Updated { shard: sid0, primary: self_id, lsn: lsn }
-                }
                 let batch: Vec<TxWrite> = [TxWrite { table: schema.name.clone(), key: key.clone(), val: enc_new, is_delete: false }]
                 for ii in 0..schema.indexes.len() {
                     let idx = schema.indexes[ii]
@@ -1771,9 +1851,10 @@ pub fn exec_sql_live_cached(
                         }
                     } else if cat.find_node(route.primary) is .Some(pinfo) {
                         let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
-                        let sel_sql = "SELECT * FROM ${schema.name} WHERE ${schema.columns[schema.shard_idx]} = '$sv' AND ${schema.columns[schema.pk_idx]} = '$pkv'"
-                        let rep = peer_exec_sql(paddr, sel_sql)?
-                        if rep.ok && rep.rows.len() > 0 { .Some(rep.rows[0].values.clone()) } else { .None }
+                        match rpc_get_kv_at(paddr, route.id, key.view_of(), tx.snapshot_lsns.lookup(route.id))? {
+                            .Some(raw) => .Some(decode_row_values(raw.view_of())?)
+                            .None => .None
+                        }
                     } else {
                         .None
                     }
@@ -1787,6 +1868,10 @@ pub fn exec_sql_live_cached(
             }
             if route.primary == self_id && !(self_role is .ReadOnly) {
                 let .Some(sm) = cache.get_shard_meta(route.id) else { fail .ShardNotFound { shard_id: route.id.raw } }
+                if !sets_touch_any_index(schema, sets) {
+                    let lsn = row_rmw_update_meta(ratm, rstripes, sm, fast, schema, key, sets)?
+                    return QueryResult.Updated { shard: route.id, primary: self_id, lsn: lsn }
+                }
                 let .Some(raw) = row_get_at_meta(rstripes, sm, key.view_of(), .None) else {
                     fail .MalformedSql { msg: "row not found for UPDATE" }
                 }
@@ -1794,24 +1879,48 @@ pub fn exec_sql_live_cached(
                 let updated = apply_row_updates(schema, existing, sets)?
                 let enc_new = encode_row_values(updated)
                 let same_shard_writes: Vec<TxWrite> = [TxWrite { table: schema.name.clone(), key: key.clone(), val: enc_new, is_delete: false }]
-                let other_idx_ops: Vec<(ShardRoute, Vec<u8>, Vec<u8>, bool)> = []
+                let other_sids: Vec<ShardId> = []
+                let other_prims: Vec<NodeId> = []
+                let other_batches: Vec<Vec<TxWrite>> = []
                 for ii in 0..schema.indexes.len() {
                     let idx = schema.indexes[ii]
                     if index_cols_changed(idx, existing, updated) {
                         if encode_idx_key_opt(schema, idx, existing) is .Some(old_ik) {
                             let oroute = cat.locate(old_ik.view_of())?
+                            let w = TxWrite { table: schema.name.clone(), key: old_ik, val: [], is_delete: true }
                             if oroute.id == route.id && oroute.primary == self_id {
-                                same_shard_writes.push(TxWrite { table: schema.name.clone(), key: old_ik, val: [], is_delete: true })
+                                same_shard_writes.push(w)
                             } else {
-                                other_idx_ops.push((oroute, old_ik, [], true))
+                                let oslot: Option<u64> = for j in 0..other_sids.len() {
+                                    if other_sids[j] == oroute.id { break .Some(j) }
+                                } else { .None }
+                                match oslot {
+                                    .Some(j) => other_batches[j].push(w)
+                                    .None => {
+                                        other_sids.push(oroute.id)
+                                        other_prims.push(oroute.primary)
+                                        other_batches.push([w])
+                                    }
+                                }
                             }
                         }
                         if encode_idx_key_opt(schema, idx, updated) is .Some(new_ik) {
                             let nroute = cat.locate(new_ik.view_of())?
+                            let w = TxWrite { table: schema.name.clone(), key: new_ik, val: key.clone(), is_delete: false }
                             if nroute.id == route.id && nroute.primary == self_id {
-                                same_shard_writes.push(TxWrite { table: schema.name.clone(), key: new_ik, val: key.clone(), is_delete: false })
+                                same_shard_writes.push(w)
                             } else {
-                                other_idx_ops.push((nroute, new_ik, key.clone(), false))
+                                let nslot: Option<u64> = for j in 0..other_sids.len() {
+                                    if other_sids[j] == nroute.id { break .Some(j) }
+                                } else { .None }
+                                match nslot {
+                                    .Some(j) => other_batches[j].push(w)
+                                    .None => {
+                                        other_sids.push(nroute.id)
+                                        other_prims.push(nroute.primary)
+                                        other_batches.push([w])
+                                    }
+                                }
                             }
                         }
                     }
@@ -1821,17 +1930,15 @@ pub fn exec_sql_live_cached(
                 } else {
                     row_commit_batch_atomic_meta(ratm, rstripes, sm, fast, .None, 0, same_shard_writes)?
                 }
-                for oi in 0..other_idx_ops.len() {
-                    let (ir, ik, iv, idel) = other_idx_ops[oi]
-                    if ir.primary == self_id && cache.get_shard_meta(ir.id) is .Some(ism) {
-                        if idel {
-                            let _ = row_delete_meta(ratm, rstripes, ism, fast, ik)?
-                        } else {
-                            let _ = row_put_meta(ratm, rstripes, ism, fast, ik, iv)?
-                        }
-                    } else if cat.find_node(ir.primary) is .Some(ipinfo) {
+                for oi in 0..other_sids.len() {
+                    let osid = other_sids[oi]
+                    let oprim = other_prims[oi]
+                    let ob = other_batches[oi]
+                    if oprim == self_id && cache.get_shard_meta(osid) is .Some(ism) {
+                        let _ = row_commit_batch_atomic_meta(ratm, rstripes, ism, fast, .None, 0, ob)?
+                    } else if cat.find_node(oprim) is .Some(ipinfo) {
                         if (try std.sys.SocketAddr.parse(ipinfo.addr)) is .Ok(ipaddr) {
-                            rpc_apply_kv(ipaddr, ApplyKvReq { shard_id: ir.id, key: ik.clone(), val: iv.clone(), is_delete: idel })?
+                            rpc_apply_kv_ops(ipaddr, osid, ob)?
                         }
                     }
                 }
@@ -2011,31 +2118,20 @@ pub fn exec_sql_live_cached(
             let sv_opt: Option<str> = if or_branches.len() == 0 { find_eq_pred_val(filters, schema.columns[schema.shard_idx]) } else { .None }
             let pkv_opt: Option<str> = if or_branches.len() == 0 { find_eq_pred_val(filters, schema.columns[schema.pk_idx]) } else { .None }
 
-            // Fast path: single-shard point lookup (ZERO meta_lock, ZERO CatalogState clone, 1/16 stripe lock!)
+            // Fast path: single-shard point lookup (ZERO meta_lock, ZERO CatalogState clone, 1/16 stripe lock,
+            // binary `rpc_get_kv_at` for remote shards with zero remote SQL parsing!)
             if sv_opt is .Some(sv) && pkv_opt is .Some(pkv) {
                 let key = encode_row_key(schema.name, shard_key_token(schema, sv), pkv)
                 if tx.active {
                     if tx.lookup_staged(key.view_of()) is .Some(ov) {
-                        let rows: Vec<SqlRow> = []
-                        if ov is .Some(raw) {
-                            let vals = decode_row_values(raw.view_of())?
-                            if row_matches_where(schema, vals, filters, or_branches) { rows.push(SqlRow { values: vals }) }
-                        }
-                        let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, rows, proj_cols, distinct, order_by, offset, limit)?
-                        return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
+                        return finish_point_select_row(schema, ov, filters, or_branches, proj_cols, distinct, order_by, offset, limit, self_id)?
                     }
                 }
                 if cache.single_local_sid is .Some(sid0) {
                     if cache.get_shard_meta(sid0) is .Some(sm) {
                         let snap_opt: Option<Lsn> = if tx.active { tx.snapshot_lsns.lookup(sid0) } else { .None }
                         let raw_opt = row_get_at_meta(rstripes, sm, key.view_of(), snap_opt)
-                        let rows: Vec<SqlRow> = []
-                        if raw_opt is .Some(raw) {
-                            let vals = decode_row_values(raw.view_of())?
-                            if row_matches_where(schema, vals, filters, or_branches) { rows.push(SqlRow { values: vals }) }
-                        }
-                        let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, rows, proj_cols, distinct, order_by, offset, limit)?
-                        return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
+                        return finish_point_select_row(schema, raw_opt, filters, or_branches, proj_cols, distinct, order_by, offset, limit, self_id)?
                     }
                 }
                 let cat = cache.catalog
@@ -2044,13 +2140,7 @@ pub fn exec_sql_live_cached(
                     if cache.get_shard_meta(route.id) is .Some(sm) {
                         let snap_opt: Option<Lsn> = if tx.active { tx.snapshot_lsns.lookup(route.id) } else { .None }
                         let raw_opt = row_get_at_meta(rstripes, sm, key.view_of(), snap_opt)
-                        let rows: Vec<SqlRow> = []
-                        if raw_opt is .Some(raw) {
-                            let vals = decode_row_values(raw.view_of())?
-                            if row_matches_where(schema, vals, filters, or_branches) { rows.push(SqlRow { values: vals }) }
-                        }
-                        let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, rows, proj_cols, distinct, order_by, offset, limit)?
-                        return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
+                        return finish_point_select_row(schema, raw_opt, filters, or_branches, proj_cols, distinct, order_by, offset, limit, self_id)?
                     }
                 }
                 if local_only {
@@ -2060,24 +2150,14 @@ pub fn exec_sql_live_cached(
                     fail .NodeNotFound { node_id: route.primary.raw }
                 }
                 let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+                let snap_opt: Option<Lsn> = if tx.active { tx.snapshot_lsns.lookup(route.id) } else { .None }
+                let raw_opt = rpc_get_kv_at(paddr, route.id, key.view_of(), snap_opt)?
                 if tx.active {
-                    let full_sql = "SELECT * FROM ${schema.name} WHERE ${schema.columns[schema.shard_idx]} = '$sv' AND ${schema.columns[schema.pk_idx]} = '$pkv'"
-                    let rep = peer_exec_sql(paddr, full_sql)?
-                    if !rep.ok { fail .MalformedSql { msg: rep.message } }
-                    let rows: Vec<SqlRow> = []
-                    if rep.rows.len() > 0 {
-                        let vals = rep.rows[0].values.clone()
-                        tx.remote_reads.insert(key, encode_row_values(vals.clone()))
-                        if row_matches_where(schema, vals, filters, or_branches) {
-                            rows.push(SqlRow { values: vals })
-                        }
+                    if raw_opt is .Some(raw_b) {
+                        tx.remote_reads.insert(key, raw_b.clone())
                     }
-                    let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, rows, proj_cols, distinct, order_by, offset, limit)?
-                    return QueryResult.Rows { columns: fcols, rows: frows, served_by: [route.primary] }
                 }
-                let rep = peer_exec_sql(paddr, sql_clean)?
-                if !rep.ok { fail .MalformedSql { msg: rep.message } }
-                return QueryResult.Rows { columns: rep.columns, rows: rep.rows, served_by: [route.primary] }
+                return finish_point_select_row(schema, raw_opt, filters, or_branches, proj_cols, distinct, order_by, offset, limit, route.primary)?
             }
 
             // Composite secondary index fast path (native B-Tree + 1-stripe equality-bucket parallelism!)

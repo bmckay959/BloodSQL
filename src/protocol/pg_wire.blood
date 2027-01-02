@@ -326,7 +326,9 @@ pub fn pg_send_cmd_and_ready_buf(fd: std.os.Fd, mut out: std.bytes.Bytes, tag_te
     out.clear()
     pg_push_cmd_complete_into(mut out, tag_text)
     pg_push_ready_for_query_into(mut out, in_tx)
-    send_all(fd, out.view_of())?
+    let res = try send_all(fd, out.view_of())
+    out.clear()
+    if res is .Err(e) { fail e }
 }
 
 pub fn pg_send_err_and_ready_buf(fd: std.os.Fd, mut out: std.bytes.Bytes, msg: str, in_tx: bool)
@@ -336,7 +338,9 @@ pub fn pg_send_err_and_ready_buf(fd: std.os.Fd, mut out: std.bytes.Bytes, msg: s
     out.clear()
     pg_push_error_into(mut out, msg)
     pg_push_ready_for_query_into(mut out, in_tx)
-    send_all(fd, out.view_of())?
+    let res = try send_all(fd, out.view_of())
+    out.clear()
+    if res is .Err(e) { fail e }
 }
 
 pub fn pg_send_rows_and_ready_buf(fd: std.os.Fd, mut out: std.bytes.Bytes, columns: Vec<str>, rows: Vec<SqlRow>, in_tx: bool)
@@ -350,7 +354,9 @@ pub fn pg_send_rows_and_ready_buf(fd: std.os.Fd, mut out: std.bytes.Bytes, colum
     }
     pg_push_cmd_complete_into(mut out, "SELECT ${rows.len()}")
     pg_push_ready_for_query_into(mut out, in_tx)
-    send_all(fd, out.view_of())?
+    let res = try send_all(fd, out.view_of())
+    out.clear()
+    if res is .Err(e) { fail e }
 }
 
 /// Coalesces RowDescription + all DataRows + CommandComplete + ReadyForQuery into a single TCP send!

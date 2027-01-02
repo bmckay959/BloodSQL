@@ -1206,6 +1206,58 @@ priv fn handle_live_peer_req(
         return (encode_get_kv_batch_resp(all_vals), false)
     }
 
+    if tag == rpc_tag_get_kv_at() {
+        let dec = try decode_get_kv_at_req(req)
+        let .Ok(gq) = dec else { return ([0u8], false) }
+        peer_cache.refresh_if_needed(fast, meta_lock, rmeta)
+        let val_opt: Option<Vec<u8>> = match peer_cache.get_shard_meta(gq.shard_id) {
+            .Some(sm) => row_get_at_meta(rstripes, sm, gq.key.view_of(), gq.snap_lsn)
+            .None => match try row_get_at(rmeta, rstripes, gq.shard_id, gq.key.view_of(), gq.snap_lsn) {
+                .Ok(v) => v
+                .Err(_) => .None
+            }
+        }
+        return (encode_get_kv_at_resp(val_opt), false)
+    }
+
+    if tag == rpc_tag_apply_kv_ops() {
+        let dec = try decode_apply_kv_ops_req(req)
+        let .Ok(oq) = dec else { return ([0u8], false) }
+        peer_cache.refresh_if_needed(fast, meta_lock, rmeta)
+        let sm_opt: Option<LiveShardMeta> = match peer_cache.get_shard_meta(oq.shard_id) {
+            .Some(sm) => .Some(sm)
+            .None => row_get_meta(rmeta, oq.shard_id)
+        }
+        let .Some(sm) = sm_opt else { return ([0u8], false) }
+        let res = try row_commit_batch_atomic_meta(ratm, rstripes, sm, fast, .None, 0, oq.writes)
+        return match res {
+            .Ok(_) => ([1u8], false)
+            .Err(_) => ([0u8], false)
+        }
+    }
+
+    if tag == rpc_tag_tx_commit_remote_shard() {
+        let dec = try decode_tx_commit_remote_shard_req(req)
+        let .Ok(cq) = dec else { return ([0u8], false) }
+        peer_cache.refresh_if_needed(fast, meta_lock, rmeta)
+        let sm_opt: Option<LiveShardMeta> = match peer_cache.get_shard_meta(cq.shard_id) {
+            .Some(sm) => .Some(sm)
+            .None => row_get_meta(rmeta, cq.shard_id)
+        }
+        let .Some(sm) = sm_opt else { return ([0u8], false) }
+        let res = try row_commit_batch_atomic_meta(ratm, rstripes, sm, fast, cq.snap_lsn, cq.tx_id, cq.writes)
+        return match res {
+            .Ok(_) => ([1u8], false)
+            .Err(.WriteConflict { key }) => {
+                let b = std.bytes.Bytes.with_capacity(1 + key.len())
+                b.push_byte(2)
+                b.push_str(key)
+                (std.bytes.Bytes.into_vec(move b), false)
+            }
+            .Err(_) => ([0u8], false)
+        }
+    }
+
     if tag == rpc_tag_col_partial_agg() {
         let r = std.bytes.Reader.new(req)
         let _ = r.skip(1)
@@ -1673,8 +1725,16 @@ priv fn live_pg_conn(
     send_all(fd, startup_out.view_of())?
 
     while true {
+        if tx_out.len() > 0 && (rx.buf.len() - rx.pos < 5 || tx_out.len() >= 16384) {
+            send_all(fd, tx_out.view_of())?
+            tx_out.clear()
+        }
         let ensure_res = try rx.ensure(fd, 5)
         if ensure_res is .Err(_) {
+            if tx_out.len() > 0 {
+                let _ = try send_all(fd, tx_out.view_of())
+                tx_out.clear()
+            }
             flush_conn_metrics(meta_lock, mut pend_q, mut pend_r, mut pend_w)
             return
         }
@@ -1683,6 +1743,11 @@ priv fn live_pg_conn(
         rx.pos += 5
         let payload_len = if msg_len > 4 { msg_len - 4 } else { 0u64 }
         if payload_len > 0 { rx.ensure(fd, payload_len)? }
+
+        if tag != 81 && tx_out.len() > 0 {
+            send_all(fd, tx_out.view_of())?
+            tx_out.clear()
+        }
 
         if tag == 88 {
             rx.pos += payload_len
@@ -1783,6 +1848,11 @@ priv fn live_pg_conn(
             !starts_with_ci(sql_clean, "select version()") && !sql_maybe_pg_compat(sql_clean)
         } else {
             false
+        }
+
+        if !is_oltp_fast && tx_out.len() > 0 {
+            send_all(fd, tx_out.view_of())?
+            tx_out.clear()
         }
 
         if !is_oltp_fast {
@@ -2260,29 +2330,36 @@ priv fn live_pg_conn(
                     flush_conn_metrics(meta_lock, mut pend_q, mut pend_r, mut pend_w)
                 }
                 match qr {
-                    .Created { .. } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "CREATE TABLE", in_tx)?
-                    .Altered { table, summary } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "ALTER TABLE $table ($summary)", in_tx)?
-                    .Inserted { .. } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "INSERT 0 1", in_tx)?
-                    .BatchInserted { count } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "INSERT 0 $count", in_tx)?
-                    .Updated { .. } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "UPDATE 1", in_tx)?
-                    .ColUpdated { count } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "UPDATE $count", in_tx)?
-                    .Deleted { .. } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "DELETE 1", in_tx)?
-                    .ColDeleted { count } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "DELETE $count", in_tx)?
-                    .Flushed { table, parts, disk_bytes, raw_bytes } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "FLUSH $table parts=$parts disk=$disk_bytes raw=$raw_bytes", in_tx)?
-                    .Compacted { table, live_rows, parts, disk_bytes } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "COMPACT $table live=$live_rows parts=$parts disk=$disk_bytes", in_tx)?
-                    .Optimized { table, groups_merged, parts_in, parts_out, rows_rewritten } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "OPTIMIZE $table groups=$groups_merged in=$parts_in out=$parts_out rows=$rows_rewritten", in_tx)?
-                    .Deduplicated { table, parts_cleaned, rows_deleted } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "DEDUPLICATE $table parts=$parts_cleaned deleted=$rows_deleted", in_tx)?
-                    .PurgedSoftDeletes { table, rows_purged } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "PURGE SOFT DELETES $table purged=$rows_purged", in_tx)?
-                    .Rows { columns, rows, .. } => pg_send_rows_and_ready_buf(fd, mut tx_out, columns, rows, in_tx)?
-                    .TxBegun => pg_send_cmd_and_ready_buf(fd, mut tx_out, "BEGIN", in_tx)?
-                    .TxCommitted { .. } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "COMMIT", in_tx)?
-                    .TxRolledBack => pg_send_cmd_and_ready_buf(fd, mut tx_out, "ROLLBACK", in_tx)?
-                    .Dropped { .. } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "DROP TABLE", in_tx)?
-                    .Truncated { .. } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "TRUNCATE TABLE", in_tx)?
-                    .IndexCreated { .. } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "CREATE INDEX", in_tx)?
-                    .Presplit { table, shards } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "PRESPLIT TABLE $table ($shards shards)", in_tx)?
-                    .Warmed { table, warmed_parts, pinned_parts } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "WARM $table warmed=$warmed_parts pinned=$pinned_parts", in_tx)?
-                    .Unpinned { table, unpinned_parts } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "UNPIN $table unpinned=$unpinned_parts", in_tx)?
+                    .Created { .. } => { pg_push_cmd_complete_into(mut tx_out, "CREATE TABLE"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Altered { table, summary } => { pg_push_cmd_complete_into(mut tx_out, "ALTER TABLE $table ($summary)"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Inserted { .. } => { pg_push_cmd_complete_into(mut tx_out, "INSERT 0 1"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .BatchInserted { count } => { pg_push_cmd_complete_into(mut tx_out, "INSERT 0 $count"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Updated { .. } => { pg_push_cmd_complete_into(mut tx_out, "UPDATE 1"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .ColUpdated { count } => { pg_push_cmd_complete_into(mut tx_out, "UPDATE $count"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Deleted { .. } => { pg_push_cmd_complete_into(mut tx_out, "DELETE 1"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .ColDeleted { count } => { pg_push_cmd_complete_into(mut tx_out, "DELETE $count"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Flushed { table, parts, disk_bytes, raw_bytes } => { pg_push_cmd_complete_into(mut tx_out, "FLUSH $table parts=$parts disk=$disk_bytes raw=$raw_bytes"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Compacted { table, live_rows, parts, disk_bytes } => { pg_push_cmd_complete_into(mut tx_out, "COMPACT $table live=$live_rows parts=$parts disk=$disk_bytes"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Optimized { table, groups_merged, parts_in, parts_out, rows_rewritten } => { pg_push_cmd_complete_into(mut tx_out, "OPTIMIZE $table groups=$groups_merged in=$parts_in out=$parts_out rows=$rows_rewritten"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Deduplicated { table, parts_cleaned, rows_deleted } => { pg_push_cmd_complete_into(mut tx_out, "DEDUPLICATE $table parts=$parts_cleaned deleted=$rows_deleted"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .PurgedSoftDeletes { table, rows_purged } => { pg_push_cmd_complete_into(mut tx_out, "PURGE SOFT DELETES $table purged=$rows_purged"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Rows { columns, rows, .. } => {
+                        pg_push_row_description_into(mut tx_out, columns)
+                        for ri in 0..rows.len() {
+                            pg_push_data_row_into(mut tx_out, rows[ri].values)
+                        }
+                        pg_push_cmd_complete_into(mut tx_out, "SELECT ${rows.len()}")
+                        pg_push_ready_for_query_into(mut tx_out, in_tx)
+                    }
+                    .TxBegun => { pg_push_cmd_complete_into(mut tx_out, "BEGIN"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .TxCommitted { .. } => { pg_push_cmd_complete_into(mut tx_out, "COMMIT"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .TxRolledBack => { pg_push_cmd_complete_into(mut tx_out, "ROLLBACK"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Dropped { .. } => { pg_push_cmd_complete_into(mut tx_out, "DROP TABLE"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Truncated { .. } => { pg_push_cmd_complete_into(mut tx_out, "TRUNCATE TABLE"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .IndexCreated { .. } => { pg_push_cmd_complete_into(mut tx_out, "CREATE INDEX"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Presplit { table, shards } => { pg_push_cmd_complete_into(mut tx_out, "PRESPLIT TABLE $table ($shards shards)"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Warmed { table, warmed_parts, pinned_parts } => { pg_push_cmd_complete_into(mut tx_out, "WARM $table warmed=$warmed_parts pinned=$pinned_parts"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Unpinned { table, unpinned_parts } => { pg_push_cmd_complete_into(mut tx_out, "UNPIN $table unpinned=$unpinned_parts"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
                 }
             }
             .Err(e) => {
@@ -2291,8 +2368,14 @@ priv fn live_pg_conn(
                     m.metrics.queries_total += 1
                     m.metrics.errors_total += 1
                 }
-                pg_send_err_and_ready_buf(fd, mut tx_out, std.text.show(e), in_tx)?
+                pg_push_error_into(mut tx_out, std.text.show(e))
+                pg_push_ready_for_query_into(mut tx_out, in_tx)
             }
+        }
+        // Flush immediately for synchronous clients (0us added latency), or coalesce when pipelined queries wait in rx.buf!
+        if rx.pos >= rx.buf.len() || tx_out.len() >= 16384 {
+            send_all(fd, tx_out.view_of())?
+            tx_out.clear()
         }
     }
 }

@@ -147,6 +147,9 @@ pub fn ConnMetaCache.refresh_if_needed(
 }
 
 pub fn ConnMetaCache.find_schema(cache: ConnMetaCache, name: str) -> Option<TableSchema> {
+    if cache.schemas.lookup(name) is .Some(sc) {
+        return .Some(sc)
+    }
     let want = std.text.ascii_lower_str(name)
     if cache.schemas.lookup(want) is .Some(sc) {
         return .Some(sc)
@@ -985,6 +988,48 @@ pub fn row_put_meta(
     let rec_tail = fast.has_peers.load(std.sync.Ordering.Acquire)
     let (lsn, enc) = rstripes[st].with { mut stripe =>
         stripe_apply_single_write(mut stripe, ratm, sm.id, rec_tail, key, val, false, .None)
+    }
+    let smode = ratm.sync_mode.load(std.sync.Ordering.Acquire).to_u8()
+    WalSink.append_bytes(stripe_wal_path(sm.wal_path, st), enc.view_of(), smode)?
+    lsn
+}
+
+/// Single-lock atomic Read-Modify-Write for non-indexed point `UPDATE`s:
+/// locks the key's stripe ONCE for both reading the existing row and writing the updated row!
+pub fn row_rmw_update_meta(
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    sm: LiveShardMeta,
+    fast: FastMeta,
+    schema: TableSchema,
+    key: Vec<u8>,
+    sets: Vec<WhereFilter>
+) -> Lsn
+    needs { WalSink }
+    fails { DbError }
+{
+    if !key_in_bounds(key.view_of(), sm.start_key.view_of(), sm.end_key.view_of()) {
+        fail .KeyOutOfBounds
+    }
+    let st = row_stripe_for_key(key.view_of())
+    let rec_tail = fast.has_peers.load(std.sync.Ordering.Acquire)
+    let res: Result<(Lsn, Vec<u8>), DbError> = rstripes[st].with { mut stripe =>
+        try {
+            let .Some(slot_i) = stripe_find_slot(stripe, sm.id.raw) else {
+                fail DbError.MalformedSql { msg: "row not found for UPDATE" }
+            }
+            let .Some(raw) = stripe_get_at_in_data(stripe.slots[slot_i].data, key.view_of(), .None) else {
+                fail DbError.MalformedSql { msg: "row not found for UPDATE" }
+            }
+            let existing = decode_row_values(raw.view_of())?
+            let updated = apply_row_updates(schema, existing, sets)?
+            let enc_new = encode_row_values(updated)
+            stripe_apply_single_write(mut stripe, ratm, sm.id, rec_tail, key.clone(), enc_new, false, .None)
+        }
+    }
+    let (lsn, enc) = match res {
+        .Ok(v) => v
+        .Err(e) => fail e
     }
     let smode = ratm.sync_mode.load(std.sync.Ordering.Acquire).to_u8()
     WalSink.append_bytes(stripe_wal_path(sm.wal_path, st), enc.view_of(), smode)?

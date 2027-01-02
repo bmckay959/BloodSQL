@@ -187,7 +187,9 @@ pub fn generate_presplit_points(hashed: bool, num_shards: u64) -> Vec<str> {
 
 /// Length-prefixed binary row encoding (safe for arbitrary string contents).
 pub fn encode_row_values(values: Vec<str>) -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
+    let cap: u64 = 4
+    for i in 0..values.len() { cap += 4 + values[i].len() }
+    let b = std.bytes.Bytes.with_capacity(cap)
     b.push_u32_be(values.len().to_u32())
     for i in 0..values.len() {
         let s = values[i]
@@ -202,7 +204,7 @@ pub fn decode_row_values(raw: [u8]) -> Vec<str> fails { DbError } {
     let .Some(count) = r.u32_be() else {
         fail .MalformedSql { msg: "corrupt row header" }
     }
-    let out: Vec<str> = []
+    let out: Vec<str> = Vec.with_capacity(count.to_u64())
     for _i in 0..count.to_u64() {
         let .Some(slen) = r.u32_be() else {
             fail .MalformedSql { msg: "corrupt column length" }
@@ -465,6 +467,105 @@ priv fn normalize_sql_whitespace(input: str) -> str {
     std.bytes.to_str(out.view_of()) ?? input.clone()
 }
 
+priv fn has_paren_byte(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    for i in 0..bs.len() {
+        if bs[i] == 40 || bs[i] == 41 { return true }
+    }
+    false
+}
+
+/// Zero-`ascii_lower_str` single-pass fast parser for hot OLTP `SELECT` queries:
+///   `SELECT <* | c1, c2, ...> FROM <table> WHERE <c1> <op> <v1> [AND ...] [LIMIT <N>]`
+/// Bails out cleanly (`.None`) to the full general parser on aggregates, functions, DISTINCT,
+/// JOIN, ORDER BY, GROUP BY, HAVING, OFFSET, OR, IS NULL, LIKE, IN, BETWEEN, or computed exprs.
+priv fn try_parse_fast_select(clean: str) -> Option<SqlStmt> {
+    if !starts_with_ci(clean, "select ") || has_paren_byte(clean) {
+        return .None
+    }
+    let .Some(from_pos) = find_first_top_level_kw(clean, " from ", 7) else { return .None }
+    let proj_raw = clean[7..from_pos].trim()
+    if proj_raw.is_empty() || starts_with_ci(proj_raw, "distinct ") || contains_ci(proj_raw, " as ") || contains_ci(proj_raw, "case ") {
+        return .None
+    }
+    let tail = clean[from_pos + 6..clean.len()].trim()
+    let .Some(wpos) = find_first_top_level_kw(tail, " where ", 0) else { return .None }
+    let tbl = tail[0..wpos].trim()
+    if tbl.is_empty() || (try tbl.find(" ")).is_ok() {
+        return .None
+    }
+    let wtail = tail[wpos + 7..tail.len()].trim()
+    if contains_ci(wtail, " or ")
+        || contains_ci(wtail, " order ")
+        || contains_ci(wtail, " group ")
+        || contains_ci(wtail, " having ")
+        || contains_ci(wtail, " offset ")
+        || contains_ci(wtail, " is ")
+        || contains_ci(wtail, " like ")
+        || contains_ci(wtail, " in ")
+        || contains_ci(wtail, " between ")
+    {
+        return .None
+    }
+    let (wclause, limit_opt): (str, Option<u64>) = if contains_ci(wtail, " limit ") {
+        let .Some(lpos) = find_last_top_level_kw(wtail, " limit ") else { return .None }
+        let lraw = wtail[lpos + 7..wtail.len()].trim()
+        let lval_opt: Option<u64> = try std.num.parse_u64(lraw)
+        let .Some(lval) = lval_opt else { return .None }
+        (wtail[0..lpos].trim().clone(), .Some(lval))
+    } else {
+        (wtail.clone(), .None)
+    }
+    let filters_res = try parse_and_preds(wclause)
+    let .Ok(filters) = filters_res else { return .None }
+
+    let proj_cols: Vec<str> = []
+    if proj_raw != "*" {
+        let pb = std.bytes.of_str(proj_raw)
+        let pn = pb.len()
+        let pstart: u64 = 0
+        for i in 0..pn {
+            let ch = pb[i]
+            if ch == 43 || ch == 45 || ch == 42 || ch == 47 || ch == 39 { return .None }
+            if ch == 44 {
+                let seg = proj_raw[pstart..i].trim()
+                if seg.is_empty() || (try seg.find(" ")).is_ok() { return .None }
+                proj_cols.push(seg.clone())
+                pstart = i + 1
+            }
+        }
+        let last_seg = proj_raw[pstart..pn].trim()
+        if last_seg.is_empty() || (try last_seg.find(" ")).is_ok() { return .None }
+        proj_cols.push(last_seg.clone())
+    }
+    .Some(SqlStmt.Select {
+        table: tbl.clone(),
+        proj_cols: proj_cols,
+        distinct: false,
+        filters: filters,
+        or_branches: [],
+        order_by: [],
+        limit: limit_opt,
+        offset: 0,
+        include_soft_deletes: false,
+    })
+}
+
+/// Zero-`ascii_lower_str` single-pass fast parser for hot OLTP `UPDATE` queries:
+///   `UPDATE <table> SET c1 = v1[, ...] WHERE w1 = wv1 [AND ...]`
+priv fn try_parse_fast_update(clean: str) -> Option<SqlStmt> {
+    if !starts_with_ci(clean, "update ") { return .None }
+    let .Some(set_pos) = find_first_top_level_kw(clean, " set ", 7) else { return .None }
+    let tbl = clean[7..set_pos].trim()
+    if tbl.is_empty() || (try tbl.find(" ")).is_ok() { return .None }
+    let .Some(where_pos) = find_first_top_level_kw(clean, " where ", set_pos + 5) else { return .None }
+    let sets_res = try parse_set_clause(clean[set_pos + 5..where_pos])
+    let .Ok(sets) = sets_res else { return .None }
+    let filt_res = try parse_and_preds(clean[where_pos + 7..clean.len()])
+    let .Ok(filters) = filt_res else { return .None }
+    .Some(SqlStmt.Update { table: tbl.clone(), sets: sets, filters: filters })
+}
+
 pub fn parse_sql(input: str) -> SqlStmt fails { DbError } {
     // Ultra-fast zero-alloc path for single-word transaction commands (`BEGIN`, `COMMIT`, `ROLLBACK`)
     let s0 = input.trim()
@@ -473,6 +574,16 @@ pub fn parse_sql(input: str) -> SqlStmt fails { DbError } {
     if n0 == 5 && starts_with_ci(c0, "begin") { return SqlStmt.Begin }
     if n0 == 6 && starts_with_ci(c0, "commit") { return SqlStmt.Commit }
     if n0 == 8 && starts_with_ci(c0, "rollback") { return SqlStmt.Rollback }
+
+    // Ultra-fast single-pass OLTP path for normalized SELECT and UPDATE (0 `ascii_lower_str` allocs!)
+    if !needs_ws_norm(c0) && n0 >= 14 {
+        let fb = std.bytes.of_str(c0)[0]
+        if fb == 83 || fb == 115 { // 'S'/'s' SELECT
+            if try_parse_fast_select(c0) is .Some(st) { return st }
+        } else if fb == 85 || fb == 117 { // 'U'/'u' UPDATE
+            if try_parse_fast_update(c0) is .Some(st) { return st }
+        }
+    }
 
     let norm = normalize_sql_whitespace(input)
     let s = norm.trim()
