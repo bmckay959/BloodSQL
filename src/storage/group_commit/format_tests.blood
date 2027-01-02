@@ -1,0 +1,53 @@
+namespace bloodsql.group_commit
+
+test "headers round trip and reject damage" {
+    for state in [State.Active, State.Spare] {
+        let h = Header { state, generation: 0x0102_0304_0506 }
+        let raw = std.bytes.Bytes.new()
+        encode_header(h, mut raw)
+        assert raw.len() == HEADER_SIZE
+        assert decode_header(raw.view_of())? == .Some(h)
+        for i in 0..20u64 {
+            let bad = raw.clone()
+            bad.set(i, bad.byte(i) ^ 1)
+            assert decode_header(bad.view_of())?.is_none()
+        }
+        assert decode_header(raw.view_range(0, 10))?.is_none()
+    }
+}
+
+test "a header from another format version is refused" {
+    let raw = std.bytes.Bytes.new()
+    encode_header(Header { state: .Active, generation: 1 }, mut raw)
+    raw.set(4, FORMAT_VERSION + 1)
+    let crc = std.hash.crc32c(raw.view_range(0, 16))
+    raw.put_u32_le(16, crc)
+    assert (try decode_header(raw.view_of())) is .Err(.Corrupt { .. })
+}
+
+test "varints round trip" {
+    let values: Vec<u64> = [0, 1, 127, 128, 300, 16384, 0xffff_ffff, std.u64.MAX]
+    let raw = std.bytes.Bytes.new()
+    for v in values { write_varint(v, mut raw) }
+    let r = std.bytes.Reader.new(raw.view_of())
+    for v in values { assert read_varint(mut r, 0)? == v }
+    assert r.is_empty()
+    assert (try read_varint(mut r, 0)).is_err()
+}
+
+test "targets round trip and sibling names cannot leave the directory" {
+    for t in [Target.Sibling("s0.wal"), Target.Elsewhere("/x/s0.wal")] {
+        let raw = std.bytes.Bytes.new()
+        write_target(t, mut raw)
+        let r = std.bytes.Reader.new(raw.view_of())
+        let _ = r.u8()
+        assert read_target(mut r, 0)? == t
+    }
+    for name in ["../s0.wal", "..", ""] {
+        let raw = std.bytes.Bytes.new()
+        write_target(Target.Sibling(name.clone()), mut raw)
+        let r = std.bytes.Reader.new(raw.view_of())
+        let _ = r.u8()
+        assert (try read_target(mut r, 0)).is_err()
+    }
+}

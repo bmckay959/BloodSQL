@@ -1,0 +1,242 @@
+namespace bloodsql.group_commit
+
+test "replay appends writes to each target in order across segments" {
+    provide { std.sys.MemFs } {
+        test_dir()?
+        std.sys.Fs.write("db/a.wal", std.bytes.of_str("old:"))?
+        let texts = numbered(60)
+        let w = Writer.new("db/log.wal", SMALL)
+        defer { Writer.close(move w) }
+        for t in texts {
+            w.push("db/a.wal", std.bytes.of_str(t), .Ordered)
+            w.push("db/b.wal", std.bytes.of_str("b$t"), .Stable)
+            let done = w.flush()?
+            assert done.count == 2
+        }
+        assert inventory()?.active.len() > 2
+
+        assert replay("db/log.wal", SMALL)? == 120
+        assert contents("db/a.wal")? == "old:${joined(texts)}"
+        assert contents("db/b.wal")? == joined(["b$t" for t in texts])
+        assert inventory()?.active.is_empty()
+
+        assert replay("db/log.wal", SMALL)? == 0
+        assert contents("db/a.wal")? == "old:${joined(texts)}"
+    }
+}
+
+test "replay of a missing log or directory does nothing" {
+    provide { std.sys.MemFs } {
+        assert replay("absent/log.wal")? == 0
+        test_dir()?
+        assert replay("db/log.wal")? == 0
+        assert replay("log.wal")? == 0
+    }
+}
+
+test "a log without a directory replays beside itself" {
+    provide { std.sys.MemFs } {
+        let w = Writer.new("log.wal", SMALL)
+        defer { Writer.close(move w) }
+        let _ = commit(mut w, "a.wal", "x")?
+        assert replay("log.wal", SMALL)? == 1
+        assert contents("a.wal")? == "x"
+    }
+}
+
+test "a batch torn at any byte is dropped whole" {
+    provide { std.sys.MemFs } {
+        test_dir()?
+        let w = Writer.new("db/log.wal", SMALL)
+        defer { Writer.close(move w) }
+        let _ = commit(mut w, "db/a.wal", "kept")?
+        w.push("db/a.wal", std.bytes.of_str("lost"), .Ordered)
+        w.push("db/b.wal", std.bytes.of_str("lost"), .Ordered)
+        let _ = w.flush()?
+
+        let inv = inventory()?
+        let offsets = batch_offsets(inv.active[0])?
+        let image = std.sys.Fs.read("db/log.0.wal")?
+        for cut in offsets[1]..offsets[2] {
+            let torn = image.clone()
+            for i in cut..offsets[2] { torn[i] = 0 }
+            std.sys.Fs.write("db/log.0.wal", torn)?
+            assert replay("db/log.wal", SMALL)? == 1
+            assert contents("db/a.wal")? == "kept"
+            assert !std.sys.Fs.exists("db/b.wal")?
+            std.sys.Fs.remove("db/a.wal")?
+        }
+    }
+}
+
+test "garbage after the last batch ends the log" {
+    provide { std.sys.MemFs } {
+        test_dir()?
+        commit_all("db/a.wal", ["one", "two"])?
+        let inv = inventory()?
+        let offsets = batch_offsets(inv.active[0])?
+        overwrite("db/log.0.wal", offsets[2], std.Vec.filled<u8>(64, 0xde).view_of())?
+        assert replay("db/log.wal", SMALL)? == 2
+        assert contents("db/a.wal")? == "onetwo"
+    }
+}
+
+test "a recycled segment never replays batches from its earlier use" {
+    provide { std.sys.MemFs } {
+        test_dir()?
+        commit_all("db/a.wal", ["aaaa", "bbbb", "cccc"])?
+        assert replay("db/log.wal", SMALL)? == 3
+
+        // Same shape, so the stale second batch starts exactly where the new log ends.
+        commit_all("db/a.wal", ["dddd"])?
+        let inv = inventory()?
+        assert inv.active.len() == 1
+        assert inv.active[0].slot == 0
+        assert inv.active[0].header.generation == 2
+        let raw = std.sys.Fs.read("db/log.0.wal")?
+        let offsets = batch_offsets(inv.active[0])?
+        assert find_batch(raw.view_of(), offsets[1], 1).is_some()
+
+        assert replay("db/log.wal", SMALL)? == 1
+        assert contents("db/a.wal")? == "aaaabbbbccccdddd"
+    }
+}
+
+test "a batch copied to another offset is not replayed" {
+    provide { std.sys.MemFs } {
+        test_dir()?
+        commit_all("db/a.wal", ["aaaa", "bbbb"])?
+        let inv = inventory()?
+        let offsets = batch_offsets(inv.active[0])?
+        let raw = std.sys.Fs.read("db/log.0.wal")?
+        overwrite("db/log.0.wal", offsets[2], raw.view_of()[offsets[1]..offsets[2]])?
+        assert replay("db/log.wal", SMALL)? == 2
+    }
+}
+
+test "segments replay by generation when slots are reused out of order" {
+    provide { std.sys.MemFs } {
+        test_dir()?
+        commit_all("db/a.wal", numbered(30))?
+        let _ = replay("db/log.wal", SMALL)?
+        std.sys.Fs.remove("db/a.wal")?
+        let before = inventory()?
+        assert before.spares.len() == 2
+        assert before.spares[1].slot > before.spares[0].slot
+
+        let texts = numbered(40)
+        commit_all("db/a.wal", texts)?
+        let after = inventory()?
+        assert after.active[0].slot > after.active[1].slot
+        assert replay("db/log.wal", SMALL)? == 40
+        assert contents("db/a.wal")? == joined(texts)
+    }
+}
+
+test "replay keeps a bounded number of spares" {
+    provide { std.sys.MemFs } {
+        test_dir()?
+        commit_all("db/a.wal", numbered(200))?
+        assert inventory()?.active.len() > 4
+        assert replay("db/log.wal", SMALL)? == 200
+        let inv = inventory()?
+        assert inv.spares.len() == 2
+        assert inv.spares[0].size == 1024
+        assert inv.next_generation > 2
+    }
+}
+
+test "a segment interrupted before its header was written is discarded" {
+    provide { std.sys.MemFs } {
+        test_dir()?
+        commit_all("db/a.wal", ["kept"])?
+        std.sys.Fs.write("db/log.1.wal", std.Vec.filled<u8>(512, 0))?
+        std.sys.Fs.write("db/log.2.wal", [1, 2, 3])?
+        std.sys.Fs.write("db/log.other.wal", [9])?
+        assert replay("db/log.wal", SMALL)? == 1
+        assert !std.sys.Fs.exists("db/log.1.wal")?
+        assert !std.sys.Fs.exists("db/log.2.wal")?
+        assert std.sys.Fs.exists("db/log.other.wal")?
+    }
+}
+
+test "an interrupted replay finishes on the next run" {
+    provide { std.sys.MemFs } {
+        test_dir()?
+        let texts = numbered(40)
+        commit_all("db/a.wal", texts)?
+        let inv = inventory()?
+        assert inv.active.len() >= 2
+        // The first run appended everything and retired only the oldest segment.
+        std.sys.Fs.write("db/a.wal", std.bytes.of_str(joined(texts)))?
+        let first = batch_offsets(inv.active[0])?.len() - 1
+        mark_spare(inv.active[0], .Ordered)?
+
+        assert replay("db/log.wal", SMALL)? == 40 - first
+        assert contents("db/a.wal")? == "${joined(texts)}${joined(texts.view_of()[first..40])}"
+    }
+}
+
+test "replay replaces a torn frame at the end of a target" {
+    provide { std.sys.MemFs } {
+        test_dir()?
+        let disk = frame("one")
+        disk.append_copy(frame("two").slice(0, 9))
+        std.sys.Fs.write("db/a.wal", disk)?
+
+        let w = Writer.new("db/log.wal", SMALL)
+        defer { Writer.close(move w) }
+        w.push("db/a.wal", frame("two"), .Ordered)
+        w.push("db/a.wal", frame("three"), .Ordered)
+        let _ = w.flush()?
+        assert replay("db/log.wal", SMALL)? == 2
+
+        let want = frame("one")
+        want.append_copy(frame("two"))
+        want.append_copy(frame("three"))
+        assert std.sys.Fs.read("db/a.wal")? == want
+    }
+}
+
+test "a log copied to another directory replays there" {
+    provide { std.sys.MemFs } {
+        test_dir()?
+        std.sys.Fs.make_dir_all("restored")?
+        std.sys.Fs.make_dir_all("other")?
+        commit_all("db//a.wal", ["here"])?
+        commit_all("other/b.wal", ["there"])?
+        for slot in 0..2u64 {
+            std.sys.Fs.write("restored/log.$slot.wal", std.sys.Fs.read("db/log.$slot.wal")?)?
+        }
+        assert replay("restored/log.wal", SMALL)? == 2
+        assert contents("restored/a.wal")? == "here"
+        assert !std.sys.Fs.exists("db/a.wal")?
+        assert contents("other/b.wal")? == "there"
+    }
+}
+
+test "a failed replay leaves the log intact" {
+    provide { std.sys.MemFs } {
+        test_dir()?
+        commit_all("later/a.wal", ["kept"])?
+        assert (try replay("db/log.wal", SMALL)) is .Err(.Io { .. })
+        assert inventory()?.active.len() == 1
+        std.sys.Fs.make_dir_all("later")?
+        assert replay("db/log.wal", SMALL)? == 1
+        assert contents("later/a.wal")? == "kept"
+    }
+}
+
+test "a checksummed batch with an unknown target is reported as corrupt" {
+    provide { std.sys.MemFs } {
+        test_dir()?
+        let raw = std.bytes.Bytes.new()
+        encode_header(Header { state: .Active, generation: 1 }, mut raw)
+        let start = begin_batch(mut raw)
+        write_varint(5, mut raw)
+        write_blob([1, 2], mut raw)
+        finish_batch(mut raw, start, BatchHeader { generation: 1, at: start, count: 1, mode: .Ordered })
+        std.sys.Fs.write("db/log.0.wal", std.bytes.Bytes.into_vec(move raw))?
+        assert (try replay("db/log.wal", SMALL)) is .Err(.Corrupt { .. })
+    }
+}

@@ -1,0 +1,93 @@
+namespace bloodsql.group_commit
+
+// Segments of the log named `dir/name.wal` live beside it as `dir/name.<slot>.wal`.
+// The `.wal` suffix keeps them inside backups that copy top-level WAL files.
+
+priv struct Layout {
+    /// Directory holding the segments, without a trailing slash. Empty for the working directory.
+    dir: str,
+    stem: str,
+}
+
+priv fn split_path(path: str) -> (str, str) {
+    let bytes = std.bytes.of_str(path)
+    let .Some(slash) = std.bytes.rfind_byte(bytes.view_of(), 47) else { return ("", path.clone()) }
+    let end = slash
+    while end > 0 && bytes[end - 1] == 47 { end -= 1 }
+    let dir = if end == 0 { "/" } else { path[0..end].clone() }
+    (dir, path[slash + 1..path.len()].clone())
+}
+
+priv fn layout_of(path: str) -> Layout {
+    let (dir, name) = split_path(path)
+    let stem = std.text.strip_suffix(name, ".wal") ?? name.clone()
+    Layout { dir, stem }
+}
+
+priv fn child_path(l: Layout, name: str) -> str {
+    if l.dir.is_empty() { return name.clone() }
+    if l.dir == "/" { return "/$name" }
+    "${l.dir}/$name"
+}
+
+priv fn segment_path(l: Layout, slot: u64) -> str {
+    child_path(l, "${l.stem}.$slot.wal")
+}
+
+priv fn segment_slot(l: Layout, name: str) -> Option<u64> {
+    let rest = std.text.strip_prefix(name, "${l.stem}.") ?? ""
+    let digits = std.text.strip_suffix(rest, ".wal") ?? ""
+    let slot = std.text.parse_u64(digits) ?? 0
+    if "$slot" != digits { return .None }
+    .Some(slot)
+}
+
+priv fn list_slots(l: Layout) -> Vec<u64> needs { std.sys.Fs } fails { Error } {
+    let dir = if l.dir.is_empty() { "." } else { l.dir.clone() }
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(entries) => entries,
+        .Err(e) => {
+            if e.kind is .NotFound { return [] }
+            fail from_io(e)
+        }
+    }
+    let slots: Vec<u64> = []
+    for e in entries {
+        if segment_slot(l, e.name) is .Some(slot) { slots.push(slot) }
+    }
+    slots.sort()
+    slots
+}
+
+priv fn sync_directory(l: Layout) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(l.dir)) catch { e => fail from_io(e) }
+}
+
+/// How a segment names the file a write belongs to. Files beside the segments are stored by
+/// name alone, so a log restored into another directory replays there.
+@derive(Eq)
+priv enum Target {
+    Sibling(str),
+    Elsewhere(str),
+}
+
+priv fn target_of(l: Layout, path: str) -> Target {
+    let (dir, name) = split_path(path)
+    if dir == l.dir && is_plain_name(name) { return .Sibling(name) }
+    .Elsewhere(path.clone())
+}
+
+priv fn target_path(l: Layout, t: Target) -> str {
+    match t {
+        .Sibling(name) => child_path(l, name),
+        .Elsewhere(path) => path.clone(),
+    }
+}
+
+priv fn is_plain_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    for b in std.bytes.of_str(name) {
+        if b == 47 || b == 92 || b == 0 { return false }
+    }
+    true
+}

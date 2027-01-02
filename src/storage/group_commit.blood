@@ -1,0 +1,118 @@
+namespace bloodsql
+
+/// One durable write request sent to the group commit actor.
+pub linear struct WalCommitReq {
+    pub path: str,
+    pub data: Vec<u8>,
+    pub stable: bool,
+    pub reply: std.sync.Sink<u8>,
+}
+
+priv fn group_commit_error(e: bloodsql.group_commit.Error) -> DbError {
+    match e {
+        .Corrupt { at, .. } => .CorruptWal { at },
+        .Io { .. } | .Failed => .Io { msg: "$e" },
+    }
+}
+
+/// Appends the writes left in the group commit log named `path` to their WAL files.
+pub fn replay_group_commit_wal(path: str) -> u64 needs { std.sys.Fs } fails { DbError } {
+    bloodsql.group_commit.replay(path) catch { e => fail group_commit_error(e) }
+}
+
+/// Serves write requests until the channel closes. Each round takes every queued request,
+/// waits briefly for more when that pays off, and shares one flush among them.
+pub fn run_group_commit_actor(path: str, requests: std.sync.Channel<WalCommitReq>) needs { std.sys.Fs } {
+    let writer = bloodsql.group_commit.Writer.new(path)
+    defer { bloodsql.group_commit.Writer.close(move writer) }
+    let policy = bloodsql.group_commit.Coalescer.new()
+    while true {
+        let backlog = true
+        let first = match requests.try_recv() {
+            .Ok(req) => move req,
+            .Err(_) => {
+                backlog = false
+                let .Ok(req) = try requests.recv() else { return }
+                move req
+            }
+        }
+        let replies = std.Vec.new_linear<std.sync.Sink<u8>>()
+        accept_commit(mut writer, mut replies, move first)
+        drain_commits(requests, mut writer, mut replies)
+
+        let queued = replies.len()
+        let start = std.perf.now_ns()
+        let plan = policy.plan(queued, backlog, start)
+        if plan.wait_ns > 0 {
+            gather_commits(requests, mut writer, mut replies, plan.target, start + plan.wait_ns)
+            drain_commits(requests, mut writer, mut replies)
+        }
+        policy.gathered(plan, replies.len())
+
+        let status: u8 = match try writer.flush() {
+            .Ok(done) => {
+                policy.flushed(done, std.perf.now_ns())
+                1
+            }
+            .Err(_) => 0,
+        }
+        std.Vec.drain_with(move replies) { move sink =>
+            let _ = sink.send(status)
+            std.sync.Sink.release(move sink)
+        }
+    }
+}
+
+priv fn accept_commit(mut writer: bloodsql.group_commit.Writer, mut replies: Vec<std.sync.Sink<u8>>, move req: WalCommitReq) {
+    let WalCommitReq { path, data, stable, reply } = move req
+    writer.push(move path, move data, if stable { .Stable } else { .Ordered })
+    std.Vec.push_linear(mut replies, move reply)
+}
+
+priv fn drain_commits(requests: std.sync.Channel<WalCommitReq>, mut writer: bloodsql.group_commit.Writer, mut replies: Vec<std.sync.Sink<u8>>) {
+    while replies.len() < bloodsql.group_commit.MAX_BATCH {
+        match requests.try_recv() {
+            .Ok(req) => accept_commit(mut writer, mut replies, move req),
+            .Err(_) => return,
+        }
+    }
+}
+
+priv fn gather_commits(
+    requests: std.sync.Channel<WalCommitReq>,
+    mut writer: bloodsql.group_commit.Writer,
+    mut replies: Vec<std.sync.Sink<u8>>,
+    target: u64,
+    deadline: u64
+) {
+    while replies.len() < target {
+        let now = std.perf.now_ns()
+        if now >= deadline { return }
+        match requests.recv_timeout(deadline - now) {
+            .Ok(req) => accept_commit(mut writer, mut replies, move req),
+            .Err(_) => return,
+        }
+    }
+}
+
+/// Queues one write and blocks until it is durable.
+pub fn submit_group_commit(requests: std.sync.Channel<WalCommitReq>, path: str, data: [u8], stable: bool) fails { DbError } {
+    let reply_ch = std.sync.Channel.new<u8>(1)
+    defer { std.sync.Channel.release(move reply_ch) }
+    let req = WalCommitReq { path: path.clone(), data: data.to_vec(), stable, reply: reply_ch.sink() }
+    match requests.send(move req) {
+        .Ok(_) => ()
+        .Err(.Closed { item }) => {
+            let WalCommitReq { reply, .. } = move item
+            std.sync.Sink.release(move reply)
+            fail .Io { msg: "group commit channel closed" }
+        }
+        .Err(.Full { item }) => {
+            let WalCommitReq { reply, .. } = move item
+            std.sync.Sink.release(move reply)
+            fail .Io { msg: "group commit channel full" }
+        }
+    }
+    let status = reply_ch.recv() catch { _ => fail .Io { msg: "group commit reply closed" } }
+    if status == 0 { fail .Io { msg: "group commit disk sync failed" } }
+}

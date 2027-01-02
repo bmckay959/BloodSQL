@@ -1,0 +1,105 @@
+namespace bloodsql.group_commit
+
+priv const FILL_CHUNK: u64 = 1048576
+
+priv struct Segment {
+    path: str,
+    slot: u64,
+    size: u64,
+    header: Header,
+}
+
+priv struct Inventory {
+    /// Active segments, oldest first.
+    active: Vec<Segment>,
+    /// Spare segments, smallest first.
+    spares: Vec<Segment>,
+    /// First slot above every slot in use.
+    next_slot: u64,
+    next_generation: u64,
+}
+
+priv fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let _ = std.sys.write_at_non_append_fd(fd, at, bytes) catch { e => fail from_io(e) }
+}
+
+priv fn sync_fd(fd: std.os.Fd, mode: std.os.SyncMode) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.sync(fd, mode) catch { e => fail from_io(e) }
+}
+
+priv fn open_fd(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.open(path, how) catch { e => fail from_io(e) }
+}
+
+priv fn remove_file(path: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.remove(path) catch { e => fail from_io(e) }
+}
+
+priv fn read_segment(move path: str, slot: u64) -> Option<Segment> needs { std.sys.Fs } fails { Error } {
+    let fd = open_fd(path, .Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let size = std.sys.Fs.size(fd) catch { e => fail from_io(e) }
+    let raw = std.bytes.Bytes.with_capacity(HEADER_SIZE)
+    let _ = std.sys.Fs.read_at(fd, 0, HEADER_SIZE, mut raw) catch { e => fail from_io(e) }
+    let .Some(header) = decode_header(raw.view_of())? else { return .None }
+    .Some(Segment { path, slot, size, header })
+}
+
+/// Finds the segments of a log. A header is only rewritten while its segment holds no
+/// acknowledged writes, so a file without a readable header was interrupted mid-change and
+/// is deleted.
+priv fn take_inventory(l: Layout) -> Inventory needs { std.sys.Fs } fails { Error } {
+    let inv = Inventory { active: [], spares: [], next_slot: 0, next_generation: 1 }
+    for slot in list_slots(l)? {
+        let path = segment_path(l, slot)
+        match read_segment(path.clone(), slot)? {
+            .None => remove_file(path)?,
+            .Some(seg) => {
+                inv.next_slot = slot + 1
+                inv.next_generation = std.num.max(inv.next_generation, seg.header.generation + 1)
+                match seg.header.state {
+                    .Active => inv.active.push(move seg),
+                    .Spare => inv.spares.push(move seg),
+                }
+            }
+        }
+    }
+    inv.active.sort_by { a, b => a.header.generation.cmp(b.header.generation) }
+    sort_spares(mut inv.spares)
+    inv
+}
+
+priv fn sort_spares(mut spares: Vec<Segment>) {
+    spares.sort_by { a, b => a.size.cmp(b.size) }
+}
+
+/// Creates a zero-filled segment. Writing real zeros, unlike reserving space, leaves no
+/// unwritten extents, so later overwrites need no filesystem metadata flush.
+priv fn create_segment(l: Layout, path: str, size: u64) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    let fd = open_fd(path, .ReadWriteCreate)?
+    let res = try {
+        let zeros = std.bytes.Bytes.zeroed(std.num.min(size, FILL_CHUNK))
+        let at: u64 = 0
+        while at < size {
+            let n = std.num.min(size - at, FILL_CHUNK)
+            write_at(fd, at, zeros.view_range(0, n))?
+            at += n
+        }
+        sync_directory(l)?
+    }
+    if res is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.remove(path) ?? ()
+        fail e
+    }
+    fd
+}
+
+priv fn mark_spare(seg: Segment, mode: std.os.SyncMode) needs { std.sys.Fs } fails { Error } {
+    let fd = open_fd(seg.path, .ReadWrite)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let raw = std.bytes.Bytes.with_capacity(HEADER_SIZE)
+    encode_header(Header { state: .Spare, generation: seg.header.generation }, mut raw)
+    write_at(fd, 0, raw.view_of())?
+    sync_fd(fd, mode)?
+}

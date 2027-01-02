@@ -1,0 +1,16 @@
+namespace bloodsql.group_commit
+
+/// Segment sizing. Sizes are in bytes.
+@derive(Copy, Eq)
+pub struct Config {
+    /// Size of the first segment a writer creates.
+    pub initial_size: u64 = 2097152,
+    /// Each new segment doubles the previous size up to this limit. A single batch larger
+    /// than the limit gets a segment of its own size.
+    pub max_size: u64 = 16777216,
+    /// Replayed segments kept for reuse. The rest are deleted.
+    pub max_spares: u64 = 4,
+}
+
+/// Most writes one flush covers.
+pub const MAX_BATCH: u64 = 64

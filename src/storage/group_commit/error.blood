@@ -1,0 +1,28 @@
+namespace bloodsql.group_commit
+
+@derive(Eq)
+pub enum Error {
+    Io { message: str },
+    /// A batch passed its checksum but holds bytes no writer produces.
+    Corrupt { at: u64, message: str },
+    /// An earlier write or flush failed, so the writer accepts nothing more.
+    Failed,
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .Io { message } => s.push("group commit I/O failed: $message"),
+            .Corrupt { at, message } => s.push("corrupt group commit log at byte $at: $message"),
+            .Failed => s.push("group commit log stopped after an earlier I/O failure"),
+        }
+    }
+}
+
+priv fn from_io(e: std.sys.IoError) -> Error {
+    .Io { message: std.text.show(e) }
+}
+
+priv fn corrupt(at: u64, move message: str) -> Error {
+    .Corrupt { at, message }
+}

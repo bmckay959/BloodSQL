@@ -1,0 +1,171 @@
+namespace bloodsql.group_commit
+
+// A segment is a fixed-size, zero-filled file. Integers are little-endian.
+//
+// Header (24 bytes):
+//   [magic: u32][version: u8][state: u8][0: u16][generation: u64][crc32c: u32][0: u32]
+//
+// Batches follow back to back. Each is one flush and is recovered whole or not at all:
+//   [crc32c: u32][body_len: u32][generation: u64][at: u32][count: u16][mode: u8][0: u8][body]
+// The checksum covers everything after it. `generation` matches the header and `at` is the
+// batch's own offset, so bytes left by an earlier use of the file end the log.
+//
+// Each of the `count` entries in the body is
+//   [id + 1: varint][len: varint][bytes]
+// or, the first time a segment mentions a target,
+//   [0][kind: u8][name_len: varint][name][len: varint][bytes]
+// which assigns that target the next id in the segment.
+
+priv const MAGIC: u32 = 0x4c57_4742
+priv const FORMAT_VERSION: u8 = 1
+priv const HEADER_SIZE: u64 = 24
+priv const BATCH_HEADER_SIZE: u64 = 24
+/// Offsets and lengths are 32-bit.
+priv const MAX_SEGMENT_SIZE: u64 = 0xffff_0000
+
+@derive(Copy, Eq)
+priv enum State { Active, Spare }
+
+@derive(Copy, Eq)
+priv struct Header {
+    state: State,
+    generation: u64,
+}
+
+priv fn encode_header(h: Header, mut out: std.bytes.Bytes) {
+    let start = out.len()
+    out.push_u32_le(MAGIC)
+    out.push_byte(FORMAT_VERSION)
+    out.push_byte(match h.state {
+        .Active => 1,
+        .Spare => 2,
+    })
+    out.push_u16_le(0)
+    out.push_u64_le(h.generation)
+    let crc = std.hash.crc32c(out.view_range(start, start + 16))
+    out.push_u32_le(crc)
+    out.push_u32_le(0)
+}
+
+/// `.None` when the bytes hold no complete header.
+priv fn decode_header(raw: [u8]) -> Option<Header> fails { Error } {
+    if raw.len() < HEADER_SIZE { return .None }
+    if std.bytes.load_u32_le(raw, 0) != MAGIC { return .None }
+    if std.hash.crc32c(raw[0..16]) != std.bytes.load_u32_le(raw, 16) { return .None }
+    if raw[4] != FORMAT_VERSION { fail corrupt(4, "unsupported segment version ${raw[4]}") }
+    let state: State = match raw[5] {
+        1 => .Active,
+        2 => .Spare,
+        _ => return .None,
+    }
+    .Some(Header { state, generation: std.bytes.load_u64_le(raw, 8) })
+}
+
+priv fn write_varint(x: u64, mut out: std.bytes.Bytes) {
+    let rest = x
+    while rest >= 0x80 {
+        out.push_byte(((rest & 0x7f) | 0x80).to_u8())
+        rest = rest >> 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+priv fn write_blob(b: [u8], mut out: std.bytes.Bytes) {
+    write_varint(b.len(), mut out)
+    out.push_bytes(b)
+}
+
+priv fn read_varint(mut r: std.bytes.Reader, at: u64) -> u64 fails { Error } {
+    let x: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 {
+        let .Some(b) = r.u8() else { fail corrupt(at, "truncated varint") }
+        x = x | ((b & 0x7f).to_u64() << shift)
+        if b < 0x80 { return x }
+        shift += 7
+    }
+    fail corrupt(at, "varint exceeds 64 bits")
+}
+
+priv fn read_blob(mut r: std.bytes.Reader, at: u64) -> [u8] fails { Error } {
+    let n = read_varint(mut r, at)?
+    let .Some(b) = r.take(n) else { fail corrupt(at, "truncated entry") }
+    b
+}
+
+priv fn write_target(t: Target, mut out: std.bytes.Bytes) {
+    out.push_byte(0)
+    match t {
+        .Sibling(name) => {
+            out.push_byte(0)
+            write_varint(name.len(), mut out)
+            out.push_str(name)
+        }
+        .Elsewhere(path) => {
+            out.push_byte(1)
+            write_varint(path.len(), mut out)
+            out.push_str(path)
+        }
+    }
+}
+
+priv fn read_target(mut r: std.bytes.Reader, at: u64) -> Target fails { Error } {
+    let .Some(kind) = r.u8() else { fail corrupt(at, "truncated target") }
+    let name = std.bytes.to_str(read_blob(mut r, at)?) catch { _ => fail corrupt(at, "target is not UTF-8") }
+    match kind {
+        0 => {
+            if !is_plain_name(name) { fail corrupt(at, "invalid target name") }
+            .Sibling(name)
+        }
+        1 => .Elsewhere(name),
+        _ => fail corrupt(at, "unknown target kind $kind"),
+    }
+}
+
+/// Reserves a batch header and returns where the batch starts in `out`.
+priv fn begin_batch(mut out: std.bytes.Bytes) -> u64 {
+    let start = out.len()
+    out.resize(start + BATCH_HEADER_SIZE, 0)
+    start
+}
+
+priv fn finish_batch(mut out: std.bytes.Bytes, start: u64, b: BatchHeader) {
+    let end = out.len()
+    out.put_u32_le(start + 4, (end - start - BATCH_HEADER_SIZE).to_u32())
+    out.put_u64_le(start + 8, b.generation)
+    out.put_u32_le(start + 16, b.at.to_u32())
+    out.put_u16_le(start + 20, b.count.to_u16())
+    out.set(start + 22, match b.mode {
+        .Ordered => 1,
+        .Stable => 2,
+    })
+    let crc = std.hash.crc32c(out.view_range(start + 4, end))
+    out.put_u32_le(start, crc)
+}
+
+@derive(Copy)
+priv struct BatchHeader {
+    generation: u64,
+    at: u64,
+    count: u64,
+    mode: std.os.SyncMode,
+}
+
+@derive(Copy)
+priv struct FoundBatch {
+    header: BatchHeader,
+    end: u64,
+}
+
+/// The complete batch at `at`, or `.None` at the zeroed tail, a torn write, or stale bytes.
+priv fn find_batch(raw: [u8], at: u64, generation: u64) -> Option<FoundBatch> {
+    if at > raw.len() || raw.len() - at < BATCH_HEADER_SIZE { return .None }
+    if std.bytes.load_u64_le(raw, at + 8) != generation { return .None }
+    if std.bytes.load_u32_le(raw, at + 16).to_u64() != at { return .None }
+    let end = at + BATCH_HEADER_SIZE + std.bytes.load_u32_le(raw, at + 4).to_u64()
+    if end > raw.len() { return .None }
+    if std.hash.crc32c(raw[at + 4..end]) != std.bytes.load_u32_le(raw, at) { return .None }
+    let mode: std.os.SyncMode = if raw[at + 22] == 1 { .Ordered } else { .Stable }
+    let count = std.bytes.load_u16_le(raw, at + 20).to_u64()
+    .Some(FoundBatch { header: BatchHeader { generation, at, count, mode }, end })
+}
