@@ -1,0 +1,78 @@
+namespace bloodsql.value
+
+pub fn bench_parse_int(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let v = Value.parse("1234567", SqlType.INT64) ?? .Null
+        acc = acc.wrapping_add((v.as_int() ?? 0).to_u64())
+    }
+    acc
+}
+
+pub fn bench_parse_decimal(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    let ty = SqlType.Decimal(DecimalSpec.DEFAULT)
+    while b.step() {
+        let v = Value.parse("12345.678", ty) ?? .Null
+        acc = acc.wrapping_add(v.hash())
+    }
+    acc
+}
+
+pub fn bench_parse_timestamp(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let t = Timestamp.parse("2026-01-15 10:15:30.25") ?? Timestamp.MIN
+        acc = acc.wrapping_add(t.micros().to_u64())
+    }
+    acc
+}
+
+pub fn bench_parse_json(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let j = Json.parse(r#"{"id": 42, "tags": ["a", "b"], "price": 19.990}"#) ?? Json.from_canonical("")
+        acc = acc.wrapping_add(j.as_str().len())
+    }
+    acc
+}
+
+pub fn bench_compare_int(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    let limit = Value.Int(500)
+    while b.step() {
+        let v = Value.Int((acc & 1023).to_i64())
+        if (compare(v, .Lt, limit) ?? .Unknown).is_true() { acc = acc.wrapping_add(3) } else { acc = acc.wrapping_add(1) }
+    }
+    acc
+}
+
+pub fn bench_sort_ints(mut b: std.perf.Bencher) -> u64 {
+    let base: Vec<Value> = []
+    for i in 0..1000u64 { base.push(.Int(((i * 7919) % 1000).to_i64())) }
+    let acc: u64 = 0
+    while b.step() {
+        let xs = base.clone()
+        xs.sort()
+        acc = acc.wrapping_add((xs[500].as_int() ?? 0).to_u64())
+    }
+    acc
+}
+
+pub fn bench_hash_text(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    let v = Value.Text("customer-000123")
+    while b.step() { acc = acc.wrapping_add(v.hash().black_box()) }
+    acc
+}
+
+pub fn bench_format_row(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    let row: Vec<Value> = [.Int(42), .Float(3.25), .Text("alice"), .Timestamp(Timestamp.MAX)]
+    while b.step() {
+        let out = std.text.with_capacity(64)
+        for v in row { let _ = v.format_into(mut out) }
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}

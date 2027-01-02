@@ -9,8 +9,8 @@ pub struct Timestamp {
     priv micros: i64,
 }
 
-pub const Timestamp.MIN: Timestamp = Timestamp { micros: -62135596800000000 }
-pub const Timestamp.MAX: Timestamp = Timestamp { micros: 253402300799999999 }
+pub const Timestamp.MIN: Timestamp = Timestamp { micros: MIN_MICROS }
+pub const Timestamp.MAX: Timestamp = Timestamp { micros: MAX_MICROS }
 
 pub fn Timestamp.from_micros(micros: i64) -> Timestamp fails { Error } {
     if micros < Timestamp.MIN.micros || micros > Timestamp.MAX.micros { fail .Overflow { kind: .Timestamp } }
@@ -21,10 +21,21 @@ pub fn Timestamp.micros(t: Timestamp) -> i64 { t.micros }
 pub fn Timestamp.date(t: Timestamp) -> Date { Date { days: t.micros.div_floor(MICROS_PER_DAY).to_i32() } }
 /// Microseconds since midnight.
 pub fn Timestamp.time_of_day(t: Timestamp) -> i64 { t.micros.rem_floor(MICROS_PER_DAY) }
-pub fn Timestamp.add_micros(_t: Timestamp, _n: i64) -> Timestamp fails { Error } { fail .DivByZero }
+pub fn Timestamp.add_micros(t: Timestamp, n: i64) -> Timestamp fails { Error } {
+    let micros = t.micros.checked_add(n) catch { std.Overflow { .. } => fail overflow(.Timestamp) }
+    Timestamp.from_micros(micros)?
+}
 /// Accepts `YYYY-MM-DD` with optional ` HH:MM[:SS[.ffffff]]` or a `T` separator.
-pub fn Timestamp.parse(_text: str, _offsets: OffsetPolicy = .Ignore) -> Timestamp fails { Error } { fail .DivByZero }
+pub fn Timestamp.parse(text: str, offsets: OffsetPolicy = .Ignore) -> Timestamp fails { Error } {
+    let .Some(c) = scan_civil(text.trim_view()) else { fail invalid_input(.Timestamp, text) }
+    let micros = match (c.offset, offsets) {
+        (.None, _) | (.Some(_), .Ignore) => c.micros,
+        (.Some(off), .Apply) => c.micros - off,
+        (.Some(_), .Reject) => fail invalid_input(.Timestamp, text),
+    }
+    Timestamp.from_micros(micros)?
+}
 /// `YYYY-MM-DD HH:MM:SS[.ffffff]` with trailing fractional zeros trimmed.
-pub fn Timestamp.format_into(_t: Timestamp, mut _out: str) {}
+pub fn Timestamp.format_into(t: Timestamp, mut out: str) { push_civil(mut out, t.micros) }
 /// Reads the wall-clock fields as UTC.
 pub fn Timestamp.to_instant(t: Timestamp) -> Instant { Instant { micros: t.micros } }

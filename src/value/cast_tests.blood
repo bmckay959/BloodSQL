@@ -1,0 +1,62 @@
+namespace bloodsql.value
+
+test "numeric casts round by policy" {
+    assert show(dec("2.5")?.cast(SqlType.INT64)?) == "3"
+    assert show(dec("-2.5")?.cast(SqlType.INT64)?) == "-3"
+    assert show(Value.Float(2.5).cast(SqlType.INT64)?) == "2"
+    assert show(Value.Float(0.1).cast(dec_type(5, 2)?)?) == "0.10"
+    assert show(Value.Int(7).cast(dec_type(5, 2)?)?) == "7.00"
+    assert show(dec("1.25")?.cast(SqlType.FLOAT64)?) == "1.25"
+    assert (try Value.Int(40000).cast(SqlType.INT16)).err() == .Some(.Overflow { kind: .Int })
+    assert (try Value.Float(1e19).cast(SqlType.INT64)).is_err()
+    assert (try Value.Float(std.f64.NAN).cast(SqlType.INT64)).is_err()
+    assert (try Value.Float(std.f64.INFINITY).cast(dec_type(5, 2)?)).is_err()
+    assert (try Value.Float(1e300).cast(SqlType.FLOAT32)).is_err()
+}
+
+test "text, bool, bytes, and temporal casts" {
+    assert Value.Text("42").cast(SqlType.INT32)? == .Int(42)
+    assert Value.Bool(true).cast(.Text)? == .Text("true")
+    assert Value.Bool(true).cast(SqlType.INT32)? == .Int(1)
+    assert Value.Int(0).cast(.Bool)? == .Bool(false)
+    let u = val("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", .Uuid)?
+    let b = u.cast(.Bytes)?
+    assert show(b) == "0xa0eebc999c0b4ef8bb6d6bb9bd380a11"
+    assert b.cast(.Uuid)? == u
+    assert show(val("1969-12-31 23:00", .Timestamp)?.cast(.Date)?) == "1969-12-31"
+    assert show(val("2026-01-01", .Date)?.cast(.Instant)?) == "2026-01-01 00:00:00Z"
+    assert Value.Null.cast(.Uuid)?.is_null()
+    assert !can_cast(.Bool, .Date)
+    assert (try Value.Bool(true).cast(.Date)).err() == .Some(.CannotCast { from: .Bool, to: .Date })
+}
+
+test "every supported cast pair converts a sample" {
+    let samples: Vec<Value> = [
+        .Bool(true), .Int(1), .Float(1.5), dec("2.5")?, .Text("1"), val("0x00112233445566778899aabbccddeeff", .Bytes)?,
+        val("2026-01-01", .Date)?, val("2026-01-01", .Timestamp)?, val("2026-01-01", .Instant)?,
+        val("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", .Uuid)?, val("{}", .Json)?,
+    ]
+    for from in samples {
+        for to in samples {
+            let ft = from.inferred_type() ?? .Text
+            let tt = to.inferred_type() ?? .Text
+            let r = try from.cast(tt)
+            if !can_cast(ft, tt) {
+                assert r is .Err(.CannotCast { .. })
+            } else if !(ft is .Text) {
+                assert r is .Ok(_)
+            }
+        }
+    }
+}
+
+test "assignment is stricter than casting" {
+    assert !can_assign(.Text, SqlType.INT64)
+    assert can_assign(.Text, SqlType.INT64, Semantics { coercion: .Loose })
+    assert can_assign(SqlType.INT64, .Text)
+    assert !can_assign(.Bool, SqlType.INT64)
+    let c = Column { name: "id", ty: SqlType.INT32, nullable: false }
+    assert (try c.assign(Value.Null)).err() == .Some(.NotNull { column: "id" })
+    assert c.assign(dec("3.6")?)? == .Int(4)
+    assert c.parse("12")? == .Int(12)
+}

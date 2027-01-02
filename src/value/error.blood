@@ -19,3 +19,23 @@ pub enum Error {
     /// NULL written to a `NOT NULL` column.
     NotNull { column: str },
 }
+
+priv const MAX_ERROR_INPUT: u64 = 128
+
+priv fn invalid_input(kind: Kind, input: str) -> Error {
+    if input.len() <= MAX_ERROR_INPUT {
+        return Error.InvalidInput { kind, input: owned_text(input) }
+    }
+    let cut = input.floor_char_boundary(MAX_ERROR_INPUT)
+    Error.InvalidInput { kind, input: "${input[0..cut]}..." }
+}
+
+priv fn overflow(kind: Kind) -> Error { Error.Overflow { kind } }
+
+/// An independent copy. Unlike `.clone()`, the result carries no borrow of `s`, so callers may
+/// pass views such as `Value.as_text()` into parsers.
+priv fn owned_text(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    out.push(s)
+    out
+}

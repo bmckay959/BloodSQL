@@ -1,7 +1,19 @@
 namespace bloodsql.value
 
+priv const TRUE_WORDS: [str; 6] = ["true", "t", "yes", "y", "on", "1"]
+priv const FALSE_WORDS: [str; 6] = ["false", "f", "no", "n", "off", "0"]
+
 /// Accepts `true`/`false`, `t`/`f`, `yes`/`no`, `y`/`n`, `on`/`off`, and `1`/`0` in any case.
-pub fn parse_bool(_text: str) -> bool fails { Error } { fail .DivByZero }
+pub fn parse_bool(text: str) -> bool fails { Error } {
+    let s = text.trim_view()
+    for w in TRUE_WORDS {
+        if std.text.eq_ignore_ascii_case(s, w) { return true }
+    }
+    for w in FALSE_WORDS {
+        if std.text.eq_ignore_ascii_case(s, w) { return false }
+    }
+    fail invalid_input(.Bool, text)
+}
 
 /// `true` or `false`.
 pub fn format_bool(b: bool) -> str { if b { "true" } else { "false" } }

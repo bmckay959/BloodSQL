@@ -1,7 +1,16 @@
 namespace bloodsql.value
 
 /// Accepts `0x` followed by an even number of hex digits.
-pub fn parse_bytes(_text: str) -> Vec<u8> fails { Error } { fail .DivByZero }
+pub fn parse_bytes(text: str) -> Vec<u8> fails { Error } {
+    let s = text.trim_view()
+    if !(s.starts_with("0x") || s.starts_with("0X")) { fail invalid_input(.Bytes, text) }
+    std.enc.hex_decode_vec(s[2..s.len()]) catch {
+        std.Malformed { .. } => fail invalid_input(.Bytes, text),
+    }
+}
 
 /// `0x` followed by lowercase hex.
-pub fn format_bytes_into(_b: [u8], mut _out: str) {}
+pub fn format_bytes_into(b: [u8], mut out: str) {
+    out.push("0x")
+    std.enc.push_hex(mut out, b, b.len())
+}

@@ -15,13 +15,27 @@ pub fn Date.from_days(days: i64) -> Date fails { Error } {
     Date { days: days.to_i32() }
 }
 
-pub fn Date.from_ymd(_year: i64, _month: i64, _day: i64) -> Date fails { Error } { fail .DivByZero }
+pub fn Date.from_ymd(year: i64, month: i64, day: i64) -> Date fails { Error } {
+    if !is_valid_ymd(year, month, day) { fail invalid_input(.Date, "$year-$month-$day") }
+    Date { days: days_from_ymd(year, month, day).to_i32() }
+}
 pub fn Date.days(d: Date) -> i32 { d.days }
 pub fn Date.to_civil(d: Date) -> std.time.Date { std.time.civil_from_days(d.days.to_i64()) }
-pub fn Date.add_days(_d: Date, _n: i64) -> Date fails { Error } { fail .DivByZero }
+pub fn Date.add_days(d: Date, n: i64) -> Date fails { Error } {
+    let days = d.days.to_i64().checked_add(n) catch { std.Overflow { .. } => fail overflow(.Date) }
+    Date.from_days(days)?
+}
 /// Clamps to the last day of the target month.
-pub fn Date.add_months(_d: Date, _n: i64) -> Date fails { Error } { fail .DivByZero }
+pub fn Date.add_months(d: Date, n: i64) -> Date fails { Error } {
+    let .Some(moved) = std.time.add_months_checked(d.to_civil(), n) else { fail overflow(.Date) }
+    Date.from_days(std.time.days_from_civil(moved))?
+}
 /// Accepts `YYYY-MM-DD`.
-pub fn Date.parse(_text: str) -> Date fails { Error } { fail .DivByZero }
-pub fn Date.format_into(_d: Date, mut _out: str) {}
+pub fn Date.parse(text: str) -> Date fails { Error } {
+    let b: [u8] = text.trim_view()
+    if b.len() != 10 { fail invalid_input(.Date, text) }
+    let .Some(days) = scan_date(b) else { fail invalid_input(.Date, text) }
+    Date { days: days.to_i32() }
+}
+pub fn Date.format_into(d: Date, mut out: str) { push_civil_date(mut out, d.days.to_i64()) }
 pub fn Date.to_timestamp(d: Date) -> Timestamp { Timestamp { micros: d.days.to_i64() * MICROS_PER_DAY } }

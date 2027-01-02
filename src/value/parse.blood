@@ -1,11 +1,30 @@
 namespace bloodsql.value
 
 /// Parses input text as `ty` and enforces its width, precision, and scale. Never returns NULL.
-pub fn Value.parse(_text: str, _ty: SqlType, _sem: Semantics = Semantics {}) -> Value fails { Error } {
-    fail .DivByZero
+pub fn Value.parse(text: str, ty: SqlType, sem: Semantics = Semantics {}) -> Value fails { Error } {
+    match ty {
+        .Bool => .Bool(parse_bool(text)?),
+        .Int(w) => .Int(parse_int(text, w)?),
+        .Float(w) => .Float(parse_float(text, w)?),
+        .Decimal(spec) => .Decimal(parse_decimal(text, spec, sem.decimal_rounding)?),
+        .Text => .Text(owned_text(text)),
+        .Bytes => .Bytes(parse_bytes(text)?),
+        .Date => .Date(Date.parse(text)?),
+        .Timestamp => .Timestamp(Timestamp.parse(text, sem.timestamp_offset)?),
+        .Instant => .Instant(Instant.parse(text)?),
+        .Uuid => .Uuid(parse_uuid(text)?),
+        .Json => .Json(Json.parse(text)?),
+    }
 }
 
 /// Infers the type of a bare numeric literal: `Int` when it fits `i64`, else `Decimal`, else `Float`.
-pub fn Value.parse_number(_text: str) -> Value fails { Error } {
-    fail .DivByZero
+pub fn Value.parse_number(text: str) -> Value fails { Error } {
+    let s = text.trim_view()
+    let int: Option<i64> = try std.num.parse_i64(s)
+    if int is .Some(i) { return .Int(i) }
+    let exact = decimal.Decimal.parse_exact(s) catch {
+        std.Malformed { .. } => fail invalid_input(.Decimal, text),
+        std.Overflow { .. } | decimal.Inexact { .. } => return .Float(parse_float(text, .F64)?),
+    }
+    .Decimal(exact)
 }

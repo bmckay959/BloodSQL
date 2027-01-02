@@ -1,4 +1,29 @@
 namespace bloodsql.value
 
 /// Accepts the hyphenated 8-4-4-4-12 form or 32 bare hex digits, in any case.
-pub fn parse_uuid(_text: str) -> std.Uuid fails { Error } { fail .DivByZero }
+pub fn parse_uuid(text: str) -> std.Uuid fails { Error } {
+    let s = text.trim_view()
+    if s.len() == 32 {
+        let raw = std.enc.hex_decode_vec(s) catch { std.Malformed { .. } => fail invalid_input(.Uuid, text) }
+        return uuid_from_bytes(raw)
+    }
+    std.Uuid.parse(s) catch { std.Malformed { .. } => fail invalid_input(.Uuid, text) }
+}
+
+/// `raw` must hold exactly 16 bytes.
+priv fn uuid_from_bytes(raw: [u8]) -> std.Uuid {
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0..8 {
+        hi = (hi << 8) | raw[i].to_u64()
+        lo = (lo << 8) | raw[i + 8].to_u64()
+    }
+    std.Uuid { hi, lo }
+}
+
+priv fn uuid_to_bytes(u: std.Uuid) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(16)
+    out.push_u64_be(u.hi)
+    out.push_u64_be(u.lo)
+    out
+}

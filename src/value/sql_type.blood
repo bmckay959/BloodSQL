@@ -114,9 +114,52 @@ pub fn Kind.from_id(id: u8) -> Option<Kind> {
 }
 
 /// The type both operands convert to before comparison or union. `.None` when incompatible.
-pub fn common_type(_a: SqlType, _b: SqlType) -> Option<SqlType> { .None }
+pub fn common_type(a: SqlType, b: SqlType) -> Option<SqlType> {
+    if a == b { return .Some(a) }
+    match (a, b) {
+        (.Int(x), .Int(y)) => .Some(.Int(std.num.max(x, y))),
+        (.Float(x), .Float(y)) => .Some(.Float(std.num.max(x, y))),
+        (.Float(_), _) if b.is_numeric() => .Some(SqlType.FLOAT64),
+        (_, .Float(_)) if a.is_numeric() => .Some(SqlType.FLOAT64),
+        (.Decimal(_), _) if b.is_numeric() => .Some(.Decimal(DecimalSpec.UNCONSTRAINED)),
+        (_, .Decimal(_)) if a.is_numeric() => .Some(.Decimal(DecimalSpec.UNCONSTRAINED)),
+        (.Instant, _) if b.kind().is_temporal() => .Some(.Instant),
+        (_, .Instant) if a.kind().is_temporal() => .Some(.Instant),
+        (.Date, .Timestamp) | (.Timestamp, .Date) => .Some(.Timestamp),
+        _ => .None,
+    }
+}
 
 /// Neutral lowercase name, such as `int64` or `decimal(10,2)`.
 impl std.Show for SqlType {
-    fn show(_ty: Self, mut _s: str) {}
+    fn show(ty: Self, mut s: str) {
+        match ty {
+            .Bool => s.push("bool"),
+            .Int(w) => {
+                s.push("int")
+                std.text.push_u64(mut s, w.bits().to_u64())
+            },
+            .Float(w) => {
+                s.push("float")
+                std.text.push_u64(mut s, w.bits().to_u64())
+            },
+            .Decimal(d) => {
+                s.push("decimal")
+                if !d.is_unconstrained() {
+                    s.push("(")
+                    std.text.push_u64(mut s, d.precision().to_u64())
+                    s.push(",")
+                    std.text.push_u64(mut s, d.scale().to_u64())
+                    s.push(")")
+                }
+            },
+            .Text => s.push("text"),
+            .Bytes => s.push("bytes"),
+            .Date => s.push("date"),
+            .Timestamp => s.push("timestamp"),
+            .Instant => s.push("instant"),
+            .Uuid => s.push("uuid"),
+            .Json => s.push("json"),
+        }
+    }
 }

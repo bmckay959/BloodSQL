@@ -8,11 +8,12 @@ pub struct Column {
 }
 
 /// Checks nullability, then applies `Value.assign` for this column's type.
-pub fn Column.assign(_c: Column, _v: Value, _sem: Semantics = Semantics {}) -> Value fails { Error } {
-    fail .DivByZero
+pub fn Column.assign(c: Column, v: Value, sem: Semantics = Semantics {}) -> Value fails { Error } {
+    if v.is_null() && !c.nullable { fail .NotNull { column: c.name.clone() } }
+    v.assign(c.ty, sem)?
 }
 
 /// Parses non-NULL input text for this column's type.
-pub fn Column.parse(_c: Column, _text: str, _sem: Semantics = Semantics {}) -> Value fails { Error } {
-    fail .DivByZero
+pub fn Column.parse(c: Column, text: str, sem: Semantics = Semantics {}) -> Value fails { Error } {
+    Value.parse(text, c.ty, sem)?
 }

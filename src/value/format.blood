@@ -2,15 +2,53 @@ namespace bloodsql.value
 
 /// Canonical text that `Value.parse` reads back as the same value. `.None` for NULL.
 /// Decimals keep their scale, so `1.0` and `1.00` format differently; use `Value.key_text` for keys.
-pub fn Value.to_text(_v: Value) -> Option<str> { .None }
+pub fn Value.to_text(v: Value) -> Option<str> {
+    match v {
+        .Null => .None,
+        .Text(s) => .Some(s.clone()),
+        _ => {
+            let out = ""
+            push_value(v, mut out)
+            .Some(out)
+        },
+    }
+}
 
 /// Appends canonical text. Returns false and appends nothing for NULL.
-pub fn Value.format_into(_v: Value, mut _out: str) -> bool { false }
+pub fn Value.format_into(v: Value, mut out: str) -> bool {
+    if v.is_null() { return false }
+    push_value(v, mut out)
+    true
+}
 
 /// Text that is identical for any two values equal under `==`. `.None` for NULL.
-pub fn Value.key_text(_v: Value) -> Option<str> { .None }
+pub fn Value.key_text(v: Value) -> Option<str> {
+    match v {
+        .Decimal(d) => .Some(d.normalize().to_str()),
+        _ => v.to_text(),
+    }
+}
 
 /// Canonical text, or `NULL`. For diagnostics.
 impl std.Show for Value {
-    fn show(_v: Self, mut _s: str) {}
+    fn show(v: Self, mut s: str) {
+        if !v.format_into(mut s) { s.push("NULL") }
+    }
+}
+
+priv fn push_value(v: Value, mut out: str) {
+    match v {
+        .Null => (),
+        .Bool(x) => out.push(format_bool(x)),
+        .Int(x) => std.text.push_i64(mut out, x),
+        .Float(x) => format_float_into(x, .F64, mut out),
+        .Decimal(x) => std.Show.show(x, mut out),
+        .Text(x) => out.push(x),
+        .Bytes(x) => format_bytes_into(x, mut out),
+        .Date(x) => x.format_into(mut out),
+        .Timestamp(x) => x.format_into(mut out),
+        .Instant(x) => x.format_into(mut out),
+        .Uuid(x) => x.push_text(mut out),
+        .Json(x) => out.push(x.text),
+    }
 }

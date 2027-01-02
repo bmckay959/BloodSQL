@@ -19,7 +19,13 @@ pub fn IntWidth.max(w: IntWidth) -> i64 {
     match w { .I8 => 127, .I16 => 32767, .I32 => 2147483647, .I64 => std.i64.MAX }
 }
 
-pub fn parse_int(_text: str, _width: IntWidth) -> i64 fails { Error } { fail .DivByZero }
+pub fn parse_int(text: str, width: IntWidth) -> i64 fails { Error } {
+    let x = std.num.parse_i64(text.trim_view()) catch {
+        std.Malformed { .. } => fail invalid_input(.Int, text),
+        std.Overflow { .. } => fail overflow(.Int),
+    }
+    check_int(x, width)?
+}
 
 /// Fails `Overflow` when `x` is outside `width`.
 pub fn check_int(x: i64, width: IntWidth) -> i64 fails { Error } {

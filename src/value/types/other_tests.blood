@@ -1,0 +1,32 @@
+namespace bloodsql.value
+
+test "bytes use 0x hex" {
+    assert round_trip("0xDEADbeef", .Bytes)? == "0xdeadbeef"
+    assert round_trip("0x", .Bytes)? == "0x"
+    for w in ["dead", "0xabc", "0xzz", ""] { assert is_invalid(w, .Bytes) }
+}
+
+test "uuids accept hyphenated and bare forms" {
+    let want = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+    assert round_trip("A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11", .Uuid)? == want
+    assert round_trip("a0eebc999c0b4ef8bb6d6bb9bd380a11", .Uuid)? == want
+    assert is_invalid("nope", .Uuid)
+    assert is_invalid("z0eebc999c0b4ef8bb6d6bb9bd380a11", .Uuid)
+}
+
+test "json is canonicalized" {
+    assert round_trip(r#" { "b": [1.50, true, null], "a": "x\u0041", "b2": {} } "#, .Json)? == r#"{"a":"xA","b":[1.5,true,null],"b2":{}}"#
+    assert round_trip(r#"{"a":1,"a":2}"#, .Json)? == r#"{"a":2}"#
+    assert round_trip(r#"[{"k":1,"j":2},{"k":3,"j":4}]"#, .Json)? == r#"[{"j":2,"k":1},{"j":4,"k":3}]"#
+    assert round_trip(r#""\n\"é""#, .Json)? == r#""\n\"é""#
+    for w in ["", "{", "[1,]", "nope", r#""\ud800""#] { assert is_invalid(w, .Json) }
+}
+
+test "json numbers normalize exactly" {
+    assert round_trip("[-0, 1.0, 1e2, 0.00120, -12.3400, 123e-2, 12345678901234567890123]", .Json)? == "[0,1,100,0.0012,-12.34,1.23,12345678901234567890123]"
+    assert round_trip("[1.50e100, 10e-100, 1e100000]", .Json)? == "[1.5e100,1e-99,1e100000]"
+    assert is_overflow("10e100000", .Json)
+    let once = Json.parse(r#"{"z":[1e50,0.5],"a":"\u0001"}"#)?
+    let twice = Json.parse(once.as_str())?
+    assert twice == once
+}
