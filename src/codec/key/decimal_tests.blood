@@ -1,0 +1,32 @@
+namespace bloodsql.codec
+
+priv fn decimal_key(x: decimal.Decimal) -> str {
+    let out = std.bytes.Bytes.new()
+    push_decimal_key(x, mut out)
+    key_string(move out)
+}
+
+test "decimal keys ignore scale" {
+    assert decimal_key(dec("1.0")) == decimal_key(dec("1.000"))
+    assert decimal_key(dec("0.00")) == "o"
+    assert decimal_key(dec("120")) == "p4312"
+    assert decimal_key(dec("-1.5")) == "n5884:"
+}
+
+test "random decimal keys keep order" {
+    let rng = std.rand.seeded(13)
+    let prev = decimal.Decimal.ZERO
+    for _i in 0..500u64 {
+        let lo = rng.next() >> rng.below(63)
+        let hi = if rng.below(4) == 0 { rng.next().to_u32() } else { 0u32 }
+        let x = decimal.Decimal.from_parts(lo, hi, rng.below(2) == 0, rng.below(29).to_u8())?
+        assert parse_decimal_key(decimal_key(x))? == x
+        assert std.bytes.cmp(decimal_key(prev), decimal_key(x)) == prev.cmp(x)
+        prev = x
+    }
+}
+
+test "malformed decimal keys fail" {
+    let cases: Vec<str> = ["", "o1", "q411", "p41", "p4110", "p4101", "p991", "p001", "n588", "n58:", "p699", "p13999", "p4x1"]
+    for c in cases { assert bad_key(try parse_decimal_key(c)) }
+}

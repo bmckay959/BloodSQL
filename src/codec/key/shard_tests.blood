@@ -1,0 +1,30 @@
+namespace bloodsql.codec
+
+priv fn legacy_bucket(text: str) -> u16 { (std.hash.crc32c(text) & 65535).to_u16() }
+
+test "shard buckets match the CRC32C of canonical text" {
+    for i in 0..200i64 { assert shard_bucket(.Int(i)) == legacy_bucket("$i") }
+    assert shard_bucket(.Text("tenant_4")) == legacy_bucket("tenant_4")
+    assert shard_bucket(.Text("123456789")) == 0x9283
+    assert shard_bucket(.Null) == legacy_bucket("")
+    assert shard_bucket(dec_value("1.50")) == shard_bucket(dec_value("1.5"))
+}
+
+test "shard tokens round trip" {
+    for v in sample_values() {
+        let ty = v.inferred_type() ?? bloodsql.value.SqlType.Text
+        assert decode_shard_token(shard_token(v, false), ty, false)? == v
+        assert decode_shard_token(shard_token(v, true), ty, true)? == v
+    }
+    let t = shard_token(.Int(42), true)
+    assert t.len() == 9 && t.ends_with("_Bb42")
+}
+
+test "malformed hashed tokens fail" {
+    let wrong = ""
+    std.text.push_hex_u64(mut wrong, (shard_bucket(.Int(42)).to_u64() + 1) & 0xffff, 4)
+    wrong.push("_Bb42")
+    assert bad_key(try decode_shard_token(wrong, .Int(.I64), true))
+    let cases: Vec<str> = ["", "8000", "8000-Bb42", "zzzz_Bb42"]
+    for c in cases { assert bad_key(try decode_shard_token(c, .Int(.I64), true)) }
+}

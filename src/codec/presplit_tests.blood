@@ -1,0 +1,23 @@
+namespace bloodsql.codec
+
+priv fn tokens_of(points: [SplitPoint]) -> Vec<str> { [p.token() for p in points] }
+
+test "hashed presplits match the benchmark boundaries" {
+    assert tokens_of(presplit_points(.Int(.I64), true, 4)?) == ["4000", "8000", "c000"]
+    assert presplit_points(.Int(.I64), true, 1)?.is_empty()
+    assert presplit_points(.Int(.I64), true, 1000)?.len() == 63
+}
+
+test "range presplits are ordered" {
+    assert tokens_of(presplit_points(.Text, false, 2)?) == [key_component(.Text("i"))]
+    let types: Vec<bloodsql.value.SqlType> = [.Text, .Bytes, .Uuid]
+    for ty in types {
+        let tokens = tokens_of(presplit_points(ty, false, 64)?)
+        assert tokens.len() > 30
+        for i in 1..tokens.len() { assert before(tokens[i - 1], tokens[i]) }
+    }
+}
+
+test "other range types need explicit points" {
+    assert (try presplit_points(.Int(.I64), false, 4)).err() is .Some(.InvalidSplit { .. })
+}

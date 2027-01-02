@@ -1,0 +1,115 @@
+namespace bloodsql.codec
+
+// A value is one tag byte (0 for NULL, otherwise `Kind.id`) followed by its payload, so it
+// decodes without a schema. Floats keep their exact bits and decimals keep their scale.
+
+priv const NULL_TAG: u8 = 0
+
+/// Appends `v` as a standalone, versioned payload.
+pub fn encode_value_into(v: bloodsql.value.Value, mut out: std.bytes.Bytes) {
+    write_header(.Value, mut out)
+    write_value(v, mut out)
+}
+
+/// Reads one value written by `encode_value_into`.
+pub fn decode_value(mut r: std.bytes.Reader) -> bloodsql.value.Value fails { Error } {
+    read_header(.Value, mut r)?
+    read_value(mut r)?
+}
+
+priv fn write_tag(k: bloodsql.value.Kind, mut out: std.bytes.Bytes) { out.push_byte(k.id()) }
+
+priv fn write_value(v: bloodsql.value.Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_byte(NULL_TAG),
+        .Bool(b) => {
+            write_tag(.Bool, mut out)
+            write_bool(b, mut out)
+        },
+        .Int(x) => {
+            write_tag(.Int, mut out)
+            write_signed(x, mut out)
+        },
+        .Float(x) => {
+            write_tag(.Float, mut out)
+            out.push_u64_le(x.to_bits())
+        },
+        .Decimal(x) => {
+            write_tag(.Decimal, mut out)
+            write_decimal(x, mut out)
+        },
+        .Text(s) => {
+            write_tag(.Text, mut out)
+            write_blob(s, mut out)
+        },
+        .Bytes(b) => {
+            write_tag(.Bytes, mut out)
+            write_blob(b, mut out)
+        },
+        .Date(d) => {
+            write_tag(.Date, mut out)
+            write_signed(d.days().to_i64(), mut out)
+        },
+        .Timestamp(t) => {
+            write_tag(.Timestamp, mut out)
+            write_signed(t.micros(), mut out)
+        },
+        .Instant(i) => {
+            write_tag(.Instant, mut out)
+            write_signed(i.micros(), mut out)
+        },
+        .Uuid(u) => {
+            write_tag(.Uuid, mut out)
+            out.push_u64_be(u.hi)
+            out.push_u64_be(u.lo)
+        },
+        .Json(j) => {
+            write_tag(.Json, mut out)
+            write_blob(j.as_str(), mut out)
+        },
+    }
+}
+
+priv fn read_value(mut r: std.bytes.Reader) -> bloodsql.value.Value fails { Error } {
+    let at = r.pos()
+    let tag = read_u8(mut r)?
+    if tag == NULL_TAG { return .Null }
+    match read_kind(tag, at)? {
+        .Bool => .Bool(read_bool(mut r)?),
+        .Int => .Int(read_signed(mut r)?),
+        .Float => .Float(std.f64.from_bits(read_u64(mut r)?)),
+        .Decimal => .Decimal(read_decimal(mut r)?),
+        .Text => .Text(read_text(mut r)?),
+        .Bytes => .Bytes(read_blob(mut r)?),
+        .Date => {
+            let days = read_signed(mut r)?
+            .Date(bloodsql.value.Date.from_days(days) catch { _ => fail corrupt(at, "date out of range") })
+        },
+        .Timestamp => {
+            let micros = read_signed(mut r)?
+            .Timestamp(bloodsql.value.Timestamp.from_micros(micros) catch { _ => fail corrupt(at, "timestamp out of range") })
+        },
+        .Instant => {
+            let micros = read_signed(mut r)?
+            .Instant(bloodsql.value.Instant.from_micros(micros) catch { _ => fail corrupt(at, "instant out of range") })
+        },
+        .Uuid => {
+            let hi = read_u64_be(mut r)?
+            let lo = read_u64_be(mut r)?
+            .Uuid(std.Uuid { hi, lo })
+        },
+        // Stored documents were canonicalized when they were written.
+        .Json => .Json(bloodsql.value.Json.from_canonical(read_text(mut r)?)),
+    }
+}
+
+/// A rough size for reserving buffer space.
+priv fn value_size_hint(v: bloodsql.value.Value) -> u64 {
+    match v {
+        .Text(s) => s.len() + 3,
+        .Bytes(b) => b.len() + 3,
+        .Json(j) => j.as_str().len() + 3,
+        .Uuid(_) | .Decimal(_) => 18,
+        _ => 10,
+    }
+}

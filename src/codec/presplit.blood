@@ -1,0 +1,43 @@
+namespace bloodsql.codec
+
+pub const MAX_PRESPLIT_SHARDS: u64 = 64
+
+/// Evenly spaced points that divide an empty table into `shards` ranges (at most 64).
+/// Hash buckets match the boundaries BloodSQL-Bench assumes. Range sharding supports text,
+/// bytes, and uuid columns; other types need explicit split points.
+pub fn presplit_points(ty: bloodsql.value.SqlType, hashed: bool, shards: u64) -> Vec<SplitPoint> fails { Error } {
+    let points: Vec<SplitPoint> = []
+    if shards <= 1 { return points }
+    let n = if shards > MAX_PRESPLIT_SHARDS { MAX_PRESPLIT_SHARDS } else { shards }
+    if hashed {
+        for k in 1..n { points.push(.Bucket(((k * 65536) / n).to_u16())) }
+        return points
+    }
+    match ty {
+        .Text | .Bytes => {
+            let alphabet: [u8] = "0123456789abcdefghijklmnopqrstuvwxyz"
+            let last: u64 = 36
+            for k in 1..n {
+                let idx = (k * 36) / n
+                if idx == last { continue }
+                last = idx
+                let c = alphabet[idx..idx + 1]
+                if ty is .Text {
+                    points.push(.At(bloodsql.value.Value.Text(std.text.from_utf8_lossy(c))))
+                } else {
+                    points.push(.At(bloodsql.value.Value.Bytes(c.to_vec())))
+                }
+            }
+        },
+        .Uuid => {
+            for k in 1..n {
+                let hi = ((k * 65536) / n) << 48
+                points.push(.At(bloodsql.value.Value.Uuid(std.Uuid { hi, lo: 0 })))
+            }
+        },
+        .Bool | .Int(_) | .Float(_) | .Decimal(_) | .Date | .Timestamp | .Instant | .Json => {
+            fail invalid_split("cannot choose split points for a range-sharded $ty column; list them with AT (...) or use SHARD BY HASH")
+        },
+    }
+    points
+}

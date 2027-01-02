@@ -1,0 +1,70 @@
+namespace bloodsql.codec
+
+// A row is a count followed by self-describing values. Rows may be shorter than their
+// table's column list when columns were added after the row was written.
+
+pub fn encode_row(row: bloodsql.value.Row) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(row_size_hint(row) + 2)
+    encode_row_into(row, mut out)
+    out.into_vec()
+}
+
+/// Decodes a complete row. Trailing bytes are an error.
+pub fn decode_row(raw: [u8]) -> bloodsql.value.Row fails { Error } {
+    let r = std.bytes.Reader.new(raw)
+    let row = decode_row_from(mut r)?
+    expect_end(r)?
+    row
+}
+
+/// Appends a versioned row to a larger payload.
+pub fn encode_row_into(row: bloodsql.value.Row, mut out: std.bytes.Bytes) {
+    write_header(.Row, mut out)
+    write_row(row, mut out)
+}
+
+pub fn decode_row_from(mut r: std.bytes.Reader) -> bloodsql.value.Row fails { Error } {
+    read_header(.Row, mut r)?
+    read_row(mut r)?
+}
+
+/// Appends a versioned batch of rows without column metadata, such as forwarded inserts.
+pub fn encode_rows_into(rows: [bloodsql.value.Row], mut out: std.bytes.Bytes) {
+    write_header(.Rows, mut out)
+    write_rows(rows, mut out)
+}
+
+pub fn decode_rows_from(mut r: std.bytes.Reader) -> Vec<bloodsql.value.Row> fails { Error } {
+    read_header(.Rows, mut r)?
+    read_rows(mut r)?
+}
+
+priv fn row_size_hint(row: bloodsql.value.Row) -> u64 {
+    let n: u64 = 2
+    for v in row.values { n += value_size_hint(v) }
+    n
+}
+
+priv fn write_row(row: bloodsql.value.Row, mut out: std.bytes.Bytes) {
+    write_varint(row.values.len(), mut out)
+    for v in row.values { write_value(v, mut out) }
+}
+
+priv fn read_row(mut r: std.bytes.Reader) -> bloodsql.value.Row fails { Error } {
+    let n = read_count(1, mut r)?
+    let values: Vec<bloodsql.value.Value> = Vec.with_capacity(n)
+    for _i in 0..n { values.push(read_value(mut r)?) }
+    bloodsql.value.Row { values }
+}
+
+priv fn write_rows(rows: [bloodsql.value.Row], mut out: std.bytes.Bytes) {
+    write_varint(rows.len(), mut out)
+    for row in rows { write_row(row, mut out) }
+}
+
+priv fn read_rows(mut r: std.bytes.Reader) -> Vec<bloodsql.value.Row> fails { Error } {
+    let n = read_count(1, mut r)?
+    let rows: Vec<bloodsql.value.Row> = Vec.with_capacity(n)
+    for _i in 0..n { rows.push(read_row(mut r)?) }
+    rows
+}

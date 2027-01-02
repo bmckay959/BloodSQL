@@ -1,0 +1,36 @@
+namespace bloodsql.codec
+
+// The shard token is the third segment of a row key. Range sharding uses the key component
+// itself. Hash sharding prefixes a 16-bit bucket: `<4 hex digits>_<component>`.
+
+/// The low 16 bits of CRC32C over `Value.key_text`. BloodSQL-Bench computes the same hash.
+/// NULL hashes as empty text.
+pub fn shard_bucket(v: bloodsql.value.Value) -> u16 {
+    let text = v.key_text() ?? ""
+    (std.hash.crc32c(text) & 0xffff).to_u16()
+}
+
+pub fn shard_token(v: bloodsql.value.Value, hashed: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(28)
+    push_shard_token(v, hashed, mut out)
+    key_string(move out)
+}
+
+/// Recovers the shard value from a token written by `shard_token`.
+pub fn decode_shard_token(token: str, ty: bloodsql.value.SqlType, hashed: bool) -> bloodsql.value.Value fails { Error } {
+    if !hashed { return decode_key_component(token, ty)? }
+    let b: [u8] = token
+    if b.len() < 6 || b[4] != '_' { fail invalid_key("malformed hashed shard token") }
+    let bucket = parse_hex(b[0..4])?
+    let v = decode_key_component(token[5..], ty)?
+    if shard_bucket(v).to_u64() != bucket { fail invalid_key("shard bucket does not match its value") }
+    v
+}
+
+priv fn push_shard_token(v: bloodsql.value.Value, hashed: bool, mut out: std.bytes.Bytes) {
+    if hashed {
+        push_hex(shard_bucket(v).to_u64(), 4, mut out)
+        out.push_byte('_')
+    }
+    push_key_component(v, mut out)
+}

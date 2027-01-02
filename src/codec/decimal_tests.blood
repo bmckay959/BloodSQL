@@ -1,0 +1,24 @@
+namespace bloodsql.codec
+
+priv fn decimal_error(raw: [u8]) -> Option<Error> {
+    let r = std.bytes.Reader.new(raw)
+    (try read_decimal(mut r)).err()
+}
+
+test "binary decimals keep their scale" {
+    let xs: Vec<decimal.Decimal> = [dec("0"), dec("0.00"), dec("1.50"), dec("-123.456"), decimal.Decimal.MAX, decimal.Decimal.MIN]
+    for x in xs {
+        let out = std.bytes.Bytes.new()
+        write_decimal(x, mut out)
+        let r = std.bytes.Reader.new(out)
+        assert read_decimal(mut r)?.exact_eq(x)
+        assert r.is_empty()
+    }
+}
+
+test "invalid binary decimals fail" {
+    assert decimal_error([29, 1, 0]) is .Some(.Corrupt { .. })
+    assert decimal_error([0x80, 0, 0]) is .Some(.Corrupt { .. })
+    assert decimal_error([0, 1, 0x80, 0x80, 0x80, 0x80, 0x10]) is .Some(.Corrupt { .. })
+    assert decimal_error([0, 1]) is .Some(.Truncated { .. })
+}

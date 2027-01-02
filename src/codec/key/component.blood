@@ -1,0 +1,112 @@
+namespace bloodsql.codec
+
+// A key component is a tag byte followed by the encoded value. Tags follow `Kind` order and
+// NULL comes last, matching the total order of `Value`. Equal values give equal components.
+
+priv const KEY_TAG_BASE: u8 = 64
+priv const KEY_NULL_TAG: u8 = 'z'
+
+priv fn key_tag(k: bloodsql.value.Kind) -> u8 { KEY_TAG_BASE + k.id() }
+
+/// Encodes `v` as printable text whose bytewise order matches the order of `Value`.
+/// The result never contains '/'.
+pub fn key_component(v: bloodsql.value.Value) -> str {
+    let out = std.bytes.Bytes.with_capacity(24)
+    push_key_component(v, mut out)
+    key_string(move out)
+}
+
+/// Decodes a component written by `key_component` for a column of type `ty`.
+pub fn decode_key_component(s: str, ty: bloodsql.value.SqlType) -> bloodsql.value.Value fails { Error } {
+    let v = parse_key_component(s)?
+    fit_key_value(move v, ty)?
+}
+
+priv fn push_key_component(v: bloodsql.value.Value, mut out: std.bytes.Bytes) {
+    let .Some(kind) = v.kind() else {
+        out.push_byte(KEY_NULL_TAG)
+        return
+    }
+    out.push_byte(key_tag(kind))
+    match v {
+        .Null => (),
+        .Bool(b) => out.push_byte(if b { '1' } else { '0' }),
+        .Int(x) => push_int_key(x, mut out),
+        .Float(x) => push_float_key(x, mut out),
+        .Decimal(x) => push_decimal_key(x, mut out),
+        .Text(s) => push_escaped(s, mut out),
+        .Bytes(b) => push_escaped(b, mut out),
+        .Date(d) => push_int_key(d.days().to_i64(), mut out),
+        .Timestamp(t) => push_int_key(t.micros(), mut out),
+        .Instant(i) => push_int_key(i.micros(), mut out),
+        .Uuid(u) => {
+            push_hex(u.hi, 16, mut out)
+            push_hex(u.lo, 16, mut out)
+        },
+        .Json(j) => push_escaped(j.as_str(), mut out),
+    }
+}
+
+priv fn parse_key_component(s: [u8]) -> bloodsql.value.Value fails { Error } {
+    if s.len() == 0 { fail invalid_key("empty component") }
+    let body = s[1..]
+    if s[0] == KEY_NULL_TAG {
+        if body.len() > 0 { fail invalid_key("data after NULL tag") }
+        return .Null
+    }
+    if s[0] <= KEY_TAG_BASE || s[0] > KEY_NULL_TAG { fail invalid_key("unknown component tag") }
+    let .Some(kind) = bloodsql.value.Kind.from_id(s[0] - KEY_TAG_BASE) else {
+        fail invalid_key("unknown component tag")
+    }
+    match kind {
+        .Bool => {
+            if body.len() != 1 || (body[0] != '0' && body[0] != '1') { fail invalid_key("malformed boolean") }
+            .Bool(body[0] == '1')
+        },
+        .Int => .Int(parse_int_key(body)?),
+        .Float => .Float(parse_float_key(body)?),
+        .Decimal => .Decimal(parse_decimal_key(body)?),
+        .Text => .Text(unescape_text(body)?),
+        .Bytes => .Bytes(unescape(body)?),
+        .Date => {
+            let days = parse_int_key(body)?
+            .Date(bloodsql.value.Date.from_days(days) catch { e => fail .Value(e) })
+        },
+        .Timestamp => {
+            let micros = parse_int_key(body)?
+            .Timestamp(bloodsql.value.Timestamp.from_micros(micros) catch { e => fail .Value(e) })
+        },
+        .Instant => {
+            let micros = parse_int_key(body)?
+            .Instant(bloodsql.value.Instant.from_micros(micros) catch { e => fail .Value(e) })
+        },
+        .Uuid => {
+            if body.len() != 32 { fail invalid_key("bad uuid length") }
+            let hi = parse_hex(body[0..16])?
+            let lo = parse_hex(body[16..32])?
+            .Uuid(std.Uuid { hi, lo })
+        },
+        .Json => .Json(bloodsql.value.Json.from_canonical(unescape_text(body)?)),
+    }
+}
+
+/// Checks a decoded value against its column type and restores a decimal column's scale.
+priv fn fit_key_value(move v: bloodsql.value.Value, ty: bloodsql.value.SqlType) -> bloodsql.value.Value fails { Error } {
+    let .Some(got) = v.kind() else { return v }
+    let expected = ty.kind()
+    if got != expected { fail .Value(bloodsql.value.Error.TypeMismatch { expected, got }) }
+    match (ty, move v) {
+        (.Int(w), .Int(x)) => .Int(bloodsql.value.check_int(x, w) catch { e => fail .Value(e) }),
+        (.Float(w), .Float(x)) => {
+            let fitted = bloodsql.value.check_float(x, w) catch { e => fail .Value(e) }
+            if !x.is_nan() && fitted != x { fail invalid_key("float is not representable in ${w.bits()} bits") }
+            .Float(x)
+        },
+        (.Decimal(spec), .Decimal(x)) => {
+            let fitted = bloodsql.value.check_decimal(x, spec) catch { e => fail .Value(e) }
+            if fitted != x { fail invalid_key("decimal has more digits than its column's scale") }
+            .Decimal(fitted)
+        },
+        (_, other) => other,
+    }
+}

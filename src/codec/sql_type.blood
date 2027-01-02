@@ -1,0 +1,54 @@
+namespace bloodsql.codec
+
+// A type is its `Kind.id` followed by its parameters: the bit width of integers and floats,
+// or the precision and scale of decimals (both 0 when unconstrained).
+
+/// Appends `ty` as a standalone, versioned payload.
+pub fn encode_type_into(ty: bloodsql.value.SqlType, mut out: std.bytes.Bytes) {
+    write_header(.Type, mut out)
+    write_type(ty, mut out)
+}
+
+/// Reads one type written by `encode_type_into`.
+pub fn decode_type(mut r: std.bytes.Reader) -> bloodsql.value.SqlType fails { Error } {
+    read_header(.Type, mut r)?
+    read_type(mut r)?
+}
+
+priv fn write_type(ty: bloodsql.value.SqlType, mut out: std.bytes.Bytes) {
+    out.push_byte(ty.kind().id())
+    match ty {
+        .Int(w) => out.push_byte(w.bits()),
+        .Float(w) => out.push_byte(w.bits()),
+        .Decimal(spec) => {
+            out.push_byte(spec.precision())
+            out.push_byte(spec.scale())
+        },
+        .Bool | .Text | .Bytes | .Date | .Timestamp | .Instant | .Uuid | .Json => (),
+    }
+}
+
+priv fn read_type(mut r: std.bytes.Reader) -> bloodsql.value.SqlType fails { Error } {
+    let at = r.pos()
+    let id = read_u8(mut r)?
+    let kind = read_kind(id, at)?
+    match kind {
+        .Int => {
+            let bits = read_u8(mut r)?
+            let .Some(w) = bloodsql.value.IntWidth.from_bits(bits) else { fail corrupt(at, "invalid integer width $bits") }
+            .Int(w)
+        },
+        .Float => {
+            let bits = read_u8(mut r)?
+            let .Some(w) = bloodsql.value.FloatWidth.from_bits(bits) else { fail corrupt(at, "invalid float width $bits") }
+            .Float(w)
+        },
+        .Decimal => {
+            let precision = read_u8(mut r)?.to_u64()
+            let scale = read_u8(mut r)?.to_u64()
+            if precision == 0 && scale == 0 { return .Decimal(bloodsql.value.DecimalSpec.UNCONSTRAINED) }
+            .Decimal(bloodsql.value.DecimalSpec.new(precision, scale) catch { e => fail .Value(e) })
+        },
+        .Bool | .Text | .Bytes | .Date | .Timestamp | .Instant | .Uuid | .Json => kind.widest(),
+    }
+}

@@ -1,0 +1,23 @@
+namespace bloodsql.codec
+
+priv fn decoded_columns(raw: [u8]) -> Vec<bloodsql.value.Column> fails { Error } {
+    let r = std.bytes.Reader.new(raw)
+    decode_columns(mut r)?
+}
+
+test "column lists round trip" {
+    let columns: Vec<bloodsql.value.Column> = [bloodsql.value.Column { name: "id", ty: .Int(.I64), nullable: false }]
+    for ty in sample_types() { columns.push(col("c_${columns.len()}", ty)) }
+    let out = std.bytes.Bytes.new()
+    encode_columns_into(columns, mut out)
+    let raw = out.into_vec()
+    assert decoded_columns(raw)? == columns
+    for n in 0..raw.len() {
+        assert (try decoded_columns(raw.view_of()[0..n])).is_err()
+    }
+}
+
+test "old column lists are refused" {
+    let old: Vec<u8> = [0, 0, 0, 1, 0, 0, 0, 2, 'i', 'd', 1]
+    assert (try decoded_columns(old)).err() == .Some(Error.LegacyFormat { what: "schema" })
+}

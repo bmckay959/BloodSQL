@@ -1,0 +1,33 @@
+namespace bloodsql.codec
+
+priv fn int_key(x: i64) -> str {
+    let out = std.bytes.Bytes.new()
+    push_int_key(x, mut out)
+    key_string(move out)
+}
+
+test "integer keys are readable and round trip" {
+    assert int_key(0) == "a0"
+    assert int_key(42) == "b42"
+    assert int_key(-1) == "S8"
+    let xs: Vec<i64> = [std.i64.MIN, std.i64.MIN + 1, -10, -9, -1, 0, 1, 9, 10, std.i64.MAX]
+    for i in 0..xs.len() {
+        assert parse_int_key(int_key(xs[i]))? == xs[i]
+        if i > 0 { assert before(int_key(xs[i - 1]), int_key(xs[i])) }
+    }
+}
+
+test "random integer keys keep order" {
+    let rng = std.rand.seeded(7)
+    for _i in 0..500u64 {
+        let a = rng.next().to_i64() >> rng.below(63).to_i64()
+        let b = rng.next().to_i64() >> rng.below(63).to_i64()
+        assert parse_int_key(int_key(a))? == a
+        assert std.bytes.cmp(int_key(a), int_key(b)) == a.cmp(b)
+    }
+}
+
+test "malformed integer keys fail" {
+    let cases: Vec<str> = ["", "a", "a12", "b1", "b01", "S9", "R91", "t1", "@1", "ax", "s9223372036854775808", "A0000000000000000000"]
+    for c in cases { assert bad_key(try parse_int_key(c)) }
+}

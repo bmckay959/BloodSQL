@@ -1,0 +1,29 @@
+namespace bloodsql.codec
+
+test "split literals unquote" {
+    assert parse_split_literal(" 'm' ", .Text, false)? == .At(bloodsql.value.Value.Text("m"))
+    assert parse_split_literal("\"m\"", .Text, false)? == .At(bloodsql.value.Value.Text("m"))
+    assert parse_split_literal("'it''s'", .Text, false)? == .At(bloodsql.value.Value.Text("it's"))
+    assert parse_split_literal("''", .Text, false)? == .At(bloodsql.value.Value.Text(""))
+    assert parse_split_literal("'null'", .Text, false)? == .At(bloodsql.value.Value.Text("null"))
+    assert parse_split_literal("50", .Int(.I32), false)? == .At(bloodsql.value.Value.Int(50))
+    assert parse_split_literal("'8000'", .Int(.I64), true)? == .Bucket(0x8000)
+}
+
+test "malformed split literals fail" {
+    let cases: Vec<str> = ["", "  ", "NULL", "null", "'m", "'m'x", "'a' 'b'", "a'b", "1,2"]
+    for c in cases { assert (try parse_split_literal(c, .Text, false)).err() is .Some(.InvalidSplit { .. }) }
+}
+
+test "split lists split on commas outside quotes" {
+    let points = parse_split_list("'t', 'a,b' , m", .Text, false)?
+    let want: Vec<SplitPoint> = [
+        .At(bloodsql.value.Value.Text("a,b")),
+        .At(bloodsql.value.Value.Text("m")),
+        .At(bloodsql.value.Value.Text("t")),
+    ]
+    assert points == want
+    assert parse_split_list("c000, '4000'", .Int(.I64), true)? == [.Bucket(0x4000), .Bucket(0xc000)]
+    let cases: Vec<str> = ["", "1,", ",1", "1,,2", "'1"]
+    for c in cases { assert (try parse_split_list(c, .Int(.I64), false)).err() is .Some(.InvalidSplit { .. }) }
+}

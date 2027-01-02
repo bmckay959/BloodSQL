@@ -1,0 +1,162 @@
+namespace bloodsql.codec
+
+// Sample values and helpers shared by this module's tests.
+
+priv fn dec(text: str) -> decimal.Decimal {
+    let x: Option<decimal.Decimal> = try decimal.Decimal.parse_exact(text)
+    x ?? decimal.Decimal.ZERO
+}
+
+priv fn dec_value(text: str) -> bloodsql.value.Value { .Decimal(dec(text)) }
+
+priv fn dec_type(precision: u64, scale: u64) -> bloodsql.value.SqlType {
+    .Decimal(bloodsql.value.DecimalSpec.new(precision, scale) ?? bloodsql.value.DecimalSpec.UNCONSTRAINED)
+}
+
+priv fn date_value(days: i64) -> bloodsql.value.Value {
+    .Date(bloodsql.value.Date.from_days(days) ?? bloodsql.value.Date.EPOCH)
+}
+
+priv fn ts_value(micros: i64) -> bloodsql.value.Value {
+    .Timestamp(bloodsql.value.Timestamp.from_micros(micros) ?? bloodsql.value.Timestamp.MIN)
+}
+
+priv fn instant_value(micros: i64) -> bloodsql.value.Value {
+    .Instant(bloodsql.value.Instant.from_micros(micros) ?? bloodsql.value.Instant.MIN)
+}
+
+priv fn uuid_value(hi: u64, lo: u64) -> bloodsql.value.Value { .Uuid(std.Uuid { hi, lo }) }
+
+priv fn json_value(move text: str) -> bloodsql.value.Value {
+    .Json(bloodsql.value.Json.from_canonical(move text))
+}
+
+priv fn row_of(move values: Vec<bloodsql.value.Value>) -> bloodsql.value.Row {
+    bloodsql.value.Row { values }
+}
+
+priv fn col(move name: str, ty: bloodsql.value.SqlType) -> bloodsql.value.Column {
+    bloodsql.value.Column { name, ty }
+}
+
+priv fn text_of(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+/// At least one value of every kind, in ascending total order.
+priv fn sample_values() -> Vec<bloodsql.value.Value> {
+    [
+        .Bool(false),
+        .Bool(true),
+        .Int(std.i64.MIN),
+        .Int(-1000),
+        .Int(-10),
+        .Int(-9),
+        .Int(-1),
+        .Int(0),
+        .Int(9),
+        .Int(10),
+        .Int(300),
+        .Int(std.i64.MAX),
+        .Float(std.f64.NEG_INFINITY),
+        .Float(-1.5e300),
+        .Float(-2.5),
+        .Float(std.f64.from_bits(0x8000_0000_0000_0001)),
+        .Float(0.0),
+        .Float(std.f64.from_bits(1)),
+        .Float(9.5),
+        .Float(20.25),
+        .Float(std.f64.MAX),
+        .Float(std.f64.INFINITY),
+        .Float(std.f64.NAN),
+        .Decimal(decimal.Decimal.MIN),
+        dec_value("-100"),
+        dec_value("-1.5"),
+        dec_value("-1"),
+        dec_value("-0.001"),
+        dec_value("0"),
+        dec_value("0.0000000000000000000000000001"),
+        dec_value("0.5"),
+        dec_value("1"),
+        dec_value("1.25"),
+        dec_value("10"),
+        dec_value("12345678901234567890.12345678"),
+        .Decimal(decimal.Decimal.MAX),
+        .Text(""),
+        .Text("\u{0000}"),
+        .Text("\u{001f}"),
+        .Text(" a"),
+        .Text("/"),
+        .Text("0"),
+        .Text("1"),
+        .Text("a"),
+        .Text("a b"),
+        .Text("a/b"),
+        .Text("ab"),
+        .Text("}"),
+        .Text("~"),
+        .Text("é"),
+        .Text("日本"),
+        .Bytes([]),
+        .Bytes([0]),
+        .Bytes([0, 255]),
+        .Bytes([47, 48, 49]),
+        .Bytes([128, 254, 255]),
+        .Date(bloodsql.value.Date.MIN),
+        date_value(-1),
+        date_value(0),
+        date_value(20000),
+        .Date(bloodsql.value.Date.MAX),
+        .Timestamp(bloodsql.value.Timestamp.MIN),
+        ts_value(-1),
+        ts_value(1700000000123456),
+        .Timestamp(bloodsql.value.Timestamp.MAX),
+        .Instant(bloodsql.value.Instant.MIN),
+        instant_value(0),
+        instant_value(1700000000123456),
+        .Instant(bloodsql.value.Instant.MAX),
+        uuid_value(0, 0),
+        uuid_value(0x017f22e279b07cc3, 0x98c4dc0c0c07398f),
+        uuid_value(std.u64.MAX, std.u64.MAX),
+        json_value("\"a/b\""),
+        json_value("[1,2]"),
+        json_value("{\"a\":null}"),
+        .Null,
+    ]
+}
+
+priv fn sample_types() -> Vec<bloodsql.value.SqlType> {
+    [
+        .Bool,
+        .Int(.I8),
+        .Int(.I16),
+        .Int(.I32),
+        .Int(.I64),
+        .Float(.F32),
+        .Float(.F64),
+        dec_type(10, 2),
+        dec_type(28, 28),
+        dec_type(1, 0),
+        .Decimal(bloodsql.value.DecimalSpec.UNCONSTRAINED),
+        .Text,
+        .Bytes,
+        .Date,
+        .Timestamp,
+        .Instant,
+        .Uuid,
+        .Json,
+    ]
+}
+
+/// The old length-prefixed string row encoding.
+priv fn legacy_row(cells: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(cells.len().to_u32())
+    for c in cells {
+        out.push_u32_be(c.len().to_u32())
+        out.push_str(c)
+    }
+    out.into_vec()
+}
+
+priv fn before(a: [u8], b: [u8]) -> bool { std.bytes.cmp(a, b) is .Less }
+
+priv fn bad_key<T>(move r: Result<T, Error>) -> bool { r.err() is .Some(.InvalidKey { .. }) }

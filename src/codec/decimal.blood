@@ -1,0 +1,27 @@
+namespace bloodsql.codec
+
+// A decimal is one byte holding the scale (plus 0x80 when negative), then the low 64 and
+// high 32 bits of the mantissa as varints. The scale is kept, so `1.50` stays `1.50`.
+
+priv const DECIMAL_SIGN: u8 = 0x80
+
+priv fn write_decimal(x: decimal.Decimal, mut out: std.bytes.Bytes) {
+    out.push_byte(if x.is_negative() { x.scale() | DECIMAL_SIGN } else { x.scale() })
+    write_varint(x.mantissa_lo(), mut out)
+    write_varint(x.mantissa_hi().to_u64(), mut out)
+}
+
+priv fn read_decimal(mut r: std.bytes.Reader) -> decimal.Decimal fails { Error } {
+    let at = r.pos()
+    let flags = read_u8(mut r)?
+    let scale = flags & 0x7f
+    let negative = (flags & DECIMAL_SIGN) != 0
+    if scale > decimal.Decimal.MAX_SCALE { fail corrupt(at, "invalid decimal scale $scale") }
+    let lo = read_varint(mut r)?
+    let hi = read_varint(mut r)?
+    if hi > 0xffff_ffff { fail corrupt(at, "decimal mantissa exceeds 96 bits") }
+    if negative && lo == 0 && hi == 0 { fail corrupt(at, "negative zero decimal") }
+    decimal.Decimal.from_parts(lo, hi.to_u32(), negative, scale) catch {
+        decimal.InvalidScale { .. } => fail corrupt(at, "invalid decimal scale $scale"),
+    }
+}
