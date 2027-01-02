@@ -271,7 +271,7 @@ pub fn run_group_commit_actor(
     wal_path: str,
     req_ch: std.sync.Channel<WalCommitReq>
 )
-    needs { std.sys.Fs }
+    needs { std.sys.Fs, std.tasks.Tasks }
 {
     let fd_res = try std.sys.Fs.open(wal_path, std.sys.OpenHow.Append)
     let .Ok(fd) = fd_res else {
@@ -280,6 +280,7 @@ pub fn run_group_commit_actor(
     defer { std.sys.Fs.close_quiet(move fd) }
 
     let batch = std.bytes.Bytes.with_capacity(16384)
+    let prev_batch: u64 = 1
 
     while true {
         let first_res = try req_ch.recv()
@@ -293,7 +294,10 @@ pub fn run_group_commit_actor(
         push_gc_envelope(mut batch, path, data.view_of())
         std.Vec.push_linear(mut replies, move reply)
 
-        // Coalesce all concurrent writers already queued in the channel
+        // Coalesce all concurrent writers already queued in the channel.
+        // Adaptive commit_delay: when the previous batch had multiple concurrent writers (`prev_batch > 1`)
+        // and only 1 writer has arrived so far, wait 80us so sibling writers finish their PG roundtrip
+        // and coalesce onto the SAME hardware fsync barrier instead of ping-ponging 1 / N-1 batches!
         let draining = true
         while draining && replies.len() < 64 {
             match req_ch.try_recv() {
@@ -308,6 +312,24 @@ pub fn run_group_commit_actor(
                 }
             }
         }
+        if prev_batch > 1 && replies.len() == 1 {
+            let _ = try std.tasks.sleep(std.time.Duration { ns: 80000 })
+            let draining2 = true
+            while draining2 && replies.len() < 64 {
+                match req_ch.try_recv() {
+                    .Ok(next) => {
+                        let WalCommitReq { path: npath, data: ndata, stable: nstable, reply: nreply } = move next
+                        if nstable { need_stable = true }
+                        push_gc_envelope(mut batch, npath, ndata.view_of())
+                        std.Vec.push_linear(mut replies, move nreply)
+                    }
+                    .Err(_) => {
+                        draining2 = false
+                    }
+                }
+            }
+        }
+        prev_batch = replies.len()
 
         let sync_mode = if need_stable {
             std.os.SyncMode.Stable
@@ -451,6 +473,20 @@ priv fn append_to_bucket(
     }
 }
 
+priv fn wal_pool_slot(path: str) -> u64 {
+    // Deterministic 0-collision bucket routing for striped WAL files `*_p0.wal .. *_p7.wal`
+    let b = std.bytes.of_str(path)
+    let n = b.len()
+    if n >= 7
+        && b[n - 1] == 108 && b[n - 2] == 97 && b[n - 3] == 119 && b[n - 4] == 46
+        && b[n - 6] == 112 && b[n - 7] == 95
+        && b[n - 5] >= 48 && b[n - 5] <= 55
+    {
+        return (b[n - 5] - 48).to_u64()
+    }
+    (std.hash.crc32c(b.view_of()) % 8).to_u64()
+}
+
 /// 8-way lock-striped persistent WAL descriptor pool so concurrent shards
 /// write to their own WAL files in parallel with zero cross-shard lock contention.
 pub layer WalSink.Pooled: WalSink needs { std.sys.Fs } {
@@ -472,7 +508,7 @@ pub layer WalSink.Pooled: WalSink needs { std.sys.Fs } {
     defer close_wal_pool(move b7)
 
     fn append_bytes(path: str, data: [u8], sync_mode: u8) fails { DbError } {
-        let slot = std.hash.crc32c(std.bytes.of_str(path).view_of()) % 8
+        let slot = wal_pool_slot(path)
         if slot == 0 {
             append_to_bucket(b0, path, data, sync_mode)?
         } else if slot == 1 {
@@ -543,7 +579,8 @@ pub fn WalLog.open_or_create(path: str) -> (WalLog, DecodedWal)
 
     let raw_frames: Vec<Vec<u8>> = []
     let lsns: Vec<Lsn> = []
-    for i in 0..decoded.frames.len() {
+    let start_i: u64 = if decoded.frames.len() > 65536 { decoded.frames.len() - 65536 } else { 0u64 }
+    for i in start_i..decoded.frames.len() {
         let f = decoded.frames[i]
         raw_frames.push(encode_wal_frame(f))
         lsns.push(f.lsn)
@@ -558,14 +595,30 @@ pub fn WalLog.open_or_create(path: str) -> (WalLog, DecodedWal)
     (log, decoded)
 }
 
+/// Bounded in-memory WAL frame ring push (caps RAM at 65,536 frames, trimming oldest half when exceeded).
+pub fn WalLog.push_frame_mem(mut log: WalLog, lsn: Lsn, encoded: Vec<u8>) {
+    log.raw_frames.push(encoded.clone())
+    log.lsns.push(lsn)
+    if log.lsns.len() > 65536 {
+        let keep_from = log.lsns.len() - 32768
+        let new_raw: Vec<Vec<u8>> = Vec.with_capacity(32768)
+        let new_lsns: Vec<Lsn> = Vec.with_capacity(32768)
+        for i in keep_from..log.lsns.len() {
+            new_raw.push(log.raw_frames[i].clone())
+            new_lsns.push(log.lsns[i])
+        }
+        log.raw_frames = new_raw
+        log.lsns = new_lsns
+    }
+}
+
 pub fn WalLog.append(mut log: WalLog, frame: WalFrame) -> Vec<u8>
     needs { WalSink }
     fails { DbError }
 {
     let encoded = encode_wal_frame(frame)
     WalSink.append_bytes(log.path, encoded.view_of(), log.sync_mode)?
-    log.raw_frames.push(encoded.clone())
-    log.lsns.push(frame.lsn)
+    log.push_frame_mem(frame.lsn, encoded.clone())
     encoded
 }
 

@@ -42,7 +42,7 @@ pub struct ShardEngine {
     pub manifest_path: str,
     pub memtable_dirty: bool,
     pub entries: Vec<MvccEntry>,         // Active in-memory Memtable (lazily sorted)
-    pub sstables: Vec<SstMeta>,          // Immutable on-disk SSTables (newest first)
+    pub sstables: Vec<SstMeta>,          // Immutable on-disk SSTables (oldest first; newest appended at end)
     pub sst_cache: Vec<Vec<MvccEntry>>,  // In-memory decoded SSTable cache aligned with `sstables`
     pub latest: Map<Vec<u8>, MvccEntry>, // O(1) latest-version index for current-LSN point reads
     pub prepared: Map<Vec<u8>, u64>,     // Active 2PC Phase-1 key write-locks (key -> tx_id) for atomic FCW
@@ -105,8 +105,7 @@ priv fn rebuild_latest_from(
     let latest: Map<Vec<u8>, MvccEntry> = Map.new()
     // Walk SSTables oldest-to-newest, then Memtable, keeping highest LSN per key
     let ns = sst_cache.len()
-    for rev in 0..ns {
-        let idx = ns - 1 - rev
+    for idx in 0..ns {
         let sst = sst_cache[idx]
         for j in 0..sst.len() {
             let e = sst[j]
@@ -153,6 +152,31 @@ pub fn ShardEngine.open(
     }
 
     let (wal, decoded) = WalLog.open_or_create(wal_path)?
+    let all_frames: Vec<WalFrame> = []
+    for i in 0..decoded.frames.len() {
+        all_frames.push(decoded.frames[i].clone())
+    }
+    // Also recover any lock-striped shard WAL files (`*_p0.wal .. *_p7.wal`)
+    if wal_path.ends_with(".wal") && wal_path.len() > 4 {
+        let base = wal_path[0..wal_path.len() - 4]
+        for pi in 0..8u64 {
+            let ppath = "${base}_p${pi}.wal"
+            let pexists = std.sys.Fs.exists(ppath) catch { _ => false }
+            if pexists {
+                let (_, pdec) = WalLog.open_or_create(ppath)?
+                for fi in 0..pdec.frames.len() {
+                    all_frames.push(pdec.frames[fi].clone())
+                }
+            }
+        }
+    }
+    if all_frames.len() > 1 {
+        all_frames.sort_by { a, b =>
+            if a.lsn.raw < b.lsn.raw { Ordering.Less }
+            else if a.lsn.raw > b.lsn.raw { Ordering.Greater }
+            else { Ordering.Equal }
+        }
+    }
     let latest = rebuild_latest_from(start_key.view_of(), end_key.view_of(), [], sst_cache)
     let engine = ShardEngine {
         id: id,
@@ -164,7 +188,7 @@ pub fn ShardEngine.open(
         applied_lsn: init_flushed,
         flushed_lsn: init_flushed,
         next_sst_id: init_next_sst,
-        flush_threshold: 2048,
+        flush_threshold: 65536,
         manifest_path: mpath,
         memtable_dirty: false,
         entries: [],
@@ -174,9 +198,9 @@ pub fn ShardEngine.open(
         prepared: Map.new(),
         wal: wal,
     }
-    for i in 0..decoded.frames.len() {
-        let f = decoded.frames[i]
-        if f.lsn.raw > engine.applied_lsn.raw {
+    for i in 0..all_frames.len() {
+        let f = all_frames[i]
+        if f.lsn.raw > engine.flushed_lsn.raw {
             engine.apply_frame_in_memory(f)
         }
     }
@@ -226,7 +250,7 @@ pub fn ShardEngine.from_snapshot_with_ssts(
         applied_lsn: snapshot_lsn,
         flushed_lsn: snapshot_lsn,
         next_sst_id: next_sst,
-        flush_threshold: 2048,
+        flush_threshold: 65536,
         manifest_path: mpath,
         memtable_dirty: false,
         entries: filtered,
@@ -323,17 +347,9 @@ pub fn ShardEngine.flush_memtable(mut eng: ShardEngine) -> Option<SstMeta>
     let spath = sst_path_for(eng.wal.path, sst_id)
     let meta = write_sstable(sst_id, spath, eng.entries)?
 
-    let updated_meta: Vec<SstMeta> = [meta.clone()]
-    for i in 0..eng.sstables.len() {
-        updated_meta.push(eng.sstables[i].clone())
-    }
-    let updated_cache: Vec<Vec<MvccEntry>> = [eng.entries.clone()]
-    for i in 0..eng.sst_cache.len() {
-        updated_cache.push(eng.sst_cache[i].clone())
-    }
-
-    eng.sstables = updated_meta
-    eng.sst_cache = updated_cache
+    // O(1) append (newest at end) — zero O(N^2) deep-cloning of prior cached SSTables!
+    eng.sstables.push(meta.clone())
+    eng.sst_cache.push(eng.entries.clone())
     eng.entries.clear()
     eng.flushed_lsn = eng.applied_lsn
 
@@ -343,7 +359,7 @@ pub fn ShardEngine.flush_memtable(mut eng: ShardEngine) -> Option<SstMeta>
         next_sst_id: eng.next_sst_id,
         sstables: eng.sstables.clone(),
     })?
-    if eng.sstables.len() >= 4 {
+    if eng.sstables.len() >= 8 {
         let gc = eng.flushed_lsn
         let _ = eng.compact_sstables(gc)?
     }
@@ -371,8 +387,7 @@ pub fn ShardEngine.prepare_put(
         kind: WalKind.Put { key: key.clone(), val: val.clone() },
     }
     let encoded = encode_wal_frame(frame)
-    eng.wal.raw_frames.push(encoded.clone())
-    eng.wal.lsns.push(lsn)
+    eng.wal.push_frame_mem(lsn, encoded.clone())
     eng.apply_frame_in_memory(frame)
     if eng.entries.len() >= eng.flush_threshold {
         let _ = eng.flush_memtable()?
@@ -398,8 +413,7 @@ pub fn ShardEngine.prepare_delete(
         kind: WalKind.Delete { key: key.clone() },
     }
     let encoded = encode_wal_frame(frame)
-    eng.wal.raw_frames.push(encoded.clone())
-    eng.wal.lsns.push(lsn)
+    eng.wal.push_frame_mem(lsn, encoded.clone())
     eng.apply_frame_in_memory(frame)
     if eng.entries.len() >= eng.flush_threshold {
         let _ = eng.flush_memtable()?
@@ -609,7 +623,9 @@ pub fn ShardEngine.get_at(eng: ShardEngine, key: [u8], at_lsn: Lsn) -> Option<Ve
         }
     }
 
-    for i in 0..eng.sstables.len() {
+    let nsst = eng.sstables.len()
+    for rev in 0..nsst {
+        let i = nsst - 1 - rev
         let meta = eng.sstables[i]
         if !sst_may_contain_key(meta, key) {
             continue
@@ -725,7 +741,9 @@ pub fn ShardEngine.scan_prefix_at(eng: ShardEngine, prefix: [u8], at_lsn: Lsn) -
     }
 
     // 2. Collect matching entries from cached SSTables (skipping non-overlapping key ranges)
-    for i in 0..eng.sstables.len() {
+    let nsst = eng.sstables.len()
+    for rev in 0..nsst {
+        let i = nsst - 1 - rev
         let meta = eng.sstables[i]
         if meta.entry_count == 0 || meta.min_lsn.raw > at_lsn.raw {
             continue
@@ -781,7 +799,7 @@ pub fn ShardEngine.scan_prefix_at(eng: ShardEngine, prefix: [u8], at_lsn: Lsn) -
     out
 }
 
-priv fn idx_key_passes_bounds(
+pub fn idx_key_passes_bounds(
     key: [u8],
     prefix_len: u64,
     lo_opt: Option<Vec<u8>>,
@@ -943,7 +961,9 @@ pub fn ShardEngine.scan_index_pks_latest(
         )
     }
 
-    for i in 0..eng.sstables.len() {
+    let nsst_pk = eng.sstables.len()
+    for rev in 0..nsst_pk {
+        let i = nsst_pk - 1 - rev
         if max_rows > 0 && out.len() >= max_rows { break }
         let meta = eng.sstables[i]
         if meta.entry_count == 0 { continue }
@@ -1039,7 +1059,9 @@ pub fn ShardEngine.scan_index_rows_latest(
         )
     }
 
-    for i in 0..eng.sstables.len() {
+    let nsst_rw = eng.sstables.len()
+    for rev in 0..nsst_rw {
+        let i = nsst_rw - 1 - rev
         if max_rows > 0 && out.len() >= max_rows { break }
         let meta = eng.sstables[i]
         if meta.entry_count == 0 { continue }

@@ -750,10 +750,8 @@ pub fn gather_live_advisor_rows(
     c1: std.sync.Mutex<Vec<ColumnTable>>,
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>,
-    b0: std.sync.Mutex<Vec<ShardEngine>>,
-    b1: std.sync.Mutex<Vec<ShardEngine>>,
-    b2: std.sync.Mutex<Vec<ShardEngine>>,
-    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
     filter_table: Option<str>,
     local_only: bool
 ) -> Vec<SqlRow>
@@ -763,7 +761,7 @@ pub fn gather_live_advisor_rows(
         (m.data_dir.clone(), m.schemas.clone(), m.bg_max_cpus, m.bg_cpu_idle_max_pct, m.max_local_disk_pct)
     }
     let dismissed = load_advisor_dismissed(data_dir)
-    let tbl_rows = gather_live_tables_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, local_only)
+    let tbl_rows = gather_live_tables_rows(meta_lock, c0, c1, c2, c3, rmeta, rstripes, local_only)
     let node_rows = gather_live_nodes_rows(meta_lock, c0, c1, c2, c3, local_only)
     let now_s = std.time.wall_ns() / 1000000000
     let qmap = summarize_local_query_metrics(c0, c1, c2, c3, now_s)

@@ -328,10 +328,8 @@ priv fn gather_local_tables_rows(
     c1: std.sync.Mutex<Vec<ColumnTable>>,
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>,
-    b0: std.sync.Mutex<Vec<ShardEngine>>,
-    b1: std.sync.Mutex<Vec<ShardEngine>>,
-    b2: std.sync.Mutex<Vec<ShardEngine>>,
-    b3: std.sync.Mutex<Vec<ShardEngine>>
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>
 ) -> Vec<SqlRow>
     needs { std.sys.Fs }
 {
@@ -383,9 +381,9 @@ priv fn gather_local_tables_rows(
             let seg_cnt: u64 = 0
             for si in 0..cat.shards.len() {
                 let r = cat.shards[si]
-                if r.primary == self_id && live_has_shard(b0, b1, b2, b3, r.id) {
+                if r.primary == self_id && row_has_shard(rmeta, r.id) {
                     seg_cnt += 1
-                    let kvs_res = try live_shard_scan(b0, b1, b2, b3, r.id, tp.view_of())
+                    let kvs_res = try live_shard_scan(rmeta, rstripes, r.id, tp.view_of())
                     if kvs_res is .Ok(kvs) {
                         row_cnt += kvs.len()
                         for k in 0..kvs.len() {
@@ -432,16 +430,14 @@ priv fn gather_live_tables_rows(
     c1: std.sync.Mutex<Vec<ColumnTable>>,
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>,
-    b0: std.sync.Mutex<Vec<ShardEngine>>,
-    b1: std.sync.Mutex<Vec<ShardEngine>>,
-    b2: std.sync.Mutex<Vec<ShardEngine>>,
-    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
     local_only: bool
 ) -> Vec<SqlRow>
     needs { std.sys.Fs, std.sys.Net, PeerAuth }
 {
     let (self_id, self_role, cat, schemas) = meta_lock.with { m => (m.node_id, m.role, m.catalog.clone(), m.schemas.clone()) }
-    let all_rows = gather_local_tables_rows(self_id, cat, schemas, c0, c1, c2, c3, b0, b1, b2, b3)
+    let all_rows = gather_local_tables_rows(self_id, cat, schemas, c0, c1, c2, c3, rmeta, rstripes)
     if local_only || (self_role is .ReadOnly) {
         return all_rows
     }
@@ -465,17 +461,15 @@ priv fn gather_live_system_tables_rows(
     c1: std.sync.Mutex<Vec<ColumnTable>>,
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>,
-    b0: std.sync.Mutex<Vec<ShardEngine>>,
-    b1: std.sync.Mutex<Vec<ShardEngine>>,
-    b2: std.sync.Mutex<Vec<ShardEngine>>,
-    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
     local_only: bool
 ) -> Vec<SqlRow>
     needs { std.sys.Fs, std.sys.Net, PeerAuth }
 {
     let (self_id, self_role, cat) = meta_lock.with { m => (m.node_id, m.role, m.catalog.clone()) }
     let sys_schemas = builtin_sys_schemas()
-    let all_rows = gather_local_tables_rows(self_id, cat, sys_schemas, c0, c1, c2, c3, b0, b1, b2, b3)
+    let all_rows = gather_local_tables_rows(self_id, cat, sys_schemas, c0, c1, c2, c3, rmeta, rstripes)
     if local_only || (self_role is .ReadOnly) {
         return all_rows
     }
@@ -502,10 +496,8 @@ priv fn gather_local_columns_rows(
     c1: std.sync.Mutex<Vec<ColumnTable>>,
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>,
-    b0: std.sync.Mutex<Vec<ShardEngine>>,
-    b1: std.sync.Mutex<Vec<ShardEngine>>,
-    b2: std.sync.Mutex<Vec<ShardEngine>>,
-    b3: std.sync.Mutex<Vec<ShardEngine>>
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>
 ) -> Vec<SqlRow>
     needs { std.sys.Fs }
 {
@@ -532,9 +524,9 @@ priv fn gather_local_columns_rows(
             let segs: u64 = 0
             for si in 0..cat.shards.len() {
                 let r = cat.shards[si]
-                if r.primary == self_id && live_has_shard(b0, b1, b2, b3, r.id) {
+                if r.primary == self_id && row_has_shard(rmeta, r.id) {
                     segs += 1
-                    let kvs_res = try live_shard_scan(b0, b1, b2, b3, r.id, tp.view_of())
+                    let kvs_res = try live_shard_scan(rmeta, rstripes, r.id, tp.view_of())
                     if kvs_res is .Ok(kvs) {
                         for k in 0..kvs.len() {
                             if (try decode_row_values(kvs[k].val.view_of())) is .Ok(vs) {
@@ -605,10 +597,8 @@ priv fn gather_live_columns_rows(
     c1: std.sync.Mutex<Vec<ColumnTable>>,
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>,
-    b0: std.sync.Mutex<Vec<ShardEngine>>,
-    b1: std.sync.Mutex<Vec<ShardEngine>>,
-    b2: std.sync.Mutex<Vec<ShardEngine>>,
-    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
     sql_clean: str,
     filter_table: Option<str>,
     local_only: bool
@@ -616,7 +606,7 @@ priv fn gather_live_columns_rows(
     needs { std.sys.Fs, std.sys.Net, PeerAuth }
 {
     let (self_id, self_role, cat, schemas) = meta_lock.with { m => (m.node_id, m.role, m.catalog.clone(), m.schemas.clone()) }
-    let all_rows = gather_local_columns_rows(self_id, cat, schemas, filter_table, c0, c1, c2, c3, b0, b1, b2, b3)
+    let all_rows = gather_local_columns_rows(self_id, cat, schemas, filter_table, c0, c1, c2, c3, rmeta, rstripes)
     if local_only || (self_role is .ReadOnly) {
         return all_rows
     }
@@ -815,14 +805,14 @@ priv fn exec_set_bg_config(
 /// Executes Pipe DDL & control statements (`CREATE`, `RUN`, `PAUSE`, `RESUME`, `DROP PIPE`).
 priv fn exec_pipe_sql(
     meta_lock: std.sync.Mutex<LiveMeta>,
+    fast: FastMeta,
     c0: std.sync.Mutex<Vec<ColumnTable>>,
     c1: std.sync.Mutex<Vec<ColumnTable>>,
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>,
-    b0: std.sync.Mutex<Vec<ShardEngine>>,
-    b1: std.sync.Mutex<Vec<ShardEngine>>,
-    b2: std.sync.Mutex<Vec<ShardEngine>>,
-    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
     sql_clean: str,
     local_only: bool
 ) -> str
@@ -917,7 +907,7 @@ priv fn exec_pipe_sql(
             (m.node_id, m.catalog.clone(), found)
         }
         let .Some(spec) = spec_opt else { fail .MalformedSql { msg: "pipe '$tname' not found" } }
-        let (tot_files, tot_rows) = run_pipe_local(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, spec, false)
+        let (tot_files, tot_rows) = run_pipe_local(meta_lock, fast, c0, c1, c2, c3, rmeta, ratm, rstripes, spec, false)
         if !local_only {
             for ni in 0..cat.nodes.len() {
                 let n = cat.nodes[ni]
@@ -947,14 +937,14 @@ priv fn exec_pipe_sql(
 
 priv fn handle_live_peer_req(
     meta_lock: std.sync.Mutex<LiveMeta>,
+    fast: FastMeta,
     c0: std.sync.Mutex<Vec<ColumnTable>>,
     c1: std.sync.Mutex<Vec<ColumnTable>>,
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>,
-    b0: std.sync.Mutex<Vec<ShardEngine>>,
-    b1: std.sync.Mutex<Vec<ShardEngine>>,
-    b2: std.sync.Mutex<Vec<ShardEngine>>,
-    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
     raw_req: [u8]
 ) -> (Vec<u8>, bool)
     needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
@@ -1000,6 +990,8 @@ priv fn handle_live_peer_req(
             }
             let sr = try save_rbac_file(ddir, final_rbac)
             if sr is .Err(e) { let _ = e }
+            fast.auth_req.store(final_rbac.auth_required, std.sync.Ordering.Release)
+            FastMeta.bump(fast)
             return ([1u8], false)
         }
         return ([0u8], false)
@@ -1057,6 +1049,8 @@ priv fn handle_live_peer_req(
         }
         match join_res {
             .Ok((rep, _snap)) => {
+                fast.has_peers.store(true, std.sync.Ordering.Release)
+                FastMeta.bump(fast)
                 raft_replicate_meta(meta_lock, rep.assigned_id)
                 return (encode_join_reply(rep), false)
             }
@@ -1080,15 +1074,17 @@ priv fn handle_live_peer_req(
             ClusterMetaPacket { catalog: cat, schemas: schemas }
         }
         if dec is .Ok(pkt) {
-            let (self_id, self_role, data_dir, synced_schemas) = meta_lock.with { mut m =>
+            let (self_id, self_role, data_dir, synced_schemas, has_p) = meta_lock.with { mut m =>
                 if pkt.catalog.version >= m.catalog.version {
                     m.catalog = pkt.catalog
                 }
                 if pkt.schemas.len() >= m.schemas.len() {
                     m.schemas = pkt.schemas
                 }
-                (m.node_id, m.role, m.data_dir.clone(), m.schemas.clone())
+                (m.node_id, m.role, m.data_dir.clone(), m.schemas.clone(), m.catalog.nodes.len() > 1)
             }
+            if has_p { fast.has_peers.store(true, std.sync.Ordering.Release) }
+            FastMeta.bump(fast)
             ensure_local_col_tables(self_id, self_role, data_dir, synced_schemas, c0, c1, c2, c3)
             return ([1u8], false)
         }
@@ -1104,27 +1100,27 @@ priv fn handle_live_peer_req(
             }
             (m.node_id, m.data_dir.clone(), m.sync_mode)
         }
-        let eng_res = try ShardEngine.from_snapshot(
+        row_install_from_snapshot(
+            rmeta,
+            ratm,
+            rstripes,
             pkt.route.id,
             pkt.route.start_key,
             pkt.route.end_key,
             pkt.route.epoch,
             pkt.lsn,
-            pkt.entries,
             live_wal_path(data_dir, self_id, pkt.route.id),
+            sync_mode,
+            pkt.entries,
         )
-        if eng_res is .Ok(eng) {
-            eng.wal.sync_mode = sync_mode
-            live_put_shard(b0, b1, b2, b3, move eng)
-            return ([1u8], false)
-        }
-        return ([0u8], false)
+        FastMeta.bump(fast)
+        return ([1u8], false)
     }
 
     if tag == rpc_tag_apply_kv() {
         let dec = try decode_apply_kv_req(req)
         let .Ok(kv) = dec else { return ([0u8], false) }
-        let res = try live_shard_commit_write(b0, b1, b2, b3, kv.shard_id, kv.key, kv.val, kv.is_delete, 0)
+        let res = try row_commit_write(rmeta, ratm, rstripes, fast, kv.shard_id, kv.key, kv.val, kv.is_delete, 0)
         return match res {
             .Ok(_) => ([1u8], false)
             .Err(_) => ([0u8], false)
@@ -1137,7 +1133,7 @@ priv fn handle_live_peer_req(
         for i in 0..cat.shards.len() {
             if cat.shards[i].primary != self_id { continue }
             let sid = cat.shards[i].id
-            if live_applied_lsn(b0, b1, b2, b3, sid) is .Some(lsn) {
+            if row_applied_lsn(rmeta, ratm, sid) is .Some(lsn) {
                 pairs.push((sid, lsn))
             }
         }
@@ -1147,14 +1143,14 @@ priv fn handle_live_peer_req(
     if tag == rpc_tag_tx_prepare_key() {
         let dec = try decode_tx_prepare_key_req(req)
         let .Ok(pq) = dec else { return ([0u8], false) }
-        let ok = live_shard_try_prepare_key(b0, b1, b2, b3, pq.shard_id, pq.key.view_of(), pq.snap_lsn, pq.tx_id)
+        let ok = row_try_prepare_key(rmeta, rstripes, pq.shard_id, pq.key.view_of(), pq.snap_lsn, pq.tx_id)
         return (if ok { [1u8] } else { [0u8] }, false)
     }
 
     if tag == rpc_tag_tx_unprepare_key() {
         let dec = try decode_tx_prepare_key_req(req)
         if dec is .Ok(pq) {
-            live_shard_unprepare_key(b0, b1, b2, b3, pq.shard_id, pq.key.view_of(), pq.tx_id)
+            row_unprepare_key(rstripes, pq.shard_id, pq.key.view_of(), pq.tx_id)
         }
         return ([1u8], false)
     }
@@ -1162,7 +1158,7 @@ priv fn handle_live_peer_req(
     if tag == rpc_tag_apply_kv_batch() {
         let dec = try decode_apply_kv_batch_req(req)
         let .Ok(bq) = dec else { return ([0u8], false) }
-        let res = try live_shard_put_batch(b0, b1, b2, b3, bq.shard_id, bq.pairs)
+        let res = try row_put_batch(rmeta, ratm, rstripes, fast, bq.shard_id, bq.pairs)
         return match res {
             .Ok(_) => ([1u8], false)
             .Err(_) => ([0u8], false)
@@ -1172,11 +1168,8 @@ priv fn handle_live_peer_req(
     if tag == rpc_tag_get_kv_batch() {
         let dec = try decode_get_kv_batch_req(req)
         let .Ok(gq) = dec else { return (encode_get_kv_batch_resp([]), false) }
-        let res = try live_shard_get_batch(b0, b1, b2, b3, gq.shard_id, gq.keys)
-        return match res {
-            .Ok(vals) => (encode_get_kv_batch_resp(vals), false)
-            .Err(_) => (encode_get_kv_batch_resp([]), false)
-        }
+        let vals = row_get_batch(rmeta, rstripes, gq.shard_id, gq.keys)
+        return (encode_get_kv_batch_resp(vals), false)
     }
 
     if tag == rpc_tag_col_partial_agg() {
@@ -1245,9 +1238,11 @@ priv fn handle_live_peer_req(
             for si in 0..new_cat.shards.len() {
                 let r = new_cat.shards[si]
                 if r.primary == self_id {
-                    live_set_shard_epoch(b0, b1, b2, b3, r.id, r.epoch)
+                    row_set_shard_epoch(ratm, r.id, r.epoch)
                 }
             }
+            if new_cat.nodes.len() > 1 { fast.has_peers.store(true, std.sync.Ordering.Release) }
+            FastMeta.bump(fast)
         }
         let save_r = try save_raft_state(data_dir, raft_snap)
         if save_r is .Err(e) { let _ = e }
@@ -1270,9 +1265,11 @@ priv fn handle_live_peer_req(
             for si in 0..new_cat.shards.len() {
                 let r = new_cat.shards[si]
                 if r.primary == self_id {
-                    live_set_shard_epoch(b0, b1, b2, b3, r.id, r.epoch)
+                    row_set_shard_epoch(ratm, r.id, r.epoch)
                 }
             }
+            if new_cat.nodes.len() > 1 { fast.has_peers.store(true, std.sync.Ordering.Release) }
+            FastMeta.bump(fast)
         }
         let save_r = try save_raft_state(data_dir, raft_snap)
         if save_r is .Err(e) { let _ = e }
@@ -1284,7 +1281,7 @@ priv fn handle_live_peer_req(
         let _ = r.skip(1)
         let .Some(sid_raw) = r.u64_be() else { return ([0u8], false) }
         let .Some(after_raw) = r.u64_be() else { return ([0u8], false) }
-        let frames_opt = live_pull_wal_frames(b0, b1, b2, b3, ShardId { raw: sid_raw }, Lsn { raw: after_raw })
+        let frames_opt = row_pull_wal_frames(rmeta, rstripes, ShardId { raw: sid_raw }, Lsn { raw: after_raw })
         if frames_opt is .Some(frames) {
             return (encode_wal_batch_resp(frames), false)
         }
@@ -1295,7 +1292,7 @@ priv fn handle_live_peer_req(
         let r = std.bytes.Reader.new(req)
         let _ = r.skip(1)
         let .Some(sid_raw) = r.u64_be() else { return ([0u8], false) }
-        if live_get_snapshot(b0, b1, b2, b3, ShardId { raw: sid_raw }) is .Some(snap) {
+        if row_get_snapshot(rmeta, ratm, rstripes, ShardId { raw: sid_raw }) is .Some(snap) {
             return (encode_snapshot_resp(snap), false)
         }
         return ([0u8], false)
@@ -1315,7 +1312,7 @@ priv fn handle_live_peer_req(
             (false, trimmed)
         }
         if starts_with_ci(sql_clean, "split table ") {
-            let sp = try exec_live_split_sql(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, sql_clean)
+            let sp = try exec_live_split_sql(meta_lock, fast, c0, c1, c2, c3, rmeta, ratm, rstripes, sql_clean)
             let rep = match sp {
                 .Ok(msg) => RemoteSqlReply { ok: true, message: msg, columns: [], rows: [] }
                 .Err(e) => RemoteSqlReply { ok: false, message: std.text.show(e), columns: [], rows: [] }
@@ -1331,7 +1328,7 @@ priv fn handle_live_peer_req(
                     return (encode_sql_reply(rep), false)
                 }
             }
-            let rm = try exec_live_remove_node_sql(meta_lock, sql_clean)
+            let rm = try exec_live_remove_node_sql(meta_lock, fast, sql_clean)
             let rep = match rm {
                 .Ok(msg) => RemoteSqlReply { ok: true, message: msg, columns: [], rows: [] }
                 .Err(e) => RemoteSqlReply { ok: false, message: std.text.show(e), columns: [], rows: [] }
@@ -1397,7 +1394,7 @@ priv fn handle_live_peer_req(
                 }), false)
             } else if lshow == "show advisor" || lshow.starts_with("show advisor ") {
                 let ft = parse_show_target_table(sql_clean, 12)
-                let rows = gather_live_advisor_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, ft, local_only)
+                let rows = gather_live_advisor_rows(meta_lock, c0, c1, c2, c3, rmeta, rstripes, ft, local_only)
                 return (encode_sql_reply(RemoteSqlReply {
                     ok: true,
                     message: "SELECT ${rows.len()}",
@@ -1405,7 +1402,7 @@ priv fn handle_live_peer_req(
                     rows: rows,
                 }), false)
             } else if lshow == "show tables" {
-                let rows = gather_live_tables_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, local_only)
+                let rows = gather_live_tables_rows(meta_lock, c0, c1, c2, c3, rmeta, rstripes, local_only)
                 return (encode_sql_reply(RemoteSqlReply {
                     ok: true,
                     message: "SELECT ${rows.len()}",
@@ -1413,7 +1410,7 @@ priv fn handle_live_peer_req(
                     rows: rows,
                 }), false)
             } else if lshow == "show system tables" {
-                let rows = gather_live_system_tables_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, local_only)
+                let rows = gather_live_system_tables_rows(meta_lock, c0, c1, c2, c3, rmeta, rstripes, local_only)
                 return (encode_sql_reply(RemoteSqlReply {
                     ok: true,
                     message: "SELECT ${rows.len()}",
@@ -1422,7 +1419,7 @@ priv fn handle_live_peer_req(
                 }), false)
             } else if lshow == "show columns" || lshow.starts_with("show columns ") {
                 let ft = parse_show_target_table(sql_clean, 12)
-                let rows = gather_live_columns_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, sql_clean, ft, local_only)
+                let rows = gather_live_columns_rows(meta_lock, c0, c1, c2, c3, rmeta, rstripes, sql_clean, ft, local_only)
                 return (encode_sql_reply(RemoteSqlReply {
                     ok: true,
                     message: "SELECT ${rows.len()}",
@@ -1481,7 +1478,7 @@ priv fn handle_live_peer_req(
             || starts_with_ci(sql_clean, "resume pipe ")
             || starts_with_ci(sql_clean, "drop pipe ")
         {
-            let tres = try exec_pipe_sql(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, sql_clean, local_only)
+            let tres = try exec_pipe_sql(meta_lock, fast, c0, c1, c2, c3, rmeta, ratm, rstripes, sql_clean, local_only)
             let rep = match tres {
                 .Ok(msg) => RemoteSqlReply { ok: true, message: msg, columns: [], rows: [] }
                 .Err(e) => RemoteSqlReply { ok: false, message: std.text.show(e), columns: [], rows: [] }
@@ -1514,6 +1511,8 @@ priv fn handle_live_peer_req(
                 .Ok((rtag, rdir, rsnap)) => {
                     let sr = try save_rbac_file(rdir, rsnap.clone())
                     if sr is .Err(e) { let _ = e }
+                    fast.auth_req.store(rsnap.auth_required, std.sync.Ordering.Release)
+                    FastMeta.bump(fast)
                     broadcast_rbac_to_peers(meta_lock, rsnap)
                     RemoteSqlReply { ok: true, message: rtag, columns: [], rows: [] }
                 }
@@ -1522,7 +1521,7 @@ priv fn handle_live_peer_req(
             return (encode_sql_reply(rep), false)
         }
         let rpc_tx = TxSession.idle()
-        let qres = try exec_sql_live(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, mut rpc_tx, sql_clean, local_only)
+        let qres = try exec_sql_live(meta_lock, fast, c0, c1, c2, c3, rmeta, ratm, rstripes, mut rpc_tx, sql_clean, local_only)
         let rep = match qres {
             .Ok(qr) => match qr {
                 .Created { table, shard_col } => RemoteSqlReply { ok: true, message: "CREATE TABLE $table SHARD BY $shard_col", columns: [], rows: [] }
@@ -1603,14 +1602,14 @@ priv fn flush_conn_metrics(meta_lock: std.sync.Mutex<LiveMeta>, mut pq: u64, mut
 priv fn live_pg_conn(
     fd: std.os.Fd,
     meta_lock: std.sync.Mutex<LiveMeta>,
+    fast: FastMeta,
     c0: std.sync.Mutex<Vec<ColumnTable>>,
     c1: std.sync.Mutex<Vec<ColumnTable>>,
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>,
-    b0: std.sync.Mutex<Vec<ShardEngine>>,
-    b1: std.sync.Mutex<Vec<ShardEngine>>,
-    b2: std.sync.Mutex<Vec<ShardEngine>>,
-    b3: std.sync.Mutex<Vec<ShardEngine>>
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>
 )
     needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
     fails { DbError }
@@ -1618,6 +1617,7 @@ priv fn live_pg_conn(
     let rx = PgRxBuf.new()
     let tx = TxSession.idle()
     let ext = PgExtSession.new()
+    let conn_cache = ConnMetaCache.empty()
     let pend_q: u64 = 0
     let pend_r: u64 = 0
     let pend_w: u64 = 0
@@ -1685,7 +1685,7 @@ priv fn live_pg_conn(
                             if is_set { pg_ext_push_cmd_complete(mut ext, "SET") }
                             else { pg_ext_push_rows(mut ext, cols, rows, already_desc) }
                         } else {
-                            let qres = try exec_sql_live(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, mut tx, bclean, false)
+                            let qres = try exec_sql_live_cached(meta_lock, fast, mut conn_cache, c0, c1, c2, c3, rmeta, ratm, rstripes, mut tx, bclean, false)
                             match qres {
                                 .Ok(qr) => pg_ext_push_query_result(mut ext, qr, already_desc)
                                 .Err(e) => ext.out_buf.push_bytes(pg_error_response(std.text.show(e)).view_of())
@@ -1776,6 +1776,8 @@ priv fn live_pg_conn(
                     if !is_rows {
                         let sr = try save_rbac_file(rdir, rsnap.clone())
                         if sr is .Err(e) { let _ = e }
+                        fast.auth_req.store(rsnap.auth_required, std.sync.Ordering.Release)
+                        FastMeta.bump(fast)
                         broadcast_rbac_to_peers(meta_lock, rsnap)
                         send_frame_and_ready_tx(fd, pg_command_complete(rtag).view_of(), tx.active)?
                     } else {
@@ -1786,7 +1788,7 @@ priv fn live_pg_conn(
                 .Ok(.None) => ()
             }
         }
-        if !is_tx_ctrl_sql(sql_clean) {
+        if !is_tx_ctrl_sql(sql_clean) && fast.auth_req.load(std.sync.Ordering.Acquire) {
             let auth_check: Result<(), DbError> = meta_lock.with { m => try m.rbac.authorize_sql(conn_user, sql_clean) }
             if auth_check is .Err(e) {
                 send_frame_and_ready_tx(fd, pg_error_response(std.text.show(e)).view_of(), tx.active)?
@@ -1802,8 +1804,10 @@ priv fn live_pg_conn(
             {
                 let mode: u8 = if lower.ends_with("off") { 0 } else if lower.ends_with("stable") { 2 } else { 1 }
                 meta_lock.with { mut m => m.sync_mode = mode }
-                live_set_sync_all(b0, b1, b2, b3, mode)
+                fast.sync_mode.store(mode.to_u64(), std.sync.Ordering.Release)
+                row_set_sync_all(ratm, mode)
                 col_stripes_set_sync_all(c0, c1, c2, c3, mode)
+                FastMeta.bump(fast)
                 send_frame_and_ready(fd, pg_command_complete("SET").view_of())?
                 continue
             }
@@ -1871,20 +1875,20 @@ priv fn live_pg_conn(
                 continue
             } else if lower_show == "show advisor" || lower_show.starts_with("show advisor ") {
                 let ft = parse_show_target_table(sql_clean, 12)
-                let rows = gather_live_advisor_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, ft, false)
+                let rows = gather_live_advisor_rows(meta_lock, c0, c1, c2, c3, rmeta, rstripes, ft, false)
                 send_rows_and_ready(fd, ["severity", "target", "category", "health_score", "finding", "recommendation", "action_sql"], rows)?
                 continue
             } else if lower_show == "show tables" {
-                let rows = gather_live_tables_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, false)
+                let rows = gather_live_tables_rows(meta_lock, c0, c1, c2, c3, rmeta, rstripes, false)
                 send_rows_and_ready(fd, ["table", "engine", "shard_by", "columns", "live_rows", "dead_rows", "segments", "local_bytes", "remote_bytes", "disk_bytes", "raw_bytes", "ratio", "savings_pct", "indexes", "overlapping_parts", "dirty_dedup_parts", "optimizing_parts", "active_readers", "pending_gc_files", "backpressure", "local_parts", "remote_parts"], rows)?
                 continue
             } else if lower_show == "show system tables" {
-                let rows = gather_live_system_tables_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, false)
+                let rows = gather_live_system_tables_rows(meta_lock, c0, c1, c2, c3, rmeta, rstripes, false)
                 send_rows_and_ready(fd, ["table", "engine", "shard_by", "columns", "live_rows", "dead_rows", "segments", "local_bytes", "remote_bytes", "disk_bytes", "raw_bytes", "ratio", "savings_pct", "indexes", "overlapping_parts", "dirty_dedup_parts", "optimizing_parts", "active_readers", "pending_gc_files", "backpressure", "local_parts", "remote_parts"], rows)?
                 continue
             } else if lower_show == "show columns" || lower_show.starts_with("show columns ") {
                 let ft = parse_show_target_table(sql_clean, 12)
-                let rows = gather_live_columns_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, sql_clean, ft, false)
+                let rows = gather_live_columns_rows(meta_lock, c0, c1, c2, c3, rmeta, rstripes, sql_clean, ft, false)
                 send_rows_and_ready(fd, ["table", "column", "type", "codec", "segments", "raw_bytes", "comp_bytes", "ratio", "savings_pct", "distinct_est", "min_val", "max_val"], rows)?
                 continue
             } else if lower_show == "show pipes" {
@@ -1910,7 +1914,7 @@ priv fn live_pg_conn(
             || starts_with_ci(sql_clean, "resume pipe ")
             || starts_with_ci(sql_clean, "drop pipe ")
         {
-            let tres = try exec_pipe_sql(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, sql_clean, false)
+            let tres = try exec_pipe_sql(meta_lock, fast, c0, c1, c2, c3, rmeta, ratm, rstripes, sql_clean, false)
             match tres {
                 .Ok(msg) => send_frame_and_ready(fd, pg_command_complete(msg).view_of())?
                 .Err(e) => send_frame_and_ready(fd, pg_error_response(std.text.show(e)).view_of())?
@@ -1939,7 +1943,7 @@ priv fn live_pg_conn(
                         }
                         let obj0 = ObjectStore.stats()
                         let atimer = std.time.Timer.start()
-                        match try exec_sql_live(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, mut tx, inner_sql, false) {
+                        match try exec_sql_live_cached(meta_lock, fast, mut conn_cache, c0, c1, c2, c3, rmeta, ratm, rstripes, mut tx, inner_sql, false) {
                             .Ok(qres) => {
                                 let dur_ms = atimer.elapsed_ms()
                                 let obj1 = ObjectStore.stats()
@@ -1978,7 +1982,7 @@ priv fn live_pg_conn(
             send_rows_and_ready(fd, ["version"], [SqlRow { values: ["BloodSQL 0.1.0 (node${nid.raw} $rtag)"] }])?
             continue
         } else if starts_with_ci(sql_clean, "split table ") {
-            let sp_res = try exec_live_split_sql(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, sql_clean)
+            let sp_res = try exec_live_split_sql(meta_lock, fast, c0, c1, c2, c3, rmeta, ratm, rstripes, sql_clean)
             match sp_res {
                 .Ok(msg) => send_frame_and_ready(fd, pg_command_complete(msg).view_of())?
                 .Err(e) => send_frame_and_ready(fd, pg_error_response(std.text.show(e)).view_of())?
@@ -1997,7 +2001,7 @@ priv fn live_pg_conn(
                 }
                 continue
             }
-            let rm_res = try exec_live_remove_node_sql(meta_lock, sql_clean)
+            let rm_res = try exec_live_remove_node_sql(meta_lock, fast, sql_clean)
             match rm_res {
                 .Ok(msg) => send_frame_and_ready(fd, pg_command_complete(msg).view_of())?
                 .Err(e) => send_frame_and_ready(fd, pg_error_response(std.text.show(e)).view_of())?
@@ -2112,7 +2116,7 @@ priv fn live_pg_conn(
                                     let enc = encode_row_values(vs)
                                     pairs.push((k, enc))
                                 }
-                                live_shard_put_batch(b0, b1, b2, b3, sid0, pairs)?
+                                row_put_batch(rmeta, ratm, rstripes, fast, sid0, pairs)?
                             } else {
                                 let shard_ids: Vec<ShardId> = []
                                 let shard_primaries: Vec<NodeId> = []
@@ -2137,7 +2141,7 @@ priv fn live_pg_conn(
                                 let cnt: u64 = 0
                                 for j in 0..shard_ids.len() {
                                     if shard_primaries[j] == self_id && !(self_role is .ReadOnly) {
-                                        cnt += live_shard_put_batch(b0, b1, b2, b3, shard_ids[j], shard_pairs[j])?
+                                        cnt += row_put_batch(rmeta, ratm, rstripes, fast, shard_ids[j], shard_pairs[j])?
                                     } else {
                                         let .Some(pinfo) = cat.find_node(shard_primaries[j]) else {
                                             fail .NodeNotFound { node_id: shard_primaries[j].raw }
@@ -2188,7 +2192,7 @@ priv fn live_pg_conn(
             }
         }
 
-        let exec_res = try exec_sql_live(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, mut tx, sql_clean, false)
+        let exec_res = try exec_sql_live_cached(meta_lock, fast, mut conn_cache, c0, c1, c2, c3, rmeta, ratm, rstripes, mut tx, sql_clean, false)
         let in_tx = tx.active
         match exec_res {
             .Ok(qr) => {
@@ -2239,21 +2243,21 @@ priv fn live_pg_conn(
 priv fn live_pg_worker(
     ch: std.sync.Channel<std.os.Fd>,
     meta_lock: std.sync.Mutex<LiveMeta>,
+    fast: FastMeta,
     c0: std.sync.Mutex<Vec<ColumnTable>>,
     c1: std.sync.Mutex<Vec<ColumnTable>>,
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>,
-    b0: std.sync.Mutex<Vec<ShardEngine>>,
-    b1: std.sync.Mutex<Vec<ShardEngine>>,
-    b2: std.sync.Mutex<Vec<ShardEngine>>,
-    b3: std.sync.Mutex<Vec<ShardEngine>>
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>
 )
     needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
 {
     while true {
         let fd_res = try ch.recv()
         let .Ok(conn) = fd_res else { return }
-        let res = try live_pg_conn(conn, meta_lock, c0, c1, c2, c3, b0, b1, b2, b3)
+        let res = try live_pg_conn(conn, meta_lock, fast, c0, c1, c2, c3, rmeta, ratm, rstripes)
         std.sys.Net.close_quiet(move conn)
         if res is .Err(e) { let _ = e }
     }
@@ -2266,14 +2270,14 @@ priv fn live_pg_worker(
 priv fn live_wal_tailer(
     stop: std.sync.Atomic<bool>,
     meta_lock: std.sync.Mutex<LiveMeta>,
+    fast: FastMeta,
     c0: std.sync.Mutex<Vec<ColumnTable>>,
     c1: std.sync.Mutex<Vec<ColumnTable>>,
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>,
-    b0: std.sync.Mutex<Vec<ShardEngine>>,
-    b1: std.sync.Mutex<Vec<ShardEngine>>,
-    b2: std.sync.Mutex<Vec<ShardEngine>>,
-    b3: std.sync.Mutex<Vec<ShardEngine>>
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>
 )
     needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
 {
@@ -2291,7 +2295,7 @@ priv fn live_wal_tailer(
         if pub_ticks >= 10 {
             pub_ticks = 0
             let _ = col_stripes_tick_publish(c0, c1, c2, c3)
-            tick_pipes_local(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3)
+            tick_pipes_local(meta_lock, fast, c0, c1, c2, c3, rmeta, ratm, rstripes)
             disk_sec_ticks += 1
             if disk_sec_ticks >= 5 {
                 disk_sec_ticks = 0
@@ -2317,11 +2321,13 @@ priv fn live_wal_tailer(
             if seed_opt is .Some(seed) {
                 let st_res = try rpc_get_cluster_state(seed)
                 if st_res is .Ok(pkt) {
-                    let cur_schemas = meta_lock.with { mut m =>
-                        if pkt.catalog.version > m.catalog.version { m.catalog = pkt.catalog }
-                        if pkt.schemas.len() > m.schemas.len() { m.schemas = pkt.schemas }
-                        m.schemas.clone()
+                    let (cur_schemas, changed_st) = meta_lock.with { mut m =>
+                        let ch = false
+                        if pkt.catalog.version > m.catalog.version { m.catalog = pkt.catalog; ch = true }
+                        if pkt.schemas.len() > m.schemas.len() { m.schemas = pkt.schemas; ch = true }
+                        (m.schemas.clone(), ch)
                     }
+                    if changed_st { FastMeta.bump(fast) }
                     ensure_local_col_tables(self_id, role, data_dir, cur_schemas, c0, c1, c2, c3)
                     synced_state = true
                 }
@@ -2334,11 +2340,13 @@ priv fn live_wal_tailer(
                     if paddr_res is .Ok(paddr) {
                         let st_res = try rpc_get_cluster_state(paddr)
                         if st_res is .Ok(pkt) {
-                            let cur_schemas = meta_lock.with { mut m =>
-                                if pkt.catalog.version > m.catalog.version { m.catalog = pkt.catalog }
-                                if pkt.schemas.len() > m.schemas.len() { m.schemas = pkt.schemas }
-                                m.schemas.clone()
+                            let (cur_schemas, changed_st) = meta_lock.with { mut m =>
+                                let ch = false
+                                if pkt.catalog.version > m.catalog.version { m.catalog = pkt.catalog; ch = true }
+                                if pkt.schemas.len() > m.schemas.len() { m.schemas = pkt.schemas; ch = true }
+                                (m.schemas.clone(), ch)
                             }
+                            if changed_st { FastMeta.bump(fast) }
                             ensure_local_col_tables(self_id, role, data_dir, cur_schemas, c0, c1, c2, c3)
                             break
                         }
@@ -2355,25 +2363,27 @@ priv fn live_wal_tailer(
                 if cur_cat.find_node(r.primary) is .Some(pinfo) {
                     let paddr_res = try std.sys.SocketAddr.parse(pinfo.addr)
                     if paddr_res is .Ok(paddr) {
-                        if !live_has_shard(b0, b1, b2, b3, r.id) {
+                        if !row_has_shard(rmeta, r.id) {
                             let snap_res = try peer_get_snapshot(paddr, r.id)
                             if snap_res is .Ok(snap) {
-                                let eng_res = try ShardEngine.from_snapshot(
+                                row_install_from_snapshot(
+                                    rmeta,
+                                    ratm,
+                                    rstripes,
                                     r.id,
                                     r.start_key,
                                     r.end_key,
                                     snap.epoch,
                                     snap.lsn,
-                                    snap.entries,
                                     live_wal_path(data_dir, self_id, r.id),
+                                    fast.sync_mode.load(std.sync.Ordering.Acquire).to_u8(),
+                                    snap.entries,
                                 )
-                                if eng_res is .Ok(eng) {
-                                    live_put_shard(b0, b1, b2, b3, move eng)
-                                    pulled_total += 1
-                                }
+                                FastMeta.bump(fast)
+                                pulled_total += 1
                             }
                         } else {
-                            pulled_total += sync_one_replica_shard(paddr, b0, b1, b2, b3, r.id)
+                            pulled_total += sync_one_replica_shard(paddr, fast, rmeta, ratm, rstripes, r.id)
                         }
                     }
                 }
@@ -2559,10 +2569,9 @@ priv fn live_bg_maintenance_loop(
 priv fn live_raft_ticker(
     stop: std.sync.Atomic<bool>,
     meta_lock: std.sync.Mutex<LiveMeta>,
-    b0: std.sync.Mutex<Vec<ShardEngine>>,
-    b1: std.sync.Mutex<Vec<ShardEngine>>,
-    b2: std.sync.Mutex<Vec<ShardEngine>>,
-    b3: std.sync.Mutex<Vec<ShardEngine>>
+    fast: FastMeta,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics
 )
     needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, PeerAuth }
 {
@@ -2618,7 +2627,7 @@ priv fn live_raft_ticker(
                     let r = latest_cat.shards[si]
                     if !dead_voters.contains(r.primary) { continue }
                     // Choose surviving PrimaryCapable candidate (prefer self if we hold the hot standby!)
-                    let new_prim_opt: Option<NodeId> = if live_has_shard(b0, b1, b2, b3, r.id) {
+                    let new_prim_opt: Option<NodeId> = if row_has_shard(rmeta, r.id) {
                         .Some(self_id)
                     } else {
                         for ni in 0..latest_cat.nodes.len() {
@@ -2649,8 +2658,9 @@ priv fn live_raft_ticker(
                         }
                         if applied_ok {
                             if new_prim == self_id {
-                                live_set_shard_epoch(b0, b1, b2, b3, r.id, r.epoch + 1)
+                                row_set_shard_epoch(ratm, r.id, r.epoch + 1)
                             }
+                            FastMeta.bump(fast)
                             did_failover = true
                         }
                     }
@@ -2731,14 +2741,14 @@ priv fn run_peer_pool_and_wait(
     peer_listener: std.os.Fd,
     peer_ch: std.sync.Channel<std.os.Fd>,
     meta: std.sync.Mutex<LiveMeta>,
+    fast: FastMeta,
     c0: std.sync.Mutex<Vec<ColumnTable>>,
     c1: std.sync.Mutex<Vec<ColumnTable>>,
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>,
-    b0: std.sync.Mutex<Vec<ShardEngine>>,
-    b1: std.sync.Mutex<Vec<ShardEngine>>,
-    b2: std.sync.Mutex<Vec<ShardEngine>>,
-    b3: std.sync.Mutex<Vec<ShardEngine>>
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>
 )
     needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
 {
@@ -2752,7 +2762,7 @@ priv fn run_peer_pool_and_wait(
         }
         for _pw in 0..num_peer_workers {
             let pt = fork {
-                live_peer_worker(peer_ch, stop_flag, shutdown_ch, meta, c0, c1, c2, c3, b0, b1, b2, b3)
+                live_peer_worker(peer_ch, stop_flag, shutdown_ch, meta, fast, c0, c1, c2, c3, rmeta, ratm, rstripes)
             }
             std.Vec.push_linear(mut peer_workers, move pt)
         }
@@ -2786,14 +2796,14 @@ priv fn live_peer_worker(
     stop_flag: std.sync.Atomic<bool>,
     shutdown_ch: std.sync.Channel<u8>,
     meta: std.sync.Mutex<LiveMeta>,
+    fast: FastMeta,
     c0: std.sync.Mutex<Vec<ColumnTable>>,
     c1: std.sync.Mutex<Vec<ColumnTable>>,
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>,
-    b0: std.sync.Mutex<Vec<ShardEngine>>,
-    b1: std.sync.Mutex<Vec<ShardEngine>>,
-    b2: std.sync.Mutex<Vec<ShardEngine>>,
-    b3: std.sync.Mutex<Vec<ShardEngine>>
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>
 )
     needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
 {
@@ -2802,7 +2812,7 @@ priv fn live_peer_worker(
         let .Ok(pconn) = fd_res else { return }
         let req_res = try tcp_read_frame(pconn)
         if req_res is .Ok(req) {
-            let (resp, stop) = handle_live_peer_req(meta, c0, c1, c2, c3, b0, b1, b2, b3, req.view_of())
+            let (resp, stop) = handle_live_peer_req(meta, fast, c0, c1, c2, c3, rmeta, ratm, rstripes, req.view_of())
             let w_res = try tcp_write_frame(pconn, resp.view_of())
             if w_res is .Err(e) { let _ = e }
             if stop {
@@ -2817,7 +2827,7 @@ priv fn live_peer_worker(
 /// Runs a full LiveNode process:
 ///   - Group-Commit WAL actor
 ///   - `pg_workers` concurrent Postgres v3 client workers
-///   - 8 concurrent Peer TCP RPC workers (JoinCluster, PullWal, GetSnapshot, InstallShard, Raft, ExecSql)
+///   - 32 concurrent Peer TCP RPC workers (JoinCluster, PullWal, GetSnapshot, InstallShard, Raft, ExecSql)
 ///   - Background WAL & Columnar tailer + Raft heartbeat/failover ticker
 pub fn serve_live_node(
     pg_listener: std.os.Fd,
@@ -2827,17 +2837,15 @@ pub fn serve_live_node(
 )
     needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
 {
-    let LiveNode { meta, c0, c1, c2, c3, b0, b1, b2, b3 } = move node
+    let LiveNode { meta, fast, c0, c1, c2, c3, rmeta, ratm, rstripes } = move node
     defer {
         let _ = std.sync.Mutex.into_inner(move meta)
         let _ = std.sync.Mutex.into_inner(move c0)
         let _ = std.sync.Mutex.into_inner(move c1)
         let _ = std.sync.Mutex.into_inner(move c2)
         let _ = std.sync.Mutex.into_inner(move c3)
-        let _ = std.sync.Mutex.into_inner(move b0)
-        let _ = std.sync.Mutex.into_inner(move b1)
-        let _ = std.sync.Mutex.into_inner(move b2)
-        let _ = std.sync.Mutex.into_inner(move b3)
+        let _ = std.sync.Mutex.into_inner(move rmeta)
+        close_row_stripes(move rstripes)
     }
 
     let data_dir = meta.with { m => m.data_dir.clone() }
@@ -2881,7 +2889,7 @@ pub fn serve_live_node(
             }
 
             let tail_task = fork {
-                live_wal_tailer(stop_flag, meta, c0, c1, c2, c3, b0, b1, b2, b3)
+                live_wal_tailer(stop_flag, meta, fast, c0, c1, c2, c3, rmeta, ratm, rstripes)
             }
             defer {
                 stop_flag.store(true, std.sync.Ordering.Release)
@@ -2897,7 +2905,7 @@ pub fn serve_live_node(
             }
 
             let raft_task = fork {
-                live_raft_ticker(stop_flag, meta, b0, b1, b2, b3)
+                live_raft_ticker(stop_flag, meta, fast, rmeta, ratm)
             }
             defer {
                 stop_flag.store(true, std.sync.Ordering.Release)
@@ -2914,7 +2922,7 @@ pub fn serve_live_node(
             let num_workers = if pg_workers < 1 { 1u64 } else { pg_workers }
             for _w in 0..num_workers {
                 let t = fork {
-                    live_pg_worker(pg_ch, meta, c0, c1, c2, c3, b0, b1, b2, b3)
+                    live_pg_worker(pg_ch, meta, fast, c0, c1, c2, c3, rmeta, ratm, rstripes)
                 }
                 std.Vec.push_linear(mut workers, move t)
             }
@@ -2935,8 +2943,11 @@ pub fn serve_live_node(
                 peer_listener,
                 peer_ch,
                 meta,
+                fast,
                 c0, c1, c2, c3,
-                b0, b1, b2, b3,
+                rmeta,
+                ratm,
+                rstripes,
             )
         }
     }

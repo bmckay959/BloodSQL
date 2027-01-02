@@ -709,14 +709,14 @@ pub fn decompress_pipe_payload(raw: [u8], obj_key: str) -> Vec<u8> fails { DbErr
 /// Returns `(files_ingested, rows_ingested)`. When `respect_pause` is true, stops cleanly between files if paused.
 pub fn run_pipe_local(
     meta_lock: std.sync.Mutex<LiveMeta>,
+    fast: FastMeta,
     c0: std.sync.Mutex<Vec<ColumnTable>>,
     c1: std.sync.Mutex<Vec<ColumnTable>>,
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>,
-    b0: std.sync.Mutex<Vec<ShardEngine>>,
-    b1: std.sync.Mutex<Vec<ShardEngine>>,
-    b2: std.sync.Mutex<Vec<ShardEngine>>,
-    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
     spec: PipeSpec,
     respect_pause: bool
 ) -> (u64, u64)
@@ -899,7 +899,7 @@ pub fn run_pipe_local(
                             let route = cat.locate(k.view_of())?
                             let enc = encode_row_values(vs)
                             if route.primary == self_id {
-                                let _ = live_shard_put(b0, b1, b2, b3, route.id, k, enc)?
+                                let _ = live_shard_put(rmeta, ratm, rstripes, fast, route.id, k, enc)?
                             } else {
                                 if !(spec.shard_mode is .Auto) && (spec.verify_shard is .Strict) {
                                     fail DbError.MalformedSql {
@@ -1003,14 +1003,14 @@ pub fn run_pipe_local(
 /// 1-second background ticker across all active Pipes on this Primary node.
 pub fn tick_pipes_local(
     meta_lock: std.sync.Mutex<LiveMeta>,
+    fast: FastMeta,
     c0: std.sync.Mutex<Vec<ColumnTable>>,
     c1: std.sync.Mutex<Vec<ColumnTable>>,
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>,
-    b0: std.sync.Mutex<Vec<ShardEngine>>,
-    b1: std.sync.Mutex<Vec<ShardEngine>>,
-    b2: std.sync.Mutex<Vec<ShardEngine>>,
-    b3: std.sync.Mutex<Vec<ShardEngine>>
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>
 )
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
 {
@@ -1031,7 +1031,7 @@ pub fn tick_pipes_local(
         out
     }
     for i in 0..due.len() {
-        let _ = run_pipe_local(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, due[i], true)
+        let _ = run_pipe_local(meta_lock, fast, c0, c1, c2, c3, rmeta, ratm, rstripes, due[i], true)
     }
 }
 
