@@ -5,6 +5,9 @@ priv const HASHED_IN_MIN: u64 = 8
 /// The type untyped members of a comparison group take: the subject's, else the first known.
 priv fn group_context(b: Binder, ops: [Operand]) -> Option<bloodsql.value.SqlType> {
     for o in ops {
+        if !is_tentative(o) && operand_type(b, o) is .Some(t) { return .Some(t) }
+    }
+    for o in ops {
         if operand_type(b, o) is .Some(t) { return .Some(t) }
     }
     .None
@@ -13,11 +16,13 @@ priv fn group_context(b: Binder, ops: [Operand]) -> Option<bloodsql.value.SqlTyp
 /// Types a subject followed by the operands it is compared with.
 priv fn compare_group(mut b: Binder, move ops: Vec<Operand>) -> Vec<Node> fails { Error } {
     let ctx = group_context(b, ops)
+    let unsure = all_tentative(b, ops)
+    if ctx.is_some() { widen_all(mut b, ops) } else { link_all(mut b, ops) }
     let out: Vec<Node> = Vec.with_capacity(ops.len())
     for o in move ops {
         let n = match ctx {
             .Some(t) => {
-                if operand_type(b, o) is .Some(known) { adopt(mut b, move o, known)? } else { adopt_operand(mut b, move o, t)? }
+                if operand_type(b, o) is .Some(known) { adopt(mut b, move o, known)? } else { adopt_beside(mut b, move o, t, unsure)? }
             },
             .None => adopt_default(mut b, move o, .Text)?,
         }

@@ -151,11 +151,9 @@ priv fn eval_node(n: Node, row: [bloodsql.value.Value], params: [bloodsql.value.
                 },
                 .Some(o) => {
                     let subject = eval_node(o, row, params, sem)?
-                    if !subject.is_null() {
-                        for br in branches {
-                            let c = eval_node(br.cond, row, params, sem)?
-                            if core_compare(subject, .Eq, c, sem)?.is_true() { return eval_node(br.then, row, params, sem)? }
-                        }
+                    for br in branches {
+                        let c = eval_node(br.cond, row, params, sem)?
+                        if core_compare(subject, .Eq, c, sem)?.is_true() { return eval_node(br.then, row, params, sem)? }
                     }
                 },
             }

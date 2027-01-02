@@ -1,7 +1,5 @@
 namespace bloodsql.expr
 
-priv const MAX_INFERENCE_PASSES: u64 = 8
-
 priv fn bind_root(ast: Ast, columns: [bloodsql.value.Column], sem: bloodsql.value.Semantics, opts: Options) -> Expr fails { Error } {
     let count = std.num.max(max_param(ast), opts.params.len())
     let params: Vec<Option<bloodsql.value.SqlType>> = Vec.filled(count, .None)
@@ -15,17 +13,21 @@ priv fn bind_root(ast: Ast, columns: [bloodsql.value.Column], sem: bloodsql.valu
         settle: count == 0,
     }
     // A parameter may get its type from a later use, so infer until nothing new is learned.
-    let pass: u64 = 0
-    while !b.settle && pass < MAX_INFERENCE_PASSES {
+    // Each further pass resolves or widens some parameter, so this ends.
+    while !b.settle {
         let before = b.params.clone()
         b.guessed = false
+        b.guesses = 0
         let attempt = try bind_target(mut b, ast)
+        spread_links(mut b)
         if !b.guessed {
             if move attempt is .Ok(root) { return finish(b, move root, b.params.clone()) }
             break
         }
-        if b.params == before { break }
-        pass += 1
+        if b.params == before {
+            if b.trust_guesses || b.guesses == 0 { break }
+            b.trust_guesses = true
+        }
     }
     b.settle = true
     let inferred = b.params.clone()
@@ -44,6 +46,7 @@ priv fn bind_target(mut b: Binder, ast: Ast) -> Node fails { Error } {
         .Any => adopt_default(mut b, move o, .Text)?,
         .Predicate => require_bool(mut b, move o)?,
         .Assign(ty) => {
+            pin_param(mut b, o, ty)
             let n = adopt(mut b, move o, ty)?
             // Parameters pass through unchecked, so enforce the column's range here.
             if n.op is .Param(_) && (ty is .Int(_) | .Float(_) | .Decimal(_)) { return node(ty, .Assign(n)) }
@@ -80,7 +83,16 @@ priv fn bind_bool(mut b: Binder, ast: Ast) -> Node fails { Error } {
 priv fn bind_bools(mut b: Binder, items: [Ast]) -> Vec<Node> fails { Error } {
     let out: Vec<Node> = Vec.with_capacity(items.len())
     for item in items {
-        let n = bind_bool(mut b, item)?
+        if b.settle {
+            let n = bind_bool(mut b, item)?
+            out.push(n)
+            continue
+        }
+        // A guess can fail here; keep looking for context in the remaining conditions.
+        let before = b.guesses
+        let n = bind_bool(mut b, item) catch {
+            e => if b.guesses > before { bool_node(.Const(.Null)) } else { fail e },
+        }
         out.push(n)
     }
     out
@@ -93,6 +105,7 @@ priv fn bind_pair(mut b: Binder, left: Ast, right: Ast) -> (Node, Node) fails { 
 }
 
 priv fn bind_operand(mut b: Binder, ast: Ast) -> Operand fails { Error } {
+    let before = b.guesses
     let n: Node = match ast {
         .Null => return .Null,
         .Str(s) => return .Quoted(s.clone()),
@@ -153,6 +166,10 @@ priv fn bind_operand(mut b: Binder, ast: Ast) -> Operand fails { Error } {
                 bind_call(mut b, name, args)?
             }
         },
+    }
+    if b.guesses > before && !b.trust_guesses && !(n.ty is .Bool) {
+        n.tentative = true
+        return .Typed(n)
     }
     .Typed(fold_const(b, move n))
 }

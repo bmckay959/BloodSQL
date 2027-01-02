@@ -4,6 +4,8 @@ namespace bloodsql.expr
 priv struct Node {
     ty: bloodsql.value.SqlType,
     op: Op,
+    /// During inference, whether `ty` rests on a guess about an unresolved parameter.
+    tentative: bool = false,
 }
 
 priv struct Branch {

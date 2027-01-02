@@ -7,8 +7,16 @@ priv struct Binder {
     opts: Options,
     /// Known or inferred parameter types, by zero-based index.
     params: Vec<Option<bloodsql.value.SqlType>>,
-    /// Whether some parameter lacked context in this pass.
+    /// Parameters typed by an explicit cast or assignment, which inference does not widen.
+    pinned: Set<u64> = Set.new(),
+    /// Pairs of unresolved parameters that share a type.
+    links: Vec<(u64, u64)> = [],
+    /// Whether some parameter lacked context or changed type in this pass.
     guessed: bool = false,
+    /// Guesses made so far in this pass.
+    guesses: u64 = 0,
+    /// Whether tentative types may decide parameter types.
+    trust_guesses: bool = false,
     /// Whether this pass may fall back to default types.
     settle: bool = false,
 }
@@ -89,10 +97,7 @@ priv fn adopt_operand(mut b: Binder, move o: Operand, ty: bloodsql.value.SqlType
 
 /// Gives an untyped operand a fallback type when context offers none.
 priv fn adopt_default(mut b: Binder, move o: Operand, ty: bloodsql.value.SqlType) -> Node fails { Error } {
-    if !b.settle && o is .Param(i) && b.params[i].is_none() {
-        b.guessed = true
-        return node(ty, .Param(i))
-    }
+    if !b.settle && o is .Param(i) && b.params[i].is_none() { return guess(mut b, node(ty, .Param(i))) }
     adopt(mut b, move o, ty)?
 }
 
@@ -110,7 +115,11 @@ priv fn convert_to(b: Binder, move n: Node, ty: bloodsql.value.SqlType) -> Node 
     if !bloodsql.value.can_assign(n.ty, ty, b.sem) {
         fail .Value(.CannotCast { from: n.ty.kind(), to: ty.kind() })
     }
-    if n.op is .Const(v) { return const_node(ty, core_assign(v, ty, b.sem)?) }
+    if n.op is .Const(v) {
+        // A failing conversion waits for evaluation, which may never reach it.
+        let folded: Option<bloodsql.value.Value> = try core_assign(v, ty, b.sem)
+        if move folded is .Some(c) { return const_node(ty, move c) }
+    }
     node(ty, .Assign(n))
 }
 
@@ -144,21 +153,24 @@ priv fn compare_pair(mut b: Binder, move l: Operand, move r: Operand) -> (Node, 
     match (operand_type(b, l), operand_type(b, r)) {
         (.Some(x), .Some(y)) => {
             check_comparable(b, x, y)?
+            if !is_tentative(r) { widen_param(mut b, l, y) }
+            if !is_tentative(l) { widen_param(mut b, r, x) }
             let ln = adopt(mut b, move l, x)?
             let rn = adopt(mut b, move r, y)?
             (ln, rn)
         },
         (.Some(x), .None) => {
             let ln = adopt(mut b, move l, x)?
-            let rn = adopt_operand(mut b, move r, x)?
+            let rn = adopt_beside(mut b, move r, x, ln.tentative)?
             (ln, rn)
         },
         (.None, .Some(y)) => {
-            let ln = adopt_operand(mut b, move l, y)?
+            let ln = adopt_beside(mut b, move l, y, is_tentative(r))?
             let rn = adopt(mut b, move r, y)?
             (ln, rn)
         },
         (.None, .None) => {
+            link_params(mut b, l, r)
             let ln = adopt_default(mut b, move l, .Text)?
             let rn = adopt_default(mut b, move r, .Text)?
             (ln, rn)
@@ -191,6 +203,8 @@ priv fn unify(b: Binder, x: bloodsql.value.SqlType, y: bloodsql.value.SqlType) -
 /// Converts every operand to one shared type, as `CASE` and `COALESCE` need.
 priv fn unify_all(mut b: Binder, move ops: Vec<Operand>) -> (bloodsql.value.SqlType, Vec<Node>) fails { Error } {
     let shared = shared_type(b, ops)?
+    let unsure = all_tentative(b, ops)
+    if shared.is_some() { widen_all(mut b, ops) } else { link_all(mut b, ops) }
     let ty = shared ?? .Text
     if shared.is_some() {
         let open = for o in ops {
@@ -202,7 +216,7 @@ priv fn unify_all(mut b: Binder, move ops: Vec<Operand>) -> (bloodsql.value.SqlT
     }
     let out: Vec<Node> = Vec.with_capacity(ops.len())
     for o in move ops {
-        let n = if shared.is_some() { adopt(mut b, move o, ty)? } else { adopt_default(mut b, move o, ty)? }
+        let n = if shared.is_some() && !unsure { adopt(mut b, move o, ty)? } else { adopt_default(mut b, move o, ty)? }
         out.push(convert_to(b, move n, ty)?)
     }
     (ty, out)

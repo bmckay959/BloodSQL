@@ -58,5 +58,6 @@ test "CASE" {
         ("CASE WHEN active THEN '4' ELSE qty END", "4"),
     ]) == ""
     assert err("CASE WHEN active THEN 1 ELSE name END") == Option.Some(incompatible(.Int, .Text))
+    assert err("CASE missing WHEN id / 0 THEN 1 END") == Option.Some(Error.Value(.DivByZero))
     assert err("CASE WHEN id THEN 1 END") == Option.Some(mismatch(.Bool, .Int))
 }

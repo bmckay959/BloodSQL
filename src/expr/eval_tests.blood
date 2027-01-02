@@ -145,3 +145,12 @@ test "loose coercion converts text" {
         assert "${bind(text, cols, loose())?.eval(r, [])?}" == want
     }
 }
+
+test "failing constant conversions wait for evaluation" {
+    assert check_all([
+        ("CASE WHEN active THEN 1 ELSE 100000::smallint END", "1"),
+        ("COALESCE(id, 100000::smallint)", "7"),
+    ]) == ""
+    assert err("100000::smallint") == Option.Some(overflow(.Int))
+    assert ev_with("CASE WHEN active THEN 1 ELSE COALESCE(id, 'x'::text) END", loose())? == "1"
+}
