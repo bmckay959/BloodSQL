@@ -488,7 +488,7 @@ pub fn load_schemas_file(data_dir: str) -> Vec<TableSchema>
     let br = std.bytes.Reader.new(body)
     match try decode_schemas_from(mut br) {
         .Ok(schemas) => schemas,
-        .Err(e) => fail .Io { msg: "cannot read $path ($e). Data written by an older BloodSQL is not supported; start with an empty data directory" },
+        .Err(e) => fail .Io { msg: "cannot read $path: $e" },
     }
 }
 
