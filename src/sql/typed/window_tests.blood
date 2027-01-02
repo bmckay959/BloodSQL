@@ -103,3 +103,14 @@ test "typed windows on row and columnar tables" {
         }
     }
 }
+
+test "generated window columns never shadow real ones" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Disabled } {
+        let db = BloodSql.single_node("win_names", "127.0.0.1:7997", 1000)?
+        agg_seed(mut db, "r", "")?
+        let cte = "WITH q AS (SELECT id AS \"__window 0\" FROM r WHERE id < 3)"
+        assert typed_rows(mut db, "$cte SELECT COUNT(*) OVER (), \"__window 0\" FROM q ORDER BY 2")? == ["2|1", "2|2"]
+        assert typed_rows(mut db, "$cte SELECT COUNT(*) OVER (), \"__window 0\", SUM(\"__window 0\") OVER () FROM q GROUP BY \"__window 0\" ORDER BY 2")? == ["2|1|3", "2|2|3"]
+        assert agg_fails(mut db, "SELECT RANK() OVER () FROM r ORDER BY RANK() OVER () DESC junk").contains("syntax error")
+    }
+}

@@ -206,13 +206,32 @@ priv fn run_windows(st: WindowStage, mut rows: Vec<value.Row>) fails { DbError }
     lift_agg(try agg.append_windows(st.windows, st.names, mut rows, mut cols, sql_semantics()))?
 }
 
-priv const WINDOW_PREFIX: str = "__window "
+/// A prefix for generated window columns that no input column or expression in the query uses.
+priv fn window_prefix(cols: [value.Column], texts: [str], order_by: [expr.OrderTerm]) -> str {
+    let prefix = "__window "
+    while true {
+        let taken = for c in cols {
+            if c.name.contains(prefix) { break true }
+        } else {
+            for t in texts {
+                if t.contains(prefix) { break true }
+            } else {
+                for t in order_by {
+                    if t.expr.contains(prefix) { break true }
+                } else { false }
+            }
+        }
+        if !taken { return prefix }
+        prefix = "_$prefix"
+    }
+    prefix
+}
 
-priv fn window_name(i: u64) -> str { "$WINDOW_PREFIX$i" }
+priv fn window_name(prefix: str, i: u64) -> str { "$prefix$i" }
 
 /// Splits the alias off a select item that holds window calls.
-priv fn split_window_item(raw: str, first: u64) -> (expr.Item, expr.WindowSplit) fails { DbError } {
-    let split = lift_expr(try expr.split_windows(raw, WINDOW_PREFIX, first))?
+priv fn split_window_item(raw: str, prefix: str, first: u64) -> (expr.Item, expr.WindowSplit) fails { DbError } {
+    let split = lift_expr(try expr.split_windows(raw, prefix, first))?
     let item = lift_expr(try expr.parse_item(split.text))?
     (item, split)
 }

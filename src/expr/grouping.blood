@@ -79,7 +79,8 @@ priv fn arg_target(name: str, arg: Ast) -> Target {
     }
 }
 
-/// The zero-based position a bare integer `GROUP BY` or `ORDER BY` term names.
+/// The zero-based position a bare integer `GROUP BY` or `ORDER BY` term names. As in SQL, a
+/// negative integer is an invalid position.
 pub fn output_ordinal(text: str, width: u64, clause: str) -> Option<u64> fails { Error } {
     let ast = parse_ast(text)?
     let .Num(digits) = ast else { return .None }
@@ -193,6 +194,9 @@ pub fn Grouping.bind_early(g: Grouping, handle: u64, results: [bloodsql.value.Sq
     copy.seal(results)?
     copy.bind(handle, target)?
 }
+
+/// Whether two collected expressions compute the same thing.
+pub fn Grouping.same(g: Grouping, a: u64, b: u64) -> bool { g.pending[a] == g.pending[b] }
 
 /// Binds a collected expression over grouped rows.
 pub fn Grouping.bind(g: Grouping, handle: u64, target: Target = .Any) -> Expr fails { Error } {

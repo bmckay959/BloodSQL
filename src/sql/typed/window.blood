@@ -13,7 +13,7 @@ pub fn has_any_window_proj(proj: [str]) -> bool {
     false
 }
 
-priv fn add_row_windows(mut st: WindowStage, calls: [expr.WindowCall], cols: [value.Column]) fails { DbError } {
+priv fn add_row_windows(mut st: WindowStage, calls: [expr.WindowCall], cols: [value.Column], prefix: str) fails { DbError } {
     for call in calls {
         let operands = window_operands(call)?
         let bound: Vec<expr.Expr> = []
@@ -21,7 +21,7 @@ priv fn add_row_windows(mut st: WindowStage, calls: [expr.WindowCall], cols: [va
             let target = window_operand_target(call, operands, bound)
             bound.push(if target is .Any { bind_col_or_expr(o, cols)? } else { bind_sql(o, cols, target)? })
         }
-        let name = window_name(st.windows.len())
+        let name = window_name(prefix, st.windows.len())
         add_window(mut st, call, bound, name)?
     }
 }
@@ -38,10 +38,11 @@ priv fn select_with_windows(
     let st = WindowStage { cols: cols.to_vec() }
     let parsed: Vec<Option<expr.Item>> = []
     let labels: Vec<str> = []
+    let prefix = window_prefix(cols, proj, order_by)
     for raw in proj {
         if has_window_over(raw) {
-            let (item, split) = split_window_item(raw, st.windows.len())?
-            add_row_windows(mut st, split.calls, cols)?
+            let (item, split) = split_window_item(raw, prefix, st.windows.len())?
+            add_row_windows(mut st, split.calls, cols, prefix)?
             labels.push(item.alias.clone() ?? written_expr(raw, item, split))
             parsed.push(.Some(item))
         } else {
@@ -52,8 +53,8 @@ priv fn select_with_windows(
     let terms: Vec<expr.OrderTerm> = []
     for t in order_by {
         if has_window_over(t.expr) {
-            let split = lift_expr(try expr.split_windows(t.expr, WINDOW_PREFIX, st.windows.len()))?
-            add_row_windows(mut st, split.calls, cols)?
+            let split = lift_expr(try expr.split_windows(t.expr, prefix, st.windows.len()))?
+            add_row_windows(mut st, split.calls, cols, prefix)?
             terms.push(expr.OrderTerm { expr: split.text, order: t.order })
         } else {
             terms.push(t.clone())

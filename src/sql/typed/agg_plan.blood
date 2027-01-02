@@ -27,25 +27,25 @@ priv struct PendingWindow {
 priv enum OrderSource { Output(u64), Handle(u64) }
 
 /// Replaces window calls in `text` and collects their operands.
-priv fn collect_windows(mut g: expr.Grouping, mut pending: Vec<PendingWindow>, text: str) -> str fails { DbError } {
+priv fn collect_windows(mut g: expr.Grouping, mut pending: Vec<PendingWindow>, prefix: str, text: str) -> str fails { DbError } {
     if !has_window_over(text) { return own_text(text) }
-    let split = lift_expr(try expr.split_windows(text, WINDOW_PREFIX, pending.len()))?
+    let split = lift_expr(try expr.split_windows(text, prefix, pending.len()))?
     for call in move split.calls {
         let operands = window_operands(call)?
         let handles: Vec<u64> = []
         for o in operands { handles.push(lift_expr(try g.collect(o))?) }
-        g.add_later(window_name(pending.len()))
+        g.add_later(window_name(prefix, pending.len()))
         pending.push(PendingWindow { call, operands, handles })
     }
     split.text
 }
 
-priv fn parse_agg_item(raw: str, cols: [value.Column], first_window: u64) -> AggItem fails { DbError } {
+priv fn parse_agg_item(raw: str, cols: [value.Column], prefix: str, first_window: u64) -> AggItem fails { DbError } {
     if plain_col_index(cols, raw).is_some() {
         return AggItem { text: quote_ident(raw), alias: .None, label: own_text(raw) }
     }
     if has_window_over(raw) {
-        let (item, split) = split_window_item(raw, first_window)?
+        let (item, split) = split_window_item(raw, prefix, first_window)?
         let label = item.alias.clone() ?? written_expr(raw, item, split)
         return AggItem { text: item.expr, alias: item.alias, label }
     }
@@ -81,10 +81,11 @@ priv fn plan_aggregate(name: str, cols: [value.Column], q: AggQuery, unique: Opt
     }
     let windowed: Vec<bool> = []
     let windows_seen: u64 = 0
+    let prefix = window_prefix(cols, q.items, q.order_by)
     for raw in q.items {
-        let item = parse_agg_item(raw, cols, windows_seen)?
+        let item = parse_agg_item(raw, cols, prefix, windows_seen)?
         let has = has_window_over(raw)
-        if has { windows_seen += lift_expr(try expr.split_windows(raw, WINDOW_PREFIX))?.calls.len() }
+        if has { windows_seen += lift_expr(try expr.split_windows(raw, prefix))?.calls.len() }
         windowed.push(has)
         items.push(item)
     }
@@ -111,7 +112,7 @@ priv fn plan_aggregate(name: str, cols: [value.Column], q: AggQuery, unique: Opt
         }
     }
     for i in 0..q.items.len() {
-        if windowed[i] { let _ = collect_windows(mut g, mut pending, q.items[i])? }
+        if windowed[i] { let _ = collect_windows(mut g, mut pending, prefix, q.items[i])? }
     }
 
     for i in 0..items.len() { items[i].handle = lift_expr(try g.collect(items[i].text))? }
@@ -126,15 +127,15 @@ priv fn plan_aggregate(name: str, cols: [value.Column], q: AggQuery, unique: Opt
             order.push(.Output(i))
             continue
         }
+        let text = collect_windows(mut g, mut pending, prefix, agg_text(t.expr, cols))?
+        let h = lift_expr(try g.collect(text, aliases))?
         let same: Option<u64> = for i in 0..items.len() {
-            if items[i].label == t.expr && !expr.is_column_ref(t.expr) { break .Some(i) }
+            if g.same(items[i].handle, h) { break .Some(i) }
         } else { .None }
-        if same is .Some(i) {
-            order.push(.Output(i))
-            continue
-        }
-        let text = collect_windows(mut g, mut pending, agg_text(t.expr, cols))?
-        order.push(.Handle(lift_expr(try g.collect(text, aliases))?))
+        order.push(match same {
+            .Some(i) => .Output(i),
+            .None => .Handle(h),
+        })
     }
 
     let p = AggPlan { table: own_text(name), inputs: cols.to_vec(), distinct: q.distinct, offset: q.offset, limit: q.limit }
@@ -167,7 +168,7 @@ priv fn plan_aggregate(name: str, cols: [value.Column], q: AggQuery, unique: Opt
             let target = window_operand_target(w.call, w.operands, bound)
             bound.push(lift_expr(try g.bind_early(h, results, target))?)
         }
-        let wname = window_name(p.windows.windows.len())
+        let wname = window_name(prefix, p.windows.windows.len())
         add_window(mut p.windows, w.call, bound, wname)?
     }
     let scope = window_scope(p.windows)?
@@ -189,30 +190,16 @@ priv fn plan_aggregate(name: str, cols: [value.Column], q: AggQuery, unique: Opt
     if having is .Some(h) { p.having = .Some(lift_expr(try g.bind(h, .Predicate))?) }
     for i in 0..order.len() {
         let dir = q.order_by[i].order
-        let at: Option<u64> = .None
-        let key = match order[i] {
-            .Output(o) => {
-                at = .Some(o)
-                p.items[o].source.clone()
-            },
-            .Handle(h) => lift_expr(try g.bind(h))?,
-        }
         if q.distinct {
-            if at.is_none() {
-                let text = agg_text(q.order_by[i].expr, cols)
-                for o in 0..p.items.len() {
-                    let c = key.column_index()
-                    if p.items[o].text == text || (c.is_some() && p.items[o].source.column_index() == c) {
-                        at = .Some(o)
-                        break
-                    }
-                }
-            }
-            let .Some(o) = at else {
+            let .Output(o) = order[i] else {
                 fail .MalformedSql { msg: "for SELECT DISTINCT, ORDER BY expressions must appear in select list" }
             }
             p.distinct_order.push(expr.SortKey { column: o, order: dir })
         } else {
+            let key = match order[i] {
+                .Output(o) => p.items[o].source.clone(),
+                .Handle(h) => lift_expr(try g.bind(h))?,
+            }
             p.order_by.push(expr.SortExpr { expr: key, order: dir })
         }
     }

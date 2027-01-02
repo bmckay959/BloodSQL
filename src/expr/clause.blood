@@ -77,12 +77,7 @@ pub struct OrderTerm {
 
 /// Parses `<expr> [ASC | DESC] [NULLS FIRST | LAST]`.
 pub fn parse_order_term(text: str) -> OrderTerm fails { Error } {
-    if has_window(text) {
-        let masked = mask_windows(text)?
-        let p = Parser { toks: tokenize(masked)? }
-        return p_order_term(mut p, text)?
-    }
-    let p = Parser { toks: tokenize(text)? }
+    let p = Parser { toks: if has_window(text) { tokenize(mask_windows(text)?)? } else { tokenize(text)? } }
     let term = p_order_term(mut p, text)?
     p_end(p)?
     term
