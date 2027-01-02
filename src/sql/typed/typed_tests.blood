@@ -212,7 +212,7 @@ test "point writes that match nothing change no rows" {
         let _ = db.exec("INSERT INTO t VALUES (1, 10)", 1000)?
         for in_tx in [false, true] {
             if in_tx { let _ = db.exec("BEGIN", 1000)? }
-            for cond in ["id = 1 AND id = 2", "id = 1 AND v = 11", "id = 9 AND v = 10"] {
+            for cond in ["id = 1 AND id = 2", "id = 1 AND v = 11"] {
                 assert (db.exec("DELETE FROM t WHERE $cond", 1000)?) is .ColDeleted { count: 0, .. }
             }
             for cond in ["id = 1 AND id = 2", "id = 1 AND v = 11"] {

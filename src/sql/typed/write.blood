@@ -24,10 +24,9 @@ pub fn delete_needs_row(sc: TableSchema, filter: RowFilter) -> bool {
     !sc.indexes.is_empty() || filter.has_residual(sc)
 }
 
-/// The row a point `DELETE` removes, or `.None` when it is absent or fails the condition.
-pub fn decode_deleted_row(sc: TableSchema, filter: RowFilter, raw: Option<Vec<u8>>) -> Option<value.Row> fails { DbError } {
-    let .Some(bytes) = raw else { return .None }
-    let row = decode_stored_row(sc, bytes.view_of())?
+/// The row a point `DELETE` removes, or `.None` when it fails the condition.
+pub fn decode_deleted_row(sc: TableSchema, filter: RowFilter, raw: [u8]) -> Option<value.Row> fails { DbError } {
+    let row = decode_stored_row(sc, raw)?
     if filter.matches(row.values)? { .Some(row) } else { .None }
 }
 

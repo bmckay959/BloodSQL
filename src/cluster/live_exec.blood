@@ -1938,15 +1938,15 @@ pub fn exec_sql_live_cached(
                             .None
                         }
                     }
-                    if decode_deleted_row(schema, filter, prev)?.is_none() { return QueryResult.ColDeleted { count: 0 } }
+                    if prev is .Some(raw) && decode_deleted_row(schema, filter, raw.view_of())?.is_none() { return QueryResult.ColDeleted { count: 0 } }
                 }
                 tx.stage_write(TxWrite { table: schema.name, key: key, val: [], is_delete: true })
                 return QueryResult.Deleted { shard: route.id, primary: route.primary, lsn: Lsn { raw: 0 } }
             }
             if route.primary == self_id && !(self_role is .ReadOnly) {
                 if delete_needs_row(schema, filter) {
-                    let .Some(existing) = decode_deleted_row(schema, filter, live_shard_get(rmeta, rstripes, route.id, key.view_of())?)? else { return QueryResult.ColDeleted { count: 0 } }
-                        {
+                    if live_shard_get(rmeta, rstripes, route.id, key.view_of())? is .Some(raw) {
+                        let .Some(existing) = decode_deleted_row(schema, filter, raw.view_of())? else { return QueryResult.ColDeleted { count: 0 } }
                         for ii in 0..schema.indexes.len() {
                             if encode_idx_key_opt(schema, schema.indexes[ii], existing) is .Some(old_ik) {
                                 let oroute = cat.locate(old_ik.view_of())?

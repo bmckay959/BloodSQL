@@ -667,8 +667,8 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                         .Some(ov) => ov
                         .None => db.cluster.get_at_snapshot(key.view_of(), db.tx.snapshot_lsns)?.value
                     }
-                    let .Some(existing) = decode_deleted_row(schema, filter, prev_opt)? else { return QueryResult.ColDeleted { count: 0 } }
-                        {
+                    if prev_opt is .Some(raw) {
+                        let .Some(existing) = decode_deleted_row(schema, filter, raw.view_of())? else { return QueryResult.ColDeleted { count: 0 } }
                         for ii in 0..schema.indexes.len() {
                             if encode_idx_key_opt(schema, schema.indexes[ii], existing) is .Some(old_ik) {
                                 db.tx.stage_write(TxWrite { table: schema.name.clone(), key: old_ik, val: [], is_delete: true })
@@ -681,8 +681,8 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
             }
             if delete_needs_row(schema, filter) {
                 let cur = db.cluster.get(key.view_of(), ReadMode.Strong, now_ms)?
-                let .Some(existing) = decode_deleted_row(schema, filter, cur.value)? else { return QueryResult.ColDeleted { count: 0 } }
-                    {
+                if cur.value is .Some(raw) {
+                    let .Some(existing) = decode_deleted_row(schema, filter, raw.view_of())? else { return QueryResult.ColDeleted { count: 0 } }
                     for ii in 0..schema.indexes.len() {
                         if encode_idx_key_opt(schema, schema.indexes[ii], existing) is .Some(old_ik) {
                             let dr = db.cluster.delete(old_ik, now_ms)?
