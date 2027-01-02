@@ -1,0 +1,27 @@
+namespace bloodsql.value
+
+/// A calendar date from 0001-01-01 to 9999-12-31, held as days since 1970-01-01.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Date {
+    priv days: i32,
+}
+
+pub const Date.MIN: Date = Date { days: -719162 }
+pub const Date.MAX: Date = Date { days: 2932896 }
+pub const Date.EPOCH: Date = Date { days: 0 }
+
+pub fn Date.from_days(days: i64) -> Date fails { Error } {
+    if days < -719162 || days > 2932896 { fail .Overflow { kind: .Date } }
+    Date { days: days.to_i32() }
+}
+
+pub fn Date.from_ymd(_year: i64, _month: i64, _day: i64) -> Date fails { Error } { fail .DivByZero }
+pub fn Date.days(d: Date) -> i32 { d.days }
+pub fn Date.to_civil(d: Date) -> std.time.Date { std.time.civil_from_days(d.days.to_i64()) }
+pub fn Date.add_days(_d: Date, _n: i64) -> Date fails { Error } { fail .DivByZero }
+/// Clamps to the last day of the target month.
+pub fn Date.add_months(_d: Date, _n: i64) -> Date fails { Error } { fail .DivByZero }
+/// Accepts `YYYY-MM-DD`.
+pub fn Date.parse(_text: str) -> Date fails { Error } { fail .DivByZero }
+pub fn Date.format_into(_d: Date, mut _out: str) {}
+pub fn Date.to_timestamp(d: Date) -> Timestamp { Timestamp { micros: d.days.to_i64() * MICROS_PER_DAY } }

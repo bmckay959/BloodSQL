@@ -1,0 +1,16 @@
+namespace bloodsql.value
+
+/// Canonical text that `Value.parse` reads back as the same value. `.None` for NULL.
+/// Decimals keep their scale, so `1.0` and `1.00` format differently; use `Value.key_text` for keys.
+pub fn Value.to_text(_v: Value) -> Option<str> { .None }
+
+/// Appends canonical text. Returns false and appends nothing for NULL.
+pub fn Value.format_into(_v: Value, mut _out: str) -> bool { false }
+
+/// Text that is identical for any two values equal under `==`. `.None` for NULL.
+pub fn Value.key_text(_v: Value) -> Option<str> { .None }
+
+/// Canonical text, or `NULL`. For diagnostics.
+impl std.Show for Value {
+    fn show(_v: Self, mut _s: str) {}
+}

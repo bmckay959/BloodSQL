@@ -1,0 +1,30 @@
+namespace bloodsql.value
+
+pub const MICROS_PER_SECOND: i64 = 1000000
+pub const MICROS_PER_DAY: i64 = 86400000000
+
+/// Wall-clock date and time from year 1 to 9999, held as microseconds since 1970-01-01 00:00:00.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Timestamp {
+    priv micros: i64,
+}
+
+pub const Timestamp.MIN: Timestamp = Timestamp { micros: -62135596800000000 }
+pub const Timestamp.MAX: Timestamp = Timestamp { micros: 253402300799999999 }
+
+pub fn Timestamp.from_micros(micros: i64) -> Timestamp fails { Error } {
+    if micros < Timestamp.MIN.micros || micros > Timestamp.MAX.micros { fail .Overflow { kind: .Timestamp } }
+    Timestamp { micros }
+}
+
+pub fn Timestamp.micros(t: Timestamp) -> i64 { t.micros }
+pub fn Timestamp.date(t: Timestamp) -> Date { Date { days: t.micros.div_floor(MICROS_PER_DAY).to_i32() } }
+/// Microseconds since midnight.
+pub fn Timestamp.time_of_day(t: Timestamp) -> i64 { t.micros.rem_floor(MICROS_PER_DAY) }
+pub fn Timestamp.add_micros(_t: Timestamp, _n: i64) -> Timestamp fails { Error } { fail .DivByZero }
+/// Accepts `YYYY-MM-DD` with optional ` HH:MM[:SS[.ffffff]]` or a `T` separator.
+pub fn Timestamp.parse(_text: str, _offsets: OffsetPolicy = .Ignore) -> Timestamp fails { Error } { fail .DivByZero }
+/// `YYYY-MM-DD HH:MM:SS[.ffffff]` with trailing fractional zeros trimmed.
+pub fn Timestamp.format_into(_t: Timestamp, mut _out: str) {}
+/// Reads the wall-clock fields as UTC.
+pub fn Timestamp.to_instant(t: Timestamp) -> Instant { Instant { micros: t.micros } }

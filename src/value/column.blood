@@ -1,0 +1,18 @@
+namespace bloodsql.value
+
+@derive(Eq, Hash, Show)
+pub struct Column {
+    pub name: str,
+    pub ty: SqlType,
+    pub nullable: bool = true,
+}
+
+/// Checks nullability, then applies `Value.assign` for this column's type.
+pub fn Column.assign(_c: Column, _v: Value, _sem: Semantics = Semantics {}) -> Value fails { Error } {
+    fail .DivByZero
+}
+
+/// Parses non-NULL input text for this column's type.
+pub fn Column.parse(_c: Column, _text: str, _sem: Semantics = Semantics {}) -> Value fails { Error } {
+    fail .DivByZero
+}

@@ -1,0 +1,24 @@
+namespace bloodsql.value
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FloatWidth { F32, F64 }
+
+pub fn FloatWidth.bits(w: FloatWidth) -> u8 {
+    match w { .F32 => 32, .F64 => 64 }
+}
+
+pub fn FloatWidth.from_bits(bits: u8) -> Option<FloatWidth> {
+    match bits { 32 => .Some(.F32), 64 => .Some(.F64), _ => .None }
+}
+
+/// Accepts decimal and exponent forms, `inf`, `infinity`, and `nan`. Finite text out of range fails `Overflow`.
+pub fn parse_float(_text: str, _width: FloatWidth) -> f64 fails { Error } { fail .DivByZero }
+
+/// Rounds `x` to `width`. Fails `Overflow` when a finite value no longer fits.
+pub fn check_float(_x: f64, _width: FloatWidth) -> f64 fails { Error } { fail .DivByZero }
+
+/// Shortest round-tripping text for `width`. `-0` prints as `0`.
+pub fn format_float_into(_x: f64, _width: FloatWidth, mut _out: str) {}
+
+/// Total order: `-0.0 == 0.0`, NaN equals NaN and sorts last.
+pub fn cmp_float(_a: f64, _b: f64) -> Ordering { .Equal }

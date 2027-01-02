@@ -1,0 +1,21 @@
+namespace bloodsql.value
+
+/// Every failure the value core raises. Dialect layers map these to client error codes.
+@derive(Eq, Show)
+pub enum Error {
+    /// Text that is not valid input for `kind`. `input` is truncated to a bounded length.
+    InvalidInput { kind: Kind, input: str },
+    /// Type parameters outside the supported range, such as `decimal(40, 2)`.
+    InvalidType { message: str },
+    /// An operand of the wrong kind.
+    TypeMismatch { expected: Kind, got: Kind },
+    /// No defined conversion between the two kinds.
+    CannotCast { from: Kind, to: Kind },
+    /// Two kinds that cannot be compared or combined.
+    Incompatible { left: Kind, right: Kind },
+    /// A result or input outside the range of `kind`.
+    Overflow { kind: Kind },
+    DivByZero,
+    /// NULL written to a `NOT NULL` column.
+    NotNull { column: str },
+}

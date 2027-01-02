@@ -1,0 +1,17 @@
+namespace bloodsql.value
+
+/// Explicit conversion, as in `CAST(v AS to)`. NULL stays NULL.
+pub fn Value.cast(_v: Value, _to: SqlType, _sem: Semantics = Semantics {}) -> Value fails { Error } {
+    fail .DivByZero
+}
+
+/// Implicit conversion when storing `v` in a column of type `to`. NULL stays NULL.
+pub fn Value.assign(_v: Value, _to: SqlType, _sem: Semantics = Semantics {}) -> Value fails { Error } {
+    fail .DivByZero
+}
+
+/// Whether `Value.cast` supports this pair of types.
+pub fn can_cast(_from: SqlType, _to: SqlType) -> bool { false }
+
+/// Whether `Value.assign` supports this pair of types.
+pub fn can_assign(_from: SqlType, _to: SqlType, _sem: Semantics = Semantics {}) -> bool { false }

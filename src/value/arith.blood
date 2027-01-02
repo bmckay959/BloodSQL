@@ -1,0 +1,19 @@
+namespace bloodsql.value
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ArithOp { Add, Sub, Mul, Div, Rem }
+
+/// Checked arithmetic. NULL in gives NULL. Integers are checked at 64 bits; use `check_int` to
+/// narrow. Supports `Date +/- Int` days and `Date - Date`.
+pub fn arith(_op: ArithOp, _a: Value, _b: Value, _sem: Semantics = Semantics {}) -> Value fails { Error } {
+    fail .DivByZero
+}
+
+pub fn negate(_v: Value) -> Value fails { Error } {
+    fail .DivByZero
+}
+
+/// The result type of `arith` for these operand types.
+pub fn arith_type(_op: ArithOp, _a: SqlType, _b: SqlType, _sem: Semantics = Semantics {}) -> SqlType fails { Error } {
+    fail .DivByZero
+}

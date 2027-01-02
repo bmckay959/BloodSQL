@@ -1,0 +1,7 @@
+namespace bloodsql.value
+
+/// Accepts `0x` followed by an even number of hex digits.
+pub fn parse_bytes(_text: str) -> Vec<u8> fails { Error } { fail .DivByZero }
+
+/// `0x` followed by lowercase hex.
+pub fn format_bytes_into(_b: [u8], mut _out: str) {}

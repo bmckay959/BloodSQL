@@ -1,0 +1,11 @@
+namespace bloodsql.value
+
+/// Parses input text as `ty` and enforces its width, precision, and scale. Never returns NULL.
+pub fn Value.parse(_text: str, _ty: SqlType, _sem: Semantics = Semantics {}) -> Value fails { Error } {
+    fail .DivByZero
+}
+
+/// Infers the type of a bare numeric literal: `Int` when it fits `i64`, else `Decimal`, else `Float`.
+pub fn Value.parse_number(_text: str) -> Value fails { Error } {
+    fail .DivByZero
+}

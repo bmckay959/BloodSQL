@@ -1,0 +1,24 @@
+namespace bloodsql.value
+
+/// A point in time from year 1 to 9999 UTC, held as microseconds since the Unix epoch.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Instant {
+    priv micros: i64,
+}
+
+pub const Instant.MIN: Instant = Instant { micros: -62135596800000000 }
+pub const Instant.MAX: Instant = Instant { micros: 253402300799999999 }
+
+pub fn Instant.from_micros(micros: i64) -> Instant fails { Error } {
+    if micros < Instant.MIN.micros || micros > Instant.MAX.micros { fail .Overflow { kind: .Instant } }
+    Instant { micros }
+}
+
+pub fn Instant.micros(i: Instant) -> i64 { i.micros }
+pub fn Instant.add_micros(_i: Instant, _n: i64) -> Instant fails { Error } { fail .DivByZero }
+/// Accepts timestamp forms with an optional `Z` or `±HH[:MM]` offset. No offset means UTC.
+pub fn Instant.parse(_text: str) -> Instant fails { Error } { fail .DivByZero }
+/// `YYYY-MM-DD HH:MM:SS[.ffffff]Z` in UTC.
+pub fn Instant.format_into(_i: Instant, mut _out: str) {}
+/// The UTC wall-clock fields.
+pub fn Instant.to_timestamp(i: Instant) -> Timestamp { Timestamp { micros: i.micros } }

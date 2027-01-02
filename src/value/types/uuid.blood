@@ -1,0 +1,4 @@
+namespace bloodsql.value
+
+/// Accepts the hyphenated 8-4-4-4-12 form or 32 bare hex digits, in any case.
+pub fn parse_uuid(_text: str) -> std.Uuid fails { Error } { fail .DivByZero }

@@ -1,0 +1,67 @@
+namespace bloodsql.value
+
+/// One SQL value. Width, precision, and scale live on `SqlType`.
+///
+/// `==`, `<`, and `hash` use one total order for sorting, grouping, and joins: values order by
+/// `Kind` first, NULL sorts after every value, and NULL equals NULL. Numerically equal decimals
+/// are equal, `-0.0` equals `0.0`, and NaN equals NaN and sorts after every other float.
+/// Coerce mixed kinds to a `common_type` before grouping them. SQL predicates use `compare`.
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Decimal(decimal.Decimal),
+    Text(str),
+    Bytes(Vec<u8>),
+    Date(Date),
+    Timestamp(Timestamp),
+    Instant(Instant),
+    Uuid(std.Uuid),
+    Json(Json),
+}
+
+@derive(Eq, Ord, Hash, Show)
+pub struct Row {
+    pub values: Vec<Value> = [],
+}
+
+pub fn Value.is_null(v: Value) -> bool { v is .Null }
+
+/// `.None` for NULL.
+pub fn Value.kind(v: Value) -> Option<Kind> {
+    match v {
+        .Null => .None,
+        .Bool(_) => .Some(.Bool),
+        .Int(_) => .Some(.Int),
+        .Float(_) => .Some(.Float),
+        .Decimal(_) => .Some(.Decimal),
+        .Text(_) => .Some(.Text),
+        .Bytes(_) => .Some(.Bytes),
+        .Date(_) => .Some(.Date),
+        .Timestamp(_) => .Some(.Timestamp),
+        .Instant(_) => .Some(.Instant),
+        .Uuid(_) => .Some(.Uuid),
+        .Json(_) => .Some(.Json),
+    }
+}
+
+/// The widest type that holds `v`. `.None` for NULL.
+pub fn Value.inferred_type(v: Value) -> Option<SqlType> {
+    match v.kind() {
+        .Some(k) => .Some(k.widest()),
+        .None => .None,
+    }
+}
+
+pub fn Value.as_bool(v: Value) -> Option<bool> { if v is .Bool(x) { .Some(x) } else { .None } }
+pub fn Value.as_int(v: Value) -> Option<i64> { if v is .Int(x) { .Some(x) } else { .None } }
+pub fn Value.as_float(v: Value) -> Option<f64> { if v is .Float(x) { .Some(x) } else { .None } }
+pub fn Value.as_decimal(v: Value) -> Option<decimal.Decimal> { if v is .Decimal(x) { .Some(x) } else { .None } }
+pub fn Value.as_text(v: Value) -> Option<view str> { if v is .Text(x) { .Some(x) } else { .None } }
+pub fn Value.as_bytes(v: Value) -> Option<[u8]> { if v is .Bytes(x) { .Some(x.view_of()) } else { .None } }
+pub fn Value.as_date(v: Value) -> Option<Date> { if v is .Date(x) { .Some(x) } else { .None } }
+pub fn Value.as_timestamp(v: Value) -> Option<Timestamp> { if v is .Timestamp(x) { .Some(x) } else { .None } }
+pub fn Value.as_instant(v: Value) -> Option<Instant> { if v is .Instant(x) { .Some(x) } else { .None } }
+pub fn Value.as_uuid(v: Value) -> Option<std.Uuid> { if v is .Uuid(x) { .Some(x) } else { .None } }
+pub fn Value.as_json(v: Value) -> Option<view Json> { if v is .Json(x) { .Some(x) } else { .None } }

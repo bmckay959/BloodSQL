@@ -1,0 +1,13 @@
+namespace bloodsql.value
+
+/// A validated JSON document in canonical form: compact, object keys sorted bytewise, the last
+/// duplicate key kept, and numbers normalized. Documents order bytewise by that text.
+@derive(Eq, Ord, Hash, Show)
+pub struct Json {
+    priv text: str,
+}
+
+pub fn Json.parse(_text: str) -> Json fails { Error } { fail .DivByZero }
+pub fn Json.as_str(j: Json) -> view str { j.text }
+/// Rebuilds a document from canonical text this core produced, without reparsing.
+pub fn Json.from_canonical(move text: str) -> Json { Json { text } }

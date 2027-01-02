@@ -1,0 +1,43 @@
+namespace bloodsql.value
+
+/// Precision and scale of a decimal type. Precision is 1..=28 and scale is 0..=precision.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DecimalSpec {
+    priv precision: u8,
+    priv scale: u8,
+}
+
+pub const DecimalSpec.MAX_PRECISION: u8 = 28
+/// `decimal(28, 9)`: holds every `i64` with nine fractional digits. The default for columns declared without precision.
+pub const DecimalSpec.DEFAULT: DecimalSpec = DecimalSpec { precision: 28, scale: 9 }
+/// Keeps each value's own scale. For computed results; columns use a fixed spec.
+pub const DecimalSpec.UNCONSTRAINED: DecimalSpec = DecimalSpec { precision: 0, scale: 0 }
+
+pub fn DecimalSpec.new(precision: u64, scale: u64) -> DecimalSpec fails { Error } {
+    if precision < 1 || precision > 28 { fail .InvalidType { message: "decimal precision $precision must be between 1 and 28" } }
+    if scale > precision { fail .InvalidType { message: "decimal scale $scale must be between 0 and precision $precision" } }
+    DecimalSpec { precision: precision.to_u8(), scale: scale.to_u8() }
+}
+
+pub fn DecimalSpec.is_unconstrained(s: DecimalSpec) -> bool { s.precision == 0 }
+/// 0 when unconstrained.
+pub fn DecimalSpec.precision(s: DecimalSpec) -> u8 { s.precision }
+/// 0 when unconstrained.
+pub fn DecimalSpec.scale(s: DecimalSpec) -> u8 { s.scale }
+
+pub fn parse_decimal(_text: str, _spec: DecimalSpec, _rounding: Rounding = .HalfAwayFromZero) -> decimal.Decimal fails { Error } {
+    fail .DivByZero
+}
+
+/// Rounds to the spec's scale and fails `Overflow` beyond its precision.
+pub fn check_decimal(_x: decimal.Decimal, _spec: DecimalSpec, _rounding: Rounding = .HalfAwayFromZero) -> decimal.Decimal fails { Error } {
+    fail .DivByZero
+}
+
+pub fn Rounding.to_decimal(r: Rounding) -> decimal.Rounding {
+    match r {
+        .HalfAwayFromZero => .HalfAwayFromZero,
+        .HalfEven => .HalfEven,
+        .TowardZero => .TowardZero,
+    }
+}

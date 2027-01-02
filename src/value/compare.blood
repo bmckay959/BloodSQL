@@ -1,0 +1,40 @@
+namespace bloodsql.value
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CompareOp { Eq, Ne, Lt, Le, Gt, Ge }
+
+pub fn CompareOp.holds(op: CompareOp, o: Ordering) -> bool {
+    match op {
+        .Eq => o is .Equal,
+        .Ne => !(o is .Equal),
+        .Lt => o is .Less,
+        .Le => !(o is .Greater),
+        .Gt => o is .Greater,
+        .Ge => !(o is .Less),
+    }
+}
+
+/// SQL comparison. `.Unknown` when either side is NULL. Fails `Incompatible` for unrelated kinds.
+pub fn compare(_a: Value, _op: CompareOp, _b: Value, _sem: Semantics = Semantics {}) -> Truth fails { Error } {
+    fail .DivByZero
+}
+
+/// The ordering behind `compare`. `.None` when either side is NULL.
+pub fn compare_order(_a: Value, _b: Value, _sem: Semantics = Semantics {}) -> Option<Ordering> fails { Error } {
+    fail .DivByZero
+}
+
+/// `v IN (list)` with three-valued logic.
+pub fn in_list(_v: Value, _list: [Value], _sem: Semantics = Semantics {}) -> Truth fails { Error } {
+    fail .DivByZero
+}
+
+/// `v BETWEEN lo AND hi`, inclusive.
+pub fn between(_v: Value, _lo: Value, _hi: Value, _sem: Semantics = Semantics {}) -> Truth fails { Error } {
+    fail .DivByZero
+}
+
+/// `a IS NOT DISTINCT FROM b`: NULL equals NULL.
+pub fn is_not_distinct(_a: Value, _b: Value, _sem: Semantics = Semantics {}) -> bool fails { Error } {
+    fail .DivByZero
+}

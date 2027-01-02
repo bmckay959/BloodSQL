@@ -1,0 +1,27 @@
+namespace bloodsql.value
+
+impl std.Eq for Value {
+    fn eq(_a: Self, _b: Self) -> bool { false }
+}
+
+impl std.Ord for Value {
+    fn cmp(_a: Self, _b: Self) -> Ordering { .Equal }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+impl std.Hash for Value {
+    fn hash(_v: Self) -> u64 { 0 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Direction { Asc, Desc }
+
+@derive(Copy, Eq, Show)
+pub struct SortOrder {
+    pub direction: Direction = .Asc,
+    /// Explicit NULL placement. `.None` follows `Semantics.null_order` and `direction`.
+    pub nulls: Option<NullOrder> = .None,
+}
+
+/// Orders two values for `ORDER BY`.
+pub fn sort_cmp(_a: Value, _b: Value, _order: SortOrder, _sem: Semantics = Semantics {}) -> Ordering { .Equal }
