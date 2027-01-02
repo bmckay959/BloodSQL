@@ -1912,12 +1912,14 @@ pub fn ColumnTable.select_rows_opts(
     mut tbl: ColumnTable,
     filters: Vec<PredFilter>,
     limit: Option<u64>,
-    include_soft_deletes: bool
+    include_soft_deletes: bool,
+    recheck: Option<ColRecheck> = .None
 ) -> Vec<SqlRow>
     needs { std.sys.Fs, ObjectStore }
     fails { DbError }
 {
     let compiled = compile_filters(tbl, filters)?
+    let checker = row_checker(tbl, recheck)?
     let shadows: Map<u64, Vec<bool>> = if include_soft_deletes {
         Map.new()
     } else {
@@ -1952,6 +1954,7 @@ pub fn ColumnTable.select_rows_opts(
             ensure_part_column_loaded(mut tbl.parts[pi], c, tbl.col_types[c])?
         }
         let part = tbl.parts[pi]
+        checker_enter(mut checker, part, tbl.col_types)
         let part_n_sel = part.total_rows()
         let has_del = !include_soft_deletes && part.deleted_count > 0
         let shadow_mask: Vec<bool> = shadows.lookup(pi) ?? []
@@ -1976,7 +1979,7 @@ pub fn ColumnTable.select_rows_opts(
             } else {
                 true
             }
-            if matched {
+            if matched && checker_part_hit(mut checker, part, tbl.col_types, row)? {
                 let vals: Vec<str> = []
                 for c in 0..tbl.columns.len() {
                     if tbl.col_types[c] is .Int64 {
@@ -2023,7 +2026,7 @@ pub fn ColumnTable.select_rows_opts(
         } else {
             true
         }
-        if matched {
+        if matched && checker_buf_hit(mut checker, tbl, row)? {
             let vals: Vec<str> = []
             for c in 0..tbl.columns.len() {
                 if tbl.col_types[c] is .Int64 {
@@ -2738,6 +2741,93 @@ pub fn columnar_column_rows(tbl: ColumnTable) -> Vec<SqlRow> {
                 dist_out,
                 min_out,
                 max_out,
+            ],
+        })
+    }
+    out
+}
+
+/// Formats `SHOW INDEXES [FOR <table>]` rows for a columnar table:
+/// Zone Maps (exact serialized per-segment min/max/distinct metadata), Sort/Clustering key,
+/// and optional Dedup Bloom filters (exact `.bloom` byte size). Zero extra disk or R2 reads!
+pub fn columnar_index_rows(tbl: ColumnTable) -> Vec<SqlRow> {
+    let out: Vec<SqlRow> = []
+    let segs: u64 = tbl.parts.len()
+    let live_rows: u64 = tbl.buf_rows
+    let zone_entries: u64 = 0
+    let zone_bytes: u64 = 0
+    let bloom_segs: u64 = 0
+    let bloom_rows: u64 = 0
+    let bloom_bytes: u64 = 0
+    for pi in 0..tbl.parts.len() {
+        let p = tbl.parts[pi]
+        live_rows += p.live_count
+        for zi in 0..p.zones.len() {
+            let z = p.zones[zi]
+            zone_entries += 1
+            // Exact ColZoneMeta serialized footprint: 66 fixed bytes + 4+min_str.len() + 4+max_str.len()
+            zone_bytes += 74 + z.min_str.len() + z.max_str.len()
+        }
+        if p.dedup_bloom_bits.len() > 0 {
+            bloom_segs += 1
+            bloom_rows += p.total_rows()
+            bloom_bytes += p.dedup_bloom_bits.len()
+        }
+    }
+    let zone_avg = if zone_entries > 0 { zone_bytes / zone_entries } else { 0 }
+    out.push(SqlRow {
+        values: [
+            tbl.name.clone(),
+            "zone_maps",
+            "ZONE_MAP",
+            std.text.join(tbl.columns, ", "),
+            ".bcol header + RAM",
+            "$zone_entries",
+            "$segs",
+            "$zone_bytes",
+            "0",
+            "$zone_bytes",
+            "$zone_avg",
+            "—",
+        ],
+    })
+    let sort_s = tbl.config.sort_by.trim()
+    if !sort_s.is_empty() {
+        out.push(SqlRow {
+            values: [
+                tbl.name.clone(),
+                "sort_order",
+                "SORT_KEY",
+                sort_s.clone(),
+                ".bcol clustered order",
+                "$live_rows",
+                "$segs",
+                "0",
+                "0",
+                "0",
+                "0",
+                "—",
+            ],
+        })
+    }
+    if (tbl.dedup_enabled() && tbl.config.dedup_bloom) || bloom_bytes > 0 {
+        let b_storage = if !(tbl.config.cold_tier is .None) { ".bloom local+remote" } else { ".bloom local" }
+        let b_avg = if bloom_rows > 0 { bloom_bytes / bloom_rows } else { 0 }
+        let b_cols = tbl.config.dedup_key.trim()
+        out.push(SqlRow {
+            values: [
+                tbl.name.clone(),
+                "dedup_bloom",
+                "BLOOM",
+                if b_cols.is_empty() { "dedup_key" } else { b_cols.clone() },
+                b_storage,
+                "$bloom_rows",
+                "$bloom_segs",
+                "$bloom_bytes",
+                "0",
+                "$bloom_bytes",
+                "$b_avg",
+                "—",
             ],
         })
     }

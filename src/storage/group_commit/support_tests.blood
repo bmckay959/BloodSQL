@@ -1,0 +1,66 @@
+namespace bloodsql.group_commit
+
+priv const SMALL: Config = Config { initial_size: 512, max_size: 1024, max_spares: 2 }
+
+priv fn test_dir() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("db")?
+}
+
+priv fn commit(mut w: Writer, path: str, text: str) -> Flushed needs { std.sys.Fs } fails { Error } {
+    w.push(path.clone(), std.bytes.of_str(text), .Ordered)
+    w.flush()?
+}
+
+/// Commits each text as its own batch and closes the writer without replaying.
+priv fn commit_all(path: str, texts: [str]) needs { std.sys.Fs } fails { Error } {
+    let w = Writer.new("db/log.wal", SMALL)
+    defer { Writer.close(move w) }
+    for t in texts { let _ = commit(mut w, path, t)? }
+}
+
+priv fn contents(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read_text(path) catch { _ => fail .Io { message: "cannot read $path" } }
+}
+
+priv fn inventory() -> Inventory needs { std.sys.Fs } fails { Error } {
+    take_inventory(layout_of("db/log.wal"))?
+}
+
+priv fn numbered(n: u64) -> Vec<str> {
+    ["<${i % 10}${i / 10 % 10}>" for i in 0..n]
+}
+
+priv fn joined(texts: [str]) -> str {
+    let out = ""
+    for t in texts { out.push(t) }
+    out
+}
+
+/// Offsets of the batches in an active segment, followed by the end of the last one.
+priv fn batch_offsets(seg: Segment) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(seg.path)?
+    let out: Vec<u64> = []
+    let at = HEADER_SIZE
+    while find_batch(raw.view_of(), at, seg.header.generation) is .Some(found) {
+        out.push(at)
+        at = found.end
+    }
+    out.push(at)
+    out
+}
+
+priv fn overwrite(path: str, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let fd = open_fd(path, .ReadWrite)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    write_at(fd, at, bytes)?
+}
+
+/// One `[crc32c][len][body]` WAL frame.
+priv fn frame(text: str) -> Vec<u8> {
+    let body = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(std.hash.crc32c(body.view_of()))
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}

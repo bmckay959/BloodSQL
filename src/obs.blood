@@ -484,6 +484,46 @@ pub fn merge_column_stat_rows(all_rows: Vec<SqlRow>) -> Vec<SqlRow> {
     out
 }
 
+/// Merges `SHOW INDEXES` rows returned from multiple Primary nodes into exact cluster-wide index stats.
+pub fn merge_index_stat_rows(all_rows: Vec<SqlRow>) -> Vec<SqlRow> {
+    let out: Vec<SqlRow> = []
+    let idx_map: Map<str, u64> = Map.new()
+    for i in 0..all_rows.len() {
+        let r = all_rows[i]
+        if r.values.len() < 12 { continue }
+        let ikey = "${std.text.ascii_lower_str(r.values[0])}:${std.text.ascii_lower_str(r.values[1])}"
+        match idx_map.lookup(ikey) {
+            .None => {
+                idx_map.insert(ikey, out.len())
+                out.push(r.clone())
+            }
+            .Some(slot) => {
+                let cur = out[slot].values
+                let entries = parse_u64_or0(cur[5]) + parse_u64_or0(r.values[5])
+                let segs = parse_u64_or0(cur[6]) + parse_u64_or0(r.values[6])
+                let key_b = parse_u64_or0(cur[7]) + parse_u64_or0(r.values[7])
+                let val_b = parse_u64_or0(cur[8]) + parse_u64_or0(r.values[8])
+                let tot_b = parse_u64_or0(cur[9]) + parse_u64_or0(r.values[9])
+                let avg_b = if entries > 0 { tot_b / entries } else { 0 }
+                let dist_out = if cur[11] == "—" && r.values[11] == "—" {
+                    "—"
+                } else {
+                    let d = parse_u64_or0(cur[11]) + parse_u64_or0(r.values[11])
+                    "$d"
+                }
+                out[slot].values[5] = "$entries"
+                out[slot].values[6] = "$segs"
+                out[slot].values[7] = "$key_b"
+                out[slot].values[8] = "$val_b"
+                out[slot].values[9] = "$tot_b"
+                out[slot].values[10] = "$avg_b"
+                out[slot].values[11] = dist_out
+            }
+        }
+    }
+    out
+}
+
 /// Formats structured `SHOW CONFIG [FOR <table>]` rows covering node runtime settings and table configs.
 pub fn config_status_rows(
     m: LiveMeta,
@@ -970,5 +1010,16 @@ test "P4.3 Observability (EXPLAIN, Prometheus /metrics), PITR Backup/Restore & L
         // Final value must be the last committed winner (509), never overwritten by a stale loser!
         let q_fin = db.exec("SELECT bal FROM accounts WHERE tenant = 'acme' AND id = 1", 1020)?
         assert q_fin is .Rows { rows, .. } && rows.len() == 1 && rows[0].values[0] == "509"
+
+        // 5. Verify multi-primary `merge_index_stat_rows` merges entries, bytes, avg, and distinct counts accurately
+        let idx_merged = merge_index_stat_rows([
+            SqlRow { values: ["accounts", "idx_note", "SECONDARY", "note", "LSM secondary KV", "10", "2", "400", "200", "600", "60", "8"] },
+            SqlRow { values: ["accounts", "idx_note", "SECONDARY", "note", "LSM secondary KV", "15", "2", "600", "300", "900", "60", "12"] },
+            SqlRow { values: ["events", "zone_maps", "ZONE_MAP", "id, ts", ".bcol header + RAM", "20", "10", "1600", "0", "1600", "80", "—"] },
+            SqlRow { values: ["events", "zone_maps", "ZONE_MAP", "id, ts", ".bcol header + RAM", "30", "15", "2400", "0", "2400", "80", "—"] },
+        ])
+        assert idx_merged.len() == 2
+        assert idx_merged[0].values[5] == "25" && idx_merged[0].values[6] == "4" && idx_merged[0].values[7] == "1000" && idx_merged[0].values[8] == "500" && idx_merged[0].values[9] == "1500" && idx_merged[0].values[10] == "60" && idx_merged[0].values[11] == "20"
+        assert idx_merged[1].values[5] == "50" && idx_merged[1].values[6] == "25" && idx_merged[1].values[9] == "4000" && idx_merged[1].values[10] == "80" && idx_merged[1].values[11] == "—"
     }
 }

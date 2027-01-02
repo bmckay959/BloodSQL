@@ -478,7 +478,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                 for i in 0..db.col_tables.len() {
                     if std.text.ascii_lower_str(db.col_tables[i].name) == want {
                         let cs = filter.col_scan(schema)
-                        break cs.finish(schema, filter, db.col_tables[i].select_rows_opts(cs.filters, .None, include_soft_deletes)?)?
+                        break read_rows(db.col_tables[i].select_rows_opts(cs.filters, .None, include_soft_deletes, cs.recheck)?, schema.cols)?
                     }
                 } else { fail .TableNotFound { name: table } }
             } else {
@@ -665,8 +665,8 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                 for i in 0..db.col_tables.len() {
                     if std.text.ascii_lower_str(db.col_tables[i].name) == want {
                         let cs = filter.col_scan(schema)
-                        let scanned = db.col_tables[i].select_rows_opts(cs.filters, cs.limit(scan_limit), include_soft_deletes)?
-                        let raw_rows = cs.finish(schema, filter, scanned, scan_limit)?
+                        let scanned = db.col_tables[i].select_rows_opts(cs.filters, scan_limit, include_soft_deletes, cs.recheck)?
+                        let raw_rows = read_rows(scanned, schema.cols)?
                         let (fcols, frows) = apply_select_post(schema.cols, move raw_rows, proj_cols, distinct, order_by, offset, limit)?
                         return QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
                     }

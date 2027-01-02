@@ -1788,14 +1788,11 @@ pub fn exec_sql_live_cached(
                 let qtimer = std.time.Timer.start()
                 let obj0 = ObjectStore.stats()
                 let cs = filter.col_scan(schema)
-                let scanned = col_stripes_select_rows_opts(c0, c1, c2, c3, schema.name, cs.filters, cs.limit(scan_limit), include_soft_deletes)?
-                if local_only && cs.exact {
+                let scanned = col_stripes_select_rows_opts(c0, c1, c2, c3, schema.name, cs.filters, scan_limit, include_soft_deletes, cs.recheck)?
+                if local_only {
                     return QueryResult.Rows { columns: schema.columns, rows: scanned, served_by: [self_id] }
                 }
-                let local_rows = cs.finish(schema, filter, scanned, scan_limit)?
-                if local_only {
-                    return QueryResult.Rows { columns: schema.columns, rows: render_rows(local_rows, schema.cols), served_by: [self_id] }
-                }
+                let local_rows = read_rows(scanned, schema.cols)?
                 if self_role is .ReadOnly {
                     let (fcols, frows) = apply_select_post(schema.cols, move local_rows, proj_cols, distinct, order_by, offset, limit)?
                     return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
@@ -1809,7 +1806,11 @@ pub fn exec_sql_live_cached(
                     if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
                     let paddr_res = try resolve_peer_addr(n.addr)
                     if paddr_res is .Ok(paddr) {
-                        let remote_sql = "LOCAL SELECT * FROM ${schema.name}$sd_mod${where_suffix(filters)}"
+                        let lim_mod = match scan_limit {
+                            .Some(lim) => " LIMIT ${lim - all_rows.len()}",
+                            .None => "",
+                        }
+                        let remote_sql = "LOCAL SELECT * FROM ${schema.name}$sd_mod${where_suffix(filters)}$lim_mod"
                         let rep_res = try peer_exec_sql(paddr, remote_sql)
                         if rep_res is .Ok(rep) && rep.ok {
                             for k in 0..rep.rows.len() {

@@ -1,0 +1,161 @@
+namespace bloodsql.group_commit
+
+priv struct Pending {
+    path: str,
+    data: Vec<u8>,
+}
+
+/// Appends batches to the log. The first flush looks for spare segments and opens one.
+/// Segments still holding writes are left alone for `replay`.
+pub linear struct Writer {
+    /// Holds the open segment, if any.
+    priv fds: Vec<std.os.Fd>,
+    priv log: WriterState,
+}
+
+priv struct WriterState {
+    layout: Layout,
+    config: Config,
+    spares: Vec<Segment>,
+    next_slot: u64,
+    generation: u64,
+    size: u64,
+    at: u64,
+    /// Target ids assigned in the open segment.
+    ids: Map<str, u64>,
+    pending: Vec<Pending>,
+    mode: std.os.SyncMode,
+    buffer: std.bytes.Bytes,
+    failed: bool,
+}
+
+/// What one flush cost.
+@derive(Copy, Eq)
+pub struct Flushed {
+    pub count: u64,
+    /// Time spent writing and flushing, in nanoseconds.
+    pub nanos: u64,
+    /// The flush also opened a new segment.
+    pub rotated: bool,
+}
+
+pub fn Writer.new(path: str, config: Config = Config {}) -> Writer {
+    Writer {
+        fds: std.Vec.new_linear<std.os.Fd>(),
+        log: WriterState {
+            layout: layout_of(path),
+            config,
+            spares: [],
+            next_slot: 0,
+            generation: 0,
+            size: 0,
+            at: 0,
+            ids: Map.new(),
+            pending: [],
+            mode: .Ordered,
+            buffer: std.bytes.Bytes.with_capacity(16384),
+            failed: false,
+        },
+    }
+}
+
+pub fn Writer.close(move w: Writer) needs { std.sys.Fs } {
+    let Writer { fds, .. } = move w
+    close_all(move fds)
+}
+
+priv fn close_all(move fds: Vec<std.os.Fd>) needs { std.sys.Fs } {
+    std.Vec.drain_with(move fds) { move fd => std.sys.Fs.close_quiet(move fd) }
+}
+
+/// Queues bytes to append to `path` on the next flush. At most `MAX_BATCH` fit in one batch.
+pub fn Writer.push(mut w: Writer, move path: str, move data: Vec<u8>, mode: std.os.SyncMode) {
+    if mode is .Stable { w.log.mode = .Stable }
+    w.log.pending.push(Pending { path, data })
+}
+
+/// Makes every queued write durable with one flush. After a failure the state on disk is
+/// unknown, so every later flush fails too.
+pub fn Writer.flush(mut w: Writer) -> Flushed needs { std.sys.Fs } fails { Error } {
+    if w.log.failed { fail .Failed }
+    let count = w.log.pending.len()
+    if count == 0 { return Flushed { count, nanos: 0, rotated: false } }
+    let res = try flush_pending(mut w.fds, mut w.log)
+    w.log.pending.clear()
+    w.log.mode = .Ordered
+    match res {
+        .Ok(done) => done,
+        .Err(e) => {
+            w.log.failed = true
+            fail e
+        }
+    }
+}
+
+priv fn flush_pending(mut fds: Vec<std.os.Fd>, mut s: WriterState) -> Flushed needs { std.sys.Fs } fails { Error } {
+    let count = s.pending.len()
+    if count > MAX_BATCH { fail .Io { message: "batch of $count writes exceeds $MAX_BATCH" } }
+    let rotated = false
+    if fds.len() > 0 {
+        encode_batch(mut s, s.at)
+    } else {
+        let Inventory { spares, next_slot, next_generation, .. } = take_inventory(s.layout)?
+        s.spares = spares
+        s.next_slot = next_slot
+        s.generation = next_generation - 1
+    }
+    if fds.len() == 0 || s.at + s.buffer.len() > s.size {
+        rotated = true
+        close_all(std.mem.replace(mut fds, std.Vec.new_linear<std.os.Fd>()))
+        s.generation += 1
+        s.ids.clear()
+        encode_batch(mut s, 0)
+        let fd = open_segment(mut s, s.buffer.len())?
+        std.Vec.push_linear(mut fds, move fd)
+        s.at = 0
+    }
+    let start = std.perf.now_ns()
+    write_at(fds[0], s.at, s.buffer.view_of())?
+    sync_fd(fds[0], s.mode)?
+    let nanos = std.perf.now_ns() - start
+    s.at += s.buffer.len()
+    Flushed { count, nanos, rotated }
+}
+
+/// Encodes the queued writes into `s.buffer`. At offset 0 the segment header leads, so the
+/// header and the first batch share one write and one flush.
+priv fn encode_batch(mut s: WriterState, at: u64) {
+    s.buffer.clear()
+    if at == 0 { encode_header(Header { state: .Active, generation: s.generation }, mut s.buffer) }
+    let start = begin_batch(mut s.buffer)
+    for p in s.pending {
+        if s.ids.lookup_str(p.path) is .Some(id) {
+            write_varint(id + 1, mut s.buffer)
+        } else {
+            let id = s.ids.len()
+            s.ids.insert(p.path.clone(), id)
+            write_target(target_of(s.layout, p.path), mut s.buffer)
+        }
+        write_blob(p.data.view_of(), mut s.buffer)
+    }
+    let header = BatchHeader { generation: s.generation, at: at + start, count: s.pending.len(), mode: s.mode }
+    finish_batch(mut s.buffer, start, header)
+}
+
+/// Reuses the largest spare segment that fits `needed` bytes, or creates one.
+priv fn open_segment(mut s: WriterState, needed: u64) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    if needed > MAX_SEGMENT_SIZE { fail .Io { message: "batch of $needed bytes is too large" } }
+    let n = s.spares.len()
+    if n > 0 && s.spares[n - 1].size >= needed {
+        let seg = s.spares.pop() catch { _ => fail .Failed }
+        s.size = seg.size
+        return open_fd(seg.path, .ReadWrite)?
+    }
+    let grown = if s.size == 0 { s.config.initial_size } else { s.size * 2 }
+    let size = std.num.max(std.num.min(grown, s.config.max_size), needed)
+    let path = segment_path(s.layout, s.next_slot)
+    let fd = create_segment(s.layout, path, size)?
+    s.next_slot += 1
+    s.size = size
+    fd
+}

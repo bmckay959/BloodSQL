@@ -1,0 +1,144 @@
+namespace bloodsql.group_commit
+
+priv struct Collected {
+    path: str,
+    data: std.bytes.Bytes,
+}
+
+priv struct Recovery {
+    targets: Vec<Collected>,
+    index: Map<str, u64>,
+    count: u64,
+    mode: std.os.SyncMode,
+}
+
+/// Appends every logged write to its target file, in log order per target, with one write and
+/// one flush per target. Reading stops in each segment at the first incomplete batch. The
+/// segments are then kept as spares or deleted. Returns the number of writes replayed.
+///
+/// A crash during replay can append the same writes again on the next run.
+pub fn replay(path: str, config: Config = Config {}) -> u64 needs { std.sys.Fs } fails { Error } {
+    refuse_legacy_log(path)?
+    let layout = layout_of(path)
+    let Inventory { active, spares, .. } = take_inventory(layout)?
+    if active.is_empty() {
+        prune_spares(layout, move spares, config)?
+        return 0
+    }
+
+    let rec = Recovery { targets: [], index: Map.new(), count: 0, mode: .Ordered }
+    for seg in active {
+        let raw = std.sys.Fs.read(seg.path) catch { e => fail from_io(e) }
+        collect_segment(layout, raw.view_of(), seg.header.generation, mut rec)?
+    }
+    for t in rec.targets {
+        append_recovered(t, rec.mode)?
+    }
+    if !rec.targets.is_empty() { sync_directory(layout)? }
+
+    retire(layout, move active, move spares, rec.mode, config)?
+    rec.count
+}
+
+priv fn collect_segment(l: Layout, raw: [u8], generation: u64, mut rec: Recovery) fails { Error } {
+    // Maps this segment's target ids to positions in `rec.targets`.
+    let ids: Vec<u64> = []
+    let at = HEADER_SIZE
+    while true {
+        let .Some(found) = find_batch(raw, at, generation) else { return }
+        if found.header.mode is .Stable { rec.mode = .Stable }
+        let r = std.bytes.Reader.new(raw[at + BATCH_HEADER_SIZE..found.end])
+        for _ in 0..found.header.count {
+            let tag = read_varint(mut r, at)?
+            let id = if tag == 0 {
+                let target = read_target(mut r, at)?
+                ids.push(target_index(target_path(l, target), mut rec))
+                ids.len() - 1
+            } else {
+                if tag > ids.len() { fail corrupt(at, "unknown target id") }
+                tag - 1
+            }
+            let data = read_blob(mut r, at)?
+            rec.targets[ids[id]].data.push_bytes(data)
+            rec.count += 1
+        }
+        if !r.is_empty() { fail corrupt(at, "trailing bytes in batch") }
+        at = found.end
+    }
+}
+
+priv fn target_index(move path: str, mut rec: Recovery) -> u64 {
+    if rec.index.lookup_str(path) is .Some(i) { return i }
+    let i = rec.targets.len()
+    rec.index.insert(path.clone(), i)
+    rec.targets.push(Collected { path, data: std.bytes.Bytes.new() })
+    i
+}
+
+priv fn append_recovered(t: Collected, mode: std.os.SyncMode) needs { std.sys.Fs } fails { Error } {
+    let fd = open_fd(t.path, .ReadWriteCreate)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let size = std.sys.Fs.size(fd) catch { e => fail from_io(e) }
+    let data = t.data.view_of()
+    let end = size
+    if size > 0 && framed_len(data) == data.len() {
+        // An interrupted replay or an unsynced append can leave half a frame, which would
+        // hide everything appended after it.
+        let raw = std.bytes.Bytes.with_capacity(size)
+        let _ = std.sys.Fs.read_at(fd, 0, size, mut raw) catch { e => fail from_io(e) }
+        end = framed_len(raw.view_of())
+        if end < size { std.sys.Fs.truncate(fd, end) catch { e => fail from_io(e) } }
+    }
+    write_at(fd, end, data)?
+    sync_fd(fd, mode)?
+}
+
+/// Length of the prefix made of whole `[crc32c: u32_be][len: u32_be][body]` frames, the
+/// framing shared by the WAL files this log feeds.
+priv fn framed_len(raw: [u8]) -> u64 {
+    let at: u64 = 0
+    while raw.len() - at >= 8 {
+        let end = at + 8 + std.bytes.load_u32_be(raw, at + 4).to_u64()
+        if end > raw.len() { break }
+        if std.hash.crc32c(raw[at + 8..end]) != std.bytes.load_u32_be(raw, at) { break }
+        at = end
+    }
+    at
+}
+
+/// Marks every replayed segment spare, oldest first, so a crash part way leaves a suffix of
+/// the log. Each mark is flushed before any segment is deleted, so a deletion lost in a
+/// crash can only bring back a spare.
+priv fn retire(l: Layout, move active: Vec<Segment>, move spares: Vec<Segment>, mode: std.os.SyncMode, config: Config)
+    needs { std.sys.Fs }
+    fails { Error }
+{
+    for seg in active { mark_spare(seg, mode)? }
+    spares.append_move(move active)
+    prune_spares(l, move spares, config)?
+}
+
+/// Keeps the largest reusable spares and deletes the rest.
+priv fn prune_spares(l: Layout, move spares: Vec<Segment>, config: Config) needs { std.sys.Fs } fails { Error } {
+    sort_spares(mut spares)
+    let kept: u64 = 0
+    let removed = false
+    while spares.try_pop() is .Some(seg) {
+        if kept < config.max_spares && seg.size <= config.max_size {
+            kept += 1
+        } else {
+            remove_file(seg.path)?
+            removed = true
+        }
+    }
+    if removed { sync_directory(l)? }
+}
+
+/// Earlier builds kept the whole log in the single file `path`. Its writes are not migrated,
+/// and starting without them would silently lose data.
+priv fn refuse_legacy_log(path: str) needs { std.sys.Fs } fails { Error } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(stat) => if stat.len > 0 { fail .LegacyLog { path: path.clone() } },
+        .Err(e) => if !(e.kind is .NotFound) { fail from_io(e) },
+    }
+}
