@@ -1,0 +1,392 @@
+namespace bloodsql
+
+// Storage statistics and `SHOW` output for columnar tables.
+
+pub struct ColumnStorageStats {
+    pub total_rows: u64,
+    pub dead_rows: u64,
+    pub part_count: u64,
+    pub local_parts: u64,
+    pub remote_parts: u64,
+    pub raw_bytes: u64,
+    pub disk_bytes: u64,
+    pub local_bytes: u64,
+    pub remote_bytes: u64,
+    pub overlapping_parts: u64,
+    pub dirty_dedup_parts: u64,
+    pub optimizing_parts: u64,
+    pub active_readers: u64,
+    pub pending_gc_files: u64,
+    pub backpressure_active: bool,
+}
+
+pub fn ColumnTable.stats(tbl: ColumnTable) -> ColumnStorageStats {
+    let rows = tbl.buf_rows - tbl.buf_deleted_count
+    let dead = tbl.buf_deleted_count
+    let raw_b: u64 = 0
+    let local_b: u64 = 0
+    let remote_b: u64 = 0
+    let local_p: u64 = 0
+    let remote_p: u64 = 0
+    let dirty_dd: u64 = 0
+    let dd_on = tbl.dedup_enabled()
+    for i in 0..tbl.parts.len() {
+        rows += tbl.parts[i].live_count
+        dead += tbl.parts[i].deleted_count
+        raw_b += tbl.parts[i].raw_bytes
+        if dd_on && !tbl.parts[i].dedup_clean && tbl.parts[i].live_count > 0 {
+            dirty_dd += 1
+        }
+        if tbl.parts[i].tier is .Remote {
+            remote_p += 1
+            remote_b += tbl.parts[i].file_bytes
+        } else {
+            local_p += 1
+            local_b += tbl.parts[i].file_bytes
+        }
+    }
+    let gc_files: u64 = 0
+    for gi in 0..tbl.pending_gc.len() {
+        gc_files += tbl.pending_gc[gi].local_files.len() + tbl.pending_gc[gi].remote_keys.len()
+    }
+    let ov_parts = count_overlapping_segments(tbl)
+    ColumnStorageStats {
+        total_rows: rows,
+        dead_rows: dead,
+        part_count: tbl.parts.len(),
+        local_parts: local_p,
+        remote_parts: remote_p,
+        raw_bytes: raw_b,
+        disk_bytes: local_b + remote_b,
+        local_bytes: local_b,
+        remote_bytes: remote_b,
+        overlapping_parts: ov_parts,
+        dirty_dedup_parts: dirty_dd,
+        optimizing_parts: tbl.optimizing_parts.len(),
+        active_readers: tbl.reader_gens.len(),
+        pending_gc_files: gc_files,
+        backpressure_active: tbl.backpressure_active,
+    }
+}
+
+/// Formats `SHOW STORAGE` summary rows for columnar tables (including local vs remote tier breakdown).
+pub fn columnar_storage_rows(tables: Vec<ColumnTable>) -> Vec<SqlRow> {
+    let out: Vec<SqlRow> = []
+    for i in 0..tables.len() {
+        let st = tables[i].stats()
+        let ratio_str = if st.disk_bytes > 0 {
+            let rx10 = (st.raw_bytes * 10) / st.disk_bytes
+            "${rx10 / 10}.${rx10 % 10}x"
+        } else {
+            "unflushed"
+        }
+        out.push(SqlRow {
+            values: [
+                tables[i].name.clone(),
+                "COLUMNAR",
+                "${st.total_rows}",
+                "${st.dead_rows}",
+                "${st.part_count}",
+                "${st.raw_bytes}",
+                "${st.local_bytes}",
+                "${st.remote_bytes}",
+                ratio_str,
+                tables[i].config.summary(),
+            ],
+        })
+    }
+    out
+}
+
+/// Formats `SHOW SEGMENTS [FOR <table>]` per-part introspection rows (tier, pin status, sizes, Zone Map summary).
+pub fn columnar_segment_rows(node_label: str, tables: Vec<ColumnTable>, filter_table: Option<str>) -> Vec<SqlRow> {
+    let want_opt: Option<str> = match filter_table {
+        .Some(t) => .Some(std.text.ascii_lower_str(t.trim()))
+        .None => .None
+    }
+    let out: Vec<SqlRow> = []
+    for ti in 0..tables.len() {
+        let tbl = tables[ti]
+        match want_opt {
+            .Some(w) => if std.text.ascii_lower_str(tbl.name) != w { continue }
+            .None => if is_system_table_name(tbl.name) { continue }
+        }
+        for pi in 0..tbl.parts.len() {
+            let p = tbl.parts[pi]
+            let tier_s = if p.tier is .Remote { "Remote" } else { "Local" }
+            let pin_s = if p.pinned { "true" } else { "false" }
+            let live_r = p.live_count
+            let zparts: Vec<str> = []
+            let zidxs: Vec<u64> = []
+            let sort_cols = tbl.config.sort_by.split(",")
+            for sk in 0..sort_cols.len() {
+                let sname = std.text.ascii_lower_str(sort_cols[sk].trim())
+                if sname.is_empty() { continue }
+                for ci in 0..tbl.columns.len() {
+                    if std.text.ascii_lower_str(tbl.columns[ci]) == sname && !zidxs.contains(ci) {
+                        zidxs.push(ci)
+                        break
+                    }
+                }
+            }
+            for ci in 0..tbl.columns.len() {
+                if zidxs.len() >= 2 { break }
+                if !zidxs.contains(ci) { zidxs.push(ci) }
+            }
+            for zk in 0..zidxs.len() {
+                let zi = zidxs[zk]
+                if zi < p.meta.zones.len() {
+                    zparts.push("${tbl.columns[zi]}:${zone_range_label(p.meta.zones[zi])}")
+                }
+            }
+            let zsum = std.text.join(zparts, " ")
+            out.push(SqlRow {
+                values: [
+                    node_label.clone(),
+                    tbl.name.clone(),
+                    "${p.id}",
+                    tier_s,
+                    pin_s,
+                    "$live_r",
+                    "${p.deleted_count}",
+                    "${p.file_bytes}",
+                    "${p.raw_bytes}",
+                    "${p.last_used_seq}",
+                    p.remote_key.clone(),
+                    zsum,
+                ],
+            })
+        }
+    }
+    out
+}
+
+/// Formats compression ratio (`"6.4x"`) and savings (`"84.3%"`) from raw vs compressed bytes.
+pub fn format_compression_stats(raw_b: u64, comp_b: u64) -> (str, str) {
+    if comp_b == 0 {
+        return ("—", "—")
+    }
+    let rx10 = (raw_b * 10) / comp_b
+    let ratio = "${rx10 / 10}.${rx10 % 10}x"
+    let sav = if raw_b > comp_b {
+        let sx10 = ((raw_b - comp_b) * 1000) / raw_b
+        "${sx10 / 10}.${sx10 % 10}%"
+    } else {
+        "0.0%"
+    }
+    (ratio, sav)
+}
+
+pub fn col_type_name(ct: ColType) -> str {
+    match ct {
+        .Int64 => "BIGINT"
+        .Text => "TEXT"
+        .Bool => "BOOL"
+        .Float64 => "FLOAT64"
+        .Timestamp => "TIMESTAMP"
+        .Uuid => "UUID"
+        .Jsonb => "JSONB"
+    }
+}
+
+
+/// The smallest and largest non-NULL value seen.
+priv struct ValueRange {
+    lo: value.Value = .Null,
+    hi: value.Value = .Null,
+}
+
+priv fn ValueRange.add(mut r: ValueRange, lo: value.Value, hi: value.Value) {
+    if lo.is_null() || hi.is_null() { return }
+    if r.lo.is_null() {
+        r.lo = lo.clone()
+        r.hi = hi.clone()
+        return
+    }
+    if lo < r.lo { r.lo = lo.clone() }
+    if hi > r.hi { r.hi = hi.clone() }
+}
+
+priv fn ValueRange.cells(r: ValueRange, ty: value.SqlType) -> (str, str) {
+    if r.lo.is_null() { return ("—", "—") }
+    (cell_text(r.lo, ty), cell_text(r.hi, ty))
+}
+
+/// The smallest and largest of `values` as `SHOW COLUMNS` cells.
+priv fn value_range_cells(values: [value.Value], ty: value.SqlType) -> (str, str) {
+    let r = ValueRange {}
+    for v in values { r.add(v, v) }
+    r.cells(ty)
+}
+
+/// The type a `column_type_label` names.
+priv fn label_type(label: str) -> value.SqlType {
+    let kinds: [ColType] = [.Int64, .Text, .Bool, .Float64, .Timestamp, .Uuid, .Jsonb]
+    for ct in kinds {
+        if col_type_name(ct) == label { return legacy_sql_type(ct) }
+    }
+    let parsed: Option<value.SqlType> = try dialect.Dialect.Blood.parse_type(label)
+    parsed ?? .Text
+}
+
+/// The smaller (or larger) of two `SHOW COLUMNS` bounds, compared in the column's type.
+priv fn merge_bound(label: str, a: str, b: str, want_max: bool) -> str {
+    if a == "—" { return own_text(b) }
+    if b == "—" { return own_text(a) }
+    let ty = label_type(label).kind().widest()
+    let x: Option<value.Value> = try cell_value(a, ty)
+    let y: Option<value.Value> = try cell_value(b, ty)
+    let o = match (x, y) {
+        (.Some(x), .Some(y)) => y.cmp(x),
+        _ => std.text.cmp(b, a),
+    }
+    let take_b = if want_max { o is .Greater } else { o is .Less }
+    own_text(if take_b { b } else { a })
+}
+
+priv fn zone_range_label(z: columnar.Zone) -> str {
+    if z.count() == 0 { return "[NULL]" }
+    "[${cell_text(z.min, z.ty)}..${cell_text(z.max, z.ty)}]"
+}
+
+/// The family of encodings the writer chooses from for a column of `ty`.
+priv fn encoding_label(ty: value.SqlType) -> str {
+    match ty {
+        .Int(_) | .Date | .Timestamp | .Instant => "delta+zigzag",
+        .Text | .Bytes | .Json => "dict+rle",
+        .Bool => "bitmap",
+        .Float(_) => "byteplanes",
+        .Decimal(_) => "mantissa",
+        .Uuid => "fixed",
+    }
+}
+
+/// Formats `SHOW COLUMNS [FOR <table>]` per-column storage, codec, compression ratio & Zone Map rows
+/// directly from in-memory part metadata (zero extra disk or R2 reads!).
+pub fn columnar_column_rows(tbl: ColumnTable) -> Vec<SqlRow> {
+    let out: Vec<SqlRow> = []
+    let codec_s = if tbl.config.compression is .Zstd { "zstd" } else { "none" }
+    for ci in 0..tbl.cols.len() {
+        let ty = tbl.cols[ci].ty
+        let raw_b: u64 = 0
+        let comp_b: u64 = 0
+        let segs: u64 = 0
+        let dist_max: u64 = 0
+        let range = ValueRange {}
+        for p in tbl.parts {
+            if ci >= p.meta.zones.len() { continue }
+            let z = p.meta.zones[ci]
+            segs += 1
+            raw_b += p.meta.chunks[ci].raw_len
+            comp_b += p.meta.chunks[ci].stored_len
+            dist_max = std.num.max(dist_max, z.distinct_count ?? 0)
+            range.add(z.min, z.max)
+        }
+        let (ratio_s, sav_s) = format_compression_stats(raw_b, comp_b)
+        let (min_out, max_out) = range.cells(ty)
+        out.push(SqlRow {
+            values: [
+                tbl.name.clone(),
+                tbl.columns[ci].clone(),
+                column_type_label(ty),
+                "${encoding_label(ty)}+$codec_s",
+                "$segs",
+                "$raw_b",
+                "$comp_b",
+                ratio_s,
+                sav_s,
+                if dist_max == 0 { "—" } else { "$dist_max" },
+                min_out,
+                max_out,
+            ],
+        })
+    }
+    out
+}
+
+/// Formats `SHOW INDEXES [FOR <table>]` rows for a columnar table:
+/// Zone Maps (exact serialized per-segment min/max/distinct metadata), Sort/Clustering key,
+/// and optional Dedup Bloom filters (exact `.bloom` byte size). Zero extra disk or R2 reads!
+pub fn columnar_index_rows(tbl: ColumnTable) -> Vec<SqlRow> {
+    let out: Vec<SqlRow> = []
+    let segs: u64 = tbl.parts.len()
+    let live_rows: u64 = tbl.buf_rows
+    let zone_entries: u64 = 0
+    let zone_bytes: u64 = 0
+    let bloom_segs: u64 = 0
+    let bloom_rows: u64 = 0
+    let bloom_bytes: u64 = 0
+    for pi in 0..tbl.parts.len() {
+        let p = tbl.parts[pi]
+        live_rows += p.live_count
+        for z in p.meta.zones {
+            zone_entries += 1
+            let enc = std.bytes.Bytes.new()
+            z.encode_into(mut enc)
+            zone_bytes += enc.len()
+        }
+        if p.dedup_bloom_bits.len() > 0 {
+            bloom_segs += 1
+            bloom_rows += p.total_rows()
+            bloom_bytes += p.dedup_bloom_bits.len()
+        }
+    }
+    let zone_avg = if zone_entries > 0 { zone_bytes / zone_entries } else { 0 }
+    out.push(SqlRow {
+        values: [
+            tbl.name.clone(),
+            "zone_maps",
+            "ZONE_MAP",
+            std.text.join(tbl.columns, ", "),
+            ".bcol header + RAM",
+            "$zone_entries",
+            "$segs",
+            "$zone_bytes",
+            "0",
+            "$zone_bytes",
+            "$zone_avg",
+            "—",
+        ],
+    })
+    let sort_s = tbl.config.sort_by.trim()
+    if !sort_s.is_empty() {
+        out.push(SqlRow {
+            values: [
+                tbl.name.clone(),
+                "sort_order",
+                "SORT_KEY",
+                sort_s.clone(),
+                ".bcol clustered order",
+                "$live_rows",
+                "$segs",
+                "0",
+                "0",
+                "0",
+                "0",
+                "—",
+            ],
+        })
+    }
+    if (tbl.dedup_enabled() && tbl.config.dedup_bloom) || bloom_bytes > 0 {
+        let b_storage = if !(tbl.config.cold_tier is .None) { ".bloom local+remote" } else { ".bloom local" }
+        let b_avg = if bloom_rows > 0 { bloom_bytes / bloom_rows } else { 0 }
+        let b_cols = tbl.config.dedup_key.trim()
+        out.push(SqlRow {
+            values: [
+                tbl.name.clone(),
+                "dedup_bloom",
+                "BLOOM",
+                if b_cols.is_empty() { "dedup_key" } else { b_cols.clone() },
+                b_storage,
+                "$bloom_rows",
+                "$bloom_segs",
+                "$bloom_bytes",
+                "0",
+                "$bloom_bytes",
+                "$b_avg",
+                "—",
+            ],
+        })
+    }
+    out
+}

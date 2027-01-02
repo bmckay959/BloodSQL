@@ -1,0 +1,54 @@
+namespace bloodsql.columnar
+
+// Driving `TopN` over partially loaded inputs.
+
+/// A collector that keeps only `stored` and the key columns. Other columns of `finish` are NULL.
+pub fn TopN.keeping(columns: [bloodsql.value.Column], keys: [SortKey], stored: [u64], limit: u64, offset: u64 = 0, sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) -> TopN fails { Error } {
+    let keep: Vec<bool> = Vec.filled(columns.len(), false)
+    for k in keys {
+        check_column(k.column, columns.len())?
+        keep[k.column] = true
+    }
+    for c in stored {
+        check_column(c, columns.len())?
+        keep[c] = true
+    }
+    let loose = [bloodsql.value.Column { name: c.name.clone(), ty: c.ty } for c in columns]
+    new_top_n(loose, keys, [i for i in 0..columns.len() if keep[i]], limit, offset, sem)
+}
+
+/// The columns the collector stores.
+pub fn TopN.stored(t: TopN) -> [u64] { t.stored.view_of() }
+
+/// The rows among `rows` that could still enter. Only key columns need to be loaded.
+pub fn TopN.contenders(t: TopN, chunks: [Chunk], rows: [u64], source: u64) -> Vec<u64> fails { Error } {
+    for k in t.keys { check_top_n_chunk(t, chunks, k.column, rows)? }
+    contenders(t, chunks, rows.to_vec(), source)
+}
+
+/// Offers `rows` of an input whose stored columns are loaded.
+pub fn TopN.push_chunks(mut t: TopN, chunks: [Chunk], rows: [u64], source: u64) fails { Error } {
+    for c in t.stored { check_top_n_chunk(t, chunks, c, rows)? }
+    admit(mut t, chunks, rows, source)
+}
+
+priv fn check_top_n_chunk(t: TopN, chunks: [Chunk], c: u64, rows: [u64]) fails { Error } {
+    check_loaded(chunks, c, rows)?
+    if chunks[c].ty != t.columns[c].ty {
+        fail mismatch("column '${t.columns[c].name}' is ${t.columns[c].ty} but the input holds ${chunks[c].ty}")
+    }
+}
+
+/// The result of a collector made by `keeping`, with NULL in the columns it skipped.
+pub fn TopN.finish_sparse(t: TopN) -> Batch {
+    let order = ranked(t)
+    let out = Batch { columns: t.columns.clone(), rows: order.len() }
+    for c in 0..t.columns.len() {
+        if t.stored.contains(c) {
+            out.chunks.push(take_chunk(t.held[c], order))
+        } else {
+            out.chunks.push(Chunk.null_filled(t.columns[c].ty, order.len()))
+        }
+    }
+    out
+}

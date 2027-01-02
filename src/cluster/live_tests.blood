@@ -128,6 +128,7 @@ test "3-node live cluster over TCP: primary + read-only replica + live split to 
             let q_all = peer_exec_sql(p1_addr, "SELECT * FROM users")?
             assert q_all.ok
             assert q_all.rows.len() == 3
+            check_live_row_top_n(p1_addr, p3_addr)?
 
             // Verify Read-Only Replica (Node 2) sees both rows for 'zeta' after the live split
             let ro_seen = for _attempt in 0..200 {
@@ -155,6 +156,8 @@ test "3-node live cluster over TCP: primary + read-only replica + live split to 
                 "INSERT INTO events VALUES (1, 'acme', 'buy', 10, 100), (2, 'acme', 'buy', 20, 200), (3, 'acme', 'click', 30, 0), (4, 'zeta', 'buy', 40, 300), (5, 'zeta', 'buy', 100, 400)",
             )?
             assert ins_ev.ok
+
+            check_live_col_top_n(p1_addr, p3_addr)?
 
             // Verify data actually landed on BOTH primaries separately!
             let loc1 = peer_exec_sql(p1_addr, "LOCAL SELECT COUNT(*) FROM events")?

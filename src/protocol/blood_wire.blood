@@ -608,7 +608,7 @@ priv fn handle_blood_connection(
                                         let want = std.text.ascii_lower_str(schema.name)
                                         for ci in 0..db.col_tables.len() {
                                             if std.text.ascii_lower_str(db.col_tables[ci].name) == want {
-                                                break db.col_tables[ci].insert_batch(rows_cells(batch, schema.cols))?
+                                                break db.col_tables[ci].insert_typed_rows(batch)?
                                             }
                                         } else { fail .TableNotFound { name: schema.name.clone() } }
                                     } else {
@@ -634,7 +634,7 @@ priv fn handle_blood_connection(
                                         let want = std.text.ascii_lower_str(schema.name)
                                         for ci in 0..db.col_tables.len() {
                                             if std.text.ascii_lower_str(db.col_tables[ci].name) == want {
-                                                break db.col_tables[ci].insert_batch(rows_cells(batch, schema.cols))?
+                                                break db.col_tables[ci].insert_typed_rows(batch)?
                                             }
                                         } else { fail .TableNotFound { name: schema.name.clone() } }
                                     } else {

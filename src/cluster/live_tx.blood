@@ -113,29 +113,30 @@ pub fn live_tx_select(
     sc: TableSchema,
     filter: RowFilter,
     limit: Option<u64>,
+    top: Option<TopNPlan>,
     local_only: bool,
     mut served_by: Vec<NodeId>
 ) -> Vec<value.Row>
     needs { PeerAuth, PeerPool }
     fails { DbError }
 {
-    let rows: Vec<value.Row> = []
+    let rows = RowSink.new(sc.cols.len(), top, limit)
     if find_best_index_plan(sc, filter) is .Some(plan) {
         let entries = live_tx_scan(cache, rmeta, ratm, rstripes, tx, plan.prefix, .Some(plan.clone()), local_only, mut served_by)?
         let keys = index_plan_rows(plan, entries)
         let vals = live_tx_get_many(cache, rstripes, tx, keys)?
         for v in vals {
-            if limit is .Some(n) && rows.len() >= n { break }
-            if v is .Some(raw) { collect_stored_row(sc, filter, raw.view_of(), mut rows)? }
+            if rows.is_done() { break }
+            if v is .Some(raw) { rows.collect(sc, filter, raw.view_of())? }
         }
-        return rows
+        return rows.take()
     }
     let prefix = filter.scan_prefix(sc)
     for kv in live_tx_scan(cache, rmeta, ratm, rstripes, tx, prefix, .None, local_only, mut served_by)? {
-        if limit is .Some(n) && rows.len() >= n { break }
-        collect_stored_row(sc, filter, kv.val.view_of(), mut rows)?
+        if rows.is_done() { break }
+        rows.collect(sc, filter, kv.val.view_of())?
     }
-    rows
+    rows.take()
 }
 
 /// Takes prepare locks on every key, or on none. Returns the first conflicting key.

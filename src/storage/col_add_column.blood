@@ -1,0 +1,73 @@
+namespace bloodsql
+
+// `ALTER TABLE ... ADD COLUMN` on a columnar table.
+
+priv fn with_null_column(mut b: columnar.Batch, col: value.Column) fails { DbError } {
+    let added = columnar.Chunk.null_filled(col.ty, b.len())
+    lift_columnar(try b.push_column(col.clone(), added))?
+}
+
+/// Writes a copy of every part into `next` with `col` added. Each part keeps its rows, delete
+/// mask, dedup state, and position relative to the others.
+priv fn rewrite_parts_with_column(mut tbl: ColumnTable, mut next: ColumnTable, col: value.Column)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let ids = [p.id for p in tbl.parts]
+    let order: Vec<u64> = [i for i in 0..ids.len()]
+    order.sort_by { a, b => ids[a].cmp(ids[b]) }
+    let first = next.next_part_id
+    let renamed: Map<u64, u64> = Map.new()
+    for k in 0..order.len() { renamed.insert(ids[order[k]], first + k) }
+    next.next_part_id = first + order.len()
+
+    let cold = !(tbl.config.cold_tier is .None) && tbl.config.cold_only
+    for pi in order {
+        let old = part_meta_copy(tbl.parts[pi])
+        load_all_part_columns(mut tbl.parts[pi])?
+        let b = part_batch(tbl.parts[pi], tbl.cols, visible_rows(old.total_rows(), [], []))?
+        release_part(mut tbl, pi)
+        with_null_column(mut b, col)?
+        let cache = tbl.config.cache_columns && !cold && b.len() <= 131072
+        let part = store_batch_part(next, renamed.lookup(old.id) ?? first, b, old.deleted, [], cache)?
+        part.dedup_clean = old.dedup_clean
+        part.dedup_suspects = [renamed.lookup(s) ?? s for s in tbl.parts[pi].dedup_suspects if renamed.lookup(s).is_some()]
+        part.pinned = old.pinned
+        part.last_used_seq = old.last_used_seq
+        part.dedup_bloom_bits = tbl.parts[pi].dedup_bloom_bits.clone()
+        let id = part.id
+        next.parts.push(part)
+        save_part_bloom(next.data_dir, next.name, next.remote_scope, id, !(next.config.cold_tier is .None), tbl.parts[pi].dedup_bloom_bits)?
+    }
+}
+
+/// Adds a column holding NULL in every existing row, including soft-deleted rows and duplicates
+/// still waiting for deduplication. The rewritten parts replace the old ones in one manifest
+/// write, so a failure leaves the table unchanged.
+pub fn ColumnTable.add_typed_column(mut tbl: ColumnTable, col: value.Column)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if col_idx_by_name(tbl.columns, col.name).is_some() { return }
+    let buf = lift_columnar(try tbl.buf.take(buf_live_rows(tbl)))?
+    with_null_column(mut buf, col)?
+
+    if !tbl.parts.is_empty() {
+        let next = replacement_table(tbl)
+        next.columns.push(col.name.clone())
+        next.col_types.push(legacy_col_type(col.ty))
+        next.cols.push(col.clone())
+        if (try rewrite_parts_with_column(mut tbl, mut next, col)) is .Err(e) {
+            abandon_replacement(mut tbl, next)
+            fail e
+        }
+        install_replacement(mut tbl, mut next)?
+    }
+
+    tbl.columns.push(col.name.clone())
+    tbl.col_types.push(legacy_col_type(col.ty))
+    tbl.cols.push(col.clone())
+    // `buf.wal` keeps the shorter rows, which replay pads with NULL.
+    set_buf(mut tbl, buf)
+    tbl.rev += 1
+}

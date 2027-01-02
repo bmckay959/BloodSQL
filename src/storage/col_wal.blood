@@ -1,0 +1,72 @@
+namespace bloodsql
+
+// `buf.wal`: CRC32C-framed typed rows of the unflushed write buffer.
+
+priv fn push_wal_frame(mut out: std.bytes.Bytes, row: value.Row) {
+    let payload = codec.encode_row(row)
+    out.push_u32_be(std.hash.crc32c(payload.view_of()))
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(payload.view_of())
+}
+
+/// Appends framed rows to `buf.wal` with configurable fsync durability (`sync_mode`).
+priv fn append_buf_wal(data_dir: str, frames: [u8], sync_mode: u8)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    if frames.len() == 0 { return }
+    std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
+    let fd = std.sys.Fs.open(col_buf_wal_path(data_dir), std.sys.OpenHow.Append) catch { e => fail io_err(e) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.write_all(fd, frames) catch { e => fail io_err(e) }
+    if sync_mode == 1 {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered) catch { e => fail io_err(e) }
+    } else if sync_mode == 2 {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable) catch { e => fail io_err(e) }
+    }
+}
+
+/// Rewrites `buf.wal` atomically with only the surviving rows of the write buffer.
+priv fn sync_buf_wal(tbl: ColumnTable)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    if tbl.buf_rows == tbl.buf_deleted_count {
+        clear_buf_wal(tbl.data_dir)?
+        return
+    }
+    std.sys.Fs.make_dir_all(tbl.data_dir) catch { e => fail io_err(e) }
+    let out = std.bytes.Bytes.new()
+    for row in buf_live_rows(tbl) { push_wal_frame(mut out, tbl.buf.row(row)) }
+    std.sys.Fs.write_atomic(col_buf_wal_path(tbl.data_dir), out.view_of()) catch { e => fail io_err(e) }
+}
+
+priv fn clear_buf_wal(data_dir: str) needs { std.sys.Fs } fails { DbError } {
+    let wpath = col_buf_wal_path(data_dir)
+    let exists = std.sys.Fs.exists(wpath) catch { e => fail io_err(e) }
+    if exists {
+        std.sys.Fs.remove(wpath) catch { e => fail io_err(e) }
+    }
+}
+
+/// Replays valid frames from `buf.wal`, stopping cleanly at a torn tail.
+priv fn load_buf_wal_rows(data_dir: str) -> Vec<value.Row>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let wpath = col_buf_wal_path(data_dir)
+    let exists = std.sys.Fs.exists(wpath) catch { e => fail io_err(e) }
+    if !exists { return [] }
+    let raw = std.sys.Fs.read(wpath) catch { e => fail io_err(e) }
+    let r = std.bytes.Reader.new(raw.view_of())
+    let rows: Vec<value.Row> = []
+    while r.remaining() >= 8 {
+        let .Some(want_crc) = r.u32_be() else { break }
+        let .Some(plen) = r.u32_be() else { break }
+        let .Some(payload) = r.take(plen.to_u64()) else { break }
+        if std.hash.crc32c(payload) != want_crc { break }
+        let .Ok(row) = try codec.decode_row(payload) else { break }
+        rows.push(row)
+    }
+    rows
+}

@@ -1,0 +1,148 @@
+namespace bloodsql
+
+// Replacing every part of a columnar table in one manifest write: `TRUNCATE` and split moves.
+
+/// An empty table to build replacement parts in. Its part ids start in a fresh manifest bucket,
+/// so the current buckets stay intact until the root manifest switches.
+priv fn replacement_table(tbl: ColumnTable) -> ColumnTable {
+    let next = scratch_table(tbl)
+    next.rev = tbl.rev + 1
+    next.next_part_id = first_part_in_bucket(part_manifest_bucket(tbl.next_part_id) + 1)
+    next
+}
+
+priv fn abandon_replacement(mut tbl: ColumnTable, next: ColumnTable)
+    needs { std.sys.Fs, ObjectStore }
+{
+    cleanup_aborted_new_parts(next, next.parts)
+    tbl.next_part_id = std.num.max(tbl.next_part_id, next.next_part_id)
+}
+
+/// Makes the parts of `next` the parts of `tbl` and retires the old ones. On failure `tbl`
+/// keeps its parts.
+priv fn install_replacement(mut tbl: ColumnTable, mut next: ColumnTable)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if (try enforce_tier_policy_collect(mut next)) is .Err(e) {
+        abandon_replacement(mut tbl, next)
+        fail e
+    }
+    if (try save_col_manifest(next)) is .Err(e) {
+        // The local root may have switched before the remote copy failed.
+        if (try save_col_manifest(tbl)) is .Ok(_) {
+            abandon_replacement(mut tbl, next)
+        } else {
+            tbl.next_part_id = std.num.max(tbl.next_part_id, next.next_part_id)
+        }
+        fail e
+    }
+    let dead_local: Vec<str> = []
+    let dead_remote: Vec<str> = []
+    for p in tbl.parts {
+        collect_part_files(tbl, p, mut dead_local, mut dead_remote)
+        if p.deleted_count == 0 {
+            dead_local.push(p.del_path.clone())
+            if !(tbl.config.cold_tier is .None) { dead_remote.push(col_del_remote_key(tbl.name, tbl.remote_scope, p.id)) }
+        }
+    }
+    tbl.parts = std.mem.take(mut next.parts)
+    tbl.next_part_id = next.next_part_id
+    tbl.rev = next.rev
+    let _ = tbl.refresh_backpressure()
+    let (ready_local, ready_remote) = tbl.retire_obsolete_files(dead_local, dead_remote)
+    cleanup_obsolete_part_files(ready_local, ready_remote)
+}
+
+/// Moves buffered rows into a part, so that one manifest write covers every row.
+priv fn settle_buf(mut tbl: ColumnTable)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let _ = tbl.flush_part()?
+    clear_buf_wal(tbl.data_dir)?
+}
+
+/// Removes all parts and buffered rows, keeping the schema and config. On failure the table
+/// keeps its rows.
+pub fn ColumnTable.truncate(mut tbl: ColumnTable)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    tbl.replace_rows([])?
+}
+
+/// Replaces every row of the table with `rows`. On failure the table keeps its rows.
+pub fn ColumnTable.replace_rows(mut tbl: ColumnTable, rows: [value.Row])
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    settle_buf(mut tbl)?
+    let next = replacement_table(tbl)
+    if (try build_replacement(mut next, rows)) is .Err(e) {
+        abandon_replacement(mut tbl, next)
+        fail e
+    }
+    install_replacement(mut tbl, mut next)?
+}
+
+priv fn build_replacement(mut next: ColumnTable, rows: [value.Row])
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let size = rows_per_part(next.config)
+    let at: u64 = 0
+    while at < rows.len() {
+        let end = std.num.min(rows.len(), at + size)
+        let id = next.next_part_id
+        next.next_part_id += 1
+        let (part, _, key_hashes) = build_part_from_batch_off_lock(mut next, id, rows[at..end])?
+        if next.dedup_enabled() {
+            part.dedup_suspects = compute_part_dedup_suspects(next, part, key_hashes)
+            part.dedup_clean = part.dedup_suspects.is_empty()
+        }
+        next.access_seq += 1
+        part.last_used_seq = next.access_seq
+        next.parts.push(part)
+        at = end
+    }
+}
+
+/// `ColumnTable.replace_rows` on a striped table.
+pub fn col_stripes_replace_rows(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    rows: [value.Row],
+)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    if slot == 0 { stripe_replace_rows(c0, want, rows)? }
+    else if slot == 1 { stripe_replace_rows(c1, want, rows)? }
+    else if slot == 2 { stripe_replace_rows(c2, want, rows)? }
+    else { stripe_replace_rows(c3, want, rows)? }
+}
+
+priv fn stripe_replace_rows(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, rows: [value.Row])
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let r: Result<(), DbError> = bucket.with { mut cts =>
+        try {
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    cts[i].replace_rows(rows)?
+                    break ()
+                }
+            } else {
+                fail .TableNotFound { name: own_text(want) }
+            }
+        }
+    }
+    if r is .Err(e) { fail e }
+}

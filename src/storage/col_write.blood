@@ -1,0 +1,293 @@
+namespace bloodsql
+
+// Inserts into the write buffer and flushes into `.bcol` parts.
+
+/// Converts text cells into a row of the table.
+priv fn col_cells_row(tbl: ColumnTable, cells: [str]) -> value.Row fails { DbError } {
+    if cells.len() != tbl.cols.len() {
+        fail .MalformedSql { msg: "column count mismatch in columnar INSERT" }
+    }
+    let row = cells_row(cells, tbl.cols)?
+    for i in 0..tbl.cols.len() { require_present(tbl.cols[i], row.values[i])? }
+    row
+}
+
+priv fn col_cells_rows(tbl: ColumnTable, rows: [Vec<str>]) -> Vec<value.Row> fails { DbError } {
+    let out: Vec<value.Row> = Vec.with_capacity(rows.len())
+    for r in rows { out.push(col_cells_row(tbl, r)?) }
+    out
+}
+
+priv fn push_buf_row(mut tbl: ColumnTable, row: value.Row) fails { DbError } {
+    if row.values.len() != tbl.cols.len() {
+        fail .MalformedSql { msg: "column count mismatch in columnar INSERT" }
+    }
+    lift_columnar(try tbl.buf.push_row(row, sql_semantics()))?
+    if tbl.buf_deleted_count > 0 { tbl.buf_deleted.push(false) }
+    tbl.buf_rows = tbl.buf.len()
+}
+
+priv fn set_buf(mut tbl: ColumnTable, move b: columnar.Batch) {
+    tbl.buf_rows = b.len()
+    tbl.buf = b
+    tbl.buf_deleted = []
+    tbl.buf_deleted_count = 0
+}
+
+priv fn clear_buf(mut tbl: ColumnTable) {
+    tbl.buf.clear()
+    tbl.buf_rows = 0
+    tbl.buf_deleted = []
+    tbl.buf_deleted_count = 0
+}
+
+priv fn buf_live_rows(tbl: ColumnTable) -> Vec<u64> {
+    if tbl.buf_deleted_count > 0 { visible_rows(tbl.buf_rows, tbl.buf_deleted, []) } else { visible_rows(tbl.buf_rows, [], []) }
+}
+
+priv fn wal_sync_mode(tbl: ColumnTable) -> u8 {
+    if tbl.config.ingest_wal is .Batched { 0 } else { tbl.buf_sync_mode }
+}
+
+priv fn flush_if_full(mut tbl: ColumnTable) -> bool
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if tbl.buf_rows < rows_per_part(tbl.config) { return false }
+    let _ = tbl.flush_part()?
+    tbl.ticks_since_publish = 0
+    true
+}
+
+/// `insert_typed_row` for a row given as text cells.
+pub fn ColumnTable.insert_row(mut tbl: ColumnTable, values: Vec<str>)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    tbl.insert_typed_row(col_cells_row(tbl, values)?)?
+}
+
+/// `insert_typed_rows` for rows given as text cells.
+pub fn ColumnTable.insert_batch(mut tbl: ColumnTable, batch: Vec<Vec<str>>) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    tbl.insert_typed_rows(col_cells_rows(tbl, batch)?)?
+}
+
+pub fn ColumnTable.insert_batch_and_flush(mut tbl: ColumnTable, batch: Vec<Vec<str>>) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    tbl.insert_typed_and_flush(col_cells_rows(tbl, batch)?)?
+}
+
+/// Appends one row to the write buffer, flushing a `.bcol` part when it fills.
+/// In `consistency = 'eventual'` mode `ingest_wal = 'off'` skips the WAL, `'batched'` skips the
+/// per-insert fsync, and readers see only published parts.
+pub fn ColumnTable.insert_typed_row(mut tbl: ColumnTable, row: value.Row)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let _ = tbl.insert_typed_rows([row.clone()])?
+}
+
+/// Appends rows, flushing full parts and writing at most one `buf.wal` append for the rest.
+pub fn ColumnTable.insert_typed_rows(mut tbl: ColumnTable, rows: [value.Row]) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let track_wal = !(tbl.config.ingest_wal is .Off)
+    let pending = std.bytes.Bytes.new()
+    for row in rows {
+        push_buf_row(mut tbl, row)?
+        if flush_if_full(mut tbl)? {
+            pending.clear()
+        } else if track_wal {
+            push_wal_frame(mut pending, row)
+        }
+    }
+    append_buf_wal(tbl.data_dir, pending.view_of(), wal_sync_mode(tbl))?
+    if !rows.is_empty() { tbl.rev += 1 }
+    rows.len()
+}
+
+/// Bulk ingest for pipes: writes every row straight to `.bcol` parts without `buf.wal`.
+pub fn ColumnTable.insert_typed_and_flush(mut tbl: ColumnTable, rows: [value.Row]) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    for row in rows {
+        push_buf_row(mut tbl, row)?
+        let _ = flush_if_full(mut tbl)?
+    }
+    if tbl.buf_rows > 0 {
+        let _ = tbl.flush_part()?
+        tbl.ticks_since_publish = 0
+    }
+    if !rows.is_empty() { tbl.rev += 1 }
+    rows.len()
+}
+
+/// Writes `b` out in parts of at most `part_rows`, together with whatever the buffer holds.
+priv fn flush_batch_rows(mut tbl: ColumnTable, b: columnar.Batch)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let target = rows_per_part(tbl.config)
+    let at: u64 = 0
+    while at < b.len() {
+        let end = std.num.min(b.len(), at + std.num.max(target.saturating_sub(tbl.buf_rows), 1))
+        if tbl.buf_deleted_count > 0 { drop_dead_buf_rows(mut tbl)? }
+        lift_columnar(try tbl.buf.extend(b.slice(at, end)))?
+        tbl.buf_rows = tbl.buf.len()
+        at = end
+        let _ = flush_if_full(mut tbl)?
+    }
+    let _ = tbl.flush_part()?
+}
+
+priv fn drop_dead_buf_rows(mut tbl: ColumnTable) fails { DbError } {
+    if tbl.buf_deleted_count == 0 { return }
+    let kept = lift_columnar(try tbl.buf.take(buf_live_rows(tbl)))?
+    set_buf(mut tbl, kept)
+}
+
+/// The keys named by `sort_by` (`col1 [ASC|DESC], col2 [ASC|DESC]`).
+priv fn config_sort_keys(tbl: ColumnTable) -> Vec<columnar.SortKey> fails { DbError } {
+    let keys: Vec<columnar.SortKey> = []
+    for raw in tbl.config.sort_by.trim().split(",") {
+        let item = raw.trim()
+        if item.is_empty() { continue }
+        let toks = item.split(" ")
+        let cname = toks[0].trim()
+        let desc = toks.len() >= 2 && std.text.ascii_lower_str(toks[toks.len() - 1].trim()) == "desc"
+        let .Some(cidx) = col_idx_by_name(tbl.columns, cname) else {
+            fail .MalformedSql { msg: "unknown sort_by column '$cname'" }
+        }
+        keys.push(col_sort_key(cidx, desc))
+    }
+    keys
+}
+
+/// Encodes the buffer into one `.bcol` file and returns `(part, eager_cache, dedup_key_hashes)`
+/// without touching `tbl.parts` or manifests, so it is safe to run outside the stripe lock.
+priv fn encode_and_write_buf_part(mut tbl: ColumnTable, part_id: u64) -> (ColumnPart, bool, Vec<(u32, u32)>)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let keys = config_sort_keys(tbl)?
+    let sem = sql_semantics()
+    if !keys.is_empty() && tbl.buf_rows > 1 && !lift_columnar(try tbl.buf.is_sorted(keys, sem))? {
+        tbl.buf = lift_columnar(try tbl.buf.sorted(keys, sem))?
+    }
+    let (key_hashes, losers) = prepare_buf_dedup_before_flush(mut tbl)?
+    let cold = !(tbl.config.cold_tier is .None) && tbl.config.cold_only
+    let eager_cache = tbl.config.cache_columns && !cold && tbl.buf_rows <= 131072
+    let part = store_batch_part(tbl, part_id, tbl.buf, losers, key_hashes, eager_cache)?
+    clear_buf(mut tbl)
+    (part, eager_cache, key_hashes)
+}
+
+/// Builds and writes one `.bcol` part outside any stripe mutex.
+pub fn build_part_from_batch_off_lock(
+    mut scratch_tbl: ColumnTable,
+    part_id: u64,
+    rows: [value.Row]
+) -> (ColumnPart, bool, Vec<(u32, u32)>)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    set_buf(mut scratch_tbl, lift_columnar(try columnar.Batch.from_rows(scratch_tbl.cols, rows, sql_semantics()))?)
+    encode_and_write_buf_part(mut scratch_tbl, part_id)?
+}
+
+/// Attaches a built part under the stripe mutex, records dedup suspects, enforces tiering, and
+/// saves the dirty manifest buckets once.
+pub fn ColumnTable.attach_built_part(
+    mut tbl: ColumnTable,
+    move part: ColumnPart,
+    eager_cache: bool,
+    key_hashes: Vec<(u32, u32)>
+) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if part.meta.columns.len() != tbl.cols.len() {
+        fail .MalformedSql { msg: "the schema of '${tbl.name}' changed while a part was being built" }
+    }
+    let pid = part.id
+    let fsize = part.file_bytes
+    if tbl.dedup_enabled() {
+        part.dedup_suspects = compute_part_dedup_suspects(tbl, part, key_hashes)
+        part.dedup_clean = part.dedup_suspects.is_empty()
+    }
+    tbl.rev += 1
+    tbl.access_seq += 1
+    part.last_used_seq = tbl.access_seq
+    tbl.parts.push(move part)
+    publish_new_part(mut tbl, pid, eager_cache)?
+    tbl.ticks_since_publish = 0
+    fsize
+}
+
+priv fn publish_new_part(mut tbl: ColumnTable, pid: u64, eager_cache: bool)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let cold = !(tbl.config.cold_tier is .None) && tbl.config.cold_only
+    let dirty: Vec<u64> = if cold { [] } else { enforce_tier_policy_collect(mut tbl)? }
+    if eager_cache { enforce_col_ram_cache_budget(mut tbl, 33554432) }
+    let bid = part_manifest_bucket(pid)
+    if !dirty.contains(bid) { dirty.push(bid) }
+    save_col_manifest_dirty(tbl, .Some(dirty))?
+}
+
+/// Flushes the live rows of the write buffer into one immutable `.bcol` part.
+pub fn ColumnTable.flush_part(mut tbl: ColumnTable) -> Option<u64>
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if tbl.buf_rows == 0 { return .None }
+    drop_dead_buf_rows(mut tbl)?
+    if tbl.buf_rows == 0 { return .None }
+    let part_id = tbl.next_part_id
+    tbl.next_part_id += 1
+    let (built_part, eager_cache, key_hashes) = encode_and_write_buf_part(mut tbl, part_id)?
+    let file_size = tbl.attach_built_part(move built_part, eager_cache, key_hashes)?
+    clear_buf_wal(tbl.data_dir)?
+    .Some(file_size)
+}
+
+/// Checks a pre-built `.bcol` file against the table's columns and returns its metadata.
+pub fn check_raw_bcol(raw: [u8], table: str, cols: [value.Column]) -> columnar.PartMeta fails { DbError } {
+    let meta = columnar.read_meta(raw) catch { e => fail .MalformedSql { msg: "invalid .bcol file: $e" } }
+    if meta.columns.len() != cols.len() {
+        fail .MalformedSql { msg: ".bcol column count (${meta.columns.len()}) does not match table '$table' (${cols.len()})" }
+    }
+    match try meta.check_schema(cols) {
+        .Ok(_) => (),
+        .Err(.Value(e)) => fail .Value(e),
+        .Err(e) => fail .MalformedSql { msg: ".bcol schema does not match table '$table': $e" },
+    }
+    columnar.verify_part(raw) catch { e => fail .MalformedSql { msg: "invalid .bcol file: $e" } }
+}
+
+/// Direct pipe (`FORMAT = 'bcol'`): verifies a pre-built `.bcol` file and attaches it as is.
+pub fn ColumnTable.attach_raw_bcol(mut tbl: ColumnTable, raw: [u8]) -> u64
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let meta = check_raw_bcol(raw, tbl.name, tbl.cols)?
+    let rows = meta.rows
+    let part_id = tbl.next_part_id
+    tbl.next_part_id += 1
+    let part = write_part_bytes(tbl, part_id, raw, meta)?
+    tbl.rev += 1
+    tbl.access_seq += 1
+    part.last_used_seq = tbl.access_seq
+    part.dedup_clean = !tbl.dedup_enabled()
+    tbl.parts.push(part)
+    publish_new_part(mut tbl, part_id, false)?
+    rows
+}

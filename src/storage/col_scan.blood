@@ -1,0 +1,160 @@
+namespace bloodsql
+
+// Reading rows from a columnar table: parts in order, then the write buffer.
+
+/// Per-scan bookkeeping for visibility and promotion of remote parts.
+priv struct ScanState {
+    include_deleted: bool = false,
+    shadows: Map<u64, Vec<bool>> = Map.new(),
+    promoted: bool = false,
+    promoted_bytes: u64 = 0,
+}
+
+priv fn begin_scan(mut tbl: ColumnTable, include_deleted: bool) -> ScanState
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if include_deleted { return ScanState { include_deleted } }
+    ScanState { shadows: compute_dirty_shadow_masks(mut tbl)? }
+}
+
+priv fn end_scan(mut tbl: ColumnTable, s: ScanState)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if s.promoted {
+        let _ = enforce_tier_policy_collect(mut tbl)?
+        save_col_manifest(tbl)?
+    }
+}
+
+pub fn ScanState.skips(s: ScanState, part: ColumnPart) -> bool {
+    if s.include_deleted { part.total_rows() == 0 } else { part.live_count == 0 }
+}
+
+pub fn ScanState.is_shadowed(s: ScanState, slot: u64) -> bool { s.shadows.lookup(slot).is_some() }
+
+/// The rows of part `pi` the scan sees.
+pub fn ScanState.part_rows(s: ScanState, part: ColumnPart, pi: u64) -> Vec<u64> {
+    let n = part.total_rows()
+    if s.include_deleted { return visible_rows(n, [], []) }
+    let shadow: Vec<bool> = s.shadows.lookup(pi) ?? []
+    visible_rows(n, part.deleted, shadow)
+}
+
+/// The rows of the write buffer the scan sees. Readers in `Eventual` mode see only parts.
+pub fn ScanState.buf_rows(s: ScanState, tbl: ColumnTable) -> Vec<u64> {
+    if tbl.config.consistency is .Eventual { return [] }
+    if s.include_deleted { return visible_rows(tbl.buf_rows, [], []) }
+    let shadow: Vec<bool> = s.shadows.lookup(tbl.parts.len()) ?? []
+    visible_rows(tbl.buf_rows, tbl.buf_deleted, shadow)
+}
+
+/// Records a read of part `pi`, promoting it from remote storage within the hot budget.
+pub fn ScanState.touch(mut s: ScanState, mut tbl: ColumnTable, pi: u64)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let size = tbl.parts[pi].file_bytes
+    let budget = tbl.config.hot_local_bytes
+    if tbl.config.promote_on_read && tbl.parts[pi].tier is .Remote && (budget == 0 || s.promoted_bytes + size <= budget) {
+        if touch_and_maybe_promote_part(mut tbl, pi)? {
+            s.promoted = true
+            s.promoted_bytes += size
+        }
+    } else {
+        tbl.access_seq += 1
+        tbl.parts[pi].last_used_seq = tbl.access_seq
+    }
+}
+
+priv fn release_part(mut tbl: ColumnTable, pi: u64) {
+    if !tbl.config.cache_columns { evict_part_columns(mut tbl.parts[pi]) }
+}
+
+priv fn rows_left(limit: Option<u64>, have: u64) -> Option<u64> {
+    match limit {
+        .Some(n) => .Some(n.saturating_sub(have)),
+        .None => .None,
+    }
+}
+
+priv fn chunk_row(chunks: [columnar.Chunk], row: u64) -> value.Row {
+    let values: Vec<value.Value> = Vec.with_capacity(chunks.len())
+    for c in chunks { values.push(c.value(row)) }
+    value.Row { values }
+}
+
+/// The matching rows as typed values.
+pub fn ColumnTable.select_typed(
+    mut tbl: ColumnTable,
+    filters: [PredFilter],
+    limit: Option<u64>,
+    include_soft_deletes: bool,
+    recheck: Option<ColRecheck> = .None,
+) -> Vec<value.Row>
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let cond = compile_filters(tbl, filters, recheck)?
+    let out: Vec<value.Row> = []
+    if limit is .Some(0) { return out }
+    let s = begin_scan(mut tbl, include_soft_deletes)?
+    for pi in 0..tbl.parts.len() {
+        if limit is .Some(n) && out.len() >= n { break }
+        if s.skips(tbl.parts[pi]) || !cond.may_match(tbl.parts[pi]) { continue }
+        s.touch(mut tbl, pi)?
+        let hits = cond.select_part(mut tbl.parts[pi], s.part_rows(tbl.parts[pi], pi), rows_left(limit, out.len()))?
+        if !hits.is_empty() {
+            load_all_part_columns(mut tbl.parts[pi])?
+            for r in hits { out.push(chunk_row(tbl.parts[pi].cache, r)) }
+        }
+        release_part(mut tbl, pi)
+    }
+    end_scan(mut tbl, s)?
+    if limit is .Some(n) && out.len() >= n { return out }
+    for r in cond.select(tbl.buf.chunks(), s.buf_rows(tbl), rows_left(limit, out.len()))? {
+        out.push(tbl.buf.row(r))
+    }
+    out
+}
+
+/// Scans rows from a columnar table with optional predicates, LIMIT, and `include_soft_deletes` audit mode.
+pub fn ColumnTable.select_rows_opts(
+    mut tbl: ColumnTable,
+    filters: Vec<PredFilter>,
+    limit: Option<u64>,
+    include_soft_deletes: bool,
+    recheck: Option<ColRecheck> = .None
+) -> Vec<SqlRow>
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    render_rows(tbl.select_typed(filters, limit, include_soft_deletes, recheck)?, tbl.cols)
+}
+
+pub fn ColumnTable.select_rows(
+    mut tbl: ColumnTable,
+    filters: Vec<PredFilter>,
+    limit: Option<u64>
+) -> Vec<SqlRow>
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    tbl.select_rows_opts(filters, limit, false)?
+}
+
+/// The rows a `SELECT` needs: only those `plan` keeps when there is one.
+pub fn ColumnTable.select_for(
+    mut tbl: ColumnTable,
+    scan: ColScan,
+    plan: Option<TopNPlan>,
+    limit: Option<u64>,
+    include_soft_deletes: bool,
+) -> Vec<value.Row>
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    if plan is .Some(p) { return tbl.select_top_n(scan, p, include_soft_deletes)? }
+    tbl.select_typed(scan.filters, limit, include_soft_deletes, scan.recheck)?
+}

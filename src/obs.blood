@@ -354,11 +354,6 @@ priv fn parse_u64_or0(s: str) -> u64 {
     p ?? 0
 }
 
-priv fn parse_i64_or0(s: str) -> i64 {
-    let p: Option<i64> = try std.num.parse_i64(s)
-    p ?? 0
-}
-
 /// Merges `SHOW TABLES` rows returned from multiple Primary nodes into exact cluster-wide totals.
 pub fn merge_table_stat_rows(all_rows: Vec<SqlRow>) -> Vec<SqlRow> {
     let out: Vec<SqlRow> = []
@@ -439,37 +434,8 @@ pub fn merge_column_stat_rows(all_rows: Vec<SqlRow>) -> Vec<SqlRow> {
                 let d2 = parse_u64_or0(r.values[9])
                 let dmax = if d2 > d1 { d2 } else { d1 }
                 let dist_out = if dmax == 0 { "—" } else { "$dmax" }
-                let is_int = cur[2] == "BIGINT"
-                let min_v = if cur[10] == "—" {
-                    r.values[10].clone()
-                } else if r.values[10] == "—" {
-                    cur[10].clone()
-                } else if is_int {
-                    let a = parse_i64_or0(cur[10])
-                    let b = parse_i64_or0(r.values[10])
-                    if b < a { r.values[10].clone() } else { cur[10].clone() }
-                } else {
-                    if std.bytes.cmp(std.bytes.of_str(r.values[10]).view_of(), std.bytes.of_str(cur[10]).view_of()) is .Less {
-                        r.values[10].clone()
-                    } else {
-                        cur[10].clone()
-                    }
-                }
-                let max_v = if cur[11] == "—" {
-                    r.values[11].clone()
-                } else if r.values[11] == "—" {
-                    cur[11].clone()
-                } else if is_int {
-                    let a = parse_i64_or0(cur[11])
-                    let b = parse_i64_or0(r.values[11])
-                    if b > a { r.values[11].clone() } else { cur[11].clone() }
-                } else {
-                    if std.bytes.cmp(std.bytes.of_str(r.values[11]).view_of(), std.bytes.of_str(cur[11]).view_of()) is .Greater {
-                        r.values[11].clone()
-                    } else {
-                        cur[11].clone()
-                    }
-                }
+                let min_v = merge_bound(cur[2], cur[10], r.values[10], false)
+                let max_v = merge_bound(cur[2], cur[11], r.values[11], true)
                 out[slot].values[4] = "$segs"
                 out[slot].values[5] = "$raw_b"
                 out[slot].values[6] = "$comp_b"

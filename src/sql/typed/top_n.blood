@@ -1,0 +1,234 @@
+namespace bloodsql
+
+// Bounded collection of the rows a `SELECT ... [ORDER BY ...] LIMIT n [OFFSET m]` returns.
+
+/// Above this many rows (`offset + limit`) a full sort is used.
+priv const TOP_N_MAX: u64 = 1_000_000
+
+/// The ordering and bounds of a `SELECT` that a scan can apply itself.
+pub struct TopNPlan {
+    /// Sort keys over the table's columns, followed by one column per entry of `computed`.
+    pub keys: Vec<columnar.SortKey> = [],
+    pub computed: Vec<expr.Expr> = [],
+    /// Table columns the projection and the sort keys read.
+    pub used: Vec<u64> = [],
+    pub offset: u64 = 0,
+    pub limit: u64 = 0,
+    /// The same keys as `ORDER BY` terms over `SELECT *`, for peers.
+    pub peer_order: Vec<expr.OrderTerm> = [],
+}
+
+pub fn TopNPlan.fetch(p: TopNPlan) -> u64 { columnar.top_n_fetch(p.offset, p.limit) }
+
+/// The plan a peer or local shard runs so the coordinator can merge and apply `OFFSET`.
+pub fn TopNPlan.for_peer(p: TopNPlan) -> TopNPlan {
+    TopNPlan { offset: 0, limit: p.fetch(), ..p.clone() }
+}
+
+/// The plan for a `SELECT`, or `.None` when every matching row is needed. Clauses that fail to
+/// bind also give `.None`, leaving the error to `apply_select_post`.
+pub fn plan_top_n(cols: [value.Column], proj: [str], distinct: bool, order_by: [expr.OrderTerm], offset: u64, limit: Option<u64>) -> Option<TopNPlan> {
+    let .Some(n) = limit else { return .None }
+    if distinct || (order_by.is_empty() && offset == 0) || has_any_window_proj(proj) { return .None }
+    if columnar.top_n_fetch(offset, n) > TOP_N_MAX { return .None }
+    let planned: Option<TopNPlan> = try bind_top_n(cols, proj, order_by, offset, n, false)
+    planned
+}
+
+priv fn bind_top_n(cols: [value.Column], proj: [str], order_by: [expr.OrderTerm], offset: u64, limit: u64, whole: bool) -> TopNPlan fails { DbError } {
+    let items = bind_projection(proj, cols)?
+    let used: Vec<bool> = Vec.filled(cols.len(), whole || proj.is_empty())
+    if !whole && !proj.is_empty() {
+        for it in items {
+            for c in it.source.referenced_columns() { used[c] = true }
+        }
+    }
+    let plan = TopNPlan { offset, limit }
+    for t in order_by {
+        let (key, text) = match output_position(t.expr, items, false)? {
+            .Some(i) => (items[i].source.clone(), items[i].text.clone()),
+            .None => (bind_col_or_expr(t.expr, cols)?, t.expr.clone()),
+        }
+        for c in key.referenced_columns() { used[c] = true }
+        if key.column_index() is .Some(c) {
+            plan.keys.push(columnar.SortKey { column: c, order: t.order })
+            plan.peer_order.push(expr.OrderTerm { expr: "${c + 1}", order: t.order })
+        } else {
+            plan.keys.push(columnar.SortKey { column: cols.len() + plan.computed.len(), order: t.order })
+            plan.computed.push(key)
+            plan.peer_order.push(expr.OrderTerm { expr: "($text)", order: t.order })
+        }
+    }
+    plan.used = [i for i in 0..cols.len() if used[i]]
+    plan
+}
+
+/// ` ORDER BY ... LIMIT n` for a peer running `p`, which must come from `for_peer`.
+pub fn TopNPlan.peer_suffix(p: TopNPlan) -> str {
+    let order = if p.peer_order.is_empty() { "" } else { " ORDER BY ${format_order_by_list(p.peer_order)}" }
+    "$order LIMIT ${p.fetch()}"
+}
+
+/// The plan for a `LOCAL SELECT`, whose rows keep every table column.
+pub fn plan_local_top_n(cols: [value.Column], proj: [str], distinct: bool, order_by: [expr.OrderTerm], offset: u64, limit: Option<u64>) -> Option<TopNPlan> {
+    let .Some(n) = limit else { return .None }
+    if distinct || (order_by.is_empty() && offset == 0) || has_any_window_proj(proj) { return .None }
+    if columnar.top_n_fetch(offset, n) > TOP_N_MAX { return .None }
+    let planned: Option<TopNPlan> = try bind_top_n(cols, proj, order_by, offset, n, true)
+    planned
+}
+
+pub fn peer_top_n(plan: Option<TopNPlan>) -> Option<TopNPlan> {
+    if plan is .Some(p) { .Some(p.for_peer()) } else { .None }
+}
+
+pub fn peer_top_n_suffix(plan: Option<TopNPlan>) -> str {
+    if plan is .Some(p) { p.peer_suffix() } else { "" }
+}
+
+/// The clauses a row-store peer needs to return only its share of a top-N.
+pub fn peer_row_suffix(filters: str, plan: Option<TopNPlan>) -> str {
+    if plan is .Some(p) { "${where_suffix(filters)}${p.peer_suffix()}" } else { "" }
+}
+
+/// Runs the clauses after `WHERE` over rows from a scan that applied `plan`.
+pub fn finish_select(cols: [value.Column], move rows: Vec<value.Row>, plan: Option<TopNPlan>, proj: [str], distinct: bool, order_by: [expr.OrderTerm], offset: u64, limit: Option<u64>) -> (Vec<str>, Vec<SqlRow>) fails { DbError } {
+    if plan.is_some() { return apply_select_post(cols, move rows, proj, false, [], 0, .None)? }
+    apply_select_post(cols, move rows, proj, distinct, order_by, offset, limit)?
+}
+
+/// Collects matching rows for a `SELECT`. With a plan it holds about `offset + limit` rows;
+/// without one it keeps them all, up to `scan_limit`.
+pub struct RowSink {
+    rows: Vec<value.Row> = [],
+    /// Computed sort keys of each held row.
+    extra: Vec<Vec<value.Value>> = [],
+    seq: Vec<u64> = [],
+    /// Max-heap of indices into `rows`, with the row that sorts last at the root.
+    heap: Vec<u64> = [],
+    seen: u64 = 0,
+    width: u64 = 0,
+    plan: Option<TopNPlan> = .None,
+    scan_limit: Option<u64> = .None,
+    sem: value.Semantics = value.Semantics {},
+}
+
+pub fn RowSink.new(width: u64, plan: Option<TopNPlan>, scan_limit: Option<u64>) -> RowSink {
+    RowSink { width, plan: plan.clone(), scan_limit, sem: sql_semantics() }
+}
+
+/// Whether later rows cannot change the result.
+pub fn RowSink.is_done(s: RowSink) -> bool {
+    if s.scan_limit is .Some(n) { return s.rows.len() >= n }
+    if s.plan is .Some(p) {
+        return p.limit == 0 || (p.keys.is_empty() && s.rows.len() >= p.fetch())
+    }
+    false
+}
+
+/// Rows held so far.
+pub fn RowSink.len(s: RowSink) -> u64 { s.rows.len() }
+
+priv fn sink_key_cmp(s: RowSink, p: TopNPlan, a: [value.Value], ax: [value.Value], b: [value.Value], bx: [value.Value]) -> Ordering {
+    for k in p.keys {
+        let c = k.column
+        let o = if c < s.width {
+            value.sort_cmp(a[c], b[c], k.order, s.sem)
+        } else {
+            value.sort_cmp(ax[c - s.width], bx[c - s.width], k.order, s.sem)
+        }
+        if !(o is .Equal) { return o }
+    }
+    .Equal
+}
+
+priv fn sink_cmp(s: RowSink, p: TopNPlan, a: u64, b: u64) -> Ordering {
+    sink_key_cmp(s, p, s.rows[a].values, s.extra[a], s.rows[b].values, s.extra[b]).then(s.seq[a].cmp(s.seq[b]))
+}
+
+pub fn RowSink.push(mut s: RowSink, move row: value.Row) fails { DbError } {
+    let .Some(p) = s.plan else {
+        s.rows.push(row)
+        return
+    }
+    let cap = p.fetch()
+    if p.limit == 0 { return }
+    if p.keys.is_empty() {
+        if s.rows.len() < cap { s.rows.push(row) }
+        return
+    }
+    s.seen += 1
+    let extra: Vec<value.Value> = Vec.with_capacity(p.computed.len())
+    for e in p.computed { extra.push(eval_bound(e, row.values)?) }
+    if s.heap.len() < cap {
+        let at = s.rows.len()
+        s.rows.push(row)
+        s.extra.push(extra)
+        s.seq.push(s.seen)
+        s.heap.push(at)
+        let i = s.heap.len() - 1
+        while i > 0 {
+            let parent = (i - 1) / 2
+            if !(sink_cmp(s, p, s.heap[i], s.heap[parent]) is .Greater) { break }
+            s.heap.swap(i, parent)
+            i = parent
+        }
+        return
+    }
+    let worst = s.heap[0]
+    // A later row that ties loses.
+    if !(sink_key_cmp(s, p, row.values, extra, s.rows[worst].values, s.extra[worst]) is .Less) { return }
+    s.rows[worst] = row
+    s.extra[worst] = extra
+    s.seq[worst] = s.seen
+    let i: u64 = 0
+    while true {
+        let l = 2 * i + 1
+        if l >= s.heap.len() { break }
+        let r = l + 1
+        let big = if r < s.heap.len() && sink_cmp(s, p, s.heap[r], s.heap[l]) is .Greater { r } else { l }
+        if !(sink_cmp(s, p, s.heap[big], s.heap[i]) is .Greater) { break }
+        s.heap.swap(i, big)
+        i = big
+    }
+}
+
+pub fn RowSink.push_all(mut s: RowSink, move rows: Vec<value.Row>) fails { DbError } {
+    if s.plan.is_none() && s.rows.is_empty() {
+        s.rows = rows
+        return
+    }
+    for r in move rows { s.push(r)? }
+}
+
+/// Decodes a stored row and keeps it when `filter` accepts it.
+pub fn RowSink.collect(mut s: RowSink, sc: TableSchema, filter: RowFilter, raw: [u8]) fails { DbError } {
+    let row = decode_stored_row(sc, raw)?
+    if filter.matches(row.values)? { s.push(row)? }
+}
+
+/// Like `collect`, for a row of text cells from a peer.
+pub fn RowSink.collect_cells(mut s: RowSink, sc: TableSchema, filter: RowFilter, cells: [str]) fails { DbError } {
+    let row = cells_row(cells, sc.cols)?
+    if filter.matches(row.values)? { s.push(row)? }
+}
+
+/// The held rows. With a plan they are ordered and sliced.
+pub fn RowSink.take(move s: RowSink) -> Vec<value.Row> {
+    let .Some(p) = s.plan else { return s.rows }
+    if p.keys.is_empty() { return expr.slice_rows(s.rows, p.offset, .Some(p.limit)) }
+    let order = s.heap.clone()
+    order.sort_by { a, b => sink_cmp(s, p, a, b) }
+    let rows = s.rows
+    let out: Vec<value.Row> = []
+    for i in p.offset..order.len() {
+        out.push(rows.replace(order[i], value.Row {}) ?? value.Row {})
+    }
+    out
+}
+
+/// Runs the clauses after `WHERE` over the collected rows.
+pub fn RowSink.finish(move s: RowSink, cols: [value.Column], proj: [str], distinct: bool, order_by: [expr.OrderTerm], offset: u64, limit: Option<u64>) -> (Vec<str>, Vec<SqlRow>) fails { DbError } {
+    if s.plan.is_some() { return apply_select_post(cols, s.take(), proj, false, [], 0, .None)? }
+    apply_select_post(cols, s.take(), proj, distinct, order_by, offset, limit)?
+}

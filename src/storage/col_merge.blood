@@ -1,0 +1,57 @@
+namespace bloodsql
+
+// The k-way merge behind `OPTIMIZE TABLE` and background compaction, run outside any lock.
+
+priv fn optimize_merge_group_off_lock(
+    tbl_meta: ColumnTable,
+    spec: OptimizeGroupSpec,
+    sort_cols: Vec<(u64, bool)>
+) -> OptimizeGroupOut
+    needs { std.sys.Fs, ObjectStore }
+{
+    let out = OptimizeGroupOut { in_ids: spec.in_ids.clone(), in_del_counts: spec.in_del_counts.clone(), new_parts: [], rows_rewritten: 0, ok: false }
+    match try merge_group(tbl_meta, spec, col_sort_keys(sort_cols), mut out) {
+        .Ok(_) => out.ok = true,
+        .Err(_) => out.ok = false,
+    }
+    out
+}
+
+/// Merges the group's parts into sorted parts of `part_rows` rows. Parts written before a
+/// failure stay in `out` for cleanup.
+priv fn merge_group(tbl: ColumnTable, spec: OptimizeGroupSpec, keys: [columnar.SortKey], mut out: OptimizeGroupOut)
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let keep_soft = tbl.config.dedup_retention is .Soft
+    let sem = sql_semantics()
+    let inputs: Vec<columnar.Batch> = []
+    let masks: Vec<Vec<bool>> = []
+    for p in spec.in_parts {
+        let part = p.clone()
+        load_all_part_columns(mut part)?
+        let rows = if keep_soft { visible_rows(part.total_rows(), [], []) } else { part_live_rows(part) }
+        let order = columnar.sort_chunks(part.cache, rows, keys, sem)
+        inputs.push(part_batch(part, tbl.cols, order)?)
+        masks.push(if keep_soft && !part.deleted.is_empty() { [part.deleted[r] for r in order] } else { [] })
+    }
+    let merged = lift_columnar(try columnar.merge_order(inputs, keys, sem))?
+    let target = rows_per_part(tbl.config)
+    if merged.len() > target * spec.out_part_ids.len() { fail .Io { msg: "too few part ids reserved for a merge" } }
+    let (dedup_cols, _) = resolve_dedup_cols(tbl)
+    let bloom = tbl.dedup_enabled() && tbl.config.dedup_bloom
+    let at: u64 = 0
+    for id in spec.out_part_ids {
+        if at >= merged.len() { break }
+        let end = std.num.min(at + target, merged.len())
+        let picks = merged.view_of()[at..end]
+        let b = lift_columnar(try columnar.gather(tbl.cols, inputs, picks))?
+        let mask: Vec<bool> = if keep_soft { [!masks[m.source].is_empty() && masks[m.source][m.row] for m in picks] } else { [] }
+        let hashes: Vec<(u32, u32)> = if bloom { dedup_hashes(b.chunks(), dedup_cols, visible_rows(b.len(), mask, [])) } else { [] }
+        let part = store_batch_part(tbl, id, b, mask, hashes, false)?
+        part.pinned = spec.preserve_pinned && part.tier is .Local
+        out.new_parts.push(part)
+        out.rows_rewritten += end - at
+        at = end
+    }
+}

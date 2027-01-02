@@ -1,0 +1,31 @@
+namespace bloodsql
+
+/// `ColumnTable.select_for` over a pinned snapshot, outside any lock.
+pub fn col_stripes_select_for(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    scan: ColScan,
+    plan: Option<TopNPlan>,
+    limit: Option<u64>,
+    include_soft_deletes: bool,
+) -> Vec<value.Row>
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    let snap_opt = if slot == 0 { stripe_take_snapshot_pinned(c0, want) }
+        else if slot == 1 { stripe_take_snapshot_pinned(c1, want) }
+        else if slot == 2 { stripe_take_snapshot_pinned(c2, want) }
+        else { stripe_take_snapshot_pinned(c3, want) }
+    let .Some((snap, rgen)) = snap_opt else { fail .TableNotFound { name: table.clone() } }
+    defer { col_stripes_release_reader(c0, c1, c2, c3, want, slot, rgen) }
+    // Columns decoded into a snapshot are dropped with it.
+    if plan.is_some() { snap.config.cache_columns = false }
+    let res = snap.select_for(scan, plan, limit, include_soft_deletes)?
+    col_stripes_sync_read_touches(c0, c1, c2, c3, want, slot, snap)
+    res
+}

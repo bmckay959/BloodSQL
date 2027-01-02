@@ -9,7 +9,7 @@ namespace bloodsql
 //     atomically swap old parts -> freshly clustered non-overlapping parts, save dirty manifest buckets,
 //     and delete obsolete files outside the lock.
 //   - Preserves soft-deleted rows, `.del` bitmaps, `live_count`/`deleted_count`, and
-//     `live_sum_i64`/`deleted_sum_i64` intact for `dedup_retention = 'soft'` tables.
+//     live-row zones intact for `dedup_retention = 'soft'` tables.
 
 @derive(Copy, Eq)
 pub struct OptimizeStats {
@@ -63,97 +63,36 @@ pub fn resolve_optimize_sort_cols(columns: Vec<str>, shard_idx: u64, sort_by: st
     sort_cols
 }
 
-/// Compares two parts' Zone Map bounds on sort column `ci` for deterministic ordering of candidate parts.
-priv fn part_zone_sort_le(a: ColumnPart, b: ColumnPart, sort_cols: Vec<(u64, bool)>, col_types: Vec<ColType>) -> bool {
-    for si in 0..sort_cols.len() {
-        let (ci, desc) = sort_cols[si]
-        if ci >= a.zones.len() || ci >= b.zones.len() { continue }
-        let za = a.zones[ci]
-        let zb = b.zones[ci]
-        if col_types[ci] is .Int64 {
-            let a_lo = if desc { zb.max_i64 } else { za.min_i64 }
-            let b_lo = if desc { za.max_i64 } else { zb.min_i64 }
-            if a_lo < b_lo { return true }
-            if a_lo > b_lo { return false }
-            let a_hi = if desc { zb.min_i64 } else { za.max_i64 }
-            let b_hi = if desc { za.min_i64 } else { zb.max_i64 }
-            if a_hi < b_hi { return true }
-            if a_hi > b_hi { return false }
-        } else {
-            let lo_ord = if desc {
-                std.bytes.cmp(std.bytes.of_str(zb.max_str).view_of(), std.bytes.of_str(za.max_str).view_of())
-            } else {
-                std.bytes.cmp(std.bytes.of_str(za.min_str).view_of(), std.bytes.of_str(zb.min_str).view_of())
-            }
-            if lo_ord is .Less { return true }
-            if lo_ord is .Greater { return false }
-            let hi_ord = if desc {
-                std.bytes.cmp(std.bytes.of_str(zb.min_str).view_of(), std.bytes.of_str(za.min_str).view_of())
-            } else {
-                std.bytes.cmp(std.bytes.of_str(za.max_str).view_of(), std.bytes.of_str(zb.max_str).view_of())
-            }
-            if hi_ord is .Less { return true }
-            if hi_ord is .Greater { return false }
-        }
+/// Orders two parts by their zone bounds on the sort columns, then by id.
+priv fn part_zone_cmp(a: ColumnPart, b: ColumnPart, sort_cols: [(u64, bool)]) -> Ordering {
+    let sem = sql_semantics()
+    for (ci, desc) in sort_cols {
+        if ci >= a.meta.zones.len() || ci >= b.meta.zones.len() { continue }
+        let za = a.meta.zones[ci]
+        let zb = b.meta.zones[ci]
+        let order = col_sort_key(ci, desc).order
+        let first = if desc { value.sort_cmp(za.max, zb.max, order, sem) } else { value.sort_cmp(za.min, zb.min, order, sem) }
+        if !(first is .Equal) { return first }
+        let last = if desc { value.sort_cmp(za.min, zb.min, order, sem) } else { value.sort_cmp(za.max, zb.max, order, sem) }
+        if !(last is .Equal) { return last }
     }
-    a.id <= b.id
+    a.id.cmp(b.id)
 }
 
 /// Returns `true` when two parts' sort-key Zone Maps overlap in a way that re-clustering will tighten.
-/// Smartly recurses to secondary sort keys (e.g. `ts`) when both parts are already single-value on the
-/// primary key (e.g. both `tenant:[acme..acme]`) so perfectly clustered single-tenant parts are NOT re-merged!
-priv fn parts_overlap_for_optimize(
-    a: ColumnPart,
-    b: ColumnPart,
-    sort_cols: Vec<(u64, bool)>,
-    col_types: Vec<ColType>
-) -> bool {
-    if sort_cols.len() == 0 {
-        return false
-    }
-    for si in 0..sort_cols.len() {
-        let (ci, _) = sort_cols[si]
-        if ci >= a.zones.len() || ci >= b.zones.len() {
+/// Moves on to the next sort key (e.g. `ts`) when both parts hold the same single value on this one.
+priv fn parts_overlap_for_optimize(a: ColumnPart, b: ColumnPart, sort_cols: [(u64, bool)]) -> bool {
+    for (ci, _) in sort_cols {
+        if ci >= a.meta.zones.len() || ci >= b.meta.zones.len() { return false }
+        let za = a.meta.zones[ci]
+        let zb = b.meta.zones[ci]
+        if za.count() == 0 || zb.count() == 0 { return false }
+        if za.min == za.max && zb.min == zb.max {
+            if za.min == zb.min { continue }
             return false
         }
-        let za = a.zones[ci]
-        let zb = b.zones[ci]
-        if col_types[ci] is .Int64 {
-            let a_single = za.min_i64 == za.max_i64
-            let b_single = zb.min_i64 == zb.max_i64
-            if a_single && b_single {
-                if za.min_i64 == zb.min_i64 {
-                    // Identical constant on this sort column — check next sort column (e.g. `ts`)!
-                    continue
-                }
-                return false
-            }
-            // Strict interior overlap only (touching at a single partition boundary like [a..a] + [a..b] is already partitioned!)
-            if za.max_i64 <= zb.min_i64 || zb.max_i64 <= za.min_i64 {
-                return false
-            }
-            return true
-        } else {
-            if za.distinct_count == 0 || zb.distinct_count == 0 {
-                return false
-            }
-            let a_single = za.distinct_count == 1 && za.min_str == za.max_str
-            let b_single = zb.distinct_count == 1 && zb.min_str == zb.max_str
-            if a_single && b_single {
-                if za.min_str == zb.min_str {
-                    // Identical single-tenant segment — recurse to secondary sort key (e.g. `ts`)!
-                    continue
-                }
-                return false
-            }
-            let c1 = std.bytes.cmp(std.bytes.of_str(za.max_str).view_of(), std.bytes.of_str(zb.min_str).view_of())
-            let c2 = std.bytes.cmp(std.bytes.of_str(zb.max_str).view_of(), std.bytes.of_str(za.min_str).view_of())
-            // Strict interior overlap only: avoids endless boundary no-op merges between [acme..acme] and [acme..beta]!
-            if !(c1 is .Greater) || !(c2 is .Greater) {
-                return false
-            }
-            return true
-        }
+        // Strict interior overlap only: ranges that touch at one boundary are already partitioned.
+        return za.max > zb.min && zb.max > za.min
     }
     false
 }
@@ -164,13 +103,12 @@ priv fn part_overlaps_group(
     group: Vec<u64>,
     cand_pi: u64,
     sort_cols: Vec<(u64, bool)>,
-    col_types: Vec<ColType>,
     target_part_rows: u64
 ) -> bool {
     let cand = parts[cand_pi]
     let small_thresh = target_part_rows / 2
     let seed = parts[group[0]]
-    if parts_overlap_for_optimize(seed, cand, sort_cols, col_types) {
+    if parts_overlap_for_optimize(seed, cand, sort_cols) {
         return true
     }
     if small_thresh > 0 && seed.total_rows() < small_thresh && cand.total_rows() < small_thresh {
@@ -181,19 +119,12 @@ priv fn part_overlaps_group(
 
 /// Returns `true` when a part is a freshly ingested wide L0 segment (spans multiple primary sort-key values)
 /// so L0→L1 merge groups can cluster unsorted Pipe batches together WITHOUT rewriting already-clean L1 parts!
-pub fn part_is_wide_l0(part: ColumnPart, sort_cols: Vec<(u64, bool)>, col_types: Vec<ColType>) -> bool {
-    if sort_cols.len() == 0 {
-        return false
-    }
+pub fn part_is_wide_l0(part: ColumnPart, sort_cols: [(u64, bool)]) -> bool {
+    if sort_cols.is_empty() { return false }
     let (ci, _) = sort_cols[0]
-    if ci >= part.zones.len() || ci >= col_types.len() {
-        return false
-    }
-    if col_types[ci] is .Int64 {
-        return false
-    }
-    let z = part.zones[ci]
-    z.distinct_count > 1 && z.min_str != z.max_str
+    if ci >= part.meta.zones.len() { return false }
+    let z = part.meta.zones[ci]
+    !(z.ty is .Int(_)) && z.count() > 1 && z.min != z.max
 }
 
 /// Selects up to `max_groups` disjoint merge groups of overlapping (or under-filled) parts,
@@ -203,7 +134,6 @@ pub fn select_optimize_groups_filtered(
     parts: Vec<ColumnPart>,
     skip_ids: Vec<u64>,
     sort_cols: Vec<(u64, bool)>,
-    col_types: Vec<ColType>,
     target_part_rows: u64,
     max_k: u64,
     max_groups: u64
@@ -212,39 +142,8 @@ pub fn select_optimize_groups_filtered(
     if n < 2 || max_groups == 0 || max_k < 2 {
         return []
     }
-    // Sort part indices by Zone-Map sort-key lower bound (O(n log n) merge sort)
-    let order: Vec<u64> = Vec.with_capacity(n)
-    let tmp: Vec<u64> = Vec.with_capacity(n)
-    for i in 0..n {
-        order.push(i)
-        tmp.push(i)
-    }
-    let width: u64 = 1
-    while width < n {
-        let left: u64 = 0
-        while left < n {
-            let mid = if left + width < n { left + width } else { n }
-            let right = if left + width * 2 < n { left + width * 2 } else { n }
-            let i = left
-            let j = mid
-            let k = left
-            while i < mid && j < right {
-                if part_zone_sort_le(parts[order[i]], parts[order[j]], sort_cols, col_types) {
-                    tmp[k] = order[i]
-                    i += 1
-                } else {
-                    tmp[k] = order[j]
-                    j += 1
-                }
-                k += 1
-            }
-            while i < mid { tmp[k] = order[i]; i += 1; k += 1 }
-            while j < right { tmp[k] = order[j]; j += 1; k += 1 }
-            for p in left..right { order[p] = tmp[p] }
-            left += width * 2
-        }
-        width *= 2
-    }
+    let order: Vec<u64> = [i for i in 0..n]
+    order.sort_by { a, b => part_zone_cmp(parts[a], parts[b], sort_cols) }
 
     let used: Vec<bool> = Vec.filled(n, false)
     if skip_ids.len() > 0 {
@@ -260,7 +159,7 @@ pub fn select_optimize_groups_filtered(
     let l0_idxs: Vec<u64> = []
     for oi in 0..n {
         let pi = order[oi]
-        if !used[pi] && parts[pi].total_rows() > 0 && part_is_wide_l0(parts[pi], sort_cols, col_types) {
+        if !used[pi] && parts[pi].total_rows() > 0 && part_is_wide_l0(parts[pi], sort_cols) {
             l0_idxs.push(pi)
         }
     }
@@ -273,7 +172,7 @@ pub fn select_optimize_groups_filtered(
             let lj = li + 1
             while lj < l0_idxs.len() && cur.len() < max_k {
                 let cand_pi = l0_idxs[lj]
-                if !used[cand_pi] && parts_overlap_for_optimize(parts[seed_pi], parts[cand_pi], sort_cols, col_types) {
+                if !used[cand_pi] && parts_overlap_for_optimize(parts[seed_pi], parts[cand_pi], sort_cols) {
                     cur.push(cand_pi)
                 }
                 lj += 1
@@ -300,7 +199,7 @@ pub fn select_optimize_groups_filtered(
         while oj < n && cur.len() < max_k {
             let cand_pi = order[oj]
             if !used[cand_pi] && parts[cand_pi].total_rows() > 0 {
-                if part_overlaps_group(parts, cur, cand_pi, sort_cols, col_types, target_part_rows) {
+                if part_overlaps_group(parts, cur, cand_pi, sort_cols, target_part_rows) {
                     cur.push(cand_pi)
                 }
             }
@@ -321,12 +220,11 @@ pub fn select_optimize_groups_filtered(
 pub fn select_optimize_groups(
     parts: Vec<ColumnPart>,
     sort_cols: Vec<(u64, bool)>,
-    col_types: Vec<ColType>,
     target_part_rows: u64,
     max_k: u64,
     max_groups: u64
 ) -> Vec<Vec<u64>> {
-    select_optimize_groups_filtered(parts, [], sort_cols, col_types, target_part_rows, max_k, max_groups)
+    select_optimize_groups_filtered(parts, [], sort_cols, target_part_rows, max_k, max_groups)
 }
 
 /// Counts how many `.bcol` segments currently participate in overlapping (or small under-filled) groups.
@@ -335,8 +233,8 @@ pub fn count_overlapping_segments(tbl: ColumnTable) -> u64 {
         return 0
     }
     let sort_cols = resolve_optimize_sort_cols(tbl.columns, tbl.shard_idx, tbl.config.sort_by)
-    let target_rows = if tbl.config.part_rows < 1 { 16384u64 } else { tbl.config.part_rows }
-    let groups = select_optimize_groups(tbl.parts, sort_cols, tbl.col_types, target_rows, 8, 10000)
+    let target_rows = rows_per_part(tbl.config)
+    let groups = select_optimize_groups(tbl.parts, sort_cols, target_rows, 8, 10000)
     let total: u64 = 0
     for gi in 0..groups.len() {
         total += groups[gi].len()
@@ -363,451 +261,6 @@ pub fn ColumnTable.refresh_backpressure(mut tbl: ColumnTable) -> (bool, u64, u64
         }
     }
     (tbl.backpressure_active, ov, lim)
-}
-
-/// Compares row `ra` of part `pa` against row `rb` of part `pb` under `sort_cols`.
-priv fn part_rows_le(
-    pa: ColumnPart,
-    ra: u64,
-    pb: ColumnPart,
-    rb: u64,
-    sort_cols: Vec<(u64, bool)>,
-    col_types: Vec<ColType>
-) -> bool {
-    for si in 0..sort_cols.len() {
-        let (ci, desc) = sort_cols[si]
-        match col_types[ci] {
-            .Int64 => {
-                let va = pa.int_cols[ci][ra]
-                let vb = pb.int_cols[ci][rb]
-                if va < vb { return !desc }
-                if va > vb { return desc }
-            }
-            _ => {
-                let ida = pa.dict_cols[ci].ids[ra].to_u64()
-                let idb = pb.dict_cols[ci].ids[rb].to_u64()
-                let ord = std.bytes.cmp(
-                    std.bytes.of_str(pa.dict_cols[ci].dict[ida]).view_of(),
-                    std.bytes.of_str(pb.dict_cols[ci].dict[idb]).view_of(),
-                )
-                if ord is .Less { return !desc }
-                if ord is .Greater { return desc }
-            }
-        }
-    }
-    true
-}
-
-/// Returns `true` if a loaded `ColumnPart` is already sorted by `sort_cols` (O(N) fast check!).
-priv fn part_rows_already_sorted(
-    part: ColumnPart,
-    sort_cols: Vec<(u64, bool)>,
-    col_types: Vec<ColType>
-) -> bool {
-    let n = part.total_rows()
-    if n <= 1 || sort_cols.len() == 0 {
-        return true
-    }
-    for r in 1..n {
-        if !part_rows_le(part, r - 1, part, r, sort_cols, col_types) {
-            return false
-        }
-    }
-    true
-}
-
-/// Computes a sorted row-index permutation for an unsorted input part (only used when `sort_by` was
-/// added after ingest or for unsorted raw `.bcol` attachments).
-priv fn sort_part_row_order(
-    part: ColumnPart,
-    sort_cols: Vec<(u64, bool)>,
-    col_types: Vec<ColType>
-) -> Vec<u64> {
-    let n = part.total_rows()
-    let order: Vec<u64> = Vec.with_capacity(n)
-    let tmp: Vec<u64> = Vec.with_capacity(n)
-    for i in 0..n {
-        order.push(i)
-        tmp.push(i)
-    }
-    if n <= 1 || part_rows_already_sorted(part, sort_cols, col_types) {
-        return order
-    }
-    let width: u64 = 1
-    while width < n {
-        let left: u64 = 0
-        while left < n {
-            let mid = if left + width < n { left + width } else { n }
-            let right = if left + width * 2 < n { left + width * 2 } else { n }
-            let i = left
-            let j = mid
-            let k = left
-            while i < mid && j < right {
-                if part_rows_le(part, order[i], part, order[j], sort_cols, col_types) {
-                    tmp[k] = order[i]
-                    i += 1
-                } else {
-                    tmp[k] = order[j]
-                    j += 1
-                }
-                k += 1
-            }
-            while i < mid { tmp[k] = order[i]; i += 1; k += 1 }
-            while j < right { tmp[k] = order[j]; j += 1; k += 1 }
-            for p in left..right { order[p] = tmp[p] }
-            left += width * 2
-        }
-        width *= 2
-    }
-    order
-}
-
-/// Encodes already-sorted column buffers into one immutable `.bcol` (+ optional `.del` + optional `.bf`)
-/// 100% OUTSIDE any stripe mutex! Preserves exact `live_count`/`deleted_count` & `live_sum_i64`/`deleted_sum_i64`.
-priv fn write_sorted_part_off_lock(
-    tbl_meta: ColumnTable,
-    part_id: u64,
-    out_ints: Vec<Vec<i64>>,
-    out_strs: Vec<Vec<str>>,
-    out_del: Vec<bool>,
-    out_del_cnt: u64,
-    row_count: u64,
-    preserve_pinned: bool
-) -> ColumnPart
-    needs { std.sys.Fs, ObjectStore }
-    fails { DbError }
-{
-    std.sys.Fs.make_dir_all(tbl_meta.data_dir) catch { e => fail io_err(e) }
-    let path = std.path.join(tbl_meta.data_dir, "${tbl_meta.name}_p$part_id.bcol")
-    let del_path = std.path.join(tbl_meta.data_dir, "${tbl_meta.name}_p$part_id.del")
-
-    let col_blobs: Vec<Vec<u8>> = []
-    let zones: Vec<ColZoneMeta> = []
-    let empty_ints: Vec<Vec<i64>> = []
-    let empty_dicts: Vec<DictColumn> = []
-    let total_raw: u64 = 0
-    let codec = tbl_meta.config.compression
-    let use_cold_only = !(tbl_meta.config.cold_tier is .None) && tbl_meta.config.cold_only
-
-    for c in 0..tbl_meta.columns.len() {
-        match tbl_meta.col_types[c] {
-            .Int64 => {
-                let (comp, raw_b) = encode_int64_column(out_ints[c], codec)
-                let stats = if out_del_cnt > 0 { IntZoneStats.from_values(out_ints[c], out_del) } else { IntZoneStats.from_values(out_ints[c], []) }
-                total_raw += raw_b
-                zones.push(stats.to_zone(codec, comp.len(), raw_b))
-                col_blobs.push(comp)
-                empty_ints.push([])
-                empty_dicts.push(DictColumn { dict: [], ids: [] })
-            }
-            _ => {
-                let (comp, raw_b, dcol, min_s, max_s) = encode_text_column(out_strs[c], codec)
-                total_raw += raw_b
-                zones.push(ColZoneMeta {
-                    col_type: ColType.Text,
-                    codec: codec,
-                    offset: 0,
-                    comp_len: comp.len(),
-                    raw_len: raw_b,
-                    min_i64: 0,
-                    max_i64: 0,
-                    live_sum_i64: 0,
-                    deleted_sum_i64: 0,
-                    min_str: min_s,
-                    max_str: max_s,
-                    distinct_count: dcol.dict.len(),
-                })
-                col_blobs.push(comp)
-                empty_ints.push([])
-                empty_dicts.push(DictColumn { dict: [], ids: [] })
-            }
-        }
-    }
-
-    let hdr = std.bytes.Bytes.new()
-    let magic = bcol_magic()
-    for i in 0..4 { hdr.push_byte(magic[i]) }
-    hdr.push_u16_be(1)
-    hdr.push_u64_be(row_count)
-    hdr.push_u32_be(tbl_meta.columns.len().to_u32())
-    let meta_body = std.bytes.Bytes.new()
-    for c in 0..zones.len() {
-        let z = zones[c]
-        meta_body.push_byte(if z.col_type is .Int64 { 0 } else { 1 })
-        meta_body.push_byte(if z.codec is .Zstd { 0 } else { 1 })
-        meta_body.push_u64_be(z.comp_len)
-        meta_body.push_u64_be(z.raw_len)
-        meta_body.push_u64_be(z.min_i64.to_u64())
-        meta_body.push_u64_be(z.max_i64.to_u64())
-        meta_body.push_u64_be(z.total_sum_i64().to_u64())
-        meta_body.push_u64_be(z.distinct_count)
-    }
-    let header_len = 18 + 8 + meta_body.len()
-    let cur_off = header_len
-    for c in 0..zones.len() {
-        zones[c].offset = cur_off
-        cur_off += zones[c].comp_len
-    }
-
-    let file = std.bytes.Bytes.with_capacity(cur_off)
-    file.push_bytes(hdr.view_of())
-    file.push_u32_be(std.hash.crc32c(meta_body.view_of()))
-    file.push_u32_be(meta_body.len().to_u32())
-    file.push_bytes(meta_body.view_of())
-    for c in 0..col_blobs.len() {
-        file.push_bytes(col_blobs[c].view_of())
-    }
-
-    let file_size = file.len()
-    let remote_key = col_part_remote_key(tbl_meta.name, tbl_meta.remote_scope, part_id)
-    let tier = if use_cold_only {
-        ObjectStore.put_object(remote_key, file.view_of())?
-        PartTier.Remote
-    } else {
-        std.sys.Fs.write_atomic(path, file.view_of()) catch { e => fail io_err(e) }
-        PartTier.Local
-    }
-
-    let mirror = !(tbl_meta.config.cold_tier is .None)
-    if out_del_cnt > 0 {
-        save_delete_mask(
-            del_path,
-            col_del_remote_key(tbl_meta.name, tbl_meta.remote_scope, part_id),
-            mirror,
-            out_del,
-            out_del_cnt,
-        )?
-    }
-
-    let bloom_bits: Vec<u8> = if tbl_meta.dedup_enabled() && tbl_meta.config.dedup_bloom {
-        let (key_idxs, _) = resolve_dedup_cols(tbl_meta)
-        let hashes: Vec<(u32, u32)> = []
-        if key_idxs.len() > 0 {
-            for r in 0..row_count {
-                if out_del_cnt > 0 && out_del[r] { continue }
-                let key_s = if key_idxs.len() == 1 {
-                    let ci = key_idxs[0]
-                    if tbl_meta.col_types[ci] is .Int64 { "${out_ints[ci][r]}" } else { out_strs[ci][r].clone() }
-                } else {
-                    let items: Vec<str> = Vec.with_capacity(key_idxs.len())
-                    for ki in 0..key_idxs.len() {
-                        let ci = key_idxs[ki]
-                        if tbl_meta.col_types[ci] is .Int64 { items.push("${out_ints[ci][r]}") }
-                        else { items.push(out_strs[ci][r].clone()) }
-                    }
-                    std.text.join(items, "\u{001f}")
-                }
-                hashes.push(composite_key_hashes(key_s))
-            }
-        }
-        if hashes.len() > 0 {
-            let bb = build_bloom_from_hashes(hashes)
-            save_part_bloom(tbl_meta.data_dir, tbl_meta.name, tbl_meta.remote_scope, part_id, mirror, bb)?
-            bb
-        } else {
-            []
-        }
-    } else {
-        []
-    }
-
-    ColumnPart {
-        id: part_id,
-        path: path,
-        del_path: del_path,
-        remote_key: remote_key,
-        tier: tier,
-        last_used_seq: 0,
-        pinned: preserve_pinned && !use_cold_only,
-        remote_synced: use_cold_only,
-        live_count: row_count - out_del_cnt,
-        file_bytes: file_size,
-        raw_bytes: total_raw,
-        zones: zones,
-        int_cols: empty_ints,
-        dict_cols: empty_dicts,
-        deleted: if out_del_cnt > 0 { out_del } else { [] },
-        deleted_count: out_del_cnt,
-        dedup_clean: true,
-        dedup_suspects: [],
-        dedup_bloom_bits: bloom_bits,
-    }
-}
-
-/// Streaming k-way merge of one overlapping group (`k <= 8` parts) 100% OUTSIDE any mutex!
-/// Emits tightly clustered, non-overlapping `part_rows`-sized `.bcol` segments in globally sorted order.
-priv fn optimize_merge_group_off_lock(
-    tbl_meta: ColumnTable,
-    spec: OptimizeGroupSpec,
-    sort_cols: Vec<(u64, bool)>
-) -> OptimizeGroupOut
-    needs { std.sys.Fs, ObjectStore }
-{
-    let k = spec.in_parts.len()
-    let keep_soft = tbl_meta.config.dedup_retention is .Soft
-    let parts = spec.in_parts.clone()
-    let num_cols = tbl_meta.columns.len()
-
-    // 1. Load all columns of the k input parts
-    for pi in 0..k {
-        for c in 0..num_cols {
-            let lr = try ensure_part_column_loaded(mut parts[pi], c, tbl_meta.col_types[c])
-            if lr is .Err(_) {
-                return OptimizeGroupOut {
-                    in_ids: spec.in_ids.clone(),
-                    in_del_counts: spec.in_del_counts.clone(),
-                    new_parts: [],
-                    rows_rewritten: 0,
-                    ok: false,
-                }
-            }
-        }
-    }
-
-    // 2. Build per-part sorted row-index lists (O(N) identity when already sorted!)
-    let orders: Vec<Vec<u64>> = []
-    let cursors: Vec<u64> = Vec.filled(k, 0u64)
-    for pi in 0..k {
-        let ord = sort_part_row_order(parts[pi], sort_cols, tbl_meta.col_types)
-        // Advance initial cursor past dead rows when hard-retention
-        let pos: u64 = 0
-        if !keep_soft && parts[pi].deleted_count > 0 {
-            while pos < ord.len() && parts[pi].deleted[ord[pos]] {
-                pos += 1
-            }
-        }
-        cursors[pi] = pos
-        orders.push(ord)
-    }
-
-    // 3. Streaming k-way merge directly into `part_rows`-sized output buffers
-    let target_rows = if tbl_meta.config.part_rows < 1 { 16384u64 } else { tbl_meta.config.part_rows }
-    let out_ints: Vec<Vec<i64>> = []
-    let out_strs: Vec<Vec<str>> = []
-    for _c in 0..num_cols {
-        out_ints.push([])
-        out_strs.push([])
-    }
-    let out_del: Vec<bool> = []
-    let out_del_cnt: u64 = 0
-    let out_rows: u64 = 0
-    let total_emitted: u64 = 0
-    let next_oid_idx: u64 = 0
-    let new_parts: Vec<ColumnPart> = []
-
-    while true {
-        // Pick smallest active cursor across k inputs (k <= 8 -> branch-friendly linear scan)
-        let best_p: Option<u64> = .None
-        let best_r: u64 = 0
-        for pi in 0..k {
-            let cur = cursors[pi]
-            if cur >= orders[pi].len() { continue }
-            let row = orders[pi][cur]
-            match best_p {
-                .None => {
-                    best_p = .Some(pi)
-                    best_r = row
-                }
-                .Some(bp) => {
-                    if !part_rows_le(parts[bp], best_r, parts[pi], row, sort_cols, tbl_meta.col_types) {
-                        best_p = .Some(pi)
-                        best_r = row
-                    }
-                }
-            }
-        }
-        let .Some(win_p) = best_p else { break }
-        let is_del = parts[win_p].deleted_count > 0 && best_r < parts[win_p].deleted.len() && parts[win_p].deleted[best_r]
-
-        for c in 0..num_cols {
-            if tbl_meta.col_types[c] is .Int64 {
-                out_ints[c].push(parts[win_p].int_cols[c][best_r])
-            } else {
-                let did = parts[win_p].dict_cols[c].ids[best_r].to_u64()
-                out_strs[c].push(parts[win_p].dict_cols[c].dict[did].clone())
-            }
-        }
-        if keep_soft {
-            out_del.push(is_del)
-            if is_del { out_del_cnt += 1 }
-        }
-        out_rows += 1
-        total_emitted += 1
-
-        // Advance winning cursor (skipping dead rows if hard-retention)
-        let np = cursors[win_p] + 1
-        if !keep_soft && parts[win_p].deleted_count > 0 {
-            while np < orders[win_p].len() && parts[win_p].deleted[orders[win_p][np]] {
-                np += 1
-            }
-        }
-        cursors[win_p] = np
-
-        // Emit one finished `.bcol` part as soon as we reach `target_rows`
-        if out_rows >= target_rows && next_oid_idx < spec.out_part_ids.len() {
-            let pid = spec.out_part_ids[next_oid_idx]
-            next_oid_idx += 1
-            let wr = try write_sorted_part_off_lock(
-                tbl_meta,
-                pid,
-                out_ints,
-                out_strs,
-                if out_del_cnt > 0 { out_del } else { [] },
-                out_del_cnt,
-                out_rows,
-                spec.preserve_pinned,
-            )
-            let .Ok(built) = wr else {
-                return OptimizeGroupOut {
-                    in_ids: spec.in_ids.clone(),
-                    in_del_counts: spec.in_del_counts.clone(),
-                    new_parts: new_parts,
-                    rows_rewritten: total_emitted,
-                    ok: false,
-                }
-            }
-            new_parts.push(move built)
-            for c in 0..num_cols {
-                out_ints[c].clear()
-                out_strs[c].clear()
-            }
-            out_del.clear()
-            out_del_cnt = 0
-            out_rows = 0
-        }
-    }
-
-    if out_rows > 0 && next_oid_idx < spec.out_part_ids.len() {
-        let pid = spec.out_part_ids[next_oid_idx]
-        let wr = try write_sorted_part_off_lock(
-            tbl_meta,
-            pid,
-            out_ints,
-            out_strs,
-            if out_del_cnt > 0 { out_del } else { [] },
-            out_del_cnt,
-            out_rows,
-            spec.preserve_pinned,
-        )
-        let .Ok(built) = wr else {
-            return OptimizeGroupOut {
-                in_ids: spec.in_ids.clone(),
-                in_del_counts: spec.in_del_counts.clone(),
-                new_parts: new_parts,
-                rows_rewritten: total_emitted,
-                ok: false,
-            }
-        }
-        new_parts.push(move built)
-    }
-
-    OptimizeGroupOut {
-        in_ids: spec.in_ids.clone(),
-        in_del_counts: spec.in_del_counts.clone(),
-        new_parts: new_parts,
-        rows_rewritten: total_emitted,
-        ok: true,
-    }
 }
 
 /// Removes local/remote files of obsolete or aborted `.bcol` parts outside any stripe mutex.
@@ -946,74 +399,6 @@ pub fn col_stripes_gc_drain_tick(
     cleanup_obsolete_part_files(l2, r2)
     cleanup_obsolete_part_files(l3, r3)
     tot
-}
-
-/// O(1) Whole-Segment TTL Expiration: drops any `.bcol` segment whose `ttl_col` Zone Map `max_i64`
-/// is strictly older than `now_s - ttl_seconds` (auto-handles both Unix seconds and Unix milliseconds!).
-/// Zero decompression, zero `.del` masks, and deferred-GC safe for concurrent in-flight readers!
-pub fn ColumnTable.expire_ttl_parts(mut tbl: ColumnTable, now_s: i64) -> (u64, Vec<str>, Vec<str>)
-    needs { std.sys.Fs, ObjectStore }
-{
-    if tbl.config.ttl_seconds == 0 || tbl.config.ttl_col.trim().is_empty() || tbl.parts.len() == 0 {
-        return (0, [], [])
-    }
-    let .Some(ts_idx) = col_idx_by_name(tbl.columns, tbl.config.ttl_col.trim()) else {
-        return (0, [], [])
-    }
-    if !(tbl.col_types[ts_idx] is .Int64) {
-        return (0, [], [])
-    }
-    let cutoff_s = now_s - tbl.config.ttl_seconds.to_i64()
-    let cutoff_ms = cutoff_s * 1000
-    let mirror = !(tbl.config.cold_tier is .None)
-    let kept: Vec<ColumnPart> = []
-    let dirty_buckets: Vec<u64> = []
-    let dl: Vec<str> = []
-    let dr: Vec<str> = []
-    let dropped: u64 = 0
-
-    for pi in 0..tbl.parts.len() {
-        let p = tbl.parts[pi]
-        let expired = if !tbl.optimizing_parts.contains(p.id) && ts_idx < p.zones.len() {
-            let z = p.zones[ts_idx]
-            if z.all_i64_nulls() {
-                false
-            } else if z.max_i64 >= 10000000000i64 {
-                z.max_i64 < cutoff_ms
-            } else {
-                z.max_i64 < cutoff_s
-            }
-        } else {
-            false
-        }
-        if expired {
-            dropped += 1
-            let bid = part_manifest_bucket(p.id)
-            if !dirty_buckets.contains(bid) { dirty_buckets.push(bid) }
-            if p.tier is .Local { dl.push(p.path.clone()) }
-            if p.remote_synced || (p.tier is .Remote) { dr.push(p.remote_key.clone()) }
-            if p.deleted_count > 0 {
-                dl.push(p.del_path.clone())
-                if mirror { dr.push(col_del_remote_key(tbl.name, tbl.remote_scope, p.id)) }
-            }
-            if p.dedup_bloom_bits.len() > 0 {
-                dl.push(col_bloom_path(tbl.data_dir, tbl.name, p.id))
-                if mirror { dr.push(col_bloom_remote_key(tbl.name, tbl.remote_scope, p.id)) }
-            }
-        } else {
-            kept.push(p.clone())
-        }
-    }
-    if dropped == 0 {
-        return (0, [], [])
-    }
-    tbl.parts = kept
-    tbl.rev += 1
-    let _ = tbl.refresh_backpressure()
-    let mr = try save_col_manifest_dirty(tbl, .Some(dirty_buckets))
-    if mr is .Err(e) { let _ = e }
-    let (rl, rr) = tbl.retire_obsolete_files(dl, dr)
-    (dropped, rl, rr)
 }
 
 priv fn stripe_ttl_expire(bucket: std.sync.Mutex<Vec<ColumnTable>>, now_s: i64) -> (u64, Vec<str>, Vec<str>)
@@ -1322,14 +707,13 @@ priv fn stripe_optimize_one_pass(
                         }
                     }
                     let sort_cols = resolve_optimize_sort_cols(cts[i].columns, cts[i].shard_idx, cts[i].config.sort_by)
-                    let target_rows = if cts[i].config.part_rows < 1 { 16384u64 } else { cts[i].config.part_rows }
+                    let target_rows = rows_per_part(cts[i].config)
                     let cfg_k = if cts[i].config.optimize_group_parts < 2 { 8u64 } else { cts[i].config.optimize_group_parts }
                     let eff_k = if fast_mode && cfg_k < 16 { 16u64 } else { cfg_k }
                     let groups = select_optimize_groups_filtered(
                         cts[i].parts,
                         cts[i].optimizing_parts,
                         sort_cols,
-                        cts[i].col_types,
                         target_rows,
                         eff_k,
                         max_groups,
@@ -1357,33 +741,7 @@ priv fn stripe_optimize_one_pass(
                             if p.pinned { any_pinned = true }
                             total_out_rows += if keep_soft { p.total_rows() } else { p.live_count }
                             // Clone lightweight metadata snapshot (do NOT clone cached decoded RAM arrays)
-                            let empty_ints: Vec<Vec<i64>> = []
-                            let empty_dicts: Vec<DictColumn> = []
-                            for _c in 0..cts[i].columns.len() {
-                                empty_ints.push([])
-                                empty_dicts.push(DictColumn { dict: [], ids: [] })
-                            }
-                            in_parts.push(ColumnPart {
-                                id: p.id,
-                                path: p.path.clone(),
-                                del_path: p.del_path.clone(),
-                                remote_key: p.remote_key.clone(),
-                                tier: p.tier,
-                                last_used_seq: p.last_used_seq,
-                                pinned: p.pinned,
-                                remote_synced: p.remote_synced,
-                                live_count: p.live_count,
-                                file_bytes: p.file_bytes,
-                                raw_bytes: p.raw_bytes,
-                                zones: p.zones.clone(),
-                                int_cols: empty_ints,
-                                dict_cols: empty_dicts,
-                                deleted: p.deleted.clone(),
-                                deleted_count: p.deleted_count,
-                                dedup_clean: p.dedup_clean,
-                                dedup_suspects: [],
-                                dedup_bloom_bits: [],
-                            })
+                            in_parts.push(part_meta_copy(p))
                         }
                         let out_cnt = if total_out_rows == 0 { 0u64 } else { (total_out_rows + target_rows - 1) / target_rows }
                         let out_ids: Vec<u64> = []
@@ -1399,15 +757,7 @@ priv fn stripe_optimize_one_pass(
                             preserve_pinned: any_pinned,
                         })
                     }
-                    let meta_snap = ColumnTable.new(
-                        cts[i].name.clone(),
-                        cts[i].data_dir.clone(),
-                        cts[i].columns.clone(),
-                        cts[i].col_types.clone(),
-                        cts[i].shard_idx,
-                        cts[i].config.clone(),
-                    )
-                    meta_snap.remote_scope = cts[i].remote_scope.clone()
+                    let meta_snap = scratch_table(cts[i])
                     break .Some((meta_snap, specs, sort_cols, all_pinned))
                 }
             } else {
@@ -1684,39 +1034,13 @@ priv fn stripe_bg_compact_table(
                 if dirty_pis.len() == 0 {
                     break .None
                 }
-                let target_rows = if cts[i].config.part_rows < 1 { 16384u64 } else { cts[i].config.part_rows }
+                let target_rows = rows_per_part(cts[i].config)
                 let sort_cols = resolve_optimize_sort_cols(cts[i].columns, cts[i].shard_idx, cts[i].config.sort_by)
                 let specs: Vec<OptimizeGroupSpec> = []
                 // Pack each dirty part into its own independent rewrite job so up to `max_workers` run in parallel
                 for di in 0..dirty_pis.len() {
                     let p = cts[i].parts[dirty_pis[di]]
-                    let empty_ints: Vec<Vec<i64>> = []
-                    let empty_dicts: Vec<DictColumn> = []
-                    for _c in 0..cts[i].columns.len() {
-                        empty_ints.push([])
-                        empty_dicts.push(DictColumn { dict: [], ids: [] })
-                    }
-                    let snap_p = ColumnPart {
-                        id: p.id,
-                        path: p.path.clone(),
-                        del_path: p.del_path.clone(),
-                        remote_key: p.remote_key.clone(),
-                        tier: p.tier,
-                        last_used_seq: p.last_used_seq,
-                        pinned: p.pinned,
-                        remote_synced: p.remote_synced,
-                        live_count: p.live_count,
-                        file_bytes: p.file_bytes,
-                        raw_bytes: p.raw_bytes,
-                        zones: p.zones.clone(),
-                        int_cols: empty_ints,
-                        dict_cols: empty_dicts,
-                        deleted: p.deleted.clone(),
-                        deleted_count: p.deleted_count,
-                        dedup_clean: p.dedup_clean,
-                        dedup_suspects: [],
-                        dedup_bloom_bits: [],
-                    }
+                    let snap_p = part_meta_copy(p)
                     let out_cnt = if p.live_count == 0 { 0u64 } else { (p.live_count + target_rows - 1) / target_rows }
                     let out_ids: Vec<u64> = []
                     for _o in 0..out_cnt {
@@ -1731,15 +1055,7 @@ priv fn stripe_bg_compact_table(
                         preserve_pinned: p.pinned,
                     })
                 }
-                let meta_snap = ColumnTable.new(
-                    cts[i].name.clone(),
-                    cts[i].data_dir.clone(),
-                    cts[i].columns.clone(),
-                    cts[i].col_types.clone(),
-                    cts[i].shard_idx,
-                    cts[i].config.clone(),
-                )
-                meta_snap.remote_scope = cts[i].remote_scope.clone()
+                let meta_snap = scratch_table(cts[i])
                 break .Some((meta_snap, specs, sort_cols))
             }
         } else {
@@ -1877,26 +1193,18 @@ pub fn ColumnTable.optimize(mut tbl: ColumnTable, fast: bool) -> OptimizeStats
         let _ = tbl.deduplicate_parts(false)?
     }
     let sort_cols = resolve_optimize_sort_cols(tbl.columns, tbl.shard_idx, tbl.config.sort_by)
-    let target_rows = if tbl.config.part_rows < 1 { 16384u64 } else { tbl.config.part_rows }
+    let target_rows = rows_per_part(tbl.config)
     let keep_soft = tbl.config.dedup_retention is .Soft
     let max_rounds: u64 = if fast { 6u64 } else { 1u64 }
     let max_groups: u64 = if fast { 32u64 } else { 4u64 }
     let total = OptimizeStats.zero()
 
     for _round in 0..max_rounds {
-        let groups = select_optimize_groups(tbl.parts, sort_cols, tbl.col_types, target_rows, 8, max_groups)
+        let groups = select_optimize_groups(tbl.parts, sort_cols, target_rows, 8, max_groups)
         if groups.len() == 0 {
             break
         }
-        let meta_snap = ColumnTable.new(
-            tbl.name,
-            tbl.data_dir,
-            tbl.columns,
-            tbl.col_types,
-            tbl.shard_idx,
-            tbl.config,
-        )
-        meta_snap.remote_scope = tbl.remote_scope.clone()
+        let meta_snap = scratch_table(tbl)
         let dead_local: Vec<str> = []
         let dead_remote: Vec<str> = []
         let mirror = !(tbl.config.cold_tier is .None)

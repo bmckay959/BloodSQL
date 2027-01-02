@@ -153,7 +153,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
             let sc = TableSchema.from_create(name, cols, pk_idx, shard_col, shard_hashed, engine, config)?
             if engine is .Columnar {
                 let col_dir = std.path.join(db.data_dir, "col_$name")
-                db.col_tables.push(ColumnTable.new(name, col_dir, sc.columns, sc.col_types, sc.shard_idx, config))
+                db.col_tables.push(ColumnTable.typed(name, col_dir, sc.cols, sc.shard_idx, config))
             }
             db.tables.push(sc)
             QueryResult.Created { table: name, shard_col: shard_col }
@@ -186,16 +186,11 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                 fail .TableNotFound { name: table }
             }
             let sc = db.tables[tidx].clone()
-            let kept_t: Vec<TableSchema> = []
-            for i in 0..db.tables.len() {
-                if i != tidx { kept_t.push(db.tables[i].clone()) }
-            }
-            db.tables = kept_t
             if sc.engine is .Columnar {
                 let kept_c: Vec<ColumnTable> = []
                 for i in 0..db.col_tables.len() {
                     if std.text.ascii_lower_str(db.col_tables[i].name) == want {
-                        db.col_tables[i].truncate()
+                        db.col_tables[i].truncate()?
                     } else {
                         kept_c.push(db.col_tables[i].clone())
                     }
@@ -204,6 +199,11 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
             } else {
                 db.clear_table(sc.name, now_ms)?
             }
+            let kept_t: Vec<TableSchema> = []
+            for i in 0..db.tables.len() {
+                if i != tidx { kept_t.push(db.tables[i].clone()) }
+            }
+            db.tables = kept_t
             QueryResult.Dropped { table: sc.name }
         }
         .TruncateTable { table } => {
@@ -212,7 +212,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
             if sc.engine is .Columnar {
                 for i in 0..db.col_tables.len() {
                     if std.text.ascii_lower_str(db.col_tables[i].name) == want {
-                        db.col_tables[i].truncate()
+                        db.col_tables[i].truncate()?
                         return QueryResult.Truncated { table: sc.name }
                     }
                 }
@@ -223,20 +223,19 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
         }
         .AlterTableAddCol { table, col } => {
             let col_name = col.name.clone()
-            let col_type = legacy_col_type(col.ty)
             let want = std.text.ascii_lower_str(table)
             for i in 0..db.tables.len() {
                 if std.text.ascii_lower_str(db.tables[i].name) == want {
                     db.tables[i].check_new_column(col)?
-                    db.tables[i].add_column(col)
                     if db.tables[i].engine is .Columnar {
                         for ci in 0..db.col_tables.len() {
                             if std.text.ascii_lower_str(db.col_tables[ci].name) == want {
-                                db.col_tables[ci].add_column(col_name, col_type)?
+                                db.col_tables[ci].add_typed_column(col)?
                                 break
                             }
                         }
                     }
+                    db.tables[i].add_column(col)
                     return QueryResult.Altered { table: db.tables[i].name.clone(), summary: "ADD COLUMN $col_name" }
                 }
             }
@@ -306,7 +305,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                 let want = std.text.ascii_lower_str(schema.name)
                 for i in 0..db.col_tables.len() {
                     if std.text.ascii_lower_str(db.col_tables[i].name) == want {
-                        db.col_tables[i].insert_row(row_cells(values, schema.cols))?
+                        db.col_tables[i].insert_typed_row(values)?
                         return QueryResult.Inserted { shard: ShardId { raw: 0 }, primary: NodeId { raw: 1 }, lsn: Lsn { raw: 0 } }
                     }
                 }
@@ -346,7 +345,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                 let want = std.text.ascii_lower_str(schema.name)
                 for i in 0..db.col_tables.len() {
                     if std.text.ascii_lower_str(db.col_tables[i].name) == want {
-                        let cnt = db.col_tables[i].insert_batch(rows_cells(rows, schema.cols))?
+                        let cnt = db.col_tables[i].insert_typed_rows(rows)?
                         return QueryResult.BatchInserted { count: cnt }
                     }
                 }
@@ -556,7 +555,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                 let want = std.text.ascii_lower_str(schema.name)
                 for i in 0..db.col_tables.len() {
                     if std.text.ascii_lower_str(db.col_tables[i].name) == want {
-                        let cnt = db.col_tables[i].update_rows(sets, dml.filters, dml.recheck)?
+                        let cnt = db.col_tables[i].update_typed(sets, dml)?
                         return QueryResult.ColUpdated { count: cnt }
                     }
                 }
@@ -660,14 +659,14 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
             }
             let filter = RowFilter.bind(filters, schema.cols)?
             let scan_limit = scan_row_limit(proj_cols, distinct, order_by, offset, limit)
+            let plan = plan_top_n(schema.cols, proj_cols, distinct, order_by, offset, limit)
             if schema.engine is .Columnar {
                 let want = std.text.ascii_lower_str(schema.name)
                 for i in 0..db.col_tables.len() {
                     if std.text.ascii_lower_str(db.col_tables[i].name) == want {
                         let cs = filter.col_scan(schema)
-                        let scanned = db.col_tables[i].select_rows_opts(cs.filters, scan_limit, include_soft_deletes, cs.recheck)?
-                        let raw_rows = read_rows(scanned, schema.cols)?
-                        let (fcols, frows) = apply_select_post(schema.cols, move raw_rows, proj_cols, distinct, order_by, offset, limit)?
+                        let raw_rows = db.col_tables[i].select_for(cs, plan, scan_limit, include_soft_deletes)?
+                        let (fcols, frows) = finish_select(schema.cols, move raw_rows, plan, proj_cols, distinct, order_by, offset, limit)?
                         return QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
                     }
                 }
@@ -702,23 +701,23 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
 
             // P3.3 Composite Secondary Index lookup / range scan (`WHERE c1 = 'x' [AND c2 >= 10]`)
             if find_best_index_plan(schema, filter) is .Some(iplan) {
-                let rows: Vec<value.Row> = []
+                let rows = RowSink.new(schema.cols.len(), plan, scan_limit)
                 let served: Vec<NodeId> = []
                 if db.tx.active {
                     let iscan = db.cluster.scan_prefix_at_snapshot(iplan.prefix.view_of(), db.tx.snapshot_lsns)?
                     served = iscan.served_by
                     for rkey in index_plan_rows(iplan, db.tx.overlay_scan(iplan.prefix.view_of(), iscan.rows)) {
-                        if db.tx_get(rkey)? is .Some(raw) { collect_stored_row(schema, filter, raw.view_of(), mut rows)? }
+                        if db.tx_get(rkey)? is .Some(raw) { rows.collect(schema, filter, raw.view_of())? }
                     }
                 } else {
                     let iscan = db.cluster.scan_prefix_causal(iplan.prefix.view_of(), false, db.session_lsn, now_ms)?
                     served = iscan.served_by
                     for rkey in index_plan_rows(iplan, iscan.rows) {
                         let rres = db.cluster.get(rkey.view_of(), ReadMode.Eventual, now_ms)?
-                        if rres.value is .Some(raw) { collect_stored_row(schema, filter, raw.view_of(), mut rows)? }
+                        if rres.value is .Some(raw) { rows.collect(schema, filter, raw.view_of())? }
                     }
                 }
-                let (fcols, frows) = apply_select_post(schema.cols, move rows, proj_cols, distinct, order_by, offset, limit)?
+                let (fcols, frows) = rows.finish(schema.cols, proj_cols, distinct, order_by, offset, limit)?
                 return QueryResult.Rows { columns: fcols, rows: frows, served_by: served }
             }
 
@@ -731,14 +730,14 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                 let scan = db.cluster.scan_prefix_causal(prefix.view_of(), false, db.session_lsn, now_ms)?
                 (scan.rows, scan.served_by)
             }
-            let rows: Vec<value.Row> = []
+            let rows = RowSink.new(schema.cols.len(), plan, scan_limit)
             for i in 0..kvs.len() {
-                if scan_limit is .Some(lim) && rows.len() >= lim {
+                if rows.is_done() {
                     break
                 }
-                collect_stored_row(schema, filter, kvs[i].val.view_of(), mut rows)?
+                rows.collect(schema, filter, kvs[i].val.view_of())?
             }
-            let (fcols, frows) = apply_select_post(schema.cols, move rows, proj_cols, distinct, order_by, offset, limit)?
+            let (fcols, frows) = rows.finish(schema.cols, proj_cols, distinct, order_by, offset, limit)?
             QueryResult.Rows { columns: fcols, rows: frows, served_by: served_by }
         }
     }
@@ -940,9 +939,9 @@ test "columnar per-table config: WITH (...), ALTER TABLE SET (...), disk-first c
             1000,
         )?
         assert db.col_tables[0].parts.len() == 2
-        assert db.col_tables[0].parts[0].zones[0].codec is .None
+        assert db.col_tables[0].parts[0].meta.chunks[0].compression is .Uncompressed
         // cache_columns = false: decoded arrays stay empty in RAM!
-        assert db.col_tables[0].parts[0].int_cols[0].len() == 0
+        assert db.col_tables[0].parts[0].cache[0].len() == 0
         assert db.col_tables[0].config.hot_local_bytes == 512 * 1048576
         assert db.col_tables[0].config.cold_tier is .R2
 
@@ -954,7 +953,7 @@ test "columnar per-table config: WITH (...), ALTER TABLE SET (...), disk-first c
         } else {
             assert false
         }
-        assert db.col_tables[0].parts[0].int_cols[2].len() == 0
+        assert db.col_tables[0].parts[0].cache[2].len() == 0
 
         // ALTER TABLE live: switch to Zstd, part_rows=4, cache_columns=true, auto_compact_dead_pct=20
         let alt = db.exec(
@@ -969,7 +968,7 @@ test "columnar per-table config: WITH (...), ALTER TABLE SET (...), disk-first c
             1000,
         )?
         assert db.col_tables[0].parts.len() == 3
-        assert db.col_tables[0].parts[2].zones[0].codec is .Zstd
+        assert db.col_tables[0].config.compression is .Zstd
 
         // Delete 3 of 10 rows (30% >= 20% auto_compact_dead_pct) -> triggers automatic compaction!
         let del = db.exec("DELETE FROM metrics WHERE val >= 80", 1000)?

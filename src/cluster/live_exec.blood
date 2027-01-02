@@ -175,22 +175,19 @@ priv fn exec_live_split_sql(
                 } else {
                     let all_local = col_stripes_select_rows(c0, c1, c2, c3, csc.name, [], .None)?
                     let move_batch: Vec<Vec<str>> = []
-                    let keep_batch: Vec<Vec<str>> = []
+                    let keep_batch: Vec<value.Row> = []
                     for ri in 0..all_local.len() {
                         if split_moves_cell(csc, point, all_local[ri].values[csc.shard_idx])? {
                             move_batch.push(all_local[ri].values.clone())
                         } else {
-                            keep_batch.push(all_local[ri].values.clone())
+                            keep_batch.push(cells_row(all_local[ri].values, csc.cols)?)
                         }
                     }
                     if move_batch.len() > 0 {
                         let ship_sql = format_col_insert_sql(csc, move_batch)
                         let ship_rep = peer_exec_sql(target_addr, ship_sql)?
                         if !ship_rep.ok { fail .InvalidSplit { msg: ship_rep.message } }
-                        col_stripes_truncate(c0, c1, c2, c3, csc.name)
-                        if keep_batch.len() > 0 {
-                            let _ = col_stripes_insert_batch(c0, c1, c2, c3, csc.name, keep_batch)?
-                        }
+                        col_stripes_replace_rows(c0, c1, c2, c3, csc.name, keep_batch)?
                     }
                 }
             }
@@ -246,7 +243,7 @@ priv fn ensure_local_col_tables(
         let sc = schemas[i]
         if sc.engine is .Columnar {
             let cdir = std.path.join(data_dir, "col_${sc.name}")
-            let tbl = ColumnTable.new(sc.name, cdir, sc.columns, sc.col_types, sc.shard_idx, sc.col_config)
+            let tbl = ColumnTable.typed(sc.name, cdir, sc.cols, sc.shard_idx, sc.col_config)
             tbl.remote_scope = scope.clone()
             col_stripes_insert_table(c0, c1, c2, c3, move tbl)
         }
@@ -733,8 +730,7 @@ pub fn exec_sql_live_cached(
         }
         .CreateTable { name, cols, pk_idx, shard_col, shard_hashed, engine, config } => {
             let schema = TableSchema.from_create(name, cols, pk_idx, shard_col, shard_hashed, engine, config)?
-            let columns = schema.columns.clone()
-            let col_types = schema.col_types.clone()
+            let typed_cols = schema.cols.clone()
             let shard_idx = schema.shard_idx
 
             // Universal DDL Forwarding: forward from Read-Only Replica OR Raft Follower to the Raft Leader!
@@ -767,7 +763,7 @@ pub fn exec_sql_live_cached(
             }
             if engine is .Columnar {
                 let cdir = std.path.join(updated_meta.data_dir, "col_$name")
-                let tbl = ColumnTable.new(name, cdir, columns, col_types, shard_idx, config)
+                let tbl = ColumnTable.typed(name, cdir, typed_cols, shard_idx, config)
                 tbl.remote_scope = if updated_meta.role is .ReadOnly { "" } else { "n${updated_meta.node_id.raw}" }
                 col_stripes_insert_table(c0, c1, c2, c3, move tbl)
             }
@@ -919,7 +915,9 @@ pub fn exec_sql_live_cached(
             }
             let want = std.text.ascii_lower_str(table)
             // Data goes first, so a failed clear leaves the table in place for a retry.
-            if cache.find_schema(table) is .Some(cur) && !(cur.engine is .Columnar) {
+            if (meta_lock.with { m => find_live_schema(m.schemas, table) }) is .Some(cur) && cur.engine is .Columnar {
+                col_stripes_drop_table(c0, c1, c2, c3, cur.name)?
+            } else if cache.find_schema(table) is .Some(cur) && !(cur.engine is .Columnar) {
                 live_clear_table(cache, fast, rmeta, ratm, rstripes, cur.name, local_only)?
             }
             let (found_opt, updated_meta): (Option<TableSchema>, LiveMeta) = meta_lock.with { mut m =>
@@ -942,9 +940,6 @@ pub fn exec_sql_live_cached(
                 if if_exists { return QueryResult.Dropped { table: table } }
                 fail .TableNotFound { name: table }
             }
-            if sc.engine is .Columnar {
-                col_stripes_drop_table(c0, c1, c2, c3, sc.name)
-            }
             save_schemas_file(updated_meta.data_dir, updated_meta.schemas)?
             FastMeta.bump(fast)
             if !local_only && !(updated_meta.role is .ReadOnly) {
@@ -963,7 +958,7 @@ pub fn exec_sql_live_cached(
             let sc_opt = meta_lock.with { m => find_live_schema(m.schemas, table) }
             let .Some(sc) = sc_opt else { fail .TableNotFound { name: table } }
             if sc.engine is .Columnar {
-                col_stripes_truncate(c0, c1, c2, c3, sc.name)
+                col_stripes_truncate(c0, c1, c2, c3, sc.name)?
             } else {
                 live_clear_table(cache, fast, rmeta, ratm, rstripes, sc.name, local_only)?
             }
@@ -972,7 +967,6 @@ pub fn exec_sql_live_cached(
         .AlterTableAddCol { table, col } => {
             if (meta_lock.with { m => find_live_schema(m.schemas, table) }) is .Some(cur) { cur.check_new_column(col)? }
             let col_name = col.name.clone()
-            let col_type = legacy_col_type(col.ty)
             if !local_only {
                 if find_raft_leader_addr(meta_lock) is .Some(leader_addr) {
                     let rep = peer_exec_sql(leader_addr, sql_clean)?
@@ -981,11 +975,15 @@ pub fn exec_sql_live_cached(
                 }
             }
             let want = std.text.ascii_lower_str(table)
-            let (found_opt, updated_meta): (Option<(str, bool)>, LiveMeta) = meta_lock.with { mut m =>
-                let res: Option<(str, bool)> = for i in 0..m.schemas.len() {
+            // Storage changes first, so a failure leaves the schema as it was.
+            if (meta_lock.with { m => find_live_schema(m.schemas, table) }) is .Some(cur) && cur.engine is .Columnar {
+                col_stripes_add_column(c0, c1, c2, c3, cur.name, col)?
+            }
+            let (found_opt, updated_meta): (Option<str>, LiveMeta) = meta_lock.with { mut m =>
+                let res: Option<str> = for i in 0..m.schemas.len() {
                     if std.text.ascii_lower_str(m.schemas[i].name) == want {
                         if find_col_idx(m.schemas[i], col_name).is_none() { m.schemas[i].add_column(col) }
-                        break .Some((m.schemas[i].name.clone(), m.schemas[i].engine is .Columnar))
+                        break .Some(m.schemas[i].name.clone())
                     }
                 } else { .None }
                 let snap = LiveMeta {
@@ -996,10 +994,7 @@ pub fn exec_sql_live_cached(
                 }
                 (res, snap)
             }
-            let .Some((tname, is_col)) = found_opt else { fail .TableNotFound { name: table } }
-            if is_col {
-                col_stripes_add_column(c0, c1, c2, c3, tname, col_name, col_type)?
-            }
+            let .Some(tname) = found_opt else { fail .TableNotFound { name: table } }
             save_schemas_file(updated_meta.data_dir, updated_meta.schemas)?
             FastMeta.bump(fast)
             if !local_only && !(updated_meta.role is .ReadOnly) {
@@ -1132,13 +1127,13 @@ pub fn exec_sql_live_cached(
                     return QueryResult.Inserted { shard: ShardId { raw: 0 }, primary: self_id, lsn: Lsn { raw: 0 } }
                 }
                 if local_only {
-                    col_stripes_insert_row(c0, c1, c2, c3, schema.name, row_cells(values, schema.cols))?
+                    let _ = col_stripes_insert_batch(c0, c1, c2, c3, schema.name, [values.clone()])?
                     return QueryResult.Inserted { shard: ShardId { raw: 0 }, primary: self_id, lsn: Lsn { raw: 0 } }
                 }
                 let sprefix = schema.shard_prefix(values)
                 let route = cat.locate(sprefix.view_of())?
                 if route.primary == self_id && !(self_role is .ReadOnly) {
-                    col_stripes_insert_row(c0, c1, c2, c3, schema.name, row_cells(values, schema.cols))?
+                    let _ = col_stripes_insert_batch(c0, c1, c2, c3, schema.name, [values.clone()])?
                     return QueryResult.Inserted { shard: route.id, primary: self_id, lsn: Lsn { raw: 0 } }
                 }
                 let .Some(pinfo) = cat.find_node(route.primary) else {
@@ -1207,20 +1202,20 @@ pub fn exec_sql_live_cached(
                     return QueryResult.BatchInserted { count: rows.len() }
                 }
                 if local_only {
-                    let cnt = col_stripes_insert_batch(c0, c1, c2, c3, schema.name, rows_cells(rows, schema.cols))?
+                    let cnt = col_stripes_insert_batch(c0, c1, c2, c3, schema.name, rows)?
                     return QueryResult.BatchInserted { count: cnt }
                 }
                 // Route columnar batch rows by SHARD BY column to their authoritative Primary node(s)!
-                let local_rows: Vec<Vec<str>> = []
+                let local_rows: Vec<value.Row> = []
                 let remote_ids: Vec<NodeId> = []
                 let remote_batches: Vec<Vec<Vec<str>>> = []
                 for ri in 0..rows.len() {
-                    let vals = row_cells(rows[ri], schema.cols)
                     let sprefix = schema.shard_prefix(rows[ri])
                     let route = cat.locate(sprefix.view_of())?
                     if route.primary == self_id && !(self_role is .ReadOnly) {
-                        local_rows.push(vals)
+                        local_rows.push(rows[ri].clone())
                     } else {
+                        let vals = row_cells(rows[ri], schema.cols)
                         let slot_opt: Option<u64> = for j in 0..remote_ids.len() {
                             if remote_ids[j] == route.primary { break .Some(j) }
                         } else { .None }
@@ -1555,7 +1550,7 @@ pub fn exec_sql_live_cached(
                     return QueryResult.ColUpdated { count: 0 }
                 }
                 let total_cnt: u64 = if !(self_role is .ReadOnly) || local_only {
-                    col_stripes_update_rows(c0, c1, c2, c3, schema.name, sets, dml.filters, dml.recheck)?
+                    col_stripes_update_rows(c0, c1, c2, c3, schema.name, sets, dml)?
                 } else { 0 }
                 if !local_only {
                     for ni in 0..cat.nodes.len() {
@@ -1783,45 +1778,52 @@ pub fn exec_sql_live_cached(
             let .Some(schema) = cache.find_schema(table) else { fail .TableNotFound { name: table } }
             let filter = RowFilter.bind(filters, schema.cols)?
             let scan_limit = scan_row_limit(proj_cols, distinct, order_by, offset, limit)
+            let plan = if local_only {
+                plan_local_top_n(schema.cols, proj_cols, distinct, order_by, offset, limit)
+            } else {
+                plan_top_n(schema.cols, proj_cols, distinct, order_by, offset, limit)
+            }
             if schema.engine is .Columnar {
                 let cat = cache.catalog
                 let qtimer = std.time.Timer.start()
                 let obj0 = ObjectStore.stats()
                 let cs = filter.col_scan(schema)
-                let scanned = col_stripes_select_rows_opts(c0, c1, c2, c3, schema.name, cs.filters, scan_limit, include_soft_deletes, cs.recheck)?
+                let alone = local_only || self_role is .ReadOnly
+                let peer_plan = if alone { plan.clone() } else { peer_top_n(plan) }
+                let local_rows = col_stripes_select_for(c0, c1, c2, c3, schema.name, cs, peer_plan, scan_limit, include_soft_deletes)?
                 if local_only {
-                    return QueryResult.Rows { columns: schema.columns, rows: scanned, served_by: [self_id] }
+                    return QueryResult.Rows { columns: schema.columns.clone(), rows: render_rows(local_rows, schema.cols), served_by: [self_id] }
                 }
-                let local_rows = read_rows(scanned, schema.cols)?
                 if self_role is .ReadOnly {
-                    let (fcols, frows) = apply_select_post(schema.cols, move local_rows, proj_cols, distinct, order_by, offset, limit)?
+                    let (fcols, frows) = finish_select(schema.cols, move local_rows, plan, proj_cols, distinct, order_by, offset, limit)?
                     return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
                 }
-                let all_rows = local_rows
+                let all_rows = RowSink.new(schema.cols.len(), plan, scan_limit)
+                all_rows.push_all(move local_rows)?
                 let served: Vec<NodeId> = [self_id]
                 let sd_mod = if include_soft_deletes { " WITH SOFT_DELETES" } else { "" }
                 for ni in 0..cat.nodes.len() {
-                    if scan_limit is .Some(lim) && all_rows.len() >= lim { break }
+                    if all_rows.is_done() { break }
                     let n = cat.nodes[ni]
                     if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
                     let paddr_res = try resolve_peer_addr(n.addr)
                     if paddr_res is .Ok(paddr) {
                         let lim_mod = match scan_limit {
                             .Some(lim) => " LIMIT ${lim - all_rows.len()}",
-                            .None => "",
+                            .None => peer_top_n_suffix(peer_plan),
                         }
                         let remote_sql = "LOCAL SELECT * FROM ${schema.name}$sd_mod${where_suffix(filters)}$lim_mod"
                         let rep_res = try peer_exec_sql(paddr, remote_sql)
                         if rep_res is .Ok(rep) && rep.ok {
                             for k in 0..rep.rows.len() {
-                                if scan_limit is .Some(lim) && all_rows.len() >= lim { break }
-                                collect_cell_row(schema, filter, rep.rows[k].values, mut all_rows)?
+                                if all_rows.is_done() { break }
+                                all_rows.collect_cells(schema, filter, rep.rows[k].values)?
                             }
                             served.push(n.id)
                         }
                     }
                 }
-                let (fcols, frows) = apply_select_post(schema.cols, move all_rows, proj_cols, distinct, order_by, offset, limit)?
+                let (fcols, frows) = all_rows.finish(schema.cols, proj_cols, distinct, order_by, offset, limit)?
                 if !is_system_table_name(schema.name) {
                     let dur_ms = qtimer.elapsed_ms()
                     let obj1 = ObjectStore.stats()
@@ -1879,11 +1881,11 @@ pub fn exec_sql_live_cached(
 
             if tx.active {
                 let served_by: Vec<NodeId> = []
-                let rows = live_tx_select(cache, rmeta, ratm, rstripes, tx, schema, filter, scan_limit, local_only, mut served_by)?
+                let rows = live_tx_select(cache, rmeta, ratm, rstripes, tx, schema, filter, scan_limit, plan, local_only, mut served_by)?
                 if local_only {
                     return QueryResult.Rows { columns: schema.columns, rows: render_rows(rows, schema.cols), served_by: served_by }
                 }
-                let (fcols, frows) = apply_select_post(schema.cols, move rows, proj_cols, distinct, order_by, offset, limit)?
+                let (fcols, frows) = finish_select(schema.cols, move rows, plan, proj_cols, distinct, order_by, offset, limit)?
                 return QueryResult.Rows { columns: fcols, rows: frows, served_by: served_by }
             }
 
@@ -1900,15 +1902,15 @@ pub fn exec_sql_live_cached(
                             iplan.prefix.view_of(), iplan.range_lo, iplan.lo_inclusive,
                             iplan.range_hi, iplan.hi_inclusive, push_lim,
                         )
-                        let rows: Vec<value.Row> = []
+                        let rows = RowSink.new(schema.cols.len(), plan, scan_limit)
                         for k in 0..raw_rows.len() {
                             let vals = decode_stored_row(schema, raw_rows[k].view_of())?
                             if iplan.exact || filter.matches(vals.values)? {
-                                rows.push(vals)
-                                if scan_limit is .Some(lim) && rows.len() >= lim { break }
+                                rows.push(vals)?
+                                if rows.is_done() { break }
                             }
                         }
-                        let (fcols, frows) = apply_select_post(schema.cols, move rows, proj_cols, distinct, order_by, offset, limit)?
+                        let (fcols, frows) = rows.finish(schema.cols, proj_cols, distinct, order_by, offset, limit)?
                         return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
                     }
                 } else {
@@ -1988,15 +1990,15 @@ pub fn exec_sql_live_cached(
                                 resolved_raw.push(rvals[vi].clone())
                             }
                         }
-                        let rows: Vec<value.Row> = []
+                        let rows = RowSink.new(schema.cols.len(), plan, scan_limit)
                         for k in 0..resolved_raw.len() {
                             let vals = decode_stored_row(schema, resolved_raw[k].view_of())?
                             if iplan.exact || filter.matches(vals.values)? {
-                                rows.push(vals)
-                                if scan_limit is .Some(lim) && rows.len() >= lim { break }
+                                rows.push(vals)?
+                                if rows.is_done() { break }
                             }
                         }
-                        let (fcols, frows) = apply_select_post(schema.cols, move rows, proj_cols, distinct, order_by, offset, limit)?
+                        let (fcols, frows) = rows.finish(schema.cols, proj_cols, distinct, order_by, offset, limit)?
                         return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
                     } else if !local_only {
                         if cat_i.find_node(iroute.primary) is .Some(pinfo) {
@@ -2016,20 +2018,21 @@ pub fn exec_sql_live_cached(
             // Prefix scan (single-shard if shard_val given, scatter-gather across cluster otherwise)
             let prefix = filter.scan_prefix(schema)
             let routes = cat.shards_for_prefix(prefix.view_of())
-            let all_rows: Vec<value.Row> = []
+            let peer_plan = peer_top_n(plan)
+            let all_rows = RowSink.new(schema.cols.len(), plan, scan_limit)
             let served_by: Vec<NodeId> = []
             let queried_remote: Vec<NodeId> = []
 
             for i in 0..routes.len() {
-                if scan_limit is .Some(lim) && all_rows.len() >= lim { break }
+                if all_rows.is_done() { break }
                 let r = routes[i]
                 let can_serve_local = (r.primary == self_id || (self_role is .ReadOnly))
                     && row_has_shard(rmeta, r.id)
                 if can_serve_local {
                     let kvs = live_shard_scan(rmeta, rstripes, r.id, prefix.view_of())?
                     for k in 0..kvs.len() {
-                        if scan_limit is .Some(lim) && all_rows.len() >= lim { break }
-                        collect_stored_row(schema, filter, kvs[k].val.view_of(), mut all_rows)?
+                        if all_rows.is_done() { break }
+                        all_rows.collect(schema, filter, kvs[k].val.view_of())?
                     }
                     if !served_by.contains(self_id) { served_by.push(self_id) }
                 } else if !local_only && !queried_remote.contains(r.primary) {
@@ -2037,11 +2040,11 @@ pub fn exec_sql_live_cached(
                     if cat.find_node(r.primary) is .Some(pinfo) {
                         let paddr_res = try resolve_peer_addr(pinfo.addr)
                         if paddr_res is .Ok(paddr) {
-                            let rep = peer_exec_sql(paddr, "LOCAL SELECT * FROM ${schema.name}")?
+                            let rep = peer_exec_sql(paddr, "LOCAL SELECT * FROM ${schema.name}${peer_row_suffix(filters, peer_plan)}")?
                             if rep.ok {
                                 for k in 0..rep.rows.len() {
-                                    if scan_limit is .Some(lim) && all_rows.len() >= lim { break }
-                                    collect_cell_row(schema, filter, rep.rows[k].values, mut all_rows)?
+                                    if all_rows.is_done() { break }
+                                    all_rows.collect_cells(schema, filter, rep.rows[k].values)?
                                 }
                                 if !served_by.contains(r.primary) { served_by.push(r.primary) }
                             }
@@ -2050,9 +2053,9 @@ pub fn exec_sql_live_cached(
                 }
             }
             if local_only {
-                return QueryResult.Rows { columns: schema.columns, rows: render_rows(all_rows, schema.cols), served_by: served_by }
+                return QueryResult.Rows { columns: schema.columns, rows: render_rows(all_rows.take(), schema.cols), served_by: served_by }
             }
-            let (fcols, frows) = apply_select_post(schema.cols, move all_rows, proj_cols, distinct, order_by, offset, limit)?
+            let (fcols, frows) = all_rows.finish(schema.cols, proj_cols, distinct, order_by, offset, limit)?
             QueryResult.Rows { columns: fcols, rows: frows, served_by: served_by }
         }
     }

@@ -852,7 +852,7 @@ pub fn col_stripes_insert_row(
     else { stripe_insert_row(c3, want, table, values)? }
 }
 
-priv fn stripe_insert_batch(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, rows: Vec<Vec<str>>) -> u64
+priv fn stripe_insert_batch(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, rows: [value.Row]) -> u64
     needs { std.sys.Fs, ObjectStore }
     fails { DbError }
 {
@@ -860,7 +860,7 @@ priv fn stripe_insert_batch(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str,
         try {
             for i in 0..cts.len() {
                 if std.text.ascii_lower_str(cts[i].name) == want {
-                    break cts[i].insert_batch(rows)?
+                    break cts[i].insert_typed_rows(rows)?
                 }
             } else {
                 fail .TableNotFound { name: table.clone() }
@@ -876,7 +876,7 @@ pub fn col_stripes_insert_batch(
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>,
     table: str,
-    rows: Vec<Vec<str>>
+    rows: [value.Row]
 ) -> u64
     needs { std.sys.Fs, ObjectStore }
     fails { DbError }
@@ -889,7 +889,7 @@ pub fn col_stripes_insert_batch(
     else { stripe_insert_batch(c3, want, table, rows)? }
 }
 
-priv fn stripe_insert_batch_and_flush(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, rows: Vec<Vec<str>>) -> u64
+priv fn stripe_insert_batch_and_flush(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, rows: [value.Row]) -> u64
     needs { std.sys.Fs, ObjectStore }
     fails { DbError }
 {
@@ -902,18 +902,10 @@ priv fn stripe_insert_batch_and_flush(bucket: std.sync.Mutex<Vec<ColumnTable>>, 
         try {
             for i in 0..cts.len() {
                 if std.text.ascii_lower_str(cts[i].name) == want {
-                    if cts[i].buf_rows == 0 && rows.len() <= cts[i].config.part_rows {
+                    if cts[i].buf_rows == 0 && rows.len() <= rows_per_part(cts[i].config) {
                         let pid = cts[i].next_part_id
                         cts[i].next_part_id += 1
-                        let scratch = ColumnTable.new(
-                            cts[i].name.clone(),
-                            cts[i].data_dir.clone(),
-                            cts[i].columns.clone(),
-                            cts[i].col_types.clone(),
-                            cts[i].shard_idx,
-                            cts[i].config.clone(),
-                        )
-                        scratch.remote_scope = cts[i].remote_scope.clone()
+                        let scratch = scratch_table(cts[i])
                         break .Some((scratch, pid))
                     }
                     break .None
@@ -946,7 +938,7 @@ priv fn stripe_insert_batch_and_flush(bucket: std.sync.Mutex<Vec<ColumnTable>>, 
         try {
             for i in 0..cts.len() {
                 if std.text.ascii_lower_str(cts[i].name) == want {
-                    break cts[i].insert_batch_and_flush(rows)?
+                    break cts[i].insert_typed_and_flush(rows)?
                 }
             } else {
                 fail .TableNotFound { name: table.clone() }
@@ -963,7 +955,7 @@ pub fn col_stripes_insert_batch_and_flush(
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>,
     table: str,
-    rows: Vec<Vec<str>>
+    rows: [value.Row]
 ) -> u64
     needs { std.sys.Fs, ObjectStore }
     fails { DbError }
@@ -976,16 +968,16 @@ pub fn col_stripes_insert_batch_and_flush(
     else { stripe_insert_batch_and_flush(c3, want, table, rows)? }
 }
 
-priv fn stripe_update_rows(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, sets: Vec<WhereFilter>, filters: Vec<PredFilter>, recheck: Option<ColRecheck>) -> u64
+priv fn stripe_update_rows(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, sets: RowUpdate, scan: ColScan) -> u64
     needs { std.sys.Fs, std.tasks.Tasks, ObjectStore }
     fails { DbError }
 {
-    stripe_wait_for_optimizing_overlap(bucket, want, filters)
+    stripe_wait_for_optimizing_overlap(bucket, want, scan.filters)
     let r: Result<u64, DbError> = bucket.with { mut cts =>
         try {
             for i in 0..cts.len() {
                 if std.text.ascii_lower_str(cts[i].name) == want {
-                    break cts[i].update_rows(sets, filters, recheck)?
+                    break cts[i].update_typed(sets, scan)?
                 }
             } else {
                 fail .TableNotFound { name: table.clone() }
@@ -1001,19 +993,18 @@ pub fn col_stripes_update_rows(
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>,
     table: str,
-    sets: Vec<WhereFilter>,
-    filters: Vec<PredFilter>,
-    recheck: Option<ColRecheck> = .None
+    sets: RowUpdate,
+    scan: ColScan
 ) -> u64
     needs { std.sys.Fs, std.tasks.Tasks, ObjectStore }
     fails { DbError }
 {
     let want = std.text.ascii_lower_str(table)
     let slot = col_stripe_slot(table)
-    if slot == 0 { stripe_update_rows(c0, want, table, sets, filters, recheck)? }
-    else if slot == 1 { stripe_update_rows(c1, want, table, sets, filters, recheck)? }
-    else if slot == 2 { stripe_update_rows(c2, want, table, sets, filters, recheck)? }
-    else { stripe_update_rows(c3, want, table, sets, filters, recheck)? }
+    if slot == 0 { stripe_update_rows(c0, want, table, sets, scan)? }
+    else if slot == 1 { stripe_update_rows(c1, want, table, sets, scan)? }
+    else if slot == 2 { stripe_update_rows(c2, want, table, sets, scan)? }
+    else { stripe_update_rows(c3, want, table, sets, scan)? }
 }
 
 priv fn stripe_delete_rows(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, table: str, filters: Vec<PredFilter>, recheck: Option<ColRecheck>) -> u64
@@ -1311,7 +1302,7 @@ priv fn stripe_explain_tier(
                 let cold_r: u64 = 0
                 let hot_b: u64 = 0
                 let cold_b: u64 = 0
-                let compiled_opt: Option<Vec<CompiledFilter>> = if check_zm_agg && or_branches.len() == 0 {
+                let compiled_opt: Option<ColCond> = if check_zm_agg && or_branches.len() == 0 {
                     match try compile_filters(tbl, filters) {
                         .Ok(cf) => .Some(cf)
                         .Err(_) => .None
@@ -1365,7 +1356,7 @@ priv fn stripe_explain_tier(
                             hot_b += p.file_bytes
                         }
                         if compiled_opt is .Some(cf) {
-                            if part_all_rows_match_filters_core(p, cf) && (include_soft_deletes || p.deleted_count == 0) {
+                            if cf.all_match(p) && (include_soft_deletes || p.deleted_count == 0) {
                                 zm_p += 1
                             }
                         }
@@ -1414,18 +1405,20 @@ pub fn col_stripes_explain_tier(
 
 priv fn stripe_drop_table(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str)
     needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
 {
-    bucket.with { mut cts =>
-        let kept: Vec<ColumnTable> = []
-        for i in 0..cts.len() {
-            if std.text.ascii_lower_str(cts[i].name) == want {
-                cts[i].truncate()
-            } else {
-                kept.push(cts[i].clone())
+    let r: Result<(), DbError> = bucket.with { mut cts =>
+        try {
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    cts[i].truncate()?
+                    cts.retain { t => std.text.ascii_lower_str(t.name) != want }
+                    break ()
+                }
             }
         }
-        cts = kept
     }
+    if r is .Err(e) { fail e }
 }
 
 pub fn col_stripes_drop_table(
@@ -1436,26 +1429,31 @@ pub fn col_stripes_drop_table(
     table: str
 )
     needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
 {
     let want = std.text.ascii_lower_str(table)
     let slot = col_stripe_slot(table)
-    if slot == 0 { stripe_drop_table(c0, want) }
-    else if slot == 1 { stripe_drop_table(c1, want) }
-    else if slot == 2 { stripe_drop_table(c2, want) }
-    else { stripe_drop_table(c3, want) }
+    if slot == 0 { stripe_drop_table(c0, want)? }
+    else if slot == 1 { stripe_drop_table(c1, want)? }
+    else if slot == 2 { stripe_drop_table(c2, want)? }
+    else { stripe_drop_table(c3, want)? }
 }
 
 priv fn stripe_truncate(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str)
     needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
 {
-    bucket.with { mut cts =>
-        for i in 0..cts.len() {
-            if std.text.ascii_lower_str(cts[i].name) == want {
-                cts[i].truncate()
-                break
+    let r: Result<(), DbError> = bucket.with { mut cts =>
+        try {
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    cts[i].truncate()?
+                    break ()
+                }
             }
         }
     }
+    if r is .Err(e) { fail e }
 }
 
 pub fn col_stripes_truncate(
@@ -1466,16 +1464,17 @@ pub fn col_stripes_truncate(
     table: str
 )
     needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
 {
     let want = std.text.ascii_lower_str(table)
     let slot = col_stripe_slot(table)
-    if slot == 0 { stripe_truncate(c0, want) }
-    else if slot == 1 { stripe_truncate(c1, want) }
-    else if slot == 2 { stripe_truncate(c2, want) }
-    else { stripe_truncate(c3, want) }
+    if slot == 0 { stripe_truncate(c0, want)? }
+    else if slot == 1 { stripe_truncate(c1, want)? }
+    else if slot == 2 { stripe_truncate(c2, want)? }
+    else { stripe_truncate(c3, want)? }
 }
 
-priv fn stripe_add_col(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, col_name: str, col_type: ColType)
+priv fn stripe_add_col(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, col: value.Column)
     needs { std.sys.Fs, ObjectStore }
     fails { DbError }
 {
@@ -1483,7 +1482,7 @@ priv fn stripe_add_col(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, col_
         try {
             for i in 0..cts.len() {
                 if std.text.ascii_lower_str(cts[i].name) == want {
-                    cts[i].add_column(col_name, col_type)?
+                    cts[i].add_typed_column(col)?
                     break ()
                 }
             }
@@ -1498,18 +1497,17 @@ pub fn col_stripes_add_column(
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>,
     table: str,
-    col_name: str,
-    col_type: ColType
+    col: value.Column
 )
     needs { std.sys.Fs, ObjectStore }
     fails { DbError }
 {
     let want = std.text.ascii_lower_str(table)
     let slot = col_stripe_slot(table)
-    if slot == 0 { stripe_add_col(c0, want, col_name, col_type)? }
-    else if slot == 1 { stripe_add_col(c1, want, col_name, col_type)? }
-    else if slot == 2 { stripe_add_col(c2, want, col_name, col_type)? }
-    else { stripe_add_col(c3, want, col_name, col_type)? }
+    if slot == 0 { stripe_add_col(c0, want, col)? }
+    else if slot == 1 { stripe_add_col(c1, want, col)? }
+    else if slot == 2 { stripe_add_col(c2, want, col)? }
+    else { stripe_add_col(c3, want, col)? }
 }
 
 priv fn stripe_enforce_disk_pressure(bucket: std.sync.Mutex<Vec<ColumnTable>>, max_disk_pct: u64) -> u64

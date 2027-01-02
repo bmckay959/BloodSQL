@@ -2,6 +2,20 @@ namespace bloodsql
 
 // Columnar storage engine unit tests.
 
+/// Rows whose second cell is text and whose other cells are integers.
+priv fn col_test_rows(batch: Vec<Vec<str>>) -> Vec<value.Row> {
+    let out: Vec<value.Row> = []
+    for cells in batch {
+        let values: Vec<value.Value> = []
+        for i in 0..cells.len() {
+            let n: Option<i64> = try std.num.parse_i64(cells[i])
+            values.push(if i == 1 { .Text(cells[i].clone()) } else { .Int(n ?? 0) })
+        }
+        out.push(value.Row { values })
+    }
+    out
+}
+
 test "columnar table: delta+zstd & dict+rle+zstd compression, column pruning, and analytics" {
     provide { std.sys.MemFs, ObjectStore.Disabled } {
         let cfg = ColumnarConfig { part_rows: 200, ..ColumnarConfig.default() }
@@ -30,14 +44,14 @@ test "columnar table: delta+zstd & dict+rle+zstd compression, column pruning, an
         assert st.disk_bytes * 5 < st.raw_bytes
 
         // True column pruning from disk: read ONLY column 4 (amount) directly from part 1!
-        let pruned_amt = read_pruned_int64_column(tbl.parts[0].path, tbl.parts[0].zones[4])?
+        let pruned_amt = read_pruned_column(tbl.parts[0].path, tbl.parts[0].meta, 4)?
         assert pruned_amt.len() == 200
-        assert pruned_amt[0] == 0
-        assert pruned_amt[1] == 101
+        assert pruned_amt.value(0) == value.Value.Int(0)
+        assert pruned_amt.value(1) == value.Value.Int(101)
 
-        let pruned_kind = read_pruned_text_column(tbl.parts[0].path, tbl.parts[0].zones[2])?
-        assert pruned_kind.dict.len() == 2
-        assert pruned_kind.ids.len() == 200
+        let pruned_kind = read_pruned_column(tbl.parts[0].path, tbl.parts[0].meta, 2)?
+        assert pruned_kind.len() == 200
+        assert pruned_kind.data() is .DictText(d) && d.entries().len() == 2
 
         // Global zone-map aggregation (O(parts))
         let (_, g_rows) = tbl.exec_aggregate_opts(
@@ -501,8 +515,8 @@ test "Remote spill evicts RAM column cache, coalesces manifest saves, and insert
         assert tbl.buf_rows == 0
         assert !(std.sys.Fs.exists("/mem_spill_evict/buf.wal")?)
         // Local small part eagerly caches columns in RAM
-        assert tbl.parts[0].int_cols[0].len() == 3
-        assert tbl.parts[0].dict_cols[1].ids.len() == 3
+        assert tbl.parts[0].cache[0].len() == 3
+        assert tbl.parts[0].cache[1].len() == 3
 
         // Cap hot_local_bytes to 1 part so flushing Part 2 spills Part 1 to Remote
         let one_part_cap = tbl.parts[0].file_bytes
@@ -515,10 +529,9 @@ test "Remote spill evicts RAM column cache, coalesces manifest saves, and insert
         assert tbl.parts[1].tier is .Local
 
         // 1) Spilled Remote part MUST have its decoded RAM column cache evicted (0 leaked heap vectors!)
-        assert tbl.parts[0].int_cols[0].len() == 0
-        assert tbl.parts[0].int_cols[2].len() == 0
-        assert tbl.parts[0].dict_cols[1].ids.len() == 0
-        assert tbl.parts[0].dict_cols[1].dict.len() == 0
+        assert tbl.parts[0].cache[0].len() == 0
+        assert tbl.parts[0].cache[2].len() == 0
+        assert tbl.parts[0].cache[1].len() == 0
 
         // 2) Coalesced manifest save: exactly 1 .bcol spill PUT + 1 bucket manifest PUT + 1 root manifest PUT = 3 PUTs!
         let puts_delta = ObjectStore.stats().put_count - puts_before
@@ -576,7 +589,7 @@ test "Manifest HAS_DELETES flag propagates DELETE to ReadOnly replica and lock-f
         let lf = ColumnTable.new("lf_ev", "/mem_lf_ev", ["id", "tenant", "amt"], [ColType.Int64, ColType.Text, ColType.Int64], 0, cfg)
         lf.remote_scope = "n1"
         col_stripes_insert_table(c0, c1, c2, c3, move lf)
-        let cnt = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "lf_ev", [["9", "zeta", "90"], ["5", "acme", "50"], ["7", "acme", "70"]])?
+        let cnt = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "lf_ev", col_test_rows([["9", "zeta", "90"], ["5", "acme", "50"], ["7", "acme", "70"]]))?
         assert cnt == 3
         let (_, lf_r) = col_stripes_exec_agg_opts(c0, c1, c2, c3, "lf_ev", [AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }], [PredFilter { col: "tenant", op: CmpOp.Eq, val: "acme" }], .None, false)?
         assert lf_r[0].values[0] == "120"
@@ -678,8 +691,8 @@ test "Composite auto-dedup, Bloom suspect pruning, soft-delete audit retention, 
         // Intra-batch loser (ts=200, amt=100) was preserved in Part 2 as a soft delete; live & deleted tracked independently!
         assert db.col_tables[0].parts[2].live_count == 1
         assert db.col_tables[0].parts[2].deleted_count == 1
-        assert db.col_tables[0].parts[2].zones[3].live_sum_i64 == 150
-        assert db.col_tables[0].parts[2].zones[3].deleted_sum_i64 == 100
+        assert db.col_tables[0].parts[2].live_zones[3].int_sum() == (150, 0)
+        assert db.col_tables[0].parts[2].meta.zones[3].int_sum() == (250, 0)
 
         // 3. Transparent Merge-on-Read BEFORE running DEDUPLICATE TABLE:
         //    Live rows: (acme,1,300,150), (acme,2,100,20), (beta,1,100,30), (beta,2,100,40) -> COUNT=4, SUM=240, AVG=60.00!
@@ -705,8 +718,8 @@ test "Composite auto-dedup, Bloom suspect pruning, soft-delete audit retention, 
         assert db.col_tables[0].parts[2].dedup_clean
         assert db.col_tables[0].parts[0].live_count == 1
         assert db.col_tables[0].parts[0].deleted_count == 1
-        assert db.col_tables[0].parts[0].zones[3].live_sum_i64 == 20
-        assert db.col_tables[0].parts[0].zones[3].deleted_sum_i64 == 10
+        assert db.col_tables[0].parts[0].live_zones[3].int_sum() == (20, 0)
+        assert db.col_tables[0].parts[0].meta.zones[3].int_sum() == (30, 0)
 
         // 6. O(1) Metadata-Only Zone-Map Fast Path EVEN WITH SOFT DELETES!
         //    COUNT(*), SUM(amt), AVG(amt) must answer with ZERO ObjectStore Range GETs!
@@ -787,8 +800,8 @@ test "OPTIMIZE TABLE streaming k-way clustering collapses mixed Zone Maps to 0 R
         assert db.col_tables[0].parts.len() == 4
         // Verify tight non-overlapping Zone Maps: every part now has distinct_count == 1 (single tenant!)
         for pi in 0..4u64 {
-            let zt = db.col_tables[0].parts[pi].zones[1]
-            assert zt.distinct_count == 1 && zt.min_str == zt.max_str
+            let zt = db.col_tables[0].parts[pi].meta.zones[1]
+            assert zt.distinct_count == .Some(1) && zt.min == zt.max
         }
         // After OPTIMIZE: WHERE tenant = 'acme' answers in O(1) from Zone Maps with ZERO Range GETs!
         let rg_post = ObjectStore.stats().range_get_count
@@ -853,20 +866,20 @@ test "CPU-budgeted lock-free background COMPACT & OPTIMIZE ticks respect soft re
             col_stripes_insert_table(c0, c1, c2, c3, move t_soft)
 
             // Populate 2 overlapping parts in bg_hard and delete 1 row so bg_compact has dirty work!
-            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bg_hard", [
+            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bg_hard", col_test_rows([
                 ["1", "acme", "10", "100"], ["2", "wayne", "20", "200"],
                 ["3", "acme", "30", "300"], ["4", "wayne", "40", "400"],
-            ])?
-            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bg_hard", [
+            ]))?
+            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bg_hard", col_test_rows([
                 ["5", "acme", "15", "50"], ["6", "wayne", "25", "60"],
                 ["7", "acme", "35", "70"], ["8", "wayne", "45", "80"],
-            ])?
+            ]))?
             let del_n = col_stripes_delete_rows(c0, c1, c2, c3, "bg_hard", [PredFilter { col: "id", op: CmpOp.Eq, val: "2" }])?
             assert del_n == 1
 
             // Populate bg_soft with a soft-deleted duplicate
-            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bg_soft", [["1", "acme", "10", "10"], ["2", "wayne", "10", "20"]])?
-            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bg_soft", [["1", "acme", "20", "50"], ["3", "wayne", "20", "30"]])?
+            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bg_soft", col_test_rows([["1", "acme", "10", "10"], ["2", "wayne", "10", "20"]]))?
+            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bg_soft", col_test_rows([["1", "acme", "20", "50"], ["3", "wayne", "20", "30"]]))?
             let _ = col_stripes_deduplicate_table(c0, c1, c2, c3, "bg_soft", true)?
 
             // bg_max_cpus == 0 must do ZERO background work!
@@ -912,14 +925,14 @@ test "Generation-tagged deferred file GC keeps old .bcol alive for in-flight rea
             let t = ColumnTable.new("gc_ev", "gc_ev_dir", ["id", "tenant", "ts", "amt"], [ColType.Int64, ColType.Text, ColType.Int64, ColType.Int64], 1, cfg)
             col_stripes_insert_table(c0, c1, c2, c3, move t)
 
-            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "gc_ev", [
+            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "gc_ev", col_test_rows([
                 ["1", "acme", "10", "10"], ["2", "wayne", "20", "20"],
                 ["3", "acme", "30", "30"], ["4", "wayne", "40", "40"],
-            ])?
-            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "gc_ev", [
+            ]))?
+            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "gc_ev", col_test_rows([
                 ["5", "acme", "15", "50"], ["6", "wayne", "25", "60"],
                 ["7", "acme", "35", "70"], ["8", "wayne", "45", "80"],
-            ])?
+            ]))?
 
             // 1. Reader R1 takes a lock-free snapshot at gen=1 BEFORE OPTIMIZE!
             let slot = col_stripe_slot("gc_ev")
@@ -970,7 +983,7 @@ priv fn test_pin_acme_part(bucket: std.sync.Mutex<Vec<ColumnTable>>) -> u64 {
         for i in 0..cts.len() {
             if cts[i].name == "bp_ev" {
                 let found = for pi in 0..cts[i].parts.len() {
-                    if cts[i].parts[pi].zones[1].max_str == "acme" {
+                    if cts[i].parts[pi].meta.zones[1].max == value.Value.Text("acme") {
                         let pid = cts[i].parts[pi].id
                         cts[i].optimizing_parts.push(pid)
                         break pid
@@ -1013,16 +1026,16 @@ test "Per-segment mutation lock waits only on colliding parts and Pipe backpress
             col_stripes_insert_table(c0, c1, c2, c3, move t)
 
             // 1. Backpressure hysteresis + Catch-up gear: 2/4 (50%) -> catch-up (1); 4/4 (100%) -> backpressure (2)!
-            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bp_ev", [["1", "acme", "10", "10"], ["2", "wayne", "10", "20"]])?
+            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bp_ev", col_test_rows([["1", "acme", "10", "10"], ["2", "wayne", "10", "20"]]))?
             assert col_stripes_optimize_pressure(c0, c1, c2, c3) == 0
-            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bp_ev", [["3", "acme", "20", "30"], ["4", "wayne", "20", "40"]])?
+            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bp_ev", col_test_rows([["3", "acme", "20", "30"], ["4", "wayne", "20", "40"]]))?
             assert col_stripes_optimize_pressure(c0, c1, c2, c3) == 1
-            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bp_ev", [["5", "acme", "30", "50"], ["6", "wayne", "30", "60"]])?
+            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bp_ev", col_test_rows([["5", "acme", "30", "50"], ["6", "wayne", "30", "60"]]))?
             let (bp3, ov3, lim3) = col_stripes_check_backpressure(c0, c1, c2, c3, "bp_ev")
             assert !bp3 && ov3 == 3 && lim3 == 4
             assert col_stripes_optimize_pressure(c0, c1, c2, c3) == 1
 
-            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bp_ev", [["7", "acme", "40", "70"], ["8", "wayne", "40", "80"]])?
+            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bp_ev", col_test_rows([["7", "acme", "40", "70"], ["8", "wayne", "40", "80"]]))?
             let (bp4, ov4, _) = col_stripes_check_backpressure(c0, c1, c2, c3, "bp_ev")
             assert bp4 && ov4 == 4
             assert col_stripes_optimize_pressure(c0, c1, c2, c3) == 2
