@@ -135,13 +135,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                 log_2pc_prepare(db.data_dir, tid, writes, sync_mode)?
                 // Phase 2 (COMMIT decision — point of no return)
                 log_2pc_commit(db.data_dir, tid, sync_mode)?
-                for wi in 0..writes.len() {
-                    let w = writes[wi]
-                    let receipt = if w.is_delete {
-                        db.cluster.delete(w.key, now_ms)?
-                    } else {
-                        db.cluster.put(w.key, w.val, now_ms)?
-                    }
+                for receipt in db.cluster.write_batch(writes, now_ms)? {
                     db.session_lsn.insert(receipt.shard, receipt.lsn)
                 }
                 log_2pc_done(db.data_dir, tid)?
@@ -208,10 +202,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                 }
                 db.col_tables = kept_c
             } else {
-                let scan = db.cluster.scan_prefix_causal(encode_table_prefix(sc.name).view_of(), false, db.session_lsn, now_ms)?
-                for i in 0..scan.rows.len() { let _ = db.cluster.delete(scan.rows[i].key.clone(), now_ms)? }
-                let iscan = db.cluster.scan_prefix_causal(encode_idx_table_prefix(sc.name).view_of(), false, db.session_lsn, now_ms)?
-                for i in 0..iscan.rows.len() { let _ = db.cluster.delete(iscan.rows[i].key.clone(), now_ms)? }
+                db.clear_table(sc.name, now_ms)?
             }
             QueryResult.Dropped { table: sc.name }
         }
@@ -227,10 +218,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                 }
                 fail .TableNotFound { name: table }
             }
-            let scan = db.cluster.scan_prefix_causal(encode_table_prefix(sc.name).view_of(), false, db.session_lsn, now_ms)?
-            for i in 0..scan.rows.len() { let _ = db.cluster.delete(scan.rows[i].key.clone(), now_ms)? }
-            let iscan = db.cluster.scan_prefix_causal(encode_idx_table_prefix(sc.name).view_of(), false, db.session_lsn, now_ms)?
-            for i in 0..iscan.rows.len() { let _ = db.cluster.delete(iscan.rows[i].key.clone(), now_ms)? }
+            db.clear_table(sc.name, now_ms)?
             QueryResult.Truncated { table: sc.name }
         }
         .AlterTableAddCol { table, col } => {
@@ -324,24 +312,19 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                 fail .TableNotFound { name: table }
             }
             let key = schema.row_key(values)
-            let val = encode_stored_row(values)
             if db.tx.active {
                 let route = db.cluster.catalog.locate(key.view_of())?
-                db.tx.stage_write(TxWrite { table: schema.name.clone(), key: key.clone(), val: val, is_delete: false })
-                for ii in 0..schema.indexes.len() {
-                    if encode_idx_key_opt(schema, schema.indexes[ii], values) is .Some(ik) {
-                        db.tx.stage_write(TxWrite { table: schema.name.clone(), key: ik, val: key.clone(), is_delete: false })
-                    }
-                }
+                let before: Option<value.Row> = if schema.indexes.is_empty() { .None } else { replaced_row(schema, db.tx_get(key)?)? }
+                db.tx.stage_row(schema, key, before, values)
                 return QueryResult.Inserted { shard: route.id, primary: route.primary, lsn: Lsn { raw: 0 } }
             }
-            let receipt = db.cluster.put(key, val, now_ms)?
-            db.session_lsn.insert(receipt.shard, receipt.lsn)
-            for ii in 0..schema.indexes.len() {
-                if encode_idx_key_opt(schema, schema.indexes[ii], values) is .Some(ik) {
-                    let ir = db.cluster.put(ik, key, now_ms)?
-                    db.session_lsn.insert(ir.shard, ir.lsn)
-                }
+            let receipt = if schema.indexes.is_empty() {
+                let r = db.cluster.put(key, encode_stored_row(values), now_ms)?
+                db.session_lsn.insert(r.shard, r.lsn)
+                r
+            } else {
+                let before = replaced_row(schema, db.cluster.get(key.view_of(), ReadMode.Strong, now_ms)?.value)?
+                db.apply_row_change(row_put_changes(schema, key, before, values), now_ms)?
             }
             QueryResult.Inserted {
                 shard: receipt.shard,
@@ -368,17 +351,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                 }
                 fail .TableNotFound { name: table }
             }
-            for ri in 0..rows.len() {
-                let vals = rows[ri]
-                let key = schema.row_key(vals)
-                let enc = encode_stored_row(vals)
-                if db.tx.active {
-                    db.tx.stage_write(TxWrite { table: schema.name.clone(), key: key, val: enc, is_delete: false })
-                } else {
-                    let receipt = db.cluster.put(key, enc, now_ms)?
-                    db.session_lsn.insert(receipt.shard, receipt.lsn)
-                }
-            }
+            let _ = db.insert_rows(schema, rows, now_ms)?
             QueryResult.BatchInserted { count: rows.len() }
         }
         .FlushTable { table } => {
@@ -508,10 +481,15 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                     }
                 } else { fail .TableNotFound { name: table } }
             } else {
-                let scan = db.cluster.scan_prefix_causal(encode_table_prefix(schema.name).view_of(), false, db.session_lsn, now_ms)?
+                let prefix = encode_table_prefix(schema.name)
+                let kvs = if db.tx.active {
+                    db.tx_scan(prefix)?
+                } else {
+                    db.cluster.scan_prefix_causal(prefix.view_of(), false, db.session_lsn, now_ms)?.rows
+                }
                 let out: Vec<value.Row> = []
-                for k in 0..scan.rows.len() {
-                    collect_stored_row(schema, filter, scan.rows[k].val.view_of(), mut out)?
+                for k in 0..kvs.len() {
+                    collect_stored_row(schema, filter, kvs[k].val.view_of(), mut out)?
                 }
                 out
             }
@@ -597,18 +575,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                 let existing = decode_stored_row(schema, raw.view_of())?
                 let .Some(updated) = upd.apply(existing)? else { return QueryResult.ColUpdated { count: 0 } }
                 let route = db.cluster.catalog.locate(key.view_of())?
-                db.tx.stage_write(TxWrite { table: schema.name.clone(), key: key.clone(), val: encode_stored_row(updated), is_delete: false })
-                for ii in 0..schema.indexes.len() {
-                    let idx = schema.indexes[ii]
-                    if index_cols_changed(idx, existing, updated) {
-                        if encode_idx_key_opt(schema, idx, existing) is .Some(old_ik) {
-                            db.tx.stage_write(TxWrite { table: schema.name.clone(), key: old_ik, val: [], is_delete: true })
-                        }
-                        if encode_idx_key_opt(schema, idx, updated) is .Some(new_ik) {
-                            db.tx.stage_write(TxWrite { table: schema.name.clone(), key: new_ik, val: key.clone(), is_delete: false })
-                        }
-                    }
-                }
+                db.tx.stage_row(schema, key, .Some(existing), updated)
                 return QueryResult.Updated { shard: route.id, primary: route.primary, lsn: Lsn { raw: 0 } }
             }
             let cur = db.cluster.get(key.view_of(), ReadMode.Strong, now_ms)?
@@ -661,37 +628,25 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
             let key = filter.require_point_key(schema, "DELETE")?
             if db.tx.active {
                 let route = db.cluster.catalog.locate(key.view_of())?
+                let before: Option<value.Row> = .None
                 if delete_needs_row(schema, filter) {
-                    let prev_opt: Option<Vec<u8>> = match db.tx.lookup_staged(key.view_of()) {
-                        .Some(ov) => ov
-                        .None => db.cluster.get_at_snapshot(key.view_of(), db.tx.snapshot_lsns)?.value
-                    }
-                    if prev_opt is .Some(raw) {
+                    if db.tx_get(key)? is .Some(raw) {
                         let .Some(existing) = decode_deleted_row(schema, filter, raw.view_of())? else { return QueryResult.ColDeleted { count: 0 } }
-                        for ii in 0..schema.indexes.len() {
-                            if encode_idx_key_opt(schema, schema.indexes[ii], existing) is .Some(old_ik) {
-                                db.tx.stage_write(TxWrite { table: schema.name.clone(), key: old_ik, val: [], is_delete: true })
-                            }
-                        }
+                        before = .Some(existing)
                     }
                 }
-                db.tx.stage_write(TxWrite { table: schema.name, key: key, val: [], is_delete: true })
+                db.tx.stage_row_delete(schema, key, before)
                 return QueryResult.Deleted { shard: route.id, primary: route.primary, lsn: Lsn { raw: 0 } }
             }
+            let before: Option<value.Row> = .None
             if delete_needs_row(schema, filter) {
                 let cur = db.cluster.get(key.view_of(), ReadMode.Strong, now_ms)?
                 if cur.value is .Some(raw) {
                     let .Some(existing) = decode_deleted_row(schema, filter, raw.view_of())? else { return QueryResult.ColDeleted { count: 0 } }
-                    for ii in 0..schema.indexes.len() {
-                        if encode_idx_key_opt(schema, schema.indexes[ii], existing) is .Some(old_ik) {
-                            let dr = db.cluster.delete(old_ik, now_ms)?
-                            db.session_lsn.insert(dr.shard, dr.lsn)
-                        }
-                    }
+                    before = .Some(existing)
                 }
             }
-            let receipt = db.cluster.delete(key, now_ms)?
-            db.session_lsn.insert(receipt.shard, receipt.lsn)
+            let receipt = db.apply_row_change(row_delete_changes(schema, key, before), now_ms)?
             QueryResult.Deleted {
                 shard: receipt.shard,
                 primary: receipt.primary,
@@ -745,21 +700,25 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
             }
 
             // P3.3 Composite Secondary Index lookup / range scan (`WHERE c1 = 'x' [AND c2 >= 10]`)
-            if !db.tx.active {
-                if find_best_index_plan(schema, filter) is .Some(iplan) {
-                    let iscan = db.cluster.scan_prefix_causal(iplan.prefix.view_of(), false, db.session_lsn, now_ms)?
-                    let rows = RowSink.new(schema.cols.len(), plan, scan_limit)
-                    for i in 0..iscan.rows.len() {
-                        if !idx_key_in_plan_range(iscan.rows[i].key.view_of(), iplan) { continue }
-                        let rkey = iscan.rows[i].val.view_of()
-                        let rres = db.cluster.get(rkey, ReadMode.Eventual, now_ms)?
-                        if rres.value is .Some(raw) {
-                            rows.collect(schema, filter, raw.view_of())?
-                        }
+            if find_best_index_plan(schema, filter) is .Some(iplan) {
+                let rows = RowSink.new(schema.cols.len(), plan, scan_limit)
+                let served: Vec<NodeId> = []
+                if db.tx.active {
+                    let iscan = db.cluster.scan_prefix_at_snapshot(iplan.prefix.view_of(), db.tx.snapshot_lsns)?
+                    served = iscan.served_by
+                    for rkey in index_plan_rows(iplan, db.tx.overlay_scan(iplan.prefix.view_of(), iscan.rows)) {
+                        if db.tx_get(rkey)? is .Some(raw) { rows.collect(schema, filter, raw.view_of())? }
                     }
-                    let (fcols, frows) = rows.finish(schema.cols, proj_cols, distinct, order_by, offset, limit)?
-                    return QueryResult.Rows { columns: fcols, rows: frows, served_by: iscan.served_by }
+                } else {
+                    let iscan = db.cluster.scan_prefix_causal(iplan.prefix.view_of(), false, db.session_lsn, now_ms)?
+                    served = iscan.served_by
+                    for rkey in index_plan_rows(iplan, iscan.rows) {
+                        let rres = db.cluster.get(rkey.view_of(), ReadMode.Eventual, now_ms)?
+                        if rres.value is .Some(raw) { rows.collect(schema, filter, raw.view_of())? }
+                    }
                 }
+                let (fcols, frows) = rows.finish(schema.cols, proj_cols, distinct, order_by, offset, limit)?
+                return QueryResult.Rows { columns: fcols, rows: frows, served_by: served }
             }
 
             // Prefix scan: single-shard if shard_key is provided, scatter-gather otherwise.

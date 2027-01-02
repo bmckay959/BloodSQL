@@ -71,7 +71,7 @@ pub fn Cluster.single_node(data_dir: str, addr: str, now_ms: u64) -> Cluster
     }
 }
 
-priv fn Cluster.find_node_idx(c: Cluster, id: NodeId) -> Option<u64> {
+pub fn Cluster.find_node_idx(c: Cluster, id: NodeId) -> Option<u64> {
     for i in 0..c.nodes.len() {
         if c.nodes[i].id == id {
             return .Some(i)

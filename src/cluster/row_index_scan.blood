@@ -1,0 +1,66 @@
+namespace bloodsql
+
+// Snapshot reads of secondary index entries.
+
+/// The index entries under `prefix` within the range bounds, in key order, as of `snap_lsn`.
+/// While the shard has had no writes since `snap_lsn`, the B-Tree answers; otherwise the MVCC
+/// versions do.
+pub fn row_scan_index_at_meta(
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    ratm: RowAtomics,
+    sm: LiveShardMeta,
+    prefix: [u8],
+    lo_opt: Option<Vec<u8>>,
+    lo_inc: bool,
+    hi_opt: Option<Vec<u8>>,
+    hi_inc: bool,
+    snap_lsn: Option<Lsn>
+) -> Vec<KvPair> {
+    let stripes: Vec<u64> = if idx_bucket_prefix_of(prefix).is_some() {
+        [row_stripe_for_key(prefix)]
+    } else {
+        [st for st in 0..16u64]
+    }
+    let seek_b = std.bytes.Bytes.with_capacity(prefix.len() + 32)
+    seek_b.push_bytes(prefix)
+    if lo_opt is .Some(lo) { seek_b.push_bytes(lo.view_of()) }
+    let seek_s = std.bytes.to_str(seek_b.view_of()) ?? ""
+
+    let out: Vec<KvPair> = []
+    for st in stripes {
+        let part: Vec<KvPair> = rstripes[st].with { stripe =>
+            let res: Vec<KvPair> = []
+            if stripe_find_slot(stripe, sm.id.raw) is .Some(slot_i) {
+                let data = stripe.slots[slot_i].data
+                let current = match snap_lsn {
+                    .Some(sl) => row_applied_lsn_fast(ratm, sm.id).raw <= sl.raw,
+                    .None => true,
+                }
+                if current {
+                    let pairs: Vec<(str, Vec<u8>)> = []
+                    let _ = try btree_collect_index_pairs_inner(
+                        data, sm.start_key.view_of(), sm.end_key.view_of(), prefix, seek_s,
+                        lo_opt, lo_inc, hi_opt, hi_inc, 0, mut pairs,
+                    )
+                    for (k, v) in move pairs { res.push(KvPair { key: std.bytes.of_str(k), val: v }) }
+                } else {
+                    data.rows.for_each { k, _se =>
+                        if !std.bytes.starts_with(k.view_of(), prefix) { return }
+                        if !key_in_bounds(k.view_of(), sm.start_key.view_of(), sm.end_key.view_of()) { return }
+                        if lo_opt.is_some() || hi_opt.is_some() {
+                            let (ok, _) = idx_key_passes_bounds(k.view_of(), prefix.len(), lo_opt, lo_inc, hi_opt, hi_inc)
+                            if !ok { return }
+                        }
+                        if stripe_get_at_in_data(data, k.view_of(), snap_lsn) is .Some(v) {
+                            res.push(KvPair { key: k.clone(), val: v })
+                        }
+                    }
+                }
+            }
+            res
+        }
+        for kv in move part { out.push(kv) }
+    }
+    if out.len() > 1 { out.sort_by { a, b => std.bytes.cmp(a.key.view_of(), b.key.view_of()) } }
+    out
+}

@@ -1320,18 +1320,6 @@ priv fn handle_live_peer_req(
         return (encode_snapshot_lsns_resp(pairs), false)
     }
 
-    if tag == rpc_tag_tx_prepare_key() {
-        let dec = try decode_tx_prepare_key_req(req)
-        let .Ok(pq) = dec else { return ([0u8], false) }
-        peer_cache.refresh_if_needed(fast, meta_lock, rmeta)
-        let ok = if peer_cache.get_shard_meta(pq.shard_id).is_some() {
-            row_try_prepare_key_meta(rstripes, pq.shard_id, pq.key.view_of(), pq.snap_lsn, pq.tx_id)
-        } else {
-            row_try_prepare_key(rmeta, rstripes, pq.shard_id, pq.key.view_of(), pq.snap_lsn, pq.tx_id)
-        }
-        return (if ok { [1u8] } else { [0u8] }, false)
-    }
-
     if tag == rpc_tag_tx_unprepare_key() {
         let dec = try decode_tx_prepare_key_req(req)
         if dec is .Ok(pq) {
@@ -1429,6 +1417,11 @@ priv fn handle_live_peer_req(
             }
             .Err(_) => ([0u8], false)
         }
+    }
+
+    if tag == rpc_tag_scan_kv_at() || tag == rpc_tag_get_kv_batch_at() || tag == rpc_tag_tx_prepare_batch() {
+        peer_cache.refresh_if_needed(fast, meta_lock, rmeta)
+        return (handle_live_tx_rpc(peer_cache, rmeta, ratm, rstripes, req), false)
     }
 
     if tag == rpc_tag_col_partial_agg() {
@@ -2426,55 +2419,9 @@ priv fn live_blood_conn(
                             }
                         }
                     } else {
-                        // Batched row-store COPY: group all 8,192 rows by target shard -> 1 bucket mutex + 1 WAL append per local shard, 1 TCP RPC per remote shard!
-                        let rr: Result<u64, DbError> = try {
-                            if single_primary && cat.shards.len() == 1 {
-                                let sid0 = cat.shards[0].id
-                                let pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec.with_capacity(batch.len())
-                                for ri in 0..batch.len() {
-                                    let vs = batch[ri]
-                                    let k = schema.row_key(vs)
-                                    let enc = encode_stored_row(vs)
-                                    pairs.push((k, enc))
-                                }
-                                row_put_batch(rmeta, ratm, rstripes, fast, sid0, pairs)?
-                            } else {
-                                let shard_ids: Vec<ShardId> = []
-                                let shard_primaries: Vec<NodeId> = []
-                                let shard_pairs: Vec<Vec<(Vec<u8>, Vec<u8>)>> = []
-                                for ri in 0..batch.len() {
-                                    let vs = batch[ri]
-                                    let k = schema.row_key(vs)
-                                    let route = cat.locate(k.view_of())?
-                                    let enc = encode_stored_row(vs)
-                                    let slot_opt: Option<u64> = for j in 0..shard_ids.len() {
-                                        if shard_ids[j] == route.id { break .Some(j) }
-                                    } else { .None }
-                                    match slot_opt {
-                                        .Some(j) => shard_pairs[j].push((k, enc))
-                                        .None => {
-                                            shard_ids.push(route.id)
-                                            shard_primaries.push(route.primary)
-                                            shard_pairs.push([(k, enc)])
-                                        }
-                                    }
-                                }
-                                let cnt: u64 = 0
-                                for j in 0..shard_ids.len() {
-                                    if shard_primaries[j] == self_id && !(self_role is .ReadOnly) {
-                                        cnt += row_put_batch(rmeta, ratm, rstripes, fast, shard_ids[j], shard_pairs[j])?
-                                    } else {
-                                        let .Some(pinfo) = cat.find_node(shard_primaries[j]) else {
-                                            fail .NodeNotFound { node_id: shard_primaries[j].raw }
-                                        }
-                                        let paddr = resolve_peer_addr(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
-                                        rpc_apply_kv_batch(paddr, shard_ids[j], shard_pairs[j])?
-                                        cnt += shard_pairs[j].len()
-                                    }
-                                }
-                                cnt
-                            }
-                        }
+                        // One WAL append per shard for the chunk, index entries included.
+                        conn_cache.refresh_if_needed(fast, meta_lock, rmeta)
+                        let rr = try live_insert_rows(conn_cache, fast, rmeta, ratm, rstripes, mut tx, schema, batch)
                         match rr {
                             .Ok(n) => total_rows += n
                             .Err(e) => copy_err = .Some(std.text.show(e))

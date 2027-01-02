@@ -1,0 +1,93 @@
+namespace bloodsql
+
+// Row and index writes for the embedded engine.
+
+/// Applies `writes` with one atomic batch per shard, index entries ahead of their rows. Returns
+/// one receipt per shard.
+pub fn Cluster.write_batch(mut c: Cluster, writes: [TxWrite], now_ms: u64) -> Vec<WriteReceipt>
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    let groups = group_writes_index_first(c.catalog, writes)?
+    for g in groups {
+        if now_ms > g.route.lease_until_ms { fail .LeaseExpired { shard_id: g.route.id.raw } }
+    }
+    let out: Vec<WriteReceipt> = []
+    for g in groups {
+        let .Some(p_idx) = c.find_node_idx(g.route.primary) else { fail .NodeNotFound { node_id: g.route.primary.raw } }
+        let .Some(s_idx) = c.nodes[p_idx].find_shard_idx(g.route.id) else { fail .ShardNotFound { shard_id: g.route.id.raw } }
+        let lsn = c.nodes[p_idx].shards[s_idx].write_batch(g.writes)?
+        out.push(WriteReceipt { shard: g.route.id, lsn, primary: g.route.primary })
+    }
+    out
+}
+
+/// The value the open transaction sees at `key`.
+pub fn BloodSql.tx_get(db: BloodSql, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { DbError } {
+    if db.tx.lookup_staged(key) is .Some(v) { return v }
+    db.cluster.get_at_snapshot(key, db.tx.snapshot_lsns)?.value
+}
+
+/// The pairs under `prefix` the open transaction sees.
+pub fn BloodSql.tx_scan(db: BloodSql, prefix: [u8]) -> Vec<KvPair> needs { std.sys.Fs } fails { DbError } {
+    db.tx.overlay_scan(prefix, db.cluster.scan_prefix_at_snapshot(prefix, db.tx.snapshot_lsns)?.rows)
+}
+
+/// Stages `writes` inside a transaction and applies them otherwise.
+pub fn BloodSql.write_rows(mut db: BloodSql, writes: [TxWrite], now_ms: u64)
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    if db.tx.active {
+        db.tx.stage_all(writes)
+        return
+    }
+    for r in db.cluster.write_batch(writes, now_ms)? { db.session_lsn.insert(r.shard, r.lsn) }
+}
+
+/// Applies the writes of one row change and returns the receipt of the shard holding the row.
+pub fn BloodSql.apply_row_change(mut db: BloodSql, writes: [TxWrite], now_ms: u64) -> WriteReceipt
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    let route = db.cluster.catalog.locate(writes[0].key.view_of())?
+    let receipt = WriteReceipt { shard: route.id, lsn: Lsn { raw: 0 }, primary: route.primary }
+    for r in db.cluster.write_batch(writes, now_ms)? {
+        db.session_lsn.insert(r.shard, r.lsn)
+        if r.shard == route.id { receipt = r }
+    }
+    receipt
+}
+
+pub fn BloodSql.insert_rows(mut db: BloodSql, sc: TableSchema, rows: [value.Row], now_ms: u64) -> u64
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    let batch = RowBatch {}
+    for r in rows {
+        let key = sc.row_key(r)
+        let stored: Option<Vec<u8>> = if sc.indexes.is_empty() {
+            .None
+        } else if db.tx.active {
+            db.tx_get(key)?
+        } else {
+            db.cluster.get(key.view_of(), ReadMode.Strong, now_ms)?.value
+        }
+        batch.add(sc, key, stored, r)?
+    }
+    db.write_rows(batch.writes, now_ms)?
+    rows.len()
+}
+
+/// Removes every row and index entry of `table`.
+pub fn BloodSql.clear_table(mut db: BloodSql, table: str, now_ms: u64)
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    let writes: Vec<TxWrite> = []
+    for prefix in [encode_table_prefix(table), encode_idx_table_prefix(table)] {
+        let scan = db.cluster.scan_prefix_causal(prefix.view_of(), false, db.session_lsn, now_ms)?
+        for kv in scan.rows { writes.push(TxWrite.delete(table, kv.key.clone())) }
+    }
+    for r in db.cluster.write_batch(writes, now_ms)? { db.session_lsn.insert(r.shard, r.lsn) }
+}

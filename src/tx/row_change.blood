@@ -1,0 +1,97 @@
+namespace bloodsql
+
+// The writes that change one stored row together with its secondary index entries.
+
+priv fn index_put(sc: TableSchema, move entry: Vec<u8>, key: [u8]) -> TxWrite {
+    TxWrite { table: sc.name.clone(), key: entry, val: key.to_vec(), is_delete: false, owner: key.to_vec() }
+}
+
+priv fn index_delete(sc: TableSchema, move entry: Vec<u8>, key: [u8]) -> TxWrite {
+    TxWrite { table: sc.name.clone(), key: entry, val: [], is_delete: true, owner: key.to_vec() }
+}
+
+/// Appends the index writes that turn `before` into `after`. `.None` stands for an absent row.
+pub fn push_index_changes(
+    sc: TableSchema,
+    key: [u8],
+    before: Option<value.Row>,
+    after: Option<value.Row>,
+    mut out: Vec<TxWrite>
+) {
+    for idx in sc.indexes {
+        let old: Option<Vec<u8>> = match before {
+            .Some(r) => encode_idx_key_opt(sc, idx, r),
+            .None => .None,
+        }
+        let new: Option<Vec<u8>> = match after {
+            .Some(r) => encode_idx_key_opt(sc, idx, r),
+            .None => .None,
+        }
+        if old == new { continue }
+        if old is .Some(k) { out.push(index_delete(sc, k, key)) }
+        if new is .Some(k) { out.push(index_put(sc, k, key)) }
+    }
+}
+
+/// Decodes the row an indexed write replaces. Tables without indexes never need it.
+pub fn replaced_row(sc: TableSchema, raw: Option<Vec<u8>>) -> Option<value.Row> fails { DbError } {
+    if sc.indexes.is_empty() { return .None }
+    let .Some(b) = raw else { return .None }
+    .Some(decode_stored_row(sc, b.view_of())?)
+}
+
+/// The writes that store `row` under `key` in place of `before`. The row write comes first.
+pub fn row_put_changes(sc: TableSchema, key: [u8], before: Option<value.Row>, row: value.Row) -> Vec<TxWrite> {
+    let out: Vec<TxWrite> = [TxWrite.put(sc.name, key.to_vec(), encode_stored_row(row))]
+    if !sc.indexes.is_empty() { push_index_changes(sc, key, before, .Some(row.clone()), mut out) }
+    out
+}
+
+/// The writes that remove `before` from `key`. The row write comes first.
+pub fn row_delete_changes(sc: TableSchema, key: [u8], before: Option<value.Row>) -> Vec<TxWrite> {
+    let out: Vec<TxWrite> = [TxWrite.delete(sc.name, key.to_vec())]
+    if before.is_some() { push_index_changes(sc, key, before, .None, mut out) }
+    out
+}
+
+/// Collects the writes of a multi-row insert. A key repeated in the batch replaces the row
+/// written earlier for it.
+pub struct RowBatch {
+    pub writes: Vec<TxWrite> = [],
+    priv latest: Map<Vec<u8>, value.Row> = Map.new(),
+}
+
+/// Adds `row`. `stored` is the row held before the batch began.
+pub fn RowBatch.add(mut b: RowBatch, sc: TableSchema, key: [u8], stored: Option<Vec<u8>>, row: value.Row) fails { DbError } {
+    b.writes.push(TxWrite.put(sc.name, key.to_vec(), encode_stored_row(row)))
+    if sc.indexes.is_empty() { return }
+    let before: Option<value.Row> = match b.latest.lookup(key.to_vec()) {
+        .Some(r) => .Some(r),
+        .None => replaced_row(sc, stored)?,
+    }
+    push_index_changes(sc, key, before, .Some(row.clone()), mut b.writes)
+    b.latest.insert(key.to_vec(), row.clone())
+}
+
+pub fn TxSession.stage_all(mut tx: TxSession, writes: [TxWrite]) {
+    for w in writes { tx.stage_write(w) }
+}
+
+/// Stages `row` under `key`. `before` is the row the transaction currently sees there.
+pub fn TxSession.stage_row(mut tx: TxSession, sc: TableSchema, key: [u8], before: Option<value.Row>, row: value.Row) {
+    tx.stage_all(row_put_changes(sc, key, before, row))
+}
+
+/// Stages the removal of `before` from `key`.
+pub fn TxSession.stage_row_delete(mut tx: TxSession, sc: TableSchema, key: [u8], before: Option<value.Row>) {
+    tx.stage_all(row_delete_changes(sc, key, before))
+}
+
+/// The row keys of the index entries in `entries` that `plan` covers.
+pub fn index_plan_rows(plan: IndexScanPlan, entries: [KvPair]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(entries.len())
+    for e in entries {
+        if idx_key_in_plan_range(e.key.view_of(), plan) { out.push(e.val.clone()) }
+    }
+    out
+}

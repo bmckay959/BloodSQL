@@ -1,0 +1,155 @@
+namespace bloodsql
+
+priv fn par_exec(n: ParallelNode, mut tx: TxSession, mut seq: u64, sql: str) -> QueryResult
+    needs { std.sys.Fs, std.tasks.Tasks, WalSink, ObjectStore }
+    fails { DbError }
+{
+    let cache: Vec<TableSchema> = []
+    exec_sql_parallel(n.data_dir, n.num_shards, n.tables, n.c0, n.c1, n.c2, n.c3, n.s0, n.s1, n.s2, n.s3, n.s4, n.s5, n.s6, n.s7, mut cache, mut tx, mut seq, sql)?
+}
+
+/// Checks that each slot holds exactly the index entries of its own rows.
+priv fn par_check_entries(n: ParallelNode, sc: TableSchema) needs { std.sys.Fs } fails { DbError } {
+    for slot in 0..n.num_shards {
+        let rows = slot_scan(n.s0, n.s1, n.s2, n.s3, n.s4, n.s5, n.s6, n.s7, slot, encode_table_prefix(sc.name))?
+        let entries = slot_scan(n.s0, n.s1, n.s2, n.s3, n.s4, n.s5, n.s6, n.s7, slot, encode_idx_table_prefix(sc.name))?
+        tx_index_check_entries(sc, rows, entries)?
+    }
+}
+
+priv fn par_schema(n: ParallelNode) -> TableSchema fails { DbError } {
+    let .Some(sc) = n.tables.with { t => find_live_schema(t, "acct") } else { fail .TableNotFound { name: "acct" } }
+    sc
+}
+
+test "parallel server transactions maintain secondary indexes in each row's slot" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, WalSink.Direct, ObjectStore.Disabled } {
+        let n = ParallelNode.open("par_tx", 4)?
+        defer { ParallelNode.close(move n) }
+        let tx = TxSession.idle()
+        let seq: u64 = 1
+        for sql in tx_index_setup() { let _ = par_exec(n, mut tx, mut seq, sql)? }
+        let sc = par_schema(n)?
+        for script in [tx_index_script(), tx_index_cleanup_script()] {
+            for (sql, want) in script {
+                tx_index_check(sql, par_exec(n, mut tx, mut seq, sql)?, want)?
+                par_check_entries(n, sc)?
+            }
+        }
+    }
+}
+
+test "parallel server recovery replays index entries into each row's slot" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, WalSink.Direct, ObjectStore.Disabled } {
+        let tx = TxSession.idle()
+        let seq: u64 = 1
+        let staged: Vec<TxWrite> = []
+        {
+            let n = ParallelNode.open("par_rec", 4)?
+            defer { ParallelNode.close(move n) }
+            for sql in tx_index_setup() { let _ = par_exec(n, mut tx, mut seq, sql)? }
+            let _ = par_exec(n, mut tx, mut seq, "BEGIN")?
+            for i in 0..16u64 {
+                let _ = par_exec(n, mut tx, mut seq, "INSERT INTO acct VALUES ($i, 't$i', $i, 'x')")?
+            }
+            staged = tx.writes.clone()
+        }
+        log_2pc_prepare_and_commit("par_rec", 99, staged, 1)?
+        let n = ParallelNode.open("par_rec", 4)?
+        defer { ParallelNode.close(move n) }
+        tx.reset()
+        par_check_entries(n, par_schema(n)?)?
+        let sql = "SELECT COUNT(*) FROM acct WHERE tag = 'x'"
+        tx_index_check(sql, par_exec(n, mut tx, mut seq, sql)?, "16")?
+    }
+}
+
+test "parallel server DELETE, TRUNCATE and DROP TABLE append to the WAL once per slot" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, WalSink.Direct, ObjectStore.Disabled } {
+        provide { WalSink.Counting("wal_appends") } {
+            let n = ParallelNode.open("par_wal", 4)?
+            defer { ParallelNode.close(move n) }
+            let tx = TxSession.idle()
+            let seq: u64 = 1
+            for sql in tx_index_setup() { let _ = par_exec(n, mut tx, mut seq, sql)? }
+            for sql in tx_index_batch_script() {
+                let before = wal_appends()
+                let _ = par_exec(n, mut tx, mut seq, sql)?
+                assert wal_appends() == before + 1
+            }
+        }
+    }
+}
+
+priv fn wire_connect(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { DbError } {
+    let fd = std.sys.Net.connect(addr, .None) catch { e => fail io_err(e) }
+    let startup = std.bytes.Bytes.new()
+    startup.push_u32_be(0)
+    startup.push_u32_be(blood_v3_protocol_code())
+    for s in ["user", "postgres"] {
+        startup.push_str(s)
+        startup.push_byte(0)
+    }
+    startup.push_byte(0)
+    startup.put_u32_be(0, startup.len().to_u32())
+    let res = try {
+        send_all(fd, startup.view_of())?
+        let _ = blood_client_read_until_ready(fd)?
+    }
+    if res is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    fd
+}
+
+priv fn wire_check(fd: std.os.Fd, sql: str, want: str) needs { std.sys.Net } fails { DbError } {
+    blood_client_send_query(fd, sql)?
+    let (rows, _) = blood_client_read_until_ready(fd) catch { _ => fail .MalformedSql { msg: "$sql failed" } }
+    let got = std.text.join([std.text.join(r, "|") for r in rows], " ")
+    if sql.starts_with("SELECT") && got != want { fail .MalformedSql { msg: "$sql returned '$got', expected '$want'" } }
+}
+
+/// Copies two rows inside a transaction that rolls back, then again inside one that commits.
+priv fn wire_check_copy(fd: std.os.Fd) needs { std.sys.Net } fails { DbError } {
+    let find = "SELECT id FROM acct WHERE bal >= 5000 ORDER BY id"
+    for (finish, want) in [("ROLLBACK", ""), ("COMMIT", "50 51")] {
+        wire_check(fd, "BEGIN", "")?
+        blood_client_send_query(fd, "COPY acct FROM STDIN WITH (FORMAT csv)")?
+        let hdr = tcp_read_exact(fd, 5)?
+        if hdr[0] != 71 { fail .MalformedSql { msg: "COPY was refused" } }
+        let _ = tcp_read_exact(fd, std.bytes.load_u32_be(hdr.view_of(), 1).to_u64() - 4)?
+        send_all(fd, blood_frame(100, std.bytes.of_str("50,a,5000,c\n51,z,5100,c\n").view_of()).view_of())?
+        let done: [u8; 0] = []
+        send_all(fd, blood_frame(99, done).view_of())?
+        let _ = blood_client_read_until_ready(fd)?
+        wire_check(fd, find, "50 51")?
+        wire_check(fd, finish, "")?
+        wire_check(fd, find, want)?
+    }
+}
+
+test "parallel server COPY inside a transaction stages rows with their index entries" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Pooled, ObjectStore.Disabled } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodsql_parcopy_")?
+        defer { let _ = try tmp.close() }
+        let dir = std.path.join(tmp.path(), "par")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        scope {
+            let srv = fork {
+                if (try ParallelNode.open(dir, 4)) is .Ok(node) { let _ = try serve_blood_parallel(listener, move node, 1) }
+            }
+            defer { std.tasks.Task.join_ok(move srv) }
+            let fd = wire_connect(addr)?
+            defer {
+                let end: [u8; 0] = []
+                let _ = try send_all(fd, blood_frame(88, end).view_of())
+                std.sys.Net.close_quiet(move fd)
+            }
+            for sql in tx_index_setup() { wire_check(fd, sql, "")? }
+            wire_check_copy(fd)?
+        }
+    }
+}

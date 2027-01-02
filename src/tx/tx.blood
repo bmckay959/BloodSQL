@@ -12,6 +12,17 @@ pub struct TxWrite {
     pub key: Vec<u8>,
     pub val: Vec<u8>,
     pub is_delete: bool,
+    /// The row key an index entry belongs to, which places the entry where indexes live beside
+    /// their rows. Empty for other writes.
+    pub owner: Vec<u8> = [],
+}
+
+pub fn TxWrite.put(table: str, move key: Vec<u8>, move val: Vec<u8>) -> TxWrite {
+    TxWrite { table: table.clone(), key, val, is_delete: false }
+}
+
+pub fn TxWrite.delete(table: str, move key: Vec<u8>) -> TxWrite {
+    TxWrite { table: table.clone(), key, val: [], is_delete: true }
 }
 
 /// Active multi-statement transaction state held per SQL client connection / session.
@@ -20,6 +31,8 @@ pub struct TxSession {
     pub tx_id: u64,
     pub snapshot_lsns: Map<ShardId, Lsn>,
     pub writes: Vec<TxWrite>,
+    /// Position of each staged key in `writes`.
+    priv slots: Map<Vec<u8>, u64> = Map.new(),
     pub col_sqls: Vec<str>,
     pub remote_reads: Map<Vec<u8>, Vec<u8>>,
 }
@@ -43,6 +56,7 @@ pub fn TxSession.begin(mut tx: TxSession, tx_id: u64, snapshots: Map<ShardId, Ls
     tx.tx_id = tx_id
     tx.snapshot_lsns = snapshots.clone()
     tx.writes.clear()
+    tx.slots = Map.new()
     tx.col_sqls.clear()
     tx.remote_reads = Map.new()
 }
@@ -52,45 +66,28 @@ pub fn TxSession.reset(mut tx: TxSession) {
     tx.tx_id = 0
     tx.snapshot_lsns = Map.new()
     tx.writes.clear()
+    tx.slots = Map.new()
     tx.col_sqls.clear()
     tx.remote_reads = Map.new()
 }
 
 /// Buffers a Put or Delete into the transaction's private write-set (overwriting any prior op on same key).
 pub fn TxSession.stage_write(mut tx: TxSession, w: TxWrite) {
-    for i in 0..tx.writes.len() {
-        if tx.writes[i].key == w.key {
-            tx.writes[i] = w.clone()
-            return
-        }
+    if tx.slots.lookup(w.key) is .Some(i) {
+        tx.writes[i] = w.clone()
+        return
     }
+    tx.slots.insert(w.key.clone(), tx.writes.len())
     tx.writes.push(w.clone())
 }
 
 /// Checks the transaction's private write-set for Read-Your-Own-Writes before falling back to snapshot.
 /// Returns `.Some(.Some(val))` for staged Put, `.Some(.None)` for staged Delete, `.None` if untouched.
 pub fn TxSession.lookup_staged(tx: TxSession, key: [u8]) -> Option<Option<Vec<u8>>> {
-    for i in 0..tx.writes.len() {
-        if tx.writes[i].key.view_of() == key {
-            if tx.writes[i].is_delete {
-                return .Some(.None)
-            }
-            return .Some(.Some(tx.writes[i].val.clone()))
-        }
-    }
-    .None
-}
-
-priv fn bytes_starts_with(haystack: [u8], prefix: [u8]) -> bool {
-    if haystack.len() < prefix.len() {
-        return false
-    }
-    for i in 0..prefix.len() {
-        if haystack[i] != prefix[i] {
-            return false
-        }
-    }
-    true
+    if tx.writes.is_empty() { return .None }
+    let .Some(i) = tx.slots.lookup(key.to_vec()) else { return .None }
+    if tx.writes[i].is_delete { return .Some(.None) }
+    .Some(.Some(tx.writes[i].val.clone()))
 }
 
 /// Extracts `shard_val` from an encoded row key `t/<table>/<shard_val>/<pk>`.
@@ -105,26 +102,24 @@ pub fn extract_shard_val_from_key(key: [u8]) -> Option<str> {
 }
 
 /// Overlays staged transaction writes onto a snapshot prefix scan result (Read-Your-Own-Writes).
+/// `base` must hold every key under `prefix`, since staged keys missing from it are appended.
 pub fn TxSession.overlay_scan(tx: TxSession, prefix: [u8], base: Vec<KvPair>) -> Vec<KvPair> {
-    let out: Vec<KvPair> = []
-    for i in 0..base.len() {
-        let k = base[i].key
-        match tx.lookup_staged(k.view_of()) {
-            .Some(.None) => () // deleted in this transaction
-            .Some(.Some(new_v)) => out.push(KvPair { key: k.clone(), val: new_v })
-            .None => out.push(base[i].clone())
+    if tx.writes.is_empty() { return base.clone() }
+    let out: Vec<KvPair> = Vec.with_capacity(base.len())
+    let seen: Set<Vec<u8>> = Set.new()
+    for kv in base {
+        match tx.slots.lookup(kv.key) {
+            .Some(i) => {
+                let _ = seen.insert(kv.key.clone())
+                if !tx.writes[i].is_delete {
+                    out.push(KvPair { key: kv.key.clone(), val: tx.writes[i].val.clone() })
+                }
+            },
+            .None => out.push(kv.clone()),
         }
     }
-    // Append newly inserted keys matching `prefix` that were not in `base`
-    for wi in 0..tx.writes.len() {
-        let w = tx.writes[wi]
-        if w.is_delete || !bytes_starts_with(w.key.view_of(), prefix) {
-            continue
-        }
-        let seen = for i in 0..out.len() {
-            if out[i].key == w.key { break true }
-        } else { false }
-        if !seen {
+    for w in tx.writes {
+        if !w.is_delete && std.bytes.starts_with(w.key.view_of(), prefix) && !seen.contains(w.key) {
             out.push(KvPair { key: w.key.clone(), val: w.val.clone() })
         }
     }
@@ -183,6 +178,8 @@ priv fn encode_2pc_prepare_payload(tx_id: u64, writes: Vec<TxWrite>) -> Vec<u8> 
         b.push_byte(if w.is_delete { 1 } else { 0 })
         b.push_u32_be(w.val.len().to_u32())
         b.push_bytes(w.val.view_of())
+        b.push_u32_be(w.owner.len().to_u32())
+        b.push_bytes(w.owner.view_of())
     }
     std.bytes.Bytes.into_vec(move b)
 }
@@ -293,11 +290,14 @@ pub fn recover_committed_2pc_txs(data_dir: str) -> Vec<Pending2pcTx>
                 let .Some(del_b) = pr.u8() else { break false }
                 let .Some(vlen) = pr.u32_be() else { break false }
                 let .Some(vbytes) = pr.take(vlen.to_u64()) else { break false }
+                let .Some(olen) = pr.u32_be() else { break false }
+                let .Some(obytes) = pr.take(olen.to_u64()) else { break false }
                 ws.push(TxWrite {
                     table: tname,
                     key: kbytes.to_vec(),
                     val: vbytes.to_vec(),
                     is_delete: del_b != 0,
+                    owner: obytes.to_vec(),
                 })
             } else {
                 true

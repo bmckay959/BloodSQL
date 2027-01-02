@@ -287,7 +287,7 @@ pub fn ShardEngine.from_snapshot(
     ShardEngine.from_snapshot_with_ssts(id, start_key, end_key, epoch, snapshot_lsn, entries, [], wal_path)?
 }
 
-priv fn ShardEngine.apply_frame_in_memory(mut eng: ShardEngine, frame: WalFrame) {
+pub fn ShardEngine.apply_frame_in_memory(mut eng: ShardEngine, frame: WalFrame) {
     if frame.epoch > eng.max_seen_epoch {
         eng.max_seen_epoch = frame.epoch
     }
