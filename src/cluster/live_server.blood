@@ -1,6 +1,6 @@
 namespace bloodsql
 
-// Live cluster TCP peer RPC handler, PG wire connection worker, WAL tailer, Raft ticker, and server loop.
+// Live cluster TCP peer RPC handler, Blood wire connection worker, WAL tailer, Raft ticker, and server loop.
 
 priv fn parse_show_target_table(sql_clean: str, prefix_len: u64) -> Option<str> {
     if sql_clean.len() <= prefix_len { return .None }
@@ -1691,7 +1691,7 @@ priv fn flush_conn_metrics(meta_lock: std.sync.Mutex<LiveMeta>, mut pq: u64, mut
     }
 }
 
-priv fn live_pg_conn(
+priv fn live_blood_conn(
     fd: std.os.Fd,
     meta_lock: std.sync.Mutex<LiveMeta>,
     fast: FastMeta,
@@ -1706,23 +1706,23 @@ priv fn live_pg_conn(
     needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth, PeerPool }
     fails { DbError }
 {
-    let rx = PgRxBuf.new()
+    let rx = BloodRxBuf.new()
     let tx_out = std.bytes.Bytes.with_capacity(4096)
     let tx = TxSession.idle()
-    let ext = PgExtSession.new()
+    let ext = BloodExtSession.new()
     let conn_cache = ConnMetaCache.empty()
     let pend_q: u64 = 0
     let pend_r: u64 = 0
     let pend_w: u64 = 0
     let rbac_init = meta_lock.with { m => m.rbac.clone() }
-    let conn_user = pg_perform_auth_handshake(fd, mut rx, rbac_init)?
+    let conn_user = blood_perform_auth_handshake(fd, mut rx, rbac_init)?
 
     let startup_out = std.bytes.Bytes.with_capacity(128)
-    startup_out.push_bytes(pg_auth_ok().view_of())
-    startup_out.push_bytes(pg_param_status("server_version", "16.0 (BloodSQL 0.1.0 cluster)").view_of())
-    startup_out.push_bytes(pg_param_status("client_encoding", "UTF8").view_of())
-    startup_out.push_bytes(pg_backend_key_data(1, 42).view_of())
-    startup_out.push_bytes(pg_ready_for_query().view_of())
+    startup_out.push_bytes(blood_auth_ok().view_of())
+    startup_out.push_bytes(blood_param_status("server_version", "16.0 (BloodSQL 0.1.0 cluster)").view_of())
+    startup_out.push_bytes(blood_param_status("client_encoding", "UTF8").view_of())
+    startup_out.push_bytes(blood_backend_key_data(1, 42).view_of())
+    startup_out.push_bytes(blood_ready_for_query().view_of())
     send_all(fd, startup_out.view_of())?
 
     while true {
@@ -1759,20 +1759,20 @@ priv fn live_pg_conn(
             let pstart = rx.pos
             rx.pos += payload_len
             let schemas_snap = meta_lock.with { m => m.schemas.clone() }
-            let cr = try pg_ext_handle_control(mut ext, tag, rx.buf.view_range(pstart, pstart + payload_len), schemas_snap)
+            let cr = try blood_ext_handle_control(mut ext, tag, rx.buf.view_range(pstart, pstart + payload_len), schemas_snap)
             match cr {
                 .Ok(.Some(flushed)) => if flushed.len() > 0 { send_all(fd, flushed.view_of())? }
                 .Ok(.None) => ()
-                .Err(e) => ext.out_buf.push_bytes(pg_error_response(std.text.show(e)).view_of())
+                .Err(e) => ext.out_buf.push_bytes(blood_error_response(std.text.show(e)).view_of())
             }
             continue
         }
         if tag == 69 { // 'E' Execute
             let pstart = rx.pos
             rx.pos += payload_len
-            let er = try decode_pg_execute(rx.buf.view_range(pstart, pstart + payload_len))
+            let er = try decode_blood_execute(rx.buf.view_range(pstart, pstart + payload_len))
             match er {
-                .Err(e) => ext.out_buf.push_bytes(pg_error_response(std.text.show(e)).view_of())
+                .Err(e) => ext.out_buf.push_bytes(blood_error_response(std.text.show(e)).view_of())
                 .Ok((portal_name, _max_rows)) => {
                     if ext.portals.lookup(portal_name) is .Some(portal) {
                         let bsql = portal.bound_sql.trim()
@@ -1786,19 +1786,19 @@ priv fn live_pg_conn(
                             (m.schemas.clone(), ae)
                         }
                         if auth_err is .Some(ae) {
-                            ext.out_buf.push_bytes(pg_error_response(std.text.show(ae)).view_of())
+                            ext.out_buf.push_bytes(blood_error_response(std.text.show(ae)).view_of())
                         } else if handle_pg_compat_sql(bclean, schemas_snap) is .Some((cols, rows, is_set)) {
-                            if is_set { pg_ext_push_cmd_complete(mut ext, "SET") }
-                            else { pg_ext_push_rows(mut ext, cols, rows, already_desc) }
+                            if is_set { blood_ext_push_cmd_complete(mut ext, "SET") }
+                            else { blood_ext_push_rows(mut ext, cols, rows, already_desc) }
                         } else {
                             let qres = try exec_sql_live_cached(meta_lock, fast, mut conn_cache, c0, c1, c2, c3, rmeta, ratm, rstripes, mut tx, bclean, false)
                             match qres {
-                                .Ok(qr) => pg_ext_push_query_result(mut ext, qr, already_desc)
-                                .Err(e) => ext.out_buf.push_bytes(pg_error_response(std.text.show(e)).view_of())
+                                .Ok(qr) => blood_ext_push_query_result(mut ext, qr, already_desc)
+                                .Err(e) => ext.out_buf.push_bytes(blood_error_response(std.text.show(e)).view_of())
                             }
                         }
                     } else {
-                        ext.out_buf.push_bytes(pg_error_response("portal '$portal_name' not found").view_of())
+                        ext.out_buf.push_bytes(blood_error_response("portal '$portal_name' not found").view_of())
                     }
                 }
             }
@@ -1806,14 +1806,14 @@ priv fn live_pg_conn(
         }
         if tag == 83 { // 'S' Sync
             rx.pos += payload_len
-            ext.out_buf.push_bytes(pg_ready_for_query_state(tx.active).view_of())
+            ext.out_buf.push_bytes(blood_ready_for_query_state(tx.active).view_of())
             send_all(fd, ext.out_buf.view_of())?
             ext.out_buf.clear()
             continue
         }
         if tag != 81 {
             rx.pos += payload_len
-            send_frame_and_ready_tx(fd, pg_error_response("unsupported postgres message tag $tag").view_of(), tx.active)?
+            send_frame_and_ready_tx(fd, blood_error_response("unsupported postgres message tag $tag").view_of(), tx.active)?
             continue
         }
 
@@ -1832,7 +1832,7 @@ priv fn live_pg_conn(
         }
 
         if sql_clean.is_empty() {
-            send_frame_and_ready(fd, pg_empty_query().view_of())?
+            send_frame_and_ready(fd, blood_empty_query().view_of())?
             continue
         }
 
@@ -1873,17 +1873,17 @@ priv fn live_pg_conn(
                 if find_raft_leader_addr(meta_lock) is .Some(leader_addr) {
                     let auth_ok: Result<(), DbError> = meta_lock.with { m => try m.rbac.authorize_sql(conn_user, sql_clean) }
                     if auth_ok is .Err(e) {
-                        pg_send_err_and_ready_buf(fd, mut tx_out, std.text.show(e), tx.active)?
+                        blood_send_err_and_ready_buf(fd, mut tx_out, std.text.show(e), tx.active)?
                         continue
                     }
                     let fwd = try peer_exec_sql(leader_addr, sql_clean)
                     match fwd {
                         .Ok(rep) => if rep.ok {
-                            pg_send_cmd_and_ready_buf(fd, mut tx_out, rep.message, tx.active)?
+                            blood_send_cmd_and_ready_buf(fd, mut tx_out, rep.message, tx.active)?
                         } else {
-                            pg_send_err_and_ready_buf(fd, mut tx_out, rep.message, tx.active)?
+                            blood_send_err_and_ready_buf(fd, mut tx_out, rep.message, tx.active)?
                         }
-                        .Err(e) => pg_send_err_and_ready_buf(fd, mut tx_out, std.text.show(e), tx.active)?
+                        .Err(e) => blood_send_err_and_ready_buf(fd, mut tx_out, std.text.show(e), tx.active)?
                     }
                     continue
                 }
@@ -1899,7 +1899,7 @@ priv fn live_pg_conn(
                 }
                 match rbac_res {
                     .Err(e) => {
-                        pg_send_err_and_ready_buf(fd, mut tx_out, std.text.show(e), tx.active)?
+                        blood_send_err_and_ready_buf(fd, mut tx_out, std.text.show(e), tx.active)?
                         continue
                     }
                     .Ok(.Some((is_rows, rcols, rrows, rtag, rdir, rsnap))) => {
@@ -1909,9 +1909,9 @@ priv fn live_pg_conn(
                             fast.auth_req.store(rsnap.auth_required, std.sync.Ordering.Release)
                             FastMeta.bump(fast)
                             broadcast_rbac_to_peers(meta_lock, rsnap)
-                            pg_send_cmd_and_ready_buf(fd, mut tx_out, rtag, tx.active)?
+                            blood_send_cmd_and_ready_buf(fd, mut tx_out, rtag, tx.active)?
                         } else {
-                            pg_send_rows_and_ready_buf(fd, mut tx_out, rcols, rrows, tx.active)?
+                            blood_send_rows_and_ready_buf(fd, mut tx_out, rcols, rrows, tx.active)?
                         }
                         continue
                     }
@@ -1922,7 +1922,7 @@ priv fn live_pg_conn(
         if fast.auth_req.load(std.sync.Ordering.Acquire) && !is_tx_ctrl_sql(sql_clean) {
             let auth_check: Result<(), DbError> = meta_lock.with { m => try m.rbac.authorize_sql(conn_user, sql_clean) }
             if auth_check is .Err(e) {
-                pg_send_err_and_ready_buf(fd, mut tx_out, std.text.show(e), tx.active)?
+                blood_send_err_and_ready_buf(fd, mut tx_out, std.text.show(e), tx.active)?
                 continue
             }
         }
@@ -1939,14 +1939,14 @@ priv fn live_pg_conn(
                 row_set_sync_all(ratm, mode)
                 col_stripes_set_sync_all(c0, c1, c2, c3, mode)
                 FastMeta.bump(fast)
-                send_frame_and_ready(fd, pg_command_complete("SET").view_of())?
+                send_frame_and_ready(fd, blood_command_complete("SET").view_of())?
                 continue
             }
             if lower.starts_with("set max_local_disk_pct") {
                 let sres = try exec_set_max_disk_pct(meta_lock, c0, c1, c2, c3, sql_clean, false)
                 match sres {
-                    .Ok(msg) => send_frame_and_ready(fd, pg_command_complete(msg).view_of())?
-                    .Err(e) => send_frame_and_ready(fd, pg_error_response(std.text.show(e)).view_of())?
+                    .Ok(msg) => send_frame_and_ready(fd, blood_command_complete(msg).view_of())?
+                    .Err(e) => send_frame_and_ready(fd, blood_error_response(std.text.show(e)).view_of())?
                 }
                 continue
             }
@@ -1956,8 +1956,8 @@ priv fn live_pg_conn(
             {
                 let sres = try exec_set_bg_config(meta_lock, c0, c1, c2, c3, sql_clean, false)
                 match sres {
-                    .Ok(msg) => send_frame_and_ready(fd, pg_command_complete(msg).view_of())?
-                    .Err(e) => send_frame_and_ready(fd, pg_error_response(std.text.show(e)).view_of())?
+                    .Ok(msg) => send_frame_and_ready(fd, blood_command_complete(msg).view_of())?
+                    .Err(e) => send_frame_and_ready(fd, blood_error_response(std.text.show(e)).view_of())?
                 }
                 continue
             }
@@ -2035,8 +2035,8 @@ priv fn live_pg_conn(
         } else if !is_oltp_fast && (starts_with_ci(sql_clean, "dismiss advisor ") || starts_with_ci(sql_clean, "undismiss advisor ")) {
             let dres = try exec_advisor_dismiss_sql(meta_lock, sql_clean, false)
             match dres {
-                .Ok(msg) => send_frame_and_ready(fd, pg_command_complete(msg).view_of())?
-                .Err(e) => send_frame_and_ready(fd, pg_error_response(std.text.show(e)).view_of())?
+                .Ok(msg) => send_frame_and_ready(fd, blood_command_complete(msg).view_of())?
+                .Err(e) => send_frame_and_ready(fd, blood_error_response(std.text.show(e)).view_of())?
             }
             continue
         } else if !is_oltp_fast && (starts_with_ci(sql_clean, "create pipe ")
@@ -2047,8 +2047,8 @@ priv fn live_pg_conn(
         {
             let tres = try exec_pipe_sql(meta_lock, fast, c0, c1, c2, c3, rmeta, ratm, rstripes, sql_clean, false)
             match tres {
-                .Ok(msg) => send_frame_and_ready(fd, pg_command_complete(msg).view_of())?
-                .Err(e) => send_frame_and_ready(fd, pg_error_response(std.text.show(e)).view_of())?
+                .Ok(msg) => send_frame_and_ready(fd, blood_command_complete(msg).view_of())?
+                .Err(e) => send_frame_and_ready(fd, blood_error_response(std.text.show(e)).view_of())?
             }
             continue
         } else if !is_oltp_fast && starts_with_ci(sql_clean, "explain ") {
@@ -2069,7 +2069,7 @@ priv fn live_pg_conn(
                             .Err(_) => false
                         }
                         if !ro_ok {
-                            send_frame_and_ready_tx(fd, pg_error_response("EXPLAIN ANALYZE supports SELECT / WITH queries only").view_of(), tx.active)?
+                            send_frame_and_ready_tx(fd, blood_error_response("EXPLAIN ANALYZE supports SELECT / WITH queries only").view_of(), tx.active)?
                             continue
                         }
                         let obj0 = ObjectStore.stats()
@@ -2091,20 +2091,20 @@ priv fn live_pg_conn(
                                 })
                                 send_rows_and_ready_tx(fd, ["QUERY PLAN"], prows, tx.active)?
                             }
-                            .Err(e) => send_frame_and_ready_tx(fd, pg_error_response(std.text.show(e)).view_of(), tx.active)?
+                            .Err(e) => send_frame_and_ready_tx(fd, blood_error_response(std.text.show(e)).view_of(), tx.active)?
                         }
                     } else {
                         send_rows_and_ready_tx(fd, ["QUERY PLAN"], prows, tx.active)?
                     }
                 }
-                .Err(e) => send_frame_and_ready_tx(fd, pg_error_response(std.text.show(e)).view_of(), tx.active)?
+                .Err(e) => send_frame_and_ready_tx(fd, blood_error_response(std.text.show(e)).view_of(), tx.active)?
             }
             continue
         } else if !is_oltp_fast && sql_clean.len() == 11 && starts_with_ci(sql_clean, "backup pitr") {
             let ddir = meta_lock.with { m => m.data_dir.clone() }
             match try backup_pitr_snapshot(ddir) {
-                .Ok(n) => send_frame_and_ready_tx(fd, pg_command_complete("BACKUP PITR ($n files)").view_of(), tx.active)?
-                .Err(e) => send_frame_and_ready_tx(fd, pg_error_response(std.text.show(e)).view_of(), tx.active)?
+                .Ok(n) => send_frame_and_ready_tx(fd, blood_command_complete("BACKUP PITR ($n files)").view_of(), tx.active)?
+                .Err(e) => send_frame_and_ready_tx(fd, blood_error_response(std.text.show(e)).view_of(), tx.active)?
             }
             continue
         } else if !is_oltp_fast && starts_with_ci(sql_clean, "select version()") {
@@ -2115,8 +2115,8 @@ priv fn live_pg_conn(
         } else if !is_oltp_fast && starts_with_ci(sql_clean, "split table ") {
             let sp_res = try exec_live_split_sql(meta_lock, fast, c0, c1, c2, c3, rmeta, ratm, rstripes, sql_clean)
             match sp_res {
-                .Ok(msg) => send_frame_and_ready(fd, pg_command_complete(msg).view_of())?
-                .Err(e) => send_frame_and_ready(fd, pg_error_response(std.text.show(e)).view_of())?
+                .Ok(msg) => send_frame_and_ready(fd, blood_command_complete(msg).view_of())?
+                .Err(e) => send_frame_and_ready(fd, blood_error_response(std.text.show(e)).view_of())?
             }
             continue
         } else if !is_oltp_fast && starts_with_ci(sql_clean, "remove node ") {
@@ -2124,18 +2124,18 @@ priv fn live_pg_conn(
                 let fwd = try peer_exec_sql(leader_addr, sql_clean)
                 match fwd {
                     .Ok(rep) => if rep.ok {
-                        send_frame_and_ready(fd, pg_command_complete(rep.message).view_of())?
+                        send_frame_and_ready(fd, blood_command_complete(rep.message).view_of())?
                     } else {
-                        send_frame_and_ready(fd, pg_error_response(rep.message).view_of())?
+                        send_frame_and_ready(fd, blood_error_response(rep.message).view_of())?
                     }
-                    .Err(e) => send_frame_and_ready(fd, pg_error_response(std.text.show(e)).view_of())?
+                    .Err(e) => send_frame_and_ready(fd, blood_error_response(std.text.show(e)).view_of())?
                 }
                 continue
             }
             let rm_res = try exec_live_remove_node_sql(meta_lock, fast, sql_clean)
             match rm_res {
-                .Ok(msg) => send_frame_and_ready(fd, pg_command_complete(msg).view_of())?
-                .Err(e) => send_frame_and_ready(fd, pg_error_response(std.text.show(e)).view_of())?
+                .Ok(msg) => send_frame_and_ready(fd, blood_command_complete(msg).view_of())?
+                .Err(e) => send_frame_and_ready(fd, blood_error_response(std.text.show(e)).view_of())?
             }
             continue
         } else if !is_oltp_fast && parse_copy_from_stdin(sql_clean) is .Some(cspec) {
@@ -2143,10 +2143,10 @@ priv fn live_pg_conn(
                 (m.node_id, m.role, m.catalog.clone(), find_live_schema(m.schemas, cspec.table))
             }
             let .Some(schema) = schema_opt else {
-                send_frame_and_ready_tx(fd, pg_error_response("table not found: ${cspec.table}").view_of(), tx.active)?
+                send_frame_and_ready_tx(fd, blood_error_response("table not found: ${cspec.table}").view_of(), tx.active)?
                 continue
             }
-            send_all(fd, pg_copy_in_response(schema.columns.len()).view_of())?
+            send_all(fd, blood_copy_in_response(schema.columns.len()).view_of())?
             let carry = std.bytes.Bytes.with_capacity(65536)
             let skip_hdr = cspec.has_header
             let batch: Vec<Vec<str>> = []
@@ -2297,7 +2297,7 @@ priv fn live_pg_conn(
             match copy_err {
                 .Some(emsg) => {
                     meta_lock.with { mut m => m.metrics.errors_total += 1 }
-                    send_frame_and_ready_tx(fd, pg_error_response(emsg).view_of(), tx.active)?
+                    send_frame_and_ready_tx(fd, blood_error_response(emsg).view_of(), tx.active)?
                 }
                 .None => {
                     meta_lock.with { mut m =>
@@ -2305,7 +2305,7 @@ priv fn live_pg_conn(
                         m.metrics.writes_total += 1
                         m.metrics.copy_rows_total += total_rows
                     }
-                    send_frame_and_ready_tx(fd, pg_command_complete("COPY $total_rows").view_of(), tx.active)?
+                    send_frame_and_ready_tx(fd, blood_command_complete("COPY $total_rows").view_of(), tx.active)?
                 }
             }
             continue
@@ -2315,9 +2315,9 @@ priv fn live_pg_conn(
             let compat_schemas_l = meta_lock.with { m => m.schemas.clone() }
             if handle_pg_compat_sql(sql_clean, compat_schemas_l) is .Some((ccols, crows, is_set)) {
                 if is_set {
-                    pg_send_cmd_and_ready_buf(fd, mut tx_out, "SET", tx.active)?
+                    blood_send_cmd_and_ready_buf(fd, mut tx_out, "SET", tx.active)?
                 } else {
-                    pg_send_rows_and_ready_buf(fd, mut tx_out, ccols, crows, tx.active)?
+                    blood_send_rows_and_ready_buf(fd, mut tx_out, ccols, crows, tx.active)?
                 }
                 continue
             }
@@ -2334,36 +2334,36 @@ priv fn live_pg_conn(
                     flush_conn_metrics(meta_lock, mut pend_q, mut pend_r, mut pend_w)
                 }
                 match qr {
-                    .Created { .. } => { pg_push_cmd_complete_into(mut tx_out, "CREATE TABLE"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
-                    .Altered { table, summary } => { pg_push_cmd_complete_into(mut tx_out, "ALTER TABLE $table ($summary)"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
-                    .Inserted { .. } => { pg_push_cmd_complete_into(mut tx_out, "INSERT 0 1"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
-                    .BatchInserted { count } => { pg_push_cmd_complete_into(mut tx_out, "INSERT 0 $count"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
-                    .Updated { .. } => { pg_push_cmd_complete_into(mut tx_out, "UPDATE 1"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
-                    .ColUpdated { count } => { pg_push_cmd_complete_into(mut tx_out, "UPDATE $count"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
-                    .Deleted { .. } => { pg_push_cmd_complete_into(mut tx_out, "DELETE 1"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
-                    .ColDeleted { count } => { pg_push_cmd_complete_into(mut tx_out, "DELETE $count"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
-                    .Flushed { table, parts, disk_bytes, raw_bytes } => { pg_push_cmd_complete_into(mut tx_out, "FLUSH $table parts=$parts disk=$disk_bytes raw=$raw_bytes"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
-                    .Compacted { table, live_rows, parts, disk_bytes } => { pg_push_cmd_complete_into(mut tx_out, "COMPACT $table live=$live_rows parts=$parts disk=$disk_bytes"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
-                    .Optimized { table, groups_merged, parts_in, parts_out, rows_rewritten } => { pg_push_cmd_complete_into(mut tx_out, "OPTIMIZE $table groups=$groups_merged in=$parts_in out=$parts_out rows=$rows_rewritten"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
-                    .Deduplicated { table, parts_cleaned, rows_deleted } => { pg_push_cmd_complete_into(mut tx_out, "DEDUPLICATE $table parts=$parts_cleaned deleted=$rows_deleted"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
-                    .PurgedSoftDeletes { table, rows_purged } => { pg_push_cmd_complete_into(mut tx_out, "PURGE SOFT DELETES $table purged=$rows_purged"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Created { .. } => { blood_push_cmd_complete_into(mut tx_out, "CREATE TABLE"); blood_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Altered { table, summary } => { blood_push_cmd_complete_into(mut tx_out, "ALTER TABLE $table ($summary)"); blood_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Inserted { .. } => { blood_push_cmd_complete_into(mut tx_out, "INSERT 0 1"); blood_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .BatchInserted { count } => { blood_push_cmd_complete_into(mut tx_out, "INSERT 0 $count"); blood_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Updated { .. } => { blood_push_cmd_complete_into(mut tx_out, "UPDATE 1"); blood_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .ColUpdated { count } => { blood_push_cmd_complete_into(mut tx_out, "UPDATE $count"); blood_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Deleted { .. } => { blood_push_cmd_complete_into(mut tx_out, "DELETE 1"); blood_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .ColDeleted { count } => { blood_push_cmd_complete_into(mut tx_out, "DELETE $count"); blood_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Flushed { table, parts, disk_bytes, raw_bytes } => { blood_push_cmd_complete_into(mut tx_out, "FLUSH $table parts=$parts disk=$disk_bytes raw=$raw_bytes"); blood_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Compacted { table, live_rows, parts, disk_bytes } => { blood_push_cmd_complete_into(mut tx_out, "COMPACT $table live=$live_rows parts=$parts disk=$disk_bytes"); blood_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Optimized { table, groups_merged, parts_in, parts_out, rows_rewritten } => { blood_push_cmd_complete_into(mut tx_out, "OPTIMIZE $table groups=$groups_merged in=$parts_in out=$parts_out rows=$rows_rewritten"); blood_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Deduplicated { table, parts_cleaned, rows_deleted } => { blood_push_cmd_complete_into(mut tx_out, "DEDUPLICATE $table parts=$parts_cleaned deleted=$rows_deleted"); blood_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .PurgedSoftDeletes { table, rows_purged } => { blood_push_cmd_complete_into(mut tx_out, "PURGE SOFT DELETES $table purged=$rows_purged"); blood_push_ready_for_query_into(mut tx_out, in_tx) }
                     .Rows { columns, rows, .. } => {
-                        pg_push_row_description_into(mut tx_out, columns)
+                        blood_push_row_description_into(mut tx_out, columns)
                         for ri in 0..rows.len() {
-                            pg_push_data_row_into(mut tx_out, rows[ri].values)
+                            blood_push_data_row_into(mut tx_out, rows[ri].values)
                         }
-                        pg_push_cmd_complete_into(mut tx_out, "SELECT ${rows.len()}")
-                        pg_push_ready_for_query_into(mut tx_out, in_tx)
+                        blood_push_cmd_complete_into(mut tx_out, "SELECT ${rows.len()}")
+                        blood_push_ready_for_query_into(mut tx_out, in_tx)
                     }
-                    .TxBegun => { pg_push_cmd_complete_into(mut tx_out, "BEGIN"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
-                    .TxCommitted { .. } => { pg_push_cmd_complete_into(mut tx_out, "COMMIT"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
-                    .TxRolledBack => { pg_push_cmd_complete_into(mut tx_out, "ROLLBACK"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
-                    .Dropped { .. } => { pg_push_cmd_complete_into(mut tx_out, "DROP TABLE"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
-                    .Truncated { .. } => { pg_push_cmd_complete_into(mut tx_out, "TRUNCATE TABLE"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
-                    .IndexCreated { .. } => { pg_push_cmd_complete_into(mut tx_out, "CREATE INDEX"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
-                    .Presplit { table, shards } => { pg_push_cmd_complete_into(mut tx_out, "PRESPLIT TABLE $table ($shards shards)"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
-                    .Warmed { table, warmed_parts, pinned_parts } => { pg_push_cmd_complete_into(mut tx_out, "WARM $table warmed=$warmed_parts pinned=$pinned_parts"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
-                    .Unpinned { table, unpinned_parts } => { pg_push_cmd_complete_into(mut tx_out, "UNPIN $table unpinned=$unpinned_parts"); pg_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .TxBegun => { blood_push_cmd_complete_into(mut tx_out, "BEGIN"); blood_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .TxCommitted { .. } => { blood_push_cmd_complete_into(mut tx_out, "COMMIT"); blood_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .TxRolledBack => { blood_push_cmd_complete_into(mut tx_out, "ROLLBACK"); blood_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Dropped { .. } => { blood_push_cmd_complete_into(mut tx_out, "DROP TABLE"); blood_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Truncated { .. } => { blood_push_cmd_complete_into(mut tx_out, "TRUNCATE TABLE"); blood_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .IndexCreated { .. } => { blood_push_cmd_complete_into(mut tx_out, "CREATE INDEX"); blood_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Presplit { table, shards } => { blood_push_cmd_complete_into(mut tx_out, "PRESPLIT TABLE $table ($shards shards)"); blood_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Warmed { table, warmed_parts, pinned_parts } => { blood_push_cmd_complete_into(mut tx_out, "WARM $table warmed=$warmed_parts pinned=$pinned_parts"); blood_push_ready_for_query_into(mut tx_out, in_tx) }
+                    .Unpinned { table, unpinned_parts } => { blood_push_cmd_complete_into(mut tx_out, "UNPIN $table unpinned=$unpinned_parts"); blood_push_ready_for_query_into(mut tx_out, in_tx) }
                 }
             }
             .Err(e) => {
@@ -2372,8 +2372,8 @@ priv fn live_pg_conn(
                     m.metrics.queries_total += 1
                     m.metrics.errors_total += 1
                 }
-                pg_push_error_into(mut tx_out, std.text.show(e))
-                pg_push_ready_for_query_into(mut tx_out, in_tx)
+                blood_push_error_into(mut tx_out, std.text.show(e))
+                blood_push_ready_for_query_into(mut tx_out, in_tx)
             }
         }
         // Flush immediately for synchronous clients (0us added latency), or coalesce when pipelined queries wait in rx.buf!
@@ -2384,7 +2384,7 @@ priv fn live_pg_conn(
     }
 }
 
-priv fn live_pg_worker(
+priv fn live_blood_worker(
     ch: std.sync.Channel<std.os.Fd>,
     meta_lock: std.sync.Mutex<LiveMeta>,
     fast: FastMeta,
@@ -2401,7 +2401,7 @@ priv fn live_pg_worker(
     while true {
         let fd_res = try ch.recv()
         let .Ok(conn) = fd_res else { return }
-        let res = try live_pg_conn(conn, meta_lock, fast, c0, c1, c2, c3, rmeta, ratm, rstripes)
+        let res = try live_blood_conn(conn, meta_lock, fast, c0, c1, c2, c3, rmeta, ratm, rstripes)
         std.sys.Net.close_quiet(move conn)
         if res is .Err(e) { let _ = e }
     }
@@ -2996,14 +2996,14 @@ priv fn live_peer_worker(
 
 /// Runs a full LiveNode process:
 ///   - Group-Commit WAL actor + 8-way lock-striped keep-alive PeerPool
-///   - `pg_workers` concurrent Postgres v3 client workers
+///   - `blood_workers` concurrent Postgres v3 client workers
 ///   - Up to 64 concurrent keep-alive Peer TCP RPC workers (JoinCluster, PullWal, GetSnapshot, InstallShard, Raft, ExecSql)
 ///   - Background WAL & Columnar tailer + Raft heartbeat/failover ticker
 pub fn serve_live_node(
-    pg_listener: std.os.Fd,
+    blood_listener: std.os.Fd,
     peer_listener: std.os.Fd,
     move node: LiveNode,
-    pg_workers: u64
+    blood_workers: u64
 )
     needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
 {
@@ -3029,9 +3029,9 @@ pub fn serve_live_node(
         }
     }
 
-    let pg_ch = std.sync.Channel.new<std.os.Fd>(64)
+    let blood_ch = std.sync.Channel.new<std.os.Fd>(64)
     defer {
-        std.sync.Channel.close_drain(move pg_ch) { move fd =>
+        std.sync.Channel.close_drain(move blood_ch) { move fd =>
             std.sys.Net.close_quiet(move fd)
         }
     }
@@ -3084,25 +3084,25 @@ pub fn serve_live_node(
 
             let workers = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             defer {
-                std.sync.Channel.close(pg_ch)
+                std.sync.Channel.close(blood_ch)
                 std.Vec.drain_with(move workers) { move t =>
                     std.tasks.Task.join_ok(move t)
                 }
             }
-            let num_workers = if pg_workers < 1 { 1u64 } else { pg_workers }
+            let num_workers = if blood_workers < 1 { 1u64 } else { blood_workers }
             for _w in 0..num_workers {
                 let t = fork {
-                    live_pg_worker(pg_ch, meta, fast, c0, c1, c2, c3, rmeta, ratm, rstripes)
+                    live_blood_worker(blood_ch, meta, fast, c0, c1, c2, c3, rmeta, ratm, rstripes)
                 }
                 std.Vec.push_linear(mut workers, move t)
             }
 
-            let pg_accept_task = fork {
-                live_accept_loop(stop_flag, pg_listener, pg_ch)
+            let blood_accept_task = fork {
+                live_accept_loop(stop_flag, blood_listener, blood_ch)
             }
             defer {
                 stop_flag.store(true, std.sync.Ordering.Release)
-                std.tasks.Task.cancel(move pg_accept_task)
+                std.tasks.Task.cancel(move blood_accept_task)
             }
 
             let num_peer_workers = if num_workers <= 2 { 32u64 } else { 96u64 }

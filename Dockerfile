@@ -24,4 +24,4 @@ EXPOSE 12080 7401 9100
 VOLUME ["/var/lib/bloodsql"]
 
 ENTRYPOINT ["/usr/local/bin/bloodsql"]
-CMD ["start", "--bind", "0.0.0.0", "--data", "/var/lib/bloodsql", "--pg-port", "12080", "--peer-port", "7401", "--metrics-port", "9100"]
+CMD ["start", "--bind", "0.0.0.0", "--data", "/var/lib/bloodsql", "--blood-port", "12080", "--peer-port", "7401", "--metrics-port", "9100"]

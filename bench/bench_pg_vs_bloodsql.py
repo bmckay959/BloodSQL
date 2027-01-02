@@ -13,7 +13,7 @@ import time
 from typing import List, Tuple
 
 
-class PgV3Client:
+class BloodV3Client:
     """Minimal PostgreSQL v3.0 Simple Query client over raw TCP."""
 
     def __init__(self, host: str, port: int, user: str = "postgres", database: str = "postgres"):
@@ -76,15 +76,15 @@ def percentile(sorted_vals: List[float], pct: float) -> float:
 
 def run_bench(label: str, host: str, port: int, user: str, database: str, is_bloodsql: bool,
               n_insert: int = 500, n_point: int = 1000, n_scan: int = 200, n_delete: int = 200,
-              pg_async_commit: bool = False) -> None:
-    cli = PgV3Client(host, port, user=user, database=database)
+              blood_async_commit: bool = False) -> None:
+    cli = BloodV3Client(host, port, user=user, database=database)
     try:
         if not is_bloodsql:
             cli.query("DROP TABLE IF EXISTS users;")
-            cli.query("SET synchronous_commit = off;" if pg_async_commit else "SET synchronous_commit = on;")
+            cli.query("SET synchronous_commit = off;" if blood_async_commit else "SET synchronous_commit = on;")
             cli.query("CREATE TABLE users (id TEXT, tenant TEXT, name TEXT, PRIMARY KEY (tenant, id));")
         else:
-            cli.query("SET synchronous_commit = off;" if pg_async_commit else "SET synchronous_commit = on;")
+            cli.query("SET synchronous_commit = off;" if blood_async_commit else "SET synchronous_commit = on;")
             cli.query("CREATE TABLE users (id TEXT, tenant TEXT, name TEXT) SHARD BY tenant;")
 
         # 1. Sequential INSERTs (autocommit per statement)
@@ -155,12 +155,12 @@ if __name__ == "__main__":
     n_del = int(sys.argv[6]) if len(sys.argv) > 6 else 200
     user = os.environ.get("USER", "postgres")
     if mode == "pg_sync":
-        run_bench(f"PostgreSQL 17.12 (synchronous_commit=on, {n_rows}r)", "127.0.0.1", port, user, "postgres", is_bloodsql=False, pg_async_commit=False, n_insert=n_rows, n_point=n_pt, n_scan=n_sc, n_delete=n_del)
+        run_bench(f"PostgreSQL 17.12 (synchronous_commit=on, {n_rows}r)", "127.0.0.1", port, user, "postgres", is_bloodsql=False, blood_async_commit=False, n_insert=n_rows, n_point=n_pt, n_scan=n_sc, n_delete=n_del)
     elif mode == "pg_async":
-        run_bench(f"PostgreSQL 17.12 (synchronous_commit=off, {n_rows}r)", "127.0.0.1", port, user, "postgres", is_bloodsql=False, pg_async_commit=True, n_insert=n_rows, n_point=n_pt, n_scan=n_sc, n_delete=n_del)
+        run_bench(f"PostgreSQL 17.12 (synchronous_commit=off, {n_rows}r)", "127.0.0.1", port, user, "postgres", is_bloodsql=False, blood_async_commit=True, n_insert=n_rows, n_point=n_pt, n_scan=n_sc, n_delete=n_del)
     elif mode == "bloodsql_sync":
-        run_bench(f"BloodSQL 0.1.0 (synchronous_commit=on, F_BARRIERFSYNC, {n_rows}r)", "127.0.0.1", port, "postgres", "postgres", is_bloodsql=True, pg_async_commit=False, n_insert=n_rows, n_point=n_pt, n_scan=n_sc, n_delete=n_del)
+        run_bench(f"BloodSQL 0.1.0 (synchronous_commit=on, F_BARRIERFSYNC, {n_rows}r)", "127.0.0.1", port, "postgres", "postgres", is_bloodsql=True, blood_async_commit=False, n_insert=n_rows, n_point=n_pt, n_scan=n_sc, n_delete=n_del)
     elif mode == "bloodsql_async":
-        run_bench(f"BloodSQL 0.1.0 (synchronous_commit=off, append-only WAL, {n_rows}r)", "127.0.0.1", port, "postgres", "postgres", is_bloodsql=True, pg_async_commit=True, n_insert=n_rows, n_point=n_pt, n_scan=n_sc, n_delete=n_del)
+        run_bench(f"BloodSQL 0.1.0 (synchronous_commit=off, append-only WAL, {n_rows}r)", "127.0.0.1", port, "postgres", "postgres", is_bloodsql=True, blood_async_commit=True, n_insert=n_rows, n_point=n_pt, n_scan=n_sc, n_delete=n_del)
     else:
         raise SystemExit(f"unknown mode: {mode}")

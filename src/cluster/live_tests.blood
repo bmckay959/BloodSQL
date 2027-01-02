@@ -24,15 +24,15 @@ test "3-node live cluster over TCP: primary + read-only replica + live split to 
         let d3 = std.path.join(tmp.path(), "n3")
 
         // Bind listeners for Node 1 (Primary), Node 2 (Read-Only Replica), Node 3 (Writable Peer)
-        let pg2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
-        defer { std.sys.Net.close_quiet(move pg2) }
+        let blood2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move blood2) }
         let peer2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer { std.sys.Net.close_quiet(move peer2) }
         let p2_port = std.sys.Net.local_port(peer2)?
         let p2_addr = std.sys.SocketAddr.localhost(p2_port)
 
-        let pg3 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
-        defer { std.sys.Net.close_quiet(move pg3) }
+        let blood3 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move blood3) }
         let peer3 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer { std.sys.Net.close_quiet(move peer3) }
         let p3_port = std.sys.Net.local_port(peer3)?
@@ -49,14 +49,14 @@ test "3-node live cluster over TCP: primary + read-only replica + live split to 
             // Node 1 owns its own listening sockets so shutting it down closes the port (real crash)!
             let t1 = fork {
                 let res = try {
-                    let pg1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { e => fail io_err(e) }
-                    defer { std.sys.Net.close_quiet(move pg1) }
+                    let blood1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { e => fail io_err(e) }
+                    defer { std.sys.Net.close_quiet(move blood1) }
                     let peer1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { e => fail io_err(e) }
                     defer { std.sys.Net.close_quiet(move peer1) }
                     let p1_port = std.sys.Net.local_port(peer1) catch { e => fail io_err(e) }
                     let n1 = LiveNode.boot(d1, "127.0.0.1:$p1_port", .None, NodeRole.PrimaryCapable)?
                     let _ = rdy1.send(p1_port)
-                    serve_live_node(pg1, peer1, move n1, 1)
+                    serve_live_node(blood1, peer1, move n1, 1)
                 }
                 if res is .Err(e) {
                     let _ = rdy1.send(0)
@@ -80,7 +80,7 @@ test "3-node live cluster over TCP: primary + read-only replica + live split to 
                 let res = try {
                     let n2 = LiveNode.boot(d2, "127.0.0.1:$p2_port", .Some(p1_addr), NodeRole.ReadOnly)?
                     let _ = rdy2.send(1)
-                    serve_live_node(pg2, peer2, move n2, 1)
+                    serve_live_node(blood2, peer2, move n2, 1)
                 }
                 if res is .Err(e) {
                     let _ = rdy2.send(0)
@@ -98,7 +98,7 @@ test "3-node live cluster over TCP: primary + read-only replica + live split to 
                 let res = try {
                     let n3 = LiveNode.boot(d3, "127.0.0.1:$p3_port", .Some(p1_addr), NodeRole.PrimaryCapable)?
                     let _ = rdy3.send(1)
-                    serve_live_node(pg3, peer3, move n3, 1)
+                    serve_live_node(blood3, peer3, move n3, 1)
                 }
                 if res is .Err(e) {
                     let _ = rdy3.send(0)
@@ -237,15 +237,15 @@ test "P0.5 3-node Raft consensus & automatic primary failover over TCP: kill Nod
         let d2 = std.path.join(tmp.path(), "n2")
         let d3 = std.path.join(tmp.path(), "n3")
 
-        let pg2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
-        defer { std.sys.Net.close_quiet(move pg2) }
+        let blood2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move blood2) }
         let peer2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer { std.sys.Net.close_quiet(move peer2) }
         let p2_port = std.sys.Net.local_port(peer2)?
         let p2_addr = std.sys.SocketAddr.localhost(p2_port)
 
-        let pg3 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
-        defer { std.sys.Net.close_quiet(move pg3) }
+        let blood3 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move blood3) }
         let peer3 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer { std.sys.Net.close_quiet(move peer3) }
         let p3_port = std.sys.Net.local_port(peer3)?
@@ -262,14 +262,14 @@ test "P0.5 3-node Raft consensus & automatic primary failover over TCP: kill Nod
             // Node 1 owns its own listening sockets so shutting it down closes the port (real crash)!
             let t1 = fork {
                 let res = try {
-                    let pg1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { e => fail io_err(e) }
-                    defer { std.sys.Net.close_quiet(move pg1) }
+                    let blood1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { e => fail io_err(e) }
+                    defer { std.sys.Net.close_quiet(move blood1) }
                     let peer1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { e => fail io_err(e) }
                     defer { std.sys.Net.close_quiet(move peer1) }
                     let p1_port = std.sys.Net.local_port(peer1) catch { e => fail io_err(e) }
                     let n1 = LiveNode.boot(d1, "127.0.0.1:$p1_port", .None, NodeRole.PrimaryCapable)?
                     let _ = rdy1.send(p1_port)
-                    serve_live_node(pg1, peer1, move n1, 1)
+                    serve_live_node(blood1, peer1, move n1, 1)
                 }
                 if res is .Err(e) {
                     let _ = rdy1.send(0)
@@ -287,7 +287,7 @@ test "P0.5 3-node Raft consensus & automatic primary failover over TCP: kill Nod
                 let res = try {
                     let n2 = LiveNode.boot(d2, "127.0.0.1:$p2_port", .Some(p1_addr), NodeRole.PrimaryCapable)?
                     let _ = rdy2.send(1)
-                    serve_live_node(pg2, peer2, move n2, 1)
+                    serve_live_node(blood2, peer2, move n2, 1)
                 }
                 if res is .Err(e) {
                     let _ = rdy2.send(0)
@@ -304,7 +304,7 @@ test "P0.5 3-node Raft consensus & automatic primary failover over TCP: kill Nod
                 let res = try {
                     let n3 = LiveNode.boot(d3, "127.0.0.1:$p3_port", .Some(p1_addr), NodeRole.PrimaryCapable)?
                     let _ = rdy3.send(1)
-                    serve_live_node(pg3, peer3, move n3, 1)
+                    serve_live_node(blood3, peer3, move n3, 1)
                 }
                 if res is .Err(e) {
                     let _ = rdy3.send(0)
@@ -374,15 +374,15 @@ test "P0.5 3-node Raft consensus & automatic primary failover over TCP: kill Nod
     }
 }
 
-priv fn pg_test_query(fd: std.os.Fd, sql: str) -> (Vec<Vec<str>>, str)
+priv fn blood_test_query(fd: std.os.Fd, sql: str) -> (Vec<Vec<str>>, str)
     needs { std.sys.Net }
     fails { DbError }
 {
-    pg_client_send_query(fd, sql)?
-    pg_client_read_until_ready(fd)?
+    blood_client_send_query(fd, sql)?
+    blood_client_read_until_ready(fd)?
 }
 
-test "live PG wire dispatch routes UNDISMISS ADVISOR and UNPIN TABLE past the UPDATE fast path" {
+test "live Blood wire dispatch routes UNDISMISS ADVISOR and UNPIN TABLE past the UPDATE fast path" {
     provide {
         std.sys.Host,
         std.tasks.PoolTasks,
@@ -400,11 +400,11 @@ test "live PG wire dispatch routes UNDISMISS ADVISOR and UNPIN TABLE past the UP
         let tmp = std.r#test.TempDir.with_prefix("bloodsql_dispatch_")?
         defer { let _ = try tmp.close() }
         let dir = std.path.join(tmp.path(), "n1")
-        let pg = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
-        defer { std.sys.Net.close_quiet(move pg) }
+        let blood = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move blood) }
         let peer = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer { std.sys.Net.close_quiet(move peer) }
-        let pg_addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(pg)?)
+        let blood_addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(blood)?)
         let peer_port = std.sys.Net.local_port(peer)?
         let peer_addr = std.sys.SocketAddr.localhost(peer_port)
         let rdy = std.sync.Channel.new<bool>(1)
@@ -415,7 +415,7 @@ test "live PG wire dispatch routes UNDISMISS ADVISOR and UNPIN TABLE past the UP
                 match try LiveNode.boot(dir, "127.0.0.1:$peer_port", .None, NodeRole.PrimaryCapable) {
                     .Ok(node) => {
                         let _ = rdy.send(true)
-                        serve_live_node(pg, peer, move node, 1)
+                        serve_live_node(blood, peer, move node, 1)
                     }
                     .Err(_) => {
                         let _ = rdy.send(false)
@@ -428,11 +428,11 @@ test "live PG wire dispatch routes UNDISMISS ADVISOR and UNPIN TABLE past the UP
             }
             assert rdy.recv()?
 
-            let cli = std.sys.Net.connect(pg_addr, .None) catch { e => fail io_err(e) }
+            let cli = std.sys.Net.connect(blood_addr, .None) catch { e => fail io_err(e) }
             defer { std.sys.Net.close_quiet(move cli) }
             let startup = std.bytes.Bytes.new()
             startup.push_u32_be(0)
-            startup.push_u32_be(pg_v3_protocol_code())
+            startup.push_u32_be(blood_v3_protocol_code())
             startup.push_str("user")
             startup.push_byte(0)
             startup.push_str("postgres")
@@ -440,33 +440,33 @@ test "live PG wire dispatch routes UNDISMISS ADVISOR and UNPIN TABLE past the UP
             startup.push_byte(0)
             startup.put_u32_be(0, startup.len().to_u32())
             send_all(cli, startup.view_of())?
-            let _ = pg_client_read_until_ready(cli)?
+            let _ = blood_client_read_until_ready(cli)?
 
-            let _ = pg_test_query(cli, "DISMISS ADVISOR events CLUSTERING")?
-            let _ = pg_test_query(cli, "DISMISS ADVISOR events COMPACTION")?
-            let (both, _) = pg_test_query(cli, "SHOW ADVISOR DISMISSED")?
+            let _ = blood_test_query(cli, "DISMISS ADVISOR events CLUSTERING")?
+            let _ = blood_test_query(cli, "DISMISS ADVISOR events COMPACTION")?
+            let (both, _) = blood_test_query(cli, "SHOW ADVISOR DISMISSED")?
             assert both.len() == 2
 
-            let (_, one_tag) = pg_test_query(cli, "UNDISMISS ADVISOR events CLUSTERING")?
+            let (_, one_tag) = blood_test_query(cli, "UNDISMISS ADVISOR events CLUSTERING")?
             assert one_tag == "UNDISMISS ADVISOR events CLUSTERING"
-            let (one, _) = pg_test_query(cli, "SHOW ADVISOR DISMISSED")?
+            let (one, _) = blood_test_query(cli, "SHOW ADVISOR DISMISSED")?
             assert one.len() == 1
 
-            let (_, all_tag) = pg_test_query(cli, "undismiss advisor all;")?
+            let (_, all_tag) = blood_test_query(cli, "undismiss advisor all;")?
             assert all_tag == "UNDISMISS ADVISOR ALL"
-            let (none, _) = pg_test_query(cli, "SHOW ADVISOR DISMISSED")?
+            let (none, _) = blood_test_query(cli, "SHOW ADVISOR DISMISSED")?
             assert none.len() == 0
 
-            let _ = pg_test_query(cli, "CREATE TABLE events (id BIGINT, tenant TEXT) ENGINE = COLUMNAR")?
-            let (_, unpin_tag) = pg_test_query(cli, "UNPIN TABLE events")?
+            let _ = blood_test_query(cli, "CREATE TABLE events (id BIGINT, tenant TEXT) ENGINE = COLUMNAR")?
+            let (_, unpin_tag) = blood_test_query(cli, "UNPIN TABLE events")?
             assert unpin_tag == "UNPIN events unpinned=0"
 
-            let _ = pg_test_query(cli, "CREATE TABLE users (id TEXT, tenant TEXT, name TEXT) SHARD BY tenant")?
-            let (_, ins_tag) = pg_test_query(cli, "insert into users VALUES ('1', 'acme', 'Alice')")?
+            let _ = blood_test_query(cli, "CREATE TABLE users (id TEXT, tenant TEXT, name TEXT) SHARD BY tenant")?
+            let (_, ins_tag) = blood_test_query(cli, "insert into users VALUES ('1', 'acme', 'Alice')")?
             assert ins_tag == "INSERT 0 1"
-            let (_, upd_tag) = pg_test_query(cli, "UPDATE users SET name = 'Alicia' WHERE tenant = 'acme' AND id = '1'")?
+            let (_, upd_tag) = blood_test_query(cli, "UPDATE users SET name = 'Alicia' WHERE tenant = 'acme' AND id = '1'")?
             assert upd_tag == "UPDATE 1"
-            let (rows, _) = pg_test_query(cli, "SELECT * FROM users WHERE tenant = 'acme'")?
+            let (rows, _) = blood_test_query(cli, "SELECT * FROM users WHERE tenant = 'acme'")?
             assert rows.len() == 1 && rows[0][2] == "Alicia"
         }
     }

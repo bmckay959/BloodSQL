@@ -88,7 +88,7 @@ pub fn RbacState.with_admin(username: str, password: str, cluster_secret: str) -
 }
 
 /// Parses `user` parameter from a PostgreSQL v3 `StartupMessage` payload (after the 4-byte protocol version).
-pub fn parse_pg_startup_user(body: [u8]) -> str {
+pub fn parse_blood_startup_user(body: [u8]) -> str {
     let r = std.bytes.Reader.new(body)
     let _ = r.skip(4) // skip protocol 3.0 version u32
     while r.remaining() > 0 {
@@ -130,9 +130,9 @@ pub layer PeerAuth.Shared(key: str): PeerAuth {
 
 /// Performs PostgreSQL v3 startup handshake (handling optional SSLRequest 'N' and Cleartext Password auth).
 /// Returns the authenticated username.
-pub fn pg_perform_auth_handshake(
+pub fn blood_perform_auth_handshake(
     fd: std.os.Fd,
-    mut rx: PgRxBuf,
+    mut rx: BloodRxBuf,
     rbac: RbacState
 ) -> str
     needs { std.sys.Net }
@@ -143,23 +143,23 @@ pub fn pg_perform_auth_handshake(
     while !handshake_done {
         let total_len = rx.read_u32_be(fd)?.to_u64()
         if total_len < 8 {
-            fail .MalformedSql { msg: "invalid pg startup length" }
+            fail .MalformedSql { msg: "invalid blood startup length" }
         }
         let body = rx.read_bytes(fd, total_len - 4)?
         let code = std.bytes.load_u32_be(body.view_of(), 0)
-        if code == pg_ssl_request_code() {
+        if code == blood_ssl_request_code() {
             let no_ssl: [u8; 1] = [78]
             send_all(fd, no_ssl)?
-        } else if code == pg_v3_protocol_code() {
-            conn_user = parse_pg_startup_user(body.view_of())
+        } else if code == blood_v3_protocol_code() {
+            conn_user = parse_blood_startup_user(body.view_of())
             handshake_done = true
         } else {
-            fail .MalformedSql { msg: "unsupported pg protocol $code" }
+            fail .MalformedSql { msg: "unsupported blood protocol $code" }
         }
     }
 
     if rbac.auth_required {
-        send_all(fd, pg_auth_cleartext_req().view_of())?
+        send_all(fd, blood_auth_cleartext_req().view_of())?
         rx.ensure(fd, 5)?
         let tag = rx.buf.byte(rx.pos)
         let msg_len = std.bytes.load_u32_be(rx.buf.view_of(), rx.pos + 1).to_u64()
@@ -170,7 +170,7 @@ pub fn pg_perform_auth_handshake(
         let pend = pstart + plen
         rx.pos = pend
         if tag != 112 { // 'p' PasswordMessage
-            send_all(fd, pg_error_response("expected PasswordMessage during authentication").view_of())?
+            send_all(fd, blood_error_response("expected PasswordMessage during authentication").view_of())?
             fail .MalformedSql { msg: "expected PasswordMessage" }
         }
         let pw_end = if plen > 0 && rx.buf.byte(pend - 1) == 0 { pend - 1 } else { pend }
@@ -178,7 +178,7 @@ pub fn pg_perform_auth_handshake(
             _ => fail .MalformedSql { msg: "invalid utf8 in password" }
         }
         if !rbac.verify_password(conn_user, pw) {
-            send_all(fd, pg_error_response("password authentication failed for user \"$conn_user\"").view_of())?
+            send_all(fd, blood_error_response("password authentication failed for user \"$conn_user\"").view_of())?
             fail .MalformedSql { msg: "password authentication failed for user \"$conn_user\"" }
         }
     }
@@ -309,10 +309,10 @@ pub fn load_rbac_file(data_dir: str) -> Option<RbacState>
 }
 
 /// Builds Postgres v3 `AuthenticationCleartextPassword` ('R', auth_type = 3).
-pub fn pg_auth_cleartext_req() -> Vec<u8> {
+pub fn blood_auth_cleartext_req() -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(4)
     b.push_u32_be(3)
-    pg_ext_frame(82, b.view_of()) // 'R'
+    blood_ext_frame(82, b.view_of()) // 'R'
 }
 
 pub fn RbacState.verify_password(rbac: RbacState, username: str, password: str) -> bool {

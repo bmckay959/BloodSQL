@@ -10,13 +10,13 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(__file__))
-from bench_pg_vs_bloodsql import PgV3Client, percentile
+from bench_pg_vs_bloodsql import BloodV3Client, percentile
 
 
 def worker_proc(worker_id: int, host: str, port: int, user: str, database: str,
                 sync_sql: str, n_insert: int, n_point: int, n_delete: int,
                 barrier_ins, barrier_sel, barrier_del, out_q) -> None:
-    cli = PgV3Client(host, port, user=user, database=database)
+    cli = BloodV3Client(host, port, user=user, database=database)
     try:
         cli.query(sync_sql)
         tenant = f"tenant_{worker_id}"
@@ -62,7 +62,7 @@ def worker_proc(worker_id: int, host: str, port: int, user: str, database: str,
 def run_concurrent(label: str, host: str, port: int, user: str, database: str,
                    is_bloodsql: bool, sync_sql: str, clients: int = 8,
                    n_insert: int = 2000, n_point: int = 4000, n_delete: int = 500) -> None:
-    setup = PgV3Client(host, port, user=user, database=database)
+    setup = BloodV3Client(host, port, user=user, database=database)
     try:
         if not is_bloodsql:
             setup.query("DROP TABLE IF EXISTS users;")
