@@ -1,0 +1,41 @@
+namespace bloodsql.agg
+
+test "ranking functions handle ties and keep input order" {
+    let cells = "20;10;20;30;NULL"
+    assert over(ordered(.RowNumber), I64, cells)? == "2,1,3,4,5"
+    assert over(ordered(.Rank), I64, cells)? == "2,1,2,4,5"
+    assert over(ordered(.DenseRank), I64, cells)? == "2,1,2,3,4"
+    assert over(Window { func: .Rank }, I64, "3;1;2")? == "1,1,1"
+    assert over(Window { func: .DenseRank }, I64, "3;1;2")? == "1,1,1"
+    assert over(Window { func: .RowNumber }, I64, "3;1;2")? == "1,2,3"
+}
+
+test "descending order and NULL placement" {
+    assert over(Window { func: .Rank, order_by: [desc(0)] }, I64, "1;NULL;2")? == "3,1,2"
+    let key = OrderKey { column: 0, order: bloodsql.value.SortOrder { direction: .Desc, nulls: .Some(.Last) } }
+    assert over(Window { func: .Rank, order_by: [key] }, I64, "1;NULL;2")? == "2,3,1"
+}
+
+test "ordering is typed" {
+    assert over(ordered(.Rank), F64, "10.5;9.5;100")? == "2,1,3"
+    assert over(ordered(.Rank), .Text, "b;a;c")? == "2,1,3"
+}
+
+test "ntile fills earlier buckets first" {
+    assert over(ordered(.Ntile(3)), I64, "1;2;3;4;5;6;7")? == "1,1,1,2,2,3,3"
+    assert over(ordered(.Ntile(2)), I64, "1;2;3;4")? == "1,1,2,2"
+    assert over(ordered(.Ntile(10)), I64, "1;2;3")? == "1,2,3"
+    assert over(ordered(.Ntile(std.u64.MAX)), I64, "1;2")? == "1,2"
+    assert (try over(ordered(.Ntile(0)), I64, "")) is .Err(.InvalidWindow(_))
+}
+
+test "partitions and multi-column ordering" {
+    let cols = sales_cols()
+    let rows = table(cols, "a,1,10;b,1,5;a,1,30;a,0,1;b,2,5")?
+    let w = Window { func: .RowNumber, partition_by: [0], order_by: [asc(1), desc(2)] }
+    assert show_all(w.eval(rows, cols, STRICT)?) == "3,1,2,1,2"
+    let two = Window { func: wagg(.Sum), partition_by: [0, 1] }
+    assert (try two.eval(rows, cols, STRICT)) is .Err(.UnsupportedInput { .. })
+    let sums = Window { func: .Aggregate(call(.Sum, 2)), partition_by: [0, 1] }
+    assert show_all(sums.eval(rows, cols, STRICT)?) == "40,5,40,1,5"
+}

@@ -5,27 +5,28 @@ namespace bloodsql.agg
 pub struct Accumulator {
     priv func: Func,
     priv input: bloodsql.value.SqlType,
-    priv output: bloodsql.value.SqlType,
     priv sem: bloodsql.value.Semantics,
     priv count: u64 = 0,
     priv exact: ExactSum = ExactSum {},
     priv float: FloatSum = FloatSum {},
     /// The running `MIN` or `MAX`, NULL until the first value.
     priv best: bloodsql.value.Value = .Null,
-    priv distinct: Set<bloodsql.value.Value> = [],
+    /// Empty, or one set for `COUNT(DISTINCT)`. Held out of line to keep other states small.
+    priv distinct: Vec<Set<bloodsql.value.Value>> = [],
 }
 
 priv const MAX_COUNT: u64 = 0x7fff_ffff_ffff_ffff
 
 pub fn Accumulator.new(f: Func, input: bloodsql.value.SqlType, sem: bloodsql.value.Semantics) -> Accumulator fails { Error } {
-    let output = result_type(f, input)?
+    let _ = result_type(f, input)?
     let kept = if f is .CountAll { bloodsql.value.SqlType.INT64 } else { input }
-    Accumulator { func: f, input: kept, output, sem }
+    let distinct: Vec<Set<bloodsql.value.Value>> = if f is .CountDistinct { [Set.new()] } else { [] }
+    Accumulator { func: f, input: kept, sem, distinct }
 }
 
 pub fn Accumulator.func(a: Accumulator) -> Func { a.func }
 pub fn Accumulator.input_type(a: Accumulator) -> bloodsql.value.SqlType { a.input }
-pub fn Accumulator.output_type(a: Accumulator) -> bloodsql.value.SqlType { a.output }
+pub fn Accumulator.output_type(a: Accumulator) -> bloodsql.value.SqlType { result_type(a.func, a.input) ?? a.input }
 
 /// Values accumulated so far: rows for `COUNT(*)`, distinct values for `COUNT(DISTINCT)`.
 pub fn Accumulator.count(a: Accumulator) -> u64 { a.count }
@@ -102,9 +103,9 @@ priv fn accumulate(mut a: Accumulator, v: bloodsql.value.Value) fails { Error } 
     match a.func {
         .CountAll | .Count => { a.count = grown_count(a.count, 1)? },
         .CountDistinct => {
-            if !a.distinct.contains(v) {
+            if !a.distinct[0].contains(v) {
                 let next = grown_count(a.count, 1)?
-                let _ = a.distinct.insert(v.clone())
+                let _ = a.distinct[0].insert(v.clone())
                 a.count = next
             }
         },
@@ -132,7 +133,7 @@ pub fn Accumulator.merge(mut a: Accumulator, other: Accumulator) fails { Error }
     }
     if other.count == 0 { return }
     if a.func is .CountDistinct {
-        for v in other.distinct.items_view() { accumulate(mut a, v)? }
+        for v in other.distinct[0].items_view() { accumulate(mut a, v)? }
         return
     }
     let next = grown_count(a.count, other.count)?

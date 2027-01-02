@@ -1,7 +1,7 @@
 namespace bloodsql.agg
 
 /// Every failure aggregates and windows raise.
-@derive(Eq, Show)
+@derive(Eq)
 pub enum Error {
     /// A failure from the value core, including overflow and mismatched kinds.
     Value(bloodsql.value.Error),
@@ -19,6 +19,21 @@ pub enum Error {
     Malformed { at: u64, message: str },
     /// An invalid window function, argument, or frame.
     InvalidWindow { message: str },
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .Value(inner) => s.push("$inner"),
+            .UnsupportedInput { func, input } => s.push("function ${func.name()}($input) does not exist"),
+            .UnknownColumn { index, columns } => s.push("column $index is out of range for $columns columns"),
+            .ShortRow { expected, got } => s.push("row has $got values, expected $expected"),
+            .Mismatch { message } => s.push(message),
+            .InvalidSummary { message } => s.push(message),
+            .Malformed { at, message } => s.push("corrupt aggregate state at byte $at: $message"),
+            .InvalidWindow { message } => s.push(message),
+        }
+    }
 }
 
 priv fn overflow(kind: bloodsql.value.Kind) -> Error {

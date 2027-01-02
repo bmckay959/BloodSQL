@@ -1,0 +1,29 @@
+namespace bloodsql.agg
+
+test "windows validate before evaluating" {
+    let cols = sales_cols()
+    assert over(ordered(.Rank), I64, "")? == ""
+    assert (try Window { func: .Rank, partition_by: [3] }.eval([], cols, STRICT)) is .Err(.UnknownColumn { .. })
+    assert (try Window { func: .Rank, order_by: [asc(3)] }.eval([], cols, STRICT)) is .Err(.UnknownColumn { .. })
+    assert (try Window { func: .FirstValue(3) }.eval([], cols, STRICT)) is .Err(.UnknownColumn { .. })
+    assert (try Window { func: .Lag { input: 3 } }.eval([], cols, STRICT)) is .Err(.UnknownColumn { .. })
+    assert (try Window { func: .Rank }.eval([bloodsql.value.Row {}], cols, STRICT)) is .Err(.ShortRow { .. })
+}
+
+test "append_windows adds typed columns" {
+    let cols = sales_cols()
+    let rows = table(cols, "a,1,10;a,2,30;b,1,5")?
+    let ws = [
+        Window { func: .Rank, partition_by: [0], order_by: [desc(2)] },
+        Window { func: .Aggregate(call(.Avg, 2)), partition_by: [0] },
+    ]
+    append_windows(ws, ["rnk", "mean"], mut rows, mut cols, STRICT)?
+    assert show_rows(rows) == "a,1,10,2,20;a,2,30,1,20;b,1,5,1,5"
+    assert cols[3] == bloodsql.value.Column { name: "rnk", ty: I64, nullable: false }
+    assert cols[4] == bloodsql.value.Column { name: "mean", ty: EXACT_RESULT, nullable: true }
+    assert (try append_windows(ws, ["one"], mut rows, mut cols, STRICT)) is .Err(.InvalidWindow(_))
+    // A later window cannot read an earlier one's output, and failure changes nothing.
+    let chained = [Window { func: .Rank }, Window { func: .FirstValue(5) }]
+    assert (try append_windows(chained, ["p", "q"], mut rows, mut cols, STRICT)).is_err()
+    assert cols.len() == 5 && rows[0].values.len() == 5
+}

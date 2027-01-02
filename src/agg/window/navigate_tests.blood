@@ -1,0 +1,38 @@
+namespace bloodsql.agg
+
+test "lag and lead" {
+    let cells = "10;20;30;40"
+    assert over(ordered(.Lag { input: 0 }), I64, cells)? == "NULL,10,20,30"
+    assert over(ordered(.Lead { input: 0 }), I64, cells)? == "20,30,40,NULL"
+    assert over(ordered(.Lag { input: 0, offset: 2, fallback: .Constant(int(0)) }), I64, cells)? == "0,0,10,20"
+    assert over(ordered(.Lead { input: 0, offset: 0 }), I64, cells)? == "10,20,30,40"
+    assert over(ordered(.Lag { input: 0, offset: -1 }), I64, cells)? == "20,30,40,NULL"
+    assert over(ordered(.Lag { input: 0, offset: std.i64.MIN }), I64, "1;2")? == "NULL,NULL"
+    assert over(ordered(.Lead { input: 0, offset: std.i64.MAX }), I64, "1;2")? == "NULL,NULL"
+    assert over(ordered(.Lead { input: 0, fallback: .Constant(txt("7")) }), I64, "1;2")? == "2,7"
+    assert over(ordered(.Lag { input: 0, fallback: .Constant(int(0)) }), I64, "2;NULL")? == "0,2"
+}
+
+test "column fallbacks share a common type" {
+    let cols = [col("x", I64), col("d", EXACT_RESULT), col("t", .Text)]
+    let rows = table(cols, "1,0.5,a;2,1.5,b")?
+    let w = ordered(.Lag { input: 0, fallback: .Column(1) })
+    assert w.result_type(cols)? == EXACT_RESULT
+    let out = w.eval(rows, cols, STRICT)?
+    assert show_all(out) == "0.5,1"
+    assert out[1] is .Decimal(_)
+    let bad = ordered(.Lag { input: 0, fallback: .Column(2) })
+    assert (try bad.result_type(cols)).err() == .Some(.Value(.Incompatible { left: .Int, right: .Text }))
+    let worse = ordered(.Lead { input: 0, fallback: .Constant(parse("2024-01-01", .Date)?) })
+    assert (try worse.result_type(cols)) is .Err(.Value(.CannotCast { .. }))
+}
+
+test "first and last value follow the frame" {
+    let cells = "1;2;2;3"
+    assert over(ordered(.FirstValue(0)), I64, cells)? == "1,1,1,1"
+    assert over(ordered(.LastValue(0)), I64, cells)? == "1,2,2,3"
+    assert over(Window { func: .LastValue(0) }, I64, cells)? == "3,3,3,3"
+    assert over(framed(.LastValue(0), rows_frame(.UnboundedPreceding, .UnboundedFollowing)), I64, cells)? == "3,3,3,3"
+    assert over(framed(.FirstValue(0), rows_frame(.Following(2), .Following(3))), I64, cells)? == "2,3,NULL,NULL"
+    assert over(framed(.LastValue(0), rows_frame(.Preceding(3), .Preceding(2))), I64, cells)? == "NULL,NULL,1,2"
+}

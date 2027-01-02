@@ -1,0 +1,21 @@
+namespace bloodsql.agg
+
+priv fn asc(column: u64) -> OrderKey { OrderKey { column } }
+priv fn desc(column: u64) -> OrderKey { OrderKey { column, order: bloodsql.value.SortOrder { direction: .Desc } } }
+
+/// Evaluates `w` over a single column of `ty`.
+priv fn over(w: Window, ty: bloodsql.value.SqlType, cells: str) -> str fails { Error } {
+    let cols = [col("x", ty)]
+    let rows = table(cols, cells) catch { e => fail .Value(e) }
+    show_all(w.eval(rows, cols, STRICT)?)
+}
+
+priv fn ordered(move func: WindowFunc) -> Window { Window { func, order_by: [asc(0)] } }
+
+priv fn framed(move func: WindowFunc, move frame: Frame) -> Window {
+    Window { func, order_by: [asc(0)], frame: .Some(frame) }
+}
+
+priv fn rows_frame(start: RowBound, end: RowBound) -> Frame { .Rows { start, end } }
+priv fn range_frame(move start: RangeBound, move end: RangeBound) -> Frame { .Range { start, end } }
+priv fn wagg(f: Func) -> WindowFunc { .Aggregate(call(f, 0)) }

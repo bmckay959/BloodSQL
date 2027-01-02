@@ -43,7 +43,7 @@ priv fn put_state(mut out: std.bytes.Bytes, a: Accumulator) {
     match a.func {
         .CountAll | .Count => {},
         .CountDistinct => {
-            let items = a.distinct.items()
+            let items = a.distinct[0].items()
             items.sort()
             for v in items { put_value(mut out, v) }
         },
@@ -70,7 +70,7 @@ priv fn get_state(mut r: std.bytes.Reader, mut a: Accumulator) fails { Error } {
             if count > r.remaining() { fail truncated(r) }
             for _i in 0..count {
                 let v = get_typed_value(mut r, a.input, false)?
-                if !a.distinct.insert(v) { fail malformed(r, "duplicate distinct value") }
+                if !a.distinct[0].insert(v) { fail malformed(r, "duplicate distinct value") }
             }
         },
         .Min | .Max => { a.best = get_typed_value(mut r, a.input, false)? },
