@@ -1,0 +1,68 @@
+namespace bloodsql.columnar
+
+/// Which rows of a column are NULL. Holds no bits while no row is NULL.
+pub struct Nulls {
+    priv bits: Vec<u64> = [],
+    priv count: u64 = 0,
+}
+
+pub fn Nulls.count(n: Nulls) -> u64 { n.count }
+
+pub fn Nulls.is_null(n: Nulls, row: u64) -> bool {
+    if n.count == 0 { return false }
+    let w = row >> 6
+    w < n.bits.len() && ((n.bits[w] >> (row & 63)) & 1) == 1
+}
+
+priv fn mark_null(mut n: Nulls, row: u64) {
+    let w = row >> 6
+    if n.bits.len() <= w {
+        n.bits.reserve(w + 1 - n.bits.len())
+        while n.bits.len() <= w { n.bits.push(0) }
+    }
+    let bit = 1u64 << (row & 63)
+    if (n.bits[w] & bit) == 0 {
+        n.bits[w] |= bit
+        n.count += 1
+    }
+}
+
+priv fn all_nulls(rows: u64) -> Nulls {
+    let n = Nulls {}
+    for r in 0..rows { mark_null(mut n, r) }
+    n
+}
+
+priv fn take_nulls(n: Nulls, rows: [u64]) -> Nulls {
+    let out = Nulls {}
+    if n.count == 0 { return out }
+    for i in 0..rows.len() {
+        if n.is_null(rows[i]) { mark_null(mut out, i) }
+    }
+    out
+}
+
+priv fn bitmap_len(rows: u64) -> u64 { (rows + 7) / 8 }
+
+/// One bit per row, least significant bit first; a set bit is NULL.
+priv fn encode_nulls(n: Nulls, rows: u64, mut out: std.bytes.Bytes) {
+    for i in 0..bitmap_len(rows) {
+        let w = i >> 3
+        let word = if w < n.bits.len() { n.bits[w] } else { 0u64 }
+        out.push_byte((word >> ((i & 7) * 8)).to_u8())
+    }
+}
+
+priv fn decode_nulls(raw: [u8], rows: u64) -> Nulls fails { Error } {
+    let n = Nulls { bits: Vec.filled((raw.len() + 7) / 8, 0) }
+    for i in 0..raw.len() {
+        let b = raw[i].to_u64()
+        if b == 0 { continue }
+        n.bits[i >> 3] |= b << ((i & 7) * 8)
+        n.count += b.popcount()
+    }
+    if rows % 8 != 0 && (raw[raw.len() - 1].to_u64() >> (rows % 8)) != 0 {
+        fail corrupt("null bitmap sets bits past the last row")
+    }
+    n
+}

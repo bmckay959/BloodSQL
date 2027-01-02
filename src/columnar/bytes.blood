@@ -1,0 +1,29 @@
+namespace bloodsql.columnar
+
+/// Variable-length byte strings packed into one buffer. Row `i` ends at `ends[i]`.
+pub struct ByteArray {
+    priv data: Vec<u8> = [],
+    priv ends: Vec<u64> = [],
+}
+
+pub fn ByteArray.len(a: ByteArray) -> u64 { a.ends.len() }
+
+pub fn ByteArray.at(a: ByteArray, row: u64) -> [u8] {
+    let start = if row == 0 { 0u64 } else { a.ends[row - 1] }
+    a.data.view_of()[start..a.ends[row]]
+}
+
+pub fn ByteArray.with_capacity(rows: u64) -> ByteArray {
+    ByteArray { data: [], ends: Vec.with_capacity(rows) }
+}
+
+pub fn ByteArray.push(mut a: ByteArray, b: [u8]) {
+    a.data.push_bytes(b)
+    a.ends.push(a.data.len())
+}
+
+priv fn take_byte_array(a: ByteArray, rows: [u64]) -> ByteArray {
+    let out = ByteArray.with_capacity(rows.len())
+    for r in rows { out.push(a.at(r)) }
+    out
+}

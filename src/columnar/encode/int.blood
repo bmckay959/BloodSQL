@@ -1,0 +1,146 @@
+namespace bloodsql.columnar
+
+// Integer encodings, shared by Int, Date, Timestamp, Instant, and narrow Decimal columns.
+
+/// First value as 8 bytes, then zigzag varint deltas.
+priv fn encode_delta(vals: [i64], mut out: std.bytes.Bytes) {
+    if vals.len() == 0 { return }
+    out.push_u64_le(vals[0].to_u64())
+    let prev = vals[0]
+    for i in 1..vals.len() {
+        push_varint(mut out, zigzag(vals[i].wrapping_sub(prev)))
+        prev = vals[i]
+    }
+}
+
+priv fn decode_delta(mut r: std.bytes.Reader, n: u64) -> Vec<i64> fails { Error } {
+    if n == 0 { return [] }
+    if r.remaining() < 8 + n - 1 { fail truncated() }
+    let out: Vec<i64> = Vec.with_capacity(n)
+    let prev = read_u64(mut r)?.to_i64()
+    out.push(prev)
+    for _i in 1..n {
+        prev = prev.wrapping_add(unzigzag(read_varint(mut r)?))
+        out.push(prev)
+    }
+    out
+}
+
+/// Each value in `width` bytes.
+priv fn encode_fixed(vals: [i64], width: u64, mut out: std.bytes.Bytes) {
+    for v in vals {
+        match width {
+            1 => out.push_byte(v.to_u8()),
+            2 => out.push_u16_le(v.to_u16()),
+            4 => out.push_u32_le(v.to_u32()),
+            _ => out.push_u64_le(v.to_u64()),
+        }
+    }
+}
+
+priv fn decode_fixed(mut r: std.bytes.Reader, n: u64, width: u64) -> Vec<i64> fails { Error } {
+    let raw = read_bytes(mut r, n * width)?
+    let out: Vec<i64> = Vec.with_capacity(n)
+    match width {
+        1 => for i in 0..n { out.push(raw[i].to_i8().to_i64()) },
+        2 => for i in 0..n { out.push(std.bytes.load_i16_le(raw, i * 2).to_i64()) },
+        4 => for i in 0..n { out.push(std.bytes.load_i32_le(raw, i * 4).to_i64()) },
+        _ => for i in 0..n { out.push(std.bytes.load_i64_le(raw, i * 8)) },
+    }
+    out
+}
+
+/// Minimum as 8 bytes, a bit width, then each offset from the minimum packed into that many bits.
+priv fn encode_packed(vals: [i64], mut out: std.bytes.Bytes) {
+    if vals.len() == 0 { return }
+    let (lo, hi) = int_bounds(vals)
+    let bits = packed_bits(lo, hi)
+    out.push_u64_le(lo.to_u64())
+    out.push_byte(bits.to_u8())
+    if bits == 0 { return }
+    let acc: u64 = 0
+    let held: u64 = 0
+    for v in vals {
+        let off = v.wrapping_sub(lo).to_u64()
+        acc |= off << held
+        let total = held + bits
+        if total >= 64 {
+            out.push_u64_le(acc)
+            acc = if held == 0 { 0u64 } else { off >> (64 - held) }
+            held = total - 64
+        } else {
+            held = total
+        }
+    }
+    for i in 0..(held + 7) / 8 { out.push_byte((acc >> (i * 8)).to_u8()) }
+}
+
+priv fn decode_packed(mut r: std.bytes.Reader, n: u64) -> Vec<i64> fails { Error } {
+    if n == 0 { return [] }
+    let lo = read_u64(mut r)?.to_i64()
+    let bits = read_u8(mut r)?.to_u64()
+    if bits > 64 { fail corrupt("bit width $bits exceeds 64") }
+    if bits == 0 { return Vec.filled(n, lo) }
+    let raw = read_bytes(mut r, (n * bits + 7) / 8)?
+    let mask = std.u64.mask_below(bits)
+    let out: Vec<i64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let pos = i * bits
+        let at = pos >> 3
+        let shift = pos & 7
+        let word = load_partial(raw, at) >> shift
+        if shift + bits > 64 { word |= raw[at + 8].to_u64() << (64 - shift) }
+        out.push(lo.wrapping_add((word & mask).to_i64()))
+    }
+    out
+}
+
+/// Up to 8 little-endian bytes from `at`, zero-padded.
+priv fn load_partial(raw: [u8], at: u64) -> u64 {
+    if at + 8 <= raw.len() { return std.bytes.load_u64_le(raw, at) }
+    let w: u64 = 0
+    for i in at..raw.len() { w |= raw[i].to_u64() << ((i - at) * 8) }
+    w
+}
+
+priv fn int_bounds(vals: [i64]) -> (i64, i64) {
+    let lo = vals[0]
+    let hi = vals[0]
+    for v in vals {
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+    (lo, hi)
+}
+
+priv fn packed_bits(lo: i64, hi: i64) -> u64 { 64 - hi.wrapping_sub(lo).to_u64().leading_zeros() }
+
+/// Picks the smallest integer encoding and appends it.
+priv fn encode_ints(vals: [i64], width: u64, mut out: std.bytes.Bytes) -> Encoding {
+    let n = vals.len()
+    if n == 0 { return .Fixed }
+    let (lo, hi) = int_bounds(vals)
+    let packed = 9 + (n * packed_bits(lo, hi) + 7) / 8
+    let delta: u64 = 8
+    for i in 1..n { delta += varint_len(zigzag(vals[i].wrapping_sub(vals[i - 1]))) }
+    let fixed = n * width
+    if delta <= packed && delta <= fixed {
+        encode_delta(vals, mut out)
+        .Delta
+    } else if packed < fixed {
+        encode_packed(vals, mut out)
+        .Packed
+    } else {
+        encode_fixed(vals, width, mut out)
+        .Fixed
+    }
+}
+
+priv fn decode_ints(enc: Encoding, mut r: std.bytes.Reader, n: u64, width: u64) -> Vec<i64> fails { Error } {
+    match enc {
+        .Delta => decode_delta(mut r, n)?,
+        .Packed => decode_packed(mut r, n)?,
+        .Fixed => decode_fixed(mut r, n, width)?,
+        _ => fail bad_encoding(enc),
+    }
+}

@@ -1,0 +1,206 @@
+namespace bloodsql.columnar
+
+/// `column op operand`.
+@derive(Eq, Show)
+pub struct Filter {
+    pub column: u64,
+    pub op: bloodsql.value.CompareOp,
+    pub operand: bloodsql.value.Value,
+}
+
+/// Rows for which every filter is true.
+pub fn Batch.filter(b: Batch, filters: [Filter], sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) -> Batch fails { Error } {
+    let rows = b.select(filters, sem)?
+    check_shape(b)?
+    take_batch(b, rows)
+}
+
+/// Indices of the rows for which every filter is true.
+pub fn Batch.select(b: Batch, filters: [Filter], sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) -> Vec<u64> fails { Error } {
+    for f in filters {
+        check_column(f.column, b.chunks.len())?
+        check_comparable(b.chunks[f.column].ty, f.operand, sem)?
+    }
+    let rows = all_columns(b.rows)
+    for f in filters {
+        if rows.is_empty() { break }
+        rows = select_compare(b.chunks[f.column], f.op, f.operand, sem, rows)?
+    }
+    rows
+}
+
+/// Rejects operands that cannot be compared with the column, even when no row is present.
+priv fn check_comparable(ty: bloodsql.value.SqlType, operand: bloodsql.value.Value, sem: bloodsql.value.Semantics) fails { Error } {
+    let .Some(k) = operand.kind() else { return }
+    let ck = ty.kind()
+    if same_family(ck, k) { return }
+    if sem.coercion is .Loose {
+        if k is .Text {
+            let _ = coerce_operand(ty, operand, sem)?
+            return
+        }
+        // Whether stored text parses depends on each row.
+        if ck is .Text { return }
+    }
+    fail .Value(.Incompatible { left: ck, right: k })
+}
+
+priv fn same_family(a: bloodsql.value.Kind, b: bloodsql.value.Kind) -> bool {
+    a == b || (a.is_numeric() && b.is_numeric()) || (a.is_temporal() && b.is_temporal())
+}
+
+/// Parses a text operand once under loose coercion, as `compare` would for every row.
+priv fn coerce_operand(ty: bloodsql.value.SqlType, operand: bloodsql.value.Value, sem: bloodsql.value.Semantics) -> bloodsql.value.Value fails { Error } {
+    if sem.coercion is .Loose && operand is .Text(s) && !(ty is .Text) {
+        return bloodsql.value.Value.parse(s, ty.kind().widest(), sem) catch { e => fail .Value(e) }
+    }
+    operand.clone()
+}
+
+priv fn keep<T: std.Ord>(v: [T], nulls: Nulls, rows: [u64], op: bloodsql.value.CompareOp, x: T) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in rows {
+        if !nulls.is_null(r) && op.holds(v[r].cmp(x)) { out.push(r) }
+    }
+    out
+}
+
+priv fn keep_int(v: [i64], nulls: Nulls, rows: [u64], op: bloodsql.value.CompareOp, x: i64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let clean = nulls.count() == 0
+    for r in rows {
+        if !clean && nulls.is_null(r) { continue }
+        let a = v[r]
+        let hit = match op {
+            .Eq => a == x,
+            .Ne => a != x,
+            .Lt => a < x,
+            .Le => a <= x,
+            .Gt => a > x,
+            .Ge => a >= x,
+        }
+        if hit { out.push(r) }
+    }
+    out
+}
+
+priv fn keep_dict(d: Dictionary, nulls: Nulls, rows: [u64], hits: [bool]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if hits.len() == 0 { return out }
+    for r in rows {
+        if !nulls.is_null(r) && hits[d.ids[r].to_u64()] { out.push(r) }
+    }
+    out
+}
+
+/// The subset of `rows` where `chunk op operand` is true.
+priv fn select_compare(c: Chunk, op: bloodsql.value.CompareOp, operand: bloodsql.value.Value, sem: bloodsql.value.Semantics, rows: [u64]) -> Vec<u64> fails { Error } {
+    if operand.is_null() || c.nulls.count() == c.rows { return [] }
+    let x = coerce_operand(c.ty, operand, sem)?
+    let exact = sem.text_match is .Exact
+    match (c.data, x) {
+        (.Bool(v), .Bool(t)) => keep(v, c.nulls, rows, op, t),
+        (.Int(v), .Int(t)) => keep_int(v, c.nulls, rows, op, t),
+        (.Decimal(v), .Decimal(t)) => keep(v, c.nulls, rows, op, t),
+        (.Decimal(v), .Int(t)) => keep(v, c.nulls, rows, op, decimal.Decimal.from_i64(t)),
+        (.Date(v), .Date(t)) => keep(v, c.nulls, rows, op, t),
+        (.Timestamp(v), .Timestamp(t)) => keep(v, c.nulls, rows, op, t),
+        (.Instant(v), .Instant(t)) => keep(v, c.nulls, rows, op, t),
+        (.Uuid(v), .Uuid(t)) => keep(v, c.nulls, rows, op, t),
+        (.Json(v), .Json(t)) => keep(v, c.nulls, rows, op, t),
+        (.Decimal(v), .Float(t)) => {
+            let out: Vec<u64> = []
+            for r in rows {
+                if !c.nulls.is_null(r) && op.holds(bloodsql.value.cmp_float(v[r].to_f64(), t)) { out.push(r) }
+            }
+            out
+        }
+        (.Float(v), .Float(t)) => keep_float(v, c.nulls, rows, op, t),
+        (.Float(v), .Int(t)) => keep_float(v, c.nulls, rows, op, t.to_f64()),
+        (.Float(v), .Decimal(t)) => keep_float(v, c.nulls, rows, op, t.to_f64()),
+        (.Int(v), .Float(t)) => {
+            let out: Vec<u64> = []
+            for r in rows {
+                if !c.nulls.is_null(r) && op.holds(bloodsql.value.cmp_float(v[r].to_f64(), t)) { out.push(r) }
+            }
+            out
+        }
+        (.Int(v), .Decimal(t)) => {
+            let out: Vec<u64> = []
+            for r in rows {
+                if !c.nulls.is_null(r) && op.holds(decimal.Decimal.from_i64(v[r]).cmp(t)) { out.push(r) }
+            }
+            out
+        }
+        (.Text(v), .Text(t)) if exact => {
+            let out: Vec<u64> = []
+            for r in rows {
+                if !c.nulls.is_null(r) && op.holds(std.text.cmp(v[r], t)) { out.push(r) }
+            }
+            out
+        }
+        (.DictText(d), .Text(t)) => {
+            let hits: Vec<bool> = Vec.with_capacity(d.entries.len())
+            for e in d.entries {
+                if exact {
+                    hits.push(op.holds(std.text.cmp(e, t)))
+                } else {
+                    hits.push(compare_values(.Text(e.clone()), op, x, sem)?)
+                }
+            }
+            keep_dict(d, c.nulls, rows, hits)
+        }
+        (.Bytes(v), .Bytes(t)) => {
+            let out: Vec<u64> = []
+            for r in rows {
+                if !c.nulls.is_null(r) && op.holds(std.bytes.cmp(v.at(r), t)) { out.push(r) }
+            }
+            out
+        }
+        _ => {
+            if temporal_of(x) is .Some(t) && c.ty.kind().is_temporal() {
+                let out: Vec<u64> = []
+                for r in rows {
+                    if !c.nulls.is_null(r) && op.holds(row_micros(c.data, r).cmp(t)) { out.push(r) }
+                }
+                return out
+            }
+            let out: Vec<u64> = []
+            for r in rows {
+                if !c.nulls.is_null(r) && compare_values(data_value(c.data, r), op, x, sem)? { out.push(r) }
+            }
+            out
+        }
+    }
+}
+
+priv fn keep_float(v: [f64], nulls: Nulls, rows: [u64], op: bloodsql.value.CompareOp, x: f64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in rows {
+        if !nulls.is_null(r) && op.holds(bloodsql.value.cmp_float(v[r], x)) { out.push(r) }
+    }
+    out
+}
+
+priv fn compare_values(a: bloodsql.value.Value, op: bloodsql.value.CompareOp, b: bloodsql.value.Value, sem: bloodsql.value.Semantics) -> bool fails { Error } {
+    let t = bloodsql.value.compare(a, op, b, sem) catch { e => fail .Value(e) }
+    t.is_true()
+}
+
+priv fn temporal_of(v: bloodsql.value.Value) -> Option<i64> {
+    match v {
+        .Date(d) => .Some(d.to_timestamp().micros()),
+        .Timestamp(t) => .Some(t.micros()),
+        .Instant(t) => .Some(t.micros()),
+        _ => .None,
+    }
+}
+
+priv fn row_micros(d: Data, r: u64) -> i64 {
+    match d {
+        .Date(v) => v[r].to_timestamp().micros(),
+        .Timestamp(v) => v[r].micros(),
+        .Instant(v) => v[r].micros(),
+        _ => 0,
+    }
+}

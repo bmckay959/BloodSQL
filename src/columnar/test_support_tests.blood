@@ -1,0 +1,77 @@
+namespace bloodsql.columnar
+
+priv fn col(name: str, ty: bloodsql.value.SqlType) -> bloodsql.value.Column { bloodsql.value.Column { name: name.clone(), ty } }
+
+priv fn parse(text: str, ty: bloodsql.value.SqlType) -> bloodsql.value.Value fails { Error } {
+    bloodsql.value.Value.parse(text, ty) catch { e => fail .Value(e) }
+}
+
+priv fn dec_type(p: u64, s: u64) -> bloodsql.value.SqlType fails { Error } {
+    .Decimal(bloodsql.value.DecimalSpec.new(p, s) catch { e => fail .Value(e) })
+}
+
+priv fn dec(text: str) -> bloodsql.value.Value fails { Error } { parse(text, .Decimal(bloodsql.value.DecimalSpec.UNCONSTRAINED))? }
+
+priv fn txt(s: str) -> bloodsql.value.Value { .Text(s.clone()) }
+
+priv fn row(move values: Vec<bloodsql.value.Value>) -> bloodsql.value.Row { bloodsql.value.Row { values } }
+
+/// A one-column batch. The text `NULL` stands for NULL.
+priv fn one_col(ty: bloodsql.value.SqlType, cells: [str]) -> Batch fails { Error } {
+    let b = Batch.new([col("c", ty)])
+    for cell in cells {
+        b.push_row(row([if cell == "NULL" { .Null } else { parse(cell, ty)? }]))?
+    }
+    b
+}
+
+priv fn int_col(cells: [Option<i64>]) -> Batch fails { Error } {
+    let b = Batch.new([col("c", bloodsql.value.SqlType.INT64)])
+    for cell in cells {
+        b.push_row(row([match cell { .Some(x) => .Int(x), .None => .Null }]))?
+    }
+    b
+}
+
+priv fn cells_of(b: Batch, c: u64) -> Vec<bloodsql.value.Value> { [b.value(r, c) for r in 0..b.len()] }
+
+priv fn ints_of(b: Batch, c: u64) -> Vec<i64> { [b.value(r, c).as_int() ?? -1 for r in 0..b.len()] }
+
+priv fn flt(column: u64, op: bloodsql.value.CompareOp, move operand: bloodsql.value.Value) -> Filter { Filter { column, op, operand } }
+
+priv fn all_ops() -> Vec<bloodsql.value.CompareOp> { [.Eq, .Ne, .Lt, .Le, .Gt, .Ge] }
+
+priv fn next_rand(mut s: u64) -> u64 {
+    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    std.hash.mix64(s)
+}
+
+/// A batch with one column of every kind. Every fifth row of each column is NULL.
+priv fn every_kind(n: u64) -> Batch fails { Error } {
+    let cols: Vec<bloodsql.value.Column> = [
+        col("b", .Bool), col("i8", .Int(.I8)), col("i16", bloodsql.value.SqlType.INT16), col("i32", bloodsql.value.SqlType.INT32),
+        col("i64", bloodsql.value.SqlType.INT64), col("f32", bloodsql.value.SqlType.FLOAT32), col("f64", bloodsql.value.SqlType.FLOAT64),
+        col("d", dec_type(12, 3)?), col("wide", dec_type(28, 4)?), col("any", .Decimal(bloodsql.value.DecimalSpec.UNCONSTRAINED)),
+        col("t", .Text), col("low", .Text), col("by", .Bytes), col("dt", .Date), col("ts", .Timestamp),
+        col("in", .Instant), col("u", .Uuid), col("j", .Json),
+    ]
+    let b = Batch.new(cols)
+    for i in 0..n {
+        let x = i.to_i64() - 20
+        let day = bloodsql.value.Date.from_days(x * 100) catch { e => fail .Value(e) }
+        let ts = bloodsql.value.Timestamp.from_micros(x * 123_456_789) catch { e => fail .Value(e) }
+        let values: Vec<bloodsql.value.Value> = [
+            .Bool(i % 3 == 0), .Int(x % 100), .Int((x * 300) % 30000), .Int(x * 100_000), .Int(x * 1_000_000_007),
+            .Float(x.to_f64() / 4.0), .Float(x.to_f64() / 3.0),
+            dec("$x.125")?, dec("12345678901234567890.${1000 + i}")?, dec(if i % 2 == 0 { "$x" } else { "$x.00001" })?,
+            txt("value-$i-é"), txt(if i % 2 == 0 { "even" } else { "odd" }),
+            .Bytes([i.to_u8(), 0, 255]), .Date(day), .Timestamp(ts), .Instant(ts.to_instant()),
+            .Uuid(std.Uuid { hi: i * 77, lo: 1_000_000 - i }), parse("{\"k\": $i, \"a\": [true]}", .Json)?,
+        ]
+        for c in 0..values.len() {
+            if (i + c) % 5 == 0 { values[c] = .Null }
+        }
+        b.push_row(row(values))?
+    }
+    b
+}

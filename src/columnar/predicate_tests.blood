@@ -1,0 +1,126 @@
+namespace bloodsql.columnar
+
+priv fn cmp_p(c: u64, op: bloodsql.value.CompareOp, move x: bloodsql.value.Value) -> Predicate { .Compare(flt(c, op, x)) }
+priv fn not_p(move p: Predicate) -> Predicate { .Not(Box.new(p)) }
+priv fn in_p(c: u64, move list: Vec<bloodsql.value.Value>) -> Predicate { .In { column: c, list } }
+priv fn between_p(c: u64, move lo: bloodsql.value.Value, move hi: bloodsql.value.Value) -> Predicate { .Between { column: c, lo, hi } }
+priv fn like_p(c: u64, pattern: str) -> Predicate { .Like { column: c, pattern: pattern.clone() } }
+
+priv fn sample() -> Batch fails { Error } {
+    Batch.from_rows([col("n", bloodsql.value.SqlType.INT64), col("s", .Text)], [
+        row([.Int(1), txt("apple")]), row([.Int(2), txt("banana")]), row([.Null, txt("apple")]),
+        row([.Int(4), .Null]), row([.Int(5), txt("banana")]), row([.Int(6), txt("cherry")]),
+        row([.Int(7), txt("cherry")]), row([.Int(8), txt("apple")]),
+    ])?
+}
+
+test "predicates evaluate three-valued logic" {
+    let plain = sample()?
+    for b in [plain.clone(), read_all(write_part(plain)?)?] {
+        assert b.select_where(.IsNull(0))? == [2u64]
+        assert b.select_where(.IsNotNull(1))?.len() == 7
+        assert b.select_where(between_p(0, .Int(2), .Int(5)))? == [1u64, 3, 4]
+        assert b.select_where(in_p(0, [.Int(1), .Int(8), .Int(99)]))? == [0u64, 7]
+        assert b.select_where(in_p(1, [txt("cherry")]))? == [5u64, 6]
+        assert b.select_where(in_p(0, [.Float(2.0), .Null]))? == [1u64]
+        assert b.select_where(like_p(1, "%an%"))? == [1u64, 4]
+        // NOT keeps NULL rows out.
+        assert b.select_where(not_p(cmp_p(0, .Gt, .Int(2))))? == [0u64, 1]
+        assert b.select_where(not_p(in_p(0, [.Int(1), .Null])))?.is_empty()
+        assert b.select_where(not_p(in_p(0, [])))?.len() == 8
+        assert b.select_where(not_p(between_p(0, .Int(5), .Null)))? == [0u64, 1, 3]
+        assert b.select_where(.Or([.IsNull(0), cmp_p(0, .Eq, .Int(1))]))? == [0u64, 2]
+        assert b.select_where(.And([cmp_p(0, .Gt, .Int(1)), like_p(1, "a%")]))? == [7u64]
+        assert b.filter_where(.And([]))?.len() == 8
+        assert b.filter_where(.Or([]))?.is_empty()
+    }
+}
+
+test "predicates validate their operands" {
+    let b = sample()?
+    assert (try b.select_where(.IsNull(2))) is .Err(.ColumnOutOfRange { .. })
+    assert (try b.select_where(like_p(0, "%"))) is .Err(.Value(.TypeMismatch { .. }))
+    assert (try b.select_where(in_p(0, [txt("x")]))) is .Err(.Value(.Incompatible { .. }))
+    assert (try b.select_where(not_p(between_p(0, .Int(1), .Bool(true))))) is .Err(.Value(.Incompatible { .. }))
+    let ci = bloodsql.value.Semantics { text_match: .IgnoreAsciiCase }
+    assert b.select_where(like_p(1, "APP%"), ci)?.len() == 3
+    assert b.select_where(in_p(1, [txt("CHERRY")]), ci)?.len() == 2
+}
+
+test "IN and BETWEEN match the core for every kind" {
+    let b = read_all(write_part(every_kind(20)?)?)?
+    for c in 0..b.columns.len() {
+        let z = b.chunk(c).zone()
+        let list: Vec<bloodsql.value.Value> = [b.value(4, c), b.value(9, c), .Null]
+        let got = evaluate(b.chunks(), in_p(c, list.clone()), bloodsql.value.Semantics {}, all_columns(20))?
+        let got2 = evaluate(b.chunks(), between_p(c, z.min.clone(), b.value(9, c)), bloodsql.value.Semantics {}, all_columns(20))?
+        for r in 0..20u64 {
+            assert got[r] == (bloodsql.value.in_list(b.value(r, c), list) ?? .Unknown)
+            assert got2[r] == (bloodsql.value.between(b.value(r, c), z.min, b.value(9, c)) ?? .Unknown)
+        }
+    }
+}
+
+priv fn rand_value(mut s: u64) -> bloodsql.value.Value {
+    let k = next_rand(mut s) % 12
+    if k == 0 { .Null } else { .Int(k.to_i64()) }
+}
+
+priv fn rand_pred(mut s: u64, depth: u64) -> Predicate {
+    let words: Vec<str> = ["b%", "c_d", "%d", "cd%", "a%", "e%"]
+    let k = next_rand(mut s) % (if depth == 0 { 6u64 } else { 10u64 })
+    match k {
+        0 | 1 => {
+            let op = all_ops()[next_rand(mut s) % 6]
+            cmp_p(0, op, rand_value(mut s))
+        }
+        2 => if next_rand(mut s) % 2 == 0 { .IsNull(0) } else { .IsNotNull(0) },
+        3 => {
+            let list: Vec<bloodsql.value.Value> = [rand_value(mut s) for _i in 0..next_rand(mut s) % 4]
+            in_p(0, list)
+        }
+        4 => {
+            let lo = rand_value(mut s)
+            between_p(0, lo, rand_value(mut s))
+        }
+        5 => like_p(1, words[next_rand(mut s) % 6]),
+        6 => not_p(rand_pred(mut s, depth - 1)),
+        7 | 8 => {
+            let a = rand_pred(mut s, depth - 1)
+            .And([a, rand_pred(mut s, depth - 1)])
+        }
+        _ => {
+            let a = rand_pred(mut s, depth - 1)
+            .Or([a, rand_pred(mut s, depth - 1)])
+        }
+    }
+}
+
+test "predicate pruning never contradicts evaluation" {
+    let s: u64 = 2027
+    let pruned: u64 = 0
+    let proven: u64 = 0
+    let words: Vec<str> = ["bcd", "cdd", "cde", "ddd"]
+    for round in 0..40u64 {
+        let b = Batch.new([col("n", bloodsql.value.SqlType.INT64), col("s", .Text)])
+        let span = 1 + round % 5
+        let base = (round % 6).to_i64() + 2
+        for _i in 0..(1 + round % 8) {
+            let n: bloodsql.value.Value = if round % 3 == 0 && next_rand(mut s) % 3 == 0 { .Null } else { .Int(base + (next_rand(mut s) % span).to_i64()) }
+            let w: bloodsql.value.Value = if round % 4 == 1 && next_rand(mut s) % 3 == 0 { .Null } else { txt(words[round % 2 + next_rand(mut s) % 3]) }
+            b.push_row(row([n, w]))?
+        }
+        let part = build_part(b)?
+        for k in 0..60u64 {
+            let p = rand_pred(mut s, 3)
+            let want = b.select_where(p)?
+            if !part.meta.may_match_where(p) { assert want.is_empty(); pruned += 1 }
+            if part.meta.all_match_where(p) { assert want.len() == b.len(); proven += 1 }
+            if k % 10 == 0 {
+                let got = scan(part.bytes, ScanOptions { predicate: p.clone() })?
+                assert got.to_rows() == b.take(want)?.to_rows()
+            }
+        }
+    }
+    assert pruned > 50 && proven > 50
+}

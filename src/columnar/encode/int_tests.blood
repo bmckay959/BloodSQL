@@ -1,0 +1,64 @@
+namespace bloodsql.columnar
+
+priv fn check_int_encodings(vals: [i64], width: u64) fails { Error } {
+    let out = std.bytes.Bytes.new()
+    encode_delta(vals, mut out)
+    let r = std.bytes.Reader.new(out)
+    assert decode_delta(mut r, vals.len())? == vals.to_vec() && r.remaining() == 0
+    out.clear()
+    encode_packed(vals, mut out)
+    let r2 = std.bytes.Reader.new(out)
+    assert decode_packed(mut r2, vals.len())? == vals.to_vec() && r2.remaining() == 0
+    out.clear()
+    encode_fixed(vals, width, mut out)
+    let r3 = std.bytes.Reader.new(out)
+    assert decode_fixed(mut r3, vals.len(), width)? == vals.to_vec() && r3.remaining() == 0
+}
+
+test "varints and zigzag cover the full range" {
+    for v in [0i64, 1, -1, 63, 64, -64, -65, 100_000, std.i64.MAX, std.i64.MIN] {
+        let out = std.bytes.Bytes.new()
+        push_varint(mut out, zigzag(v))
+        assert out.len() == varint_len(zigzag(v))
+        let r = std.bytes.Reader.new(out)
+        assert unzigzag(read_varint(mut r)?) == v
+    }
+    let bad: Vec<u8> = Vec.filled(11, 0xffu8)
+    let r = std.bytes.Reader.new(bad)
+    assert (try read_varint(mut r)) is .Err(.Corrupt { .. })
+}
+
+test "integer encodings round-trip at every bit width" {
+    let s: u64 = 42
+    for bits in 0..65u64 {
+        let mask = std.u64.mask_below(bits)
+        let vals: Vec<i64> = [(-1000i64).wrapping_add((next_rand(mut s) & mask).to_i64()) for _i in 0..37u64]
+        check_int_encodings(vals, 8)?
+    }
+    check_int_encodings([std.i64.MIN, std.i64.MAX, 0, std.i64.MIN], 8)?
+    check_int_encodings([], 8)?
+    check_int_encodings([-128, 127, 0], 1)?
+    check_int_encodings([-32768, 32767, -1], 2)?
+    check_int_encodings([-2147483648, 2147483647, -1], 4)?
+}
+
+test "the smallest integer encoding wins" {
+    let out = std.bytes.Bytes.new()
+    let seq: Vec<i64> = [1_700_000_000 + i.to_i64() * 10 for i in 0..500u64]
+    assert encode_ints(seq, 8, mut out) == .Delta
+    let small: Vec<i64> = [((i * 7919) % 1000).to_i64() for i in 0..500u64]
+    assert encode_ints(small, 8, mut out) == .Packed
+    assert encode_ints([1, -100, 100], 1, mut out) == .Fixed
+}
+
+test "damaged integer payloads fail" {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(0)
+    out.push_byte(65)
+    let r = std.bytes.Reader.new(out)
+    assert (try decode_packed(mut r, 3)).is_err()
+    let r2 = std.bytes.Reader.new(out)
+    assert (try decode_fixed(mut r2, 3, 8)).is_err()
+    let r3 = std.bytes.Reader.new(out)
+    assert (try decode_delta(mut r3, 30)).is_err()
+}

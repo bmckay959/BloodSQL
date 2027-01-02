@@ -1,0 +1,161 @@
+namespace bloodsql.columnar
+
+/// Summary of one column over the rows of a part.
+@derive(Eq, Show)
+pub struct Zone {
+    pub ty: bloodsql.value.SqlType,
+    pub rows: u64 = 0,
+    pub null_count: u64 = 0,
+    /// Smallest non-NULL value. NULL when every row is NULL.
+    pub min: bloodsql.value.Value = .Null,
+    /// Largest non-NULL value. NULL when every row is NULL. NaN counts as the largest float.
+    pub max: bloodsql.value.Value = .Null,
+    /// Sum of the non-NULL values: an exact `Decimal` for `Int` and `Decimal` columns and a
+    /// `Float` for `Float` columns. NULL for other kinds, when every row is NULL, and when the
+    /// sum cannot be held exactly, in which case it must be recomputed from the rows.
+    pub sum: bloodsql.value.Value = .Null,
+    /// Number of distinct non-NULL values, when the writer counted them.
+    pub distinct_count: Option<u64> = .None,
+}
+
+/// Number of non-NULL rows.
+pub fn Zone.count(z: Zone) -> u64 { z.rows.saturating_sub(z.null_count) }
+
+/// Whether every row holds the same non-NULL value.
+pub fn Zone.is_constant(z: Zone) -> bool {
+    z.rows > 0 && z.null_count == 0 && z.min == z.max
+}
+
+/// Whether the value ranges of two zones of one kind share any value.
+pub fn Zone.overlaps(a: Zone, b: Zone) -> bool {
+    if a.count() == 0 || b.count() == 0 { return false }
+    if a.ty.kind() != b.ty.kind() { return true }
+    a.min <= b.max && b.min <= a.max
+}
+
+/// Whether every row is older than `cutoff_s` seconds since the Unix epoch. Integer columns hold
+/// epoch seconds, or epoch milliseconds when the largest value is 10^10 or more. Zones with NULLs
+/// or other kinds never expire.
+pub fn Zone.expired(z: Zone, cutoff_s: i64) -> bool {
+    if z.rows == 0 || z.null_count > 0 { return false }
+    let cutoff_us = cutoff_s.saturating_mul(bloodsql.value.MICROS_PER_SECOND)
+    match z.max {
+        .Int(m) => if m >= 10_000_000_000 { m < cutoff_s.saturating_mul(1000) } else { m < cutoff_s },
+        .Date(d) => d.to_timestamp().micros() < cutoff_us,
+        .Timestamp(t) => t.micros() < cutoff_us,
+        .Instant(t) => t.micros() < cutoff_us,
+        _ => false,
+    }
+}
+
+/// Summarizes the rows of a chunk.
+pub fn Chunk.zone(c: Chunk) -> Zone {
+    let z = Zone { ty: c.ty, rows: c.rows, null_count: c.nulls.count() }
+    if z.count() == 0 { return z }
+    let first: u64 = 0
+    while c.nulls.is_null(first) { first += 1 }
+    let (lo, hi) = match c.data {
+        .Int(v) => int_extremes(v, c.nulls, first),
+        .DictText(d) => dict_extremes(d, c.nulls, first),
+        _ => {
+            let lo = first
+            let hi = first
+            for i in first + 1..c.rows {
+                if c.nulls.is_null(i) { continue }
+                if cmp_rows(c.data, i, lo) is .Less {
+                    lo = i
+                } else if cmp_rows(c.data, i, hi) is .Greater {
+                    hi = i
+                }
+            }
+            (lo, hi)
+        }
+    }
+    z.min = data_value(c.data, lo)
+    z.max = data_value(c.data, hi)
+    z.sum = match c.data {
+        .Int(v) => {
+            let s = WideSum {}
+            for i in first..c.rows {
+                if !c.nulls.is_null(i) { wide_add_i64(mut s, v[i]) }
+            }
+            sum_value(wide_to_decimal(s, 0))
+        }
+        .Decimal(v) => sum_value(decimal_sum(v, c.nulls, first)),
+        .Float(v) => float_sum(v, c.nulls, first),
+        _ => .Null,
+    }
+    z
+}
+
+/// One zone per column of the batch.
+pub fn Batch.zones(b: Batch) -> Vec<Zone> {
+    let out: Vec<Zone> = Vec.with_capacity(b.chunks.len())
+    for c in b.chunks { out.push(c.zone()) }
+    out
+}
+
+priv fn int_extremes(v: [i64], nulls: Nulls, first: u64) -> (u64, u64) {
+    let lo = first
+    let hi = first
+    for i in first + 1..v.len() {
+        if nulls.is_null(i) { continue }
+        if v[i] < v[lo] { lo = i } else if v[i] > v[hi] { hi = i }
+    }
+    (lo, hi)
+}
+
+priv fn dict_extremes(d: Dictionary, nulls: Nulls, first: u64) -> (u64, u64) {
+    // Remember one row per entry in use, since a filtered dictionary keeps unused entries.
+    let seen: Vec<u64> = Vec.filled(d.entries.len(), std.u64.MAX)
+    for i in first..d.ids.len() {
+        if !nulls.is_null(i) { seen[d.ids[i].to_u64()] = i }
+    }
+    let lo = first
+    let hi = first
+    for row in seen {
+        if row == std.u64.MAX { continue }
+        if std.text.cmp(d.at(row), d.at(lo)) is .Less { lo = row }
+        if std.text.cmp(d.at(row), d.at(hi)) is .Greater { hi = row }
+    }
+    (lo, hi)
+}
+
+priv fn sum_value(s: Option<decimal.Decimal>) -> bloodsql.value.Value {
+    match s {
+        .Some(d) => .Decimal(d),
+        .None => .Null,
+    }
+}
+
+/// Exact sum at the largest scale present. `.None` when it needs more than 96 bits.
+priv fn decimal_sum(v: [decimal.Decimal], nulls: Nulls, first: u64) -> Option<decimal.Decimal> {
+    let scale = v[first].scale()
+    for i in first + 1..v.len() {
+        if !nulls.is_null(i) && v[i].scale() > scale { scale = v[i].scale() }
+    }
+    let s = WideSum {}
+    for i in first..v.len() {
+        if nulls.is_null(i) { continue }
+        if v[i].scale() == scale {
+            wide_add_decimal(mut s, v[i])
+        } else {
+            let x: Option<decimal.Decimal> = try v[i].rescale_exact(scale)
+            let .Some(y) = x else { return .None }
+            wide_add_decimal(mut s, y)
+        }
+    }
+    wide_to_decimal(s, scale)
+}
+
+/// Sequential sum. NULL when finite inputs overflow, matching the core's arithmetic error.
+priv fn float_sum(v: [f64], nulls: Nulls, first: u64) -> bloodsql.value.Value {
+    let s = v[first]
+    for i in first + 1..v.len() {
+        if nulls.is_null(i) { continue }
+        let next = s + v[i]
+        if std.f64.is_infinite(next) && std.f64.is_finite(s) && std.f64.is_finite(v[i]) { return .Null }
+        s = next
+    }
+    .Float(s)
+}

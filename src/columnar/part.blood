@@ -1,0 +1,261 @@
+namespace bloodsql.columnar
+
+// `.bcol` v2 layout. Integers are little-endian except the version.
+//
+//   0   "BCOL"
+//   4   u16 big-endian version (2), in the same place as v1 so v1 parts are recognized
+//   6   u16 flags (0)
+//   8   u64 row count
+//   16  u32 column count
+//   20  u32 metadata length
+//   24  u64 total file length
+//   32  u32 CRC32C of bytes 0..32 followed by the metadata
+//   36  metadata: one entry per column
+//   ..  column payloads, back to back in column order
+//
+// A metadata entry holds the column (name, type, nullable), encoding and compression bytes,
+// stored, decoded, and raw lengths as varints, the payload's CRC32C, and the zone.
+
+pub const FORMAT_VERSION: u16 = 2
+/// Length of the fixed header. Read this many bytes, then call `metadata_len`.
+pub const HEADER_LEN: u64 = 36
+pub const MAX_ROWS: u64 = 16_777_216
+pub const MAX_COLUMNS: u64 = 65_536
+/// Largest decoded payload of one column.
+pub const MAX_CHUNK_BYTES: u64 = 1_073_741_824
+priv const MAX_META_BYTES: u64 = 268_435_456
+priv const MAGIC: [u8; 4] = b"BCOL"
+
+@derive(Copy, Eq, Show)
+pub enum Compression { Zstd, Uncompressed }
+
+@derive(Copy, Eq, Show)
+pub struct WriteOptions {
+    /// `Zstd` still stores a column uncompressed when compression does not shrink it.
+    pub compression: Compression = .Zstd,
+}
+
+/// Where and how one column is stored in a part.
+@derive(Copy, Eq, Show)
+pub struct ChunkInfo {
+    pub encoding: Encoding,
+    pub compression: Compression,
+    /// Byte range of the payload within the part.
+    pub offset: u64,
+    pub stored_len: u64,
+    /// Payload length after decompression.
+    pub decoded_len: u64,
+    /// Size of the values in their natural widths, for compression statistics.
+    pub raw_len: u64,
+    pub crc: u32,
+}
+
+/// The metadata of a part.
+@derive(Eq, Show)
+pub struct PartMeta {
+    pub rows: u64,
+    pub file_len: u64,
+    pub columns: Vec<bloodsql.value.Column>,
+    pub zones: Vec<Zone>,
+    pub chunks: Vec<ChunkInfo>,
+}
+
+/// A written part and its metadata.
+pub struct Part {
+    pub bytes: Vec<u8>,
+    pub meta: PartMeta,
+}
+
+/// Encodes a batch as one `.bcol` v2 part.
+pub fn write_part(b: Batch, options: WriteOptions = WriteOptions {}) -> Vec<u8> fails { Error } {
+    let part = build_part(b, options)?
+    part.bytes
+}
+
+/// The single writer behind every `.bcol` part. Also returns the metadata it wrote.
+pub fn build_part(b: Batch, options: WriteOptions = WriteOptions {}) -> Part fails { Error } {
+    check_shape(b)?
+    check_limit("rows", b.rows, MAX_ROWS)?
+    check_limit("columns", b.chunks.len(), MAX_COLUMNS)?
+    let payloads = std.bytes.Bytes.new()
+    let meta = PartMeta { rows: b.rows, file_len: 0, columns: b.columns.clone(), zones: [], chunks: [] }
+    let scratch = std.compress.zstd.CompressScratch.new()
+    let buf = std.bytes.Bytes.new()
+    for i in 0..b.chunks.len() {
+        let c = b.chunks[i]
+        if !b.columns[i].nullable && c.null_count() > 0 { fail .Value(.NotNull { column: b.columns[i].name.clone() }) }
+        buf.clear()
+        let enc = encode_chunk(c, mut buf)
+        check_limit("column bytes", buf.len(), MAX_CHUNK_BYTES)?
+        if enc.encoding is .Dictionary { check_limit("column bytes", enc.raw_len - 4 * (c.rows - c.null_count()), MAX_CHUNK_BYTES)? }
+        let start = payloads.len()
+        let compression = store_payload(buf, options.compression, mut scratch, mut payloads)
+        let stored = payloads.view_of()[start..]
+        meta.chunks.push(ChunkInfo {
+            encoding: enc.encoding,
+            compression,
+            offset: start,
+            stored_len: stored.len(),
+            decoded_len: buf.len(),
+            raw_len: enc.raw_len,
+            crc: std.hash.crc32c(stored),
+        })
+        let z = c.zone()
+        if z.count() > 0 { z.distinct_count = enc.distinct }
+        meta.zones.push(z)
+    }
+
+    let body = std.bytes.Bytes.new()
+    push_entries(mut body, meta)
+    check_limit("metadata bytes", body.len(), MAX_META_BYTES)?
+    let base = HEADER_LEN + body.len()
+    for i in 0..meta.chunks.len() { meta.chunks[i].offset += base }
+    meta.file_len = base + payloads.len()
+
+    let out = std.bytes.Bytes.with_capacity(meta.file_len)
+    out.push_bytes(MAGIC)
+    out.push_u16_be(FORMAT_VERSION)
+    out.push_u16_le(0)
+    out.push_u64_le(meta.rows)
+    out.push_u32_le(meta.columns.len().to_u32())
+    out.push_u32_le(body.len().to_u32())
+    out.push_u64_le(meta.file_len)
+    let crc = std.hash.crc32c_from(std.hash.crc32c(out), body)
+    out.push_u32_le(crc)
+    out.push_bytes(body)
+    out.push_bytes(payloads)
+    Part { bytes: out.into_vec(), meta }
+}
+
+priv fn store_payload(buf: [u8], want: Compression, mut scratch: std.compress.zstd.CompressScratch, mut out: std.bytes.Bytes) -> Compression {
+    if want is .Zstd && buf.len() > 0 {
+        let packed = std.compress.zstd.compress_with_scratch(buf, mut scratch)
+        if packed.len() < buf.len() {
+            out.push_bytes(packed)
+            return .Zstd
+        }
+    }
+    out.push_bytes(buf)
+    .Uncompressed
+}
+
+priv fn push_entries(mut out: std.bytes.Bytes, meta: PartMeta) {
+    for i in 0..std.num.min(meta.columns.len(), std.num.min(meta.chunks.len(), meta.zones.len())) {
+        push_column(mut out, meta.columns[i])
+        let c = meta.chunks[i]
+        out.push_byte(encoding_id(c.encoding))
+        out.push_byte(if c.compression is .Zstd { 1 } else { 0 })
+        push_varint(mut out, c.stored_len)
+        push_varint(mut out, c.decoded_len)
+        push_varint(mut out, c.raw_len)
+        out.push_u32_le(c.crc)
+        push_zone_body(mut out, meta.zones[i])
+    }
+}
+
+/// Reads the entries and lays payloads out from `base`.
+priv fn read_entries(mut r: std.bytes.Reader, count: u64, rows: u64, file_len: u64, base: u64) -> PartMeta fails { Error } {
+    if count > r.remaining() { fail truncated() }
+    let meta = PartMeta { rows, file_len, columns: [], zones: [], chunks: [] }
+    let offset = base
+    for _i in 0..count {
+        let col = read_column(mut r)?
+        let encoding = encoding_from_id(read_u8(mut r)?)?
+        if !encoding_fits(encoding, col.ty) { fail bad_encoding(encoding) }
+        let compression: Compression = if read_bool(mut r)? { .Zstd } else { .Uncompressed }
+        let stored_len = read_bounded(mut r, file_len - offset, "stored length")?
+        let decoded_len = read_bounded(mut r, MAX_CHUNK_BYTES, "decoded length")?
+        if compression is .Uncompressed && stored_len != decoded_len { fail corrupt("uncompressed lengths differ") }
+        let raw_len = read_bounded(mut r, 1u64 << 48, "raw length")?
+        let crc = read_u32(mut r)?
+        let zone = read_zone_body(mut r, col.ty, rows)?
+        if !col.nullable && zone.null_count > 0 { fail corrupt("NULLs in NOT NULL column '${col.name}'") }
+        meta.columns.push(col)
+        meta.zones.push(zone)
+        meta.chunks.push(ChunkInfo { encoding, compression, offset, stored_len, decoded_len, raw_len, crc })
+        offset += stored_len
+    }
+    if offset != file_len { fail corrupt("payloads do not fill the part") }
+    meta
+}
+
+/// The format version of a `.bcol` part, without judging it.
+pub fn part_version(raw: [u8]) -> u16 fails { Error } {
+    if raw.len() < 4 || !std.bytes.eq(raw[..4], MAGIC) { fail .BadMagic }
+    if raw.len() < 6 { fail truncated() }
+    std.bytes.load_u16_be(raw, 4)
+}
+
+priv fn check_header(raw: [u8]) fails { Error } {
+    let v = part_version(raw)?
+    if v != FORMAT_VERSION { fail .UnsupportedVersion { found: v } }
+    if raw.len() < HEADER_LEN { fail truncated() }
+    if std.bytes.load_u16_le(raw, 6) != 0 { fail corrupt("unknown header flags") }
+}
+
+/// How many leading bytes of a part hold its metadata, given at least `HEADER_LEN` of them.
+pub fn metadata_len(prefix: [u8]) -> u64 fails { Error } {
+    check_header(prefix)?
+    let n = std.bytes.load_u32_le(prefix, 20).to_u64()
+    if n > MAX_META_BYTES { fail corrupt("metadata of $n bytes") }
+    HEADER_LEN + n
+}
+
+/// Reads the metadata from a whole part or from its first `metadata_len` bytes.
+pub fn read_meta(prefix: [u8]) -> PartMeta fails { Error } {
+    let base = metadata_len(prefix)?
+    if prefix.len() < base { fail truncated() }
+    let rows = std.bytes.load_u64_le(prefix, 8)
+    let count = std.bytes.load_u32_le(prefix, 16).to_u64()
+    let file_len = std.bytes.load_u64_le(prefix, 24)
+    let body = prefix[HEADER_LEN..base]
+    if std.hash.crc32c_from(std.hash.crc32c(prefix[..32]), body) != std.bytes.load_u32_le(prefix, 32) {
+        fail corrupt("metadata checksum mismatch")
+    }
+    if rows > MAX_ROWS { fail corrupt("$rows rows exceeds the limit") }
+    if count > MAX_COLUMNS { fail corrupt("$count columns exceeds the limit") }
+    if file_len < base { fail corrupt("file length shorter than its metadata") }
+    let r = std.bytes.Reader.new(body)
+    let meta = read_entries(mut r, count, rows, file_len, base)?
+    expect_end(r)?
+    meta
+}
+
+/// Appends metadata so a manifest can keep it apart from the part.
+pub fn PartMeta.encode_into(m: PartMeta, mut out: std.bytes.Bytes) {
+    push_varint(mut out, m.rows)
+    push_varint(mut out, m.file_len)
+    let stored: u64 = 0
+    for c in m.chunks { stored = stored.saturating_add(c.stored_len) }
+    push_varint(mut out, m.file_len.saturating_sub(stored))
+    push_varint(mut out, m.columns.len())
+    push_entries(mut out, m)
+}
+
+pub fn PartMeta.decode(mut r: std.bytes.Reader) -> PartMeta fails { Error } {
+    let rows = read_bounded(mut r, MAX_ROWS, "row count")?
+    let file_len = read_varint(mut r)?
+    let base = read_bounded(mut r, file_len, "metadata length")?
+    let count = read_bounded(mut r, MAX_COLUMNS, "column count")?
+    read_entries(mut r, count, rows, file_len, base)?
+}
+
+/// Total size of the values in their natural widths.
+pub fn PartMeta.raw_len(m: PartMeta) -> u64 {
+    let total: u64 = 0
+    for c in m.chunks { total = total.saturating_add(c.raw_len) }
+    total
+}
+
+/// Fails unless the part's columns have the types of `schema`, in order. Names are not compared.
+pub fn PartMeta.check_schema(m: PartMeta, schema: [bloodsql.value.Column]) fails { Error } {
+    if m.columns.len() != schema.len() { fail .ColumnCount { expected: schema.len(), got: m.columns.len() } }
+    for i in 0..schema.len() {
+        if m.columns[i].ty != schema[i].ty {
+            fail mismatch("column '${schema[i].name}' is ${schema[i].ty} but the part holds ${m.columns[i].ty}")
+        }
+        if !schema[i].nullable && i < m.zones.len() && m.zones[i].null_count > 0 {
+            fail .Value(.NotNull { column: schema[i].name.clone() })
+        }
+    }
+}

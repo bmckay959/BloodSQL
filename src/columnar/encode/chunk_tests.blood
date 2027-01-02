@@ -1,0 +1,112 @@
+namespace bloodsql.columnar
+
+priv fn round_trip_chunk(c: Chunk) -> (Chunk, Encoding) fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let e = encode_chunk(c, mut out)
+    assert encoding_fits(e.encoding, c.ty)
+    assert encoding_from_id(encoding_id(e.encoding))? == e.encoding
+    (decode_chunk(c.ty, e.encoding, c.rows, c.null_count(), out)?, e.encoding)
+}
+
+priv fn same_chunk(a: Chunk, b: Chunk) -> bool {
+    if a.len() != b.len() || a.ty() != b.ty() { return false }
+    for i in 0..a.len() {
+        if a.value(i) != b.value(i) { return false }
+        if a.value(i).to_text() != b.value(i).to_text() { return false }
+    }
+    true
+}
+
+test "every kind round-trips through its encoding" {
+    let b = every_kind(150)?
+    for c in b.chunks() {
+        let (back, _) = round_trip_chunk(c)?
+        assert same_chunk(c, back)
+        let (again, _) = round_trip_chunk(back)?
+        assert same_chunk(c, again)
+    }
+    for c in b.columns {
+        for n in [0u64, 1, 100] {
+            let empty = Chunk.null_filled(c.ty, n)
+            let (back, _) = round_trip_chunk(empty)?
+            assert same_chunk(empty, back)
+        }
+    }
+}
+
+test "floats keep infinities, NaN, and signed zero" {
+    for ty in [bloodsql.value.SqlType.FLOAT32, bloodsql.value.SqlType.FLOAT64] {
+        let vals: Vec<f64> = [std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NAN, -0.0, 1.5, -2.25e-10]
+        let c = Chunk.from_data(ty, .Float(vals))?
+        let (back, e) = round_trip_chunk(c)?
+        assert e == .BytePlanes && same_chunk(c, back)
+        assert (back.value(3).as_float() ?? 1.0).to_bits() == (-0.0f64).to_bits()
+    }
+}
+
+test "decimals pick an integer or mantissa encoding" {
+    let narrow = one_col(dec_type(10, 2)?, ["1.50", "-2.25", "NULL", "99999999.99"])?
+    let (a, ea) = round_trip_chunk(narrow.chunk(0))?
+    assert !(ea is .Mantissa) && same_chunk(narrow.chunk(0), a)
+    let wide = one_col(dec_type(28, 2)?, ["-99999999999999999999999999.99", "0", "184467440737095516.16", "NULL"])?
+    let (w, ew) = round_trip_chunk(wide.chunk(0))?
+    assert ew == .Mantissa && same_chunk(wide.chunk(0), w)
+    let any = one_col(.Decimal(bloodsql.value.DecimalSpec.UNCONSTRAINED), ["1.0", "1.000", "-0.0000000000000000000000000001"])?
+    let (u, eu) = round_trip_chunk(any.chunk(0))?
+    assert eu == .Mantissa && same_chunk(any.chunk(0), u)
+}
+
+test "mantissas of every length round-trip" {
+    for k in 0..96u64 {
+        let lo = if k < 64 { 1u64 << k } else { 0xdead_beefu64 }
+        let hi = if k < 64 { 0u32 } else { 1u32 << (k - 64).to_u32() }
+        let x = make_decimal(lo, hi, k % 2 == 1, 3)?
+        let out = std.bytes.Bytes.new()
+        push_mantissa(mut out, x)
+        let r = std.bytes.Reader.new(out)
+        let (l, h, neg) = read_mantissa(mut r)?
+        assert make_decimal(l, h, neg, 3)? == x && r.remaining() == 0
+    }
+    let r = std.bytes.Reader.new([13u8])
+    assert (try read_mantissa(mut r)).is_err()
+}
+
+test "repeated strings use a dictionary" {
+    let few = one_col(.Text, ["a", "a", "b", "b", "a", ""])?
+    let (a, ea) = round_trip_chunk(few.chunk(0))?
+    assert ea == .Dictionary && a.data() is .DictText(_) && same_chunk(few.chunk(0), a)
+    let many = one_col(.Text, ["a", "b", "c", "a"])?
+    let (m, em) = round_trip_chunk(many.chunk(0))?
+    assert em == .Plain && same_chunk(many.chunk(0), m)
+    let docs = one_col(.Json, ["{}", "{}", "[1]", "[1]"])?
+    let (j, ej) = round_trip_chunk(docs.chunk(0))?
+    assert ej == .Dictionary && same_chunk(docs.chunk(0), j)
+}
+
+test "extremes of dates and times round-trip" {
+    let d = Chunk.from_data(.Date, .Date([bloodsql.value.Date.MIN, bloodsql.value.Date.MAX, bloodsql.value.Date.EPOCH]))?
+    assert same_chunk(d, round_trip_chunk(d)?.0)
+    let t = Chunk.from_data(.Timestamp, .Timestamp([bloodsql.value.Timestamp.MIN, bloodsql.value.Timestamp.MAX]))?
+    assert same_chunk(t, round_trip_chunk(t)?.0)
+    let i = Chunk.from_data(.Instant, .Instant([bloodsql.value.Instant.MAX, bloodsql.value.Instant.MIN]))?
+    assert same_chunk(i, round_trip_chunk(i)?.0)
+}
+
+test "damaged chunk payloads fail" {
+    // Null count disagrees with the bitmap.
+    assert (try decode_chunk(.Bool, .Bitmap, 4, 2, [1u8, 0])).is_err()
+    // Trailing bytes.
+    assert (try decode_chunk(.Bool, .Bitmap, 4, 0, [1u8, 0])).is_err()
+    // Dictionary index out of range, empty run, and overlong run.
+    assert (try decode_chunk(.Text, .Dictionary, 2, 0, [1u8, 1, 97, 2, 5])).is_err()
+    assert (try decode_chunk(.Text, .Dictionary, 2, 0, [1u8, 1, 97, 0, 0])).is_err()
+    assert (try decode_chunk(.Bytes, .Dictionary, 2, 0, [1u8, 1, 97, 3, 0])).is_err()
+    // Invalid UTF-8.
+    assert (try decode_chunk(.Text, .Plain, 1, 0, [1u8, 0xff])).is_err()
+    // A date outside years 1 to 9999.
+    assert (try decode_chunk(.Date, .Fixed, 1, 0, [0xffu8, 0xff, 0xff, 0x7f])).is_err()
+    // An integer too wide for its column.
+    let out = std.bytes.Bytes.new()
+    encode_delta([1000, 1001], mut out)
+    assert (try decode_chunk(.Int(.I8), .Delta, 2, 0, out)).is_err()
+}

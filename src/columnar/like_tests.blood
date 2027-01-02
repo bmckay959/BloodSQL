@@ -1,0 +1,21 @@
+namespace bloodsql.columnar
+
+test "LIKE matches wildcards and escapes" {
+    assert like_match("", "") && like_match("", "%") && like_match("abc", "%%")
+    assert like_match("abc", "a%") && like_match("abc", "%c") && like_match("abc", "_b_")
+    assert like_match("abcabc", "%abc%c") && like_match("mississippi", "m%iss%ppi")
+    assert !like_match("abc", "ab") && !like_match("ab", "abc") && !like_match("", "_")
+    assert !like_match("abc", "a%d")
+    assert like_match("héllo", "h_llo") && !like_match("é", "__") && like_match("日本語", "%本_")
+    assert like_match("50%", "50\\%") && !like_match("500", "50\\%")
+    assert like_match("a_b", "a\\_b") && !like_match("axb", "a\\_b")
+    assert like_match("a\\", "a\\\\") && like_match("a\\", "a\\")
+}
+
+test "LIKE prefixes stop at the first wildcard" {
+    assert like_prefix("abc%def") == "abc"
+    assert like_prefix("a\\%b_") == "a%b"
+    assert like_prefix("%x") == ""
+    assert like_prefix("é\\é%") == "éé"
+    assert like_prefix("whole") == "whole"
+}

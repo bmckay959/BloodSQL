@@ -1,0 +1,22 @@
+namespace bloodsql.columnar
+
+/// One bit per value, least significant bit first.
+priv fn encode_bools(vals: [bool], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < vals.len() {
+        let b: u8 = 0
+        let end = std.num.min(8u64, vals.len() - i)
+        for k in 0..end {
+            if vals[i + k] { b |= 1u8 << k.to_u8() }
+        }
+        out.push_byte(b)
+        i += 8
+    }
+}
+
+priv fn decode_bools(mut r: std.bytes.Reader, n: u64) -> Vec<bool> fails { Error } {
+    let raw = read_bytes(mut r, bitmap_len(n))?
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n { out.push(((raw[i >> 3] >> (i & 7).to_u8()) & 1) == 1) }
+    out
+}

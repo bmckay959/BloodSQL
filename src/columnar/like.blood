@@ -1,0 +1,62 @@
+namespace bloodsql.columnar
+
+/// SQL `LIKE`: `%` matches any run of characters, `_` one character, and `\` escapes the next.
+priv fn like_match(text: str, pattern: str) -> bool {
+    let t: [u8] = text
+    let p: [u8] = pattern
+    let ti: u64 = 0
+    let pi: u64 = 0
+    let star: Option<u64> = .None
+    let mark: u64 = 0
+    while ti < t.len() {
+        if pi < p.len() {
+            let c = p[pi]
+            if c == '%' {
+                pi += 1
+                star = .Some(pi)
+                mark = ti
+                continue
+            }
+            if c == '_' {
+                pi += 1
+                ti = next_char(t, ti)
+                continue
+            }
+            let lit = if c == '\\' && pi + 1 < p.len() { pi + 1 } else { pi }
+            let end = next_char(p, lit)
+            let len = end - lit
+            if ti + len <= t.len() && std.bytes.eq(t[ti..ti + len], p[lit..end]) {
+                ti += len
+                pi = end
+                continue
+            }
+        }
+        let .Some(s) = star else { return false }
+        mark = next_char(t, mark)
+        ti = mark
+        pi = s
+    }
+    while pi < p.len() && p[pi] == '%' { pi += 1 }
+    pi == p.len()
+}
+
+priv fn next_char(b: [u8], i: u64) -> u64 {
+    let j = i + 1
+    while j < b.len() && (b[j] & 0xc0) == 0x80 { j += 1 }
+    j
+}
+
+/// The literal text every match of `pattern` starts with.
+priv fn like_prefix(pattern: str) -> str {
+    let p: [u8] = pattern
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < p.len() {
+        let c = p[i]
+        if c == '%' || c == '_' { break }
+        if c == '\\' && i + 1 < p.len() { i += 1 }
+        out.push_byte(p[i])
+        i += 1
+    }
+    out.into_str_lossy()
+}

@@ -1,0 +1,280 @@
+namespace bloodsql.columnar
+
+/// One value per row in native form. Slots of NULL rows hold an unspecified placeholder.
+pub enum Data {
+    Bool(Vec<bool>),
+    Int(Vec<i64>),
+    Float(Vec<f64>),
+    /// Constrained columns hold every value at the column's scale.
+    Decimal(Vec<decimal.Decimal>),
+    Text(Vec<str>),
+    DictText(Dictionary),
+    Bytes(ByteArray),
+    Date(Vec<bloodsql.value.Date>),
+    Timestamp(Vec<bloodsql.value.Timestamp>),
+    Instant(Vec<bloodsql.value.Instant>),
+    Uuid(Vec<std.Uuid>),
+    Json(Vec<bloodsql.value.Json>),
+}
+
+/// The values of one column across the rows of a batch.
+pub struct Chunk {
+    priv ty: bloodsql.value.SqlType,
+    priv rows: u64 = 0,
+    priv nulls: Nulls = Nulls {},
+    priv data: Data,
+}
+
+pub fn Chunk.ty(c: Chunk) -> bloodsql.value.SqlType { c.ty }
+pub fn Chunk.len(c: Chunk) -> u64 { c.rows }
+pub fn Chunk.nulls(c: Chunk) -> view Nulls { c.nulls }
+pub fn Chunk.is_null(c: Chunk, row: u64) -> bool { c.nulls.is_null(row) }
+pub fn Chunk.null_count(c: Chunk) -> u64 { c.nulls.count() }
+pub fn Chunk.data(c: Chunk) -> view Data { c.data }
+
+priv fn empty_data(ty: bloodsql.value.SqlType, cap: u64) -> Data {
+    match ty {
+        .Bool => .Bool(Vec.with_capacity(cap)),
+        .Int(_) => .Int(Vec.with_capacity(cap)),
+        .Float(_) => .Float(Vec.with_capacity(cap)),
+        .Decimal(_) => .Decimal(Vec.with_capacity(cap)),
+        .Text => .Text(Vec.with_capacity(cap)),
+        .Bytes => .Bytes(ByteArray.with_capacity(cap)),
+        .Date => .Date(Vec.with_capacity(cap)),
+        .Timestamp => .Timestamp(Vec.with_capacity(cap)),
+        .Instant => .Instant(Vec.with_capacity(cap)),
+        .Uuid => .Uuid(Vec.with_capacity(cap)),
+        .Json => .Json(Vec.with_capacity(cap)),
+    }
+}
+
+priv fn empty_chunk(ty: bloodsql.value.SqlType, cap: u64) -> Chunk {
+    Chunk { ty, data: empty_data(ty, cap) }
+}
+
+priv fn data_kind(d: Data) -> bloodsql.value.Kind {
+    match d {
+        .Bool(_) => .Bool,
+        .Int(_) => .Int,
+        .Float(_) => .Float,
+        .Decimal(_) => .Decimal,
+        .Text(_) | .DictText(_) => .Text,
+        .Bytes(_) => .Bytes,
+        .Date(_) => .Date,
+        .Timestamp(_) => .Timestamp,
+        .Instant(_) => .Instant,
+        .Uuid(_) => .Uuid,
+        .Json(_) => .Json,
+    }
+}
+
+priv fn data_len(d: Data) -> u64 {
+    match d {
+        .Bool(v) => v.len(),
+        .Int(v) => v.len(),
+        .Float(v) => v.len(),
+        .Decimal(v) => v.len(),
+        .Text(v) => v.len(),
+        .DictText(v) => v.ids.len(),
+        .Bytes(v) => v.len(),
+        .Date(v) => v.len(),
+        .Timestamp(v) => v.len(),
+        .Instant(v) => v.len(),
+        .Uuid(v) => v.len(),
+        .Json(v) => v.len(),
+    }
+}
+
+/// The value at `row` as a `Value`. Traps when `row` is out of range.
+pub fn Chunk.value(c: Chunk, row: u64) -> bloodsql.value.Value {
+    if row < c.rows && c.nulls.is_null(row) { return .Null }
+    data_value(c.data, row)
+}
+
+priv fn data_value(d: Data, row: u64) -> bloodsql.value.Value {
+    match d {
+        .Bool(v) => .Bool(v[row]),
+        .Int(v) => .Int(v[row]),
+        .Float(v) => .Float(v[row]),
+        .Decimal(v) => .Decimal(v[row]),
+        .Text(v) => .Text(v[row].clone()),
+        .DictText(v) => .Text(v.at(row).to_owned()),
+        .Bytes(v) => .Bytes(v.at(row).to_vec()),
+        .Date(v) => .Date(v[row]),
+        .Timestamp(v) => .Timestamp(v[row]),
+        .Instant(v) => .Instant(v[row]),
+        .Uuid(v) => .Uuid(v[row]),
+        .Json(v) => .Json(v[row].clone()),
+    }
+}
+
+/// Builds a chunk from native values without going through `Value`. `nulls` is empty or holds
+/// one flag per row. Fails when a value does not fit `ty`.
+pub fn Chunk.from_data(ty: bloodsql.value.SqlType, move data: Data, nulls: [bool] = []) -> Chunk fails { Error } {
+    let kind = data_kind(data)
+    if kind != ty.kind() { fail .Value(.TypeMismatch { expected: ty.kind(), got: kind }) }
+    let rows = data_len(data)
+    let mask = Nulls {}
+    if nulls.len() != 0 {
+        if nulls.len() != rows { fail mismatch("${nulls.len()} null flags for $rows rows") }
+        for i in 0..rows {
+            if nulls[i] { mark_null(mut mask, i) }
+        }
+    }
+    let checked = normalize_data(ty, move data, mask)?
+    Chunk { ty, rows, nulls: mask, data: checked }
+}
+
+/// A chunk of `rows` NULLs.
+pub fn Chunk.null_filled(ty: bloodsql.value.SqlType, rows: u64) -> Chunk {
+    let data = empty_data(ty, rows)
+    for _i in 0..rows { data = push_data(move data, ty, .Null) }
+    Chunk { ty, rows, nulls: all_nulls(rows), data }
+}
+
+priv fn normalize_data(ty: bloodsql.value.SqlType, move data: Data, nulls: Nulls) -> Data fails { Error } {
+    match move data {
+        .Int(v) => {
+            if ty is .Int(w) && !(w is .I64) {
+                for i in 0..v.len() {
+                    if nulls.is_null(i) {
+                        v[i] = 0
+                    } else {
+                        let _ = bloodsql.value.check_int(v[i], w) catch { e => fail .Value(e) }
+                    }
+                }
+            }
+            .Int(v)
+        }
+        .Float(v) => {
+            if ty is .Float(.F32) {
+                for i in 0..v.len() {
+                    v[i] = if nulls.is_null(i) { 0.0 } else { bloodsql.value.check_float(v[i], .F32) catch { e => fail .Value(e) } }
+                }
+            }
+            .Float(v)
+        }
+        .Decimal(v) => {
+            if ty is .Decimal(spec) && !spec.is_unconstrained() {
+                let zero = zero_decimal(spec)
+                for i in 0..v.len() {
+                    v[i] = if nulls.is_null(i) { zero } else { bloodsql.value.check_decimal(v[i], spec) catch { e => fail .Value(e) } }
+                }
+            }
+            .Decimal(v)
+        }
+        d => d,
+    }
+}
+
+priv fn assign_value(column: bloodsql.value.Column, v: bloodsql.value.Value, sem: bloodsql.value.Semantics) -> bloodsql.value.Value fails { Error } {
+    column.assign(v, sem) catch { e => fail .Value(e) }
+}
+
+/// Appends a value already converted by `assign_value`.
+priv fn push_value(mut c: Chunk, v: bloodsql.value.Value) {
+    if v.is_null() { mark_null(mut c.nulls, c.rows) }
+    let data = std.mem.replace(mut c.data, Data.Int([]))
+    c.data = push_data(move data, c.ty, v)
+    c.rows += 1
+}
+
+priv fn push_data(move data: Data, ty: bloodsql.value.SqlType, v: bloodsql.value.Value) -> Data {
+    match move data {
+        .Bool(a) => { a.push(v.as_bool() ?? false); .Bool(a) }
+        .Int(a) => { a.push(v.as_int() ?? 0); .Int(a) }
+        .Float(a) => { a.push(v.as_float() ?? 0.0); .Float(a) }
+        .Decimal(a) => {
+            let x = match v {
+                .Decimal(d) => d,
+                _ => if ty is .Decimal(spec) { zero_decimal(spec) } else { decimal.Decimal.ZERO },
+            }
+            a.push(x)
+            .Decimal(a)
+        }
+        .Text(a) => { a.push(if v is .Text(s) { s.clone() } else { "" }); .Text(a) }
+        .DictText(d) => {
+            let a = dictionary_to_flat(d)
+            a.push(if v is .Text(s) { s.clone() } else { "" })
+            .Text(a)
+        }
+        .Bytes(a) => {
+            if v is .Bytes(b) { a.push(b) } else { a.push([]) }
+            .Bytes(a)
+        }
+        .Date(a) => { a.push(v.as_date() ?? bloodsql.value.Date.EPOCH); .Date(a) }
+        .Timestamp(a) => { a.push(v.as_timestamp() ?? bloodsql.value.Date.EPOCH.to_timestamp()); .Timestamp(a) }
+        .Instant(a) => { a.push(v.as_instant() ?? bloodsql.value.Date.EPOCH.to_timestamp().to_instant()); .Instant(a) }
+        .Uuid(a) => { a.push(v.as_uuid() ?? std.Uuid.nil()); .Uuid(a) }
+        .Json(a) => { a.push(if v is .Json(j) { j.clone() } else { null_json() }); .Json(a) }
+    }
+}
+
+priv fn take_vec<T: std.Clone>(v: [T], rows: [u64]) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(rows.len())
+    for r in rows { out.push(v[r].clone()) }
+    out
+}
+
+/// The given rows, in the given order. Every index must be in range.
+priv fn take_chunk(c: Chunk, rows: [u64]) -> Chunk {
+    let data: Data = match c.data {
+        .Bool(v) => .Bool(take_vec(v, rows)),
+        .Int(v) => .Int(take_vec(v, rows)),
+        .Float(v) => .Float(take_vec(v, rows)),
+        .Decimal(v) => .Decimal(take_vec(v, rows)),
+        .Text(v) => .Text(take_vec(v, rows)),
+        .DictText(v) => .DictText(take_dictionary(v, rows)),
+        .Bytes(v) => .Bytes(take_byte_array(v, rows)),
+        .Date(v) => .Date(take_vec(v, rows)),
+        .Timestamp(v) => .Timestamp(take_vec(v, rows)),
+        .Instant(v) => .Instant(take_vec(v, rows)),
+        .Uuid(v) => .Uuid(take_vec(v, rows)),
+        .Json(v) => .Json(take_vec(v, rows)),
+    }
+    Chunk { ty: c.ty, rows: rows.len(), nulls: take_nulls(c.nulls, rows), data }
+}
+
+/// Appends every row of `other`, which has the same type.
+priv fn extend_chunk(mut c: Chunk, other: Chunk) {
+    if other.nulls.count() > 0 {
+        for i in 0..other.rows {
+            if other.nulls.is_null(i) { mark_null(mut c.nulls, c.rows + i) }
+        }
+    }
+    let data = std.mem.replace(mut c.data, Data.Int([]))
+    c.data = match move data {
+        .Bool(a) => { if other.data is .Bool(b) { a.append_copy(b) }; .Bool(a) }
+        .Int(a) => { if other.data is .Int(b) { a.append_copy(b) }; .Int(a) }
+        .Float(a) => { if other.data is .Float(b) { a.append_copy(b) }; .Float(a) }
+        .Decimal(a) => { if other.data is .Decimal(b) { a.append_copy(b) }; .Decimal(a) }
+        .Date(a) => { if other.data is .Date(b) { a.append_copy(b) }; .Date(a) }
+        .Timestamp(a) => { if other.data is .Timestamp(b) { a.append_copy(b) }; .Timestamp(a) }
+        .Instant(a) => { if other.data is .Instant(b) { a.append_copy(b) }; .Instant(a) }
+        .Uuid(a) => { if other.data is .Uuid(b) { a.append_copy(b) }; .Uuid(a) }
+        .Json(a) => { if other.data is .Json(b) { a.append_cloned(b) }; .Json(a) }
+        .Text(a) => { extend_text(mut a, other.data); .Text(a) }
+        .DictText(d) => {
+            let a = dictionary_to_flat(d)
+            extend_text(mut a, other.data)
+            .Text(a)
+        }
+        .Bytes(a) => {
+            if other.data is .Bytes(b) {
+                for i in 0..b.len() { a.push(b.at(i)) }
+            }
+            .Bytes(a)
+        }
+    }
+    c.rows += other.rows
+}
+
+priv fn extend_text(mut a: Vec<str>, other: Data) {
+    match other {
+        .Text(v) => a.append_cloned(v),
+        .DictText(d) => {
+            for i in 0..d.ids.len() { a.push(d.at(i).to_owned()) }
+        }
+        _ => {}
+    }
+}

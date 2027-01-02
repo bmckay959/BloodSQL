@@ -1,0 +1,111 @@
+namespace bloodsql.columnar
+
+// Encodings for variable-length values: Text, Bytes, and Json.
+//   Plain:      each value as a varint length and its bytes.
+//   Dictionary: entry count, entries as in Plain, then (run length, entry index) varint pairs.
+
+@derive(Copy)
+priv struct VarlenEncoded {
+    encoding: Encoding,
+    distinct: u64,
+    raw_len: u64,
+}
+
+/// Encodes `vals`, choosing a dictionary when at most half the values are distinct.
+priv fn encode_varlen(vals: ByteArray, mut out: std.bytes.Bytes) -> VarlenEncoded {
+    let n = vals.len()
+    // Map never removes entries here, so an entry index is its insertion order.
+    let lookup: Map<Vec<u8>, u8> = Map.new()
+    let firsts: Vec<u64> = []
+    let ids: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let b = vals.at(i)
+        if i > 0 && std.bytes.eq(b, vals.at(i - 1)) {
+            ids.push(ids[i - 1])
+            continue
+        }
+        match lookup.index_of_slice_opt(b) {
+            .Some(id) => ids.push(id.to_u32()),
+            .None => {
+                let id = firsts.len().to_u32()
+                lookup.insert(b.to_vec(), 0)
+                firsts.push(i)
+                ids.push(id)
+            }
+        }
+    }
+    let raw_len = vals.data.len() + 4 * n
+    let distinct = firsts.len()
+    if n > 0 && distinct * 2 <= n {
+        encode_dictionary(vals, firsts, ids, mut out)
+        return VarlenEncoded { encoding: .Dictionary, distinct, raw_len }
+    }
+    for i in 0..n { push_blob(mut out, vals.at(i)) }
+    VarlenEncoded { encoding: .Plain, distinct, raw_len }
+}
+
+priv fn encode_dictionary(vals: ByteArray, firsts: [u64], ids: [u32], mut out: std.bytes.Bytes) {
+    push_varint(mut out, firsts.len())
+    for i in firsts { push_blob(mut out, vals.at(i)) }
+    let i: u64 = 0
+    while i < ids.len() {
+        let id = ids[i]
+        let run: u64 = 1
+        while i + run < ids.len() && ids[i + run] == id { run += 1 }
+        push_varint(mut out, run)
+        push_varint(mut out, id.to_u64())
+        i += run
+    }
+}
+
+/// The number of dictionary entries, checked against `n` and the bytes left.
+priv fn read_entry_count(mut r: std.bytes.Reader, n: u64) -> u64 fails { Error } {
+    let count = read_bounded(mut r, n, "dictionary size")?
+    if count == 0 && n > 0 { fail corrupt("empty dictionary") }
+    if count > r.remaining() { fail truncated() }
+    count
+}
+
+priv fn read_runs(mut r: std.bytes.Reader, n: u64, entries: u64) -> Vec<u32> fails { Error } {
+    let ids: Vec<u32> = Vec.with_capacity(n)
+    while ids.len() < n {
+        let run = read_bounded(mut r, n - ids.len(), "run length")?
+        if run == 0 { fail corrupt("empty dictionary run") }
+        let id = read_varint(mut r)?
+        if id >= entries { fail corrupt("dictionary index $id out of range") }
+        for _k in 0..run { ids.push(id.to_u32()) }
+    }
+    ids
+}
+
+/// Refuses dictionaries that would expand into far more bytes than they store.
+priv fn check_expansion(entries: ByteArray, ids: [u32]) fails { Error } {
+    let total: u64 = 0
+    for id in ids {
+        total += entries.at(id.to_u64()).len()
+        if total > MAX_CHUNK_BYTES { fail corrupt("dictionary expands past $MAX_CHUNK_BYTES bytes") }
+    }
+}
+
+priv fn decode_varlen(enc: Encoding, mut r: std.bytes.Reader, n: u64) -> ByteArray fails { Error } {
+    match enc {
+        .Plain => decode_plain(mut r, n)?,
+        .Dictionary => {
+            let count = read_entry_count(mut r, n)?
+            let entries = decode_plain(mut r, count)?
+            let ids = read_runs(mut r, n, count)?
+            check_expansion(entries, ids)?
+            let out = ByteArray.with_capacity(n)
+            for id in ids { out.push(entries.at(id.to_u64())) }
+            out
+        }
+        _ => fail bad_encoding(enc),
+    }
+}
+
+priv fn decode_plain(mut r: std.bytes.Reader, n: u64) -> ByteArray fails { Error } {
+    if n > r.remaining() { fail truncated() }
+    let out = ByteArray { data: Vec.with_capacity(r.remaining()), ends: Vec.with_capacity(n) }
+    for _i in 0..n { out.push(read_blob(mut r)?) }
+    out
+}

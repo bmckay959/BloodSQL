@@ -1,0 +1,62 @@
+namespace bloodsql.columnar
+
+// Decimal helpers that work on the 96-bit mantissa directly.
+
+priv fn make_decimal(lo: u64, hi: u32, negative: bool, scale: u8) -> decimal.Decimal fails { Error } {
+    decimal.Decimal.from_parts(lo, hi, negative, scale) catch {
+        decimal.InvalidScale { .. } => fail corrupt("decimal scale $scale is out of range")
+    }
+}
+
+/// The placeholder stored in NULL slots.
+priv fn zero_decimal(spec: bloodsql.value.DecimalSpec) -> decimal.Decimal {
+    decimal.Decimal.from_parts(0, 0, false, spec.scale()) ?? decimal.Decimal.ZERO
+}
+
+/// The mantissa as an `i64`, when it fits.
+priv fn small_mantissa(x: decimal.Decimal) -> Option<i64> {
+    let lo = x.mantissa_lo()
+    if x.mantissa_hi() != 0 || lo > std.i64.MAX.to_u64() { return .None }
+    .Some(if x.is_negative() { -lo.to_i64() } else { lo.to_i64() })
+}
+
+/// An exact running sum of mantissas at one scale, wide enough for any part.
+@derive(Copy)
+priv struct WideSum {
+    lo: u64 = 0,
+    hi: u64 = 0,
+}
+
+@overflow(wrap)
+priv fn wide_add(mut s: WideSum, lo: u64, hi: u64, negative: bool) {
+    if negative {
+        let (l, b) = std.u64.sub_borrow(s.lo, lo, 0)
+        s.lo = l
+        s.hi = s.hi - hi - b
+    } else {
+        let (l, c) = std.u64.add_carry(s.lo, lo, 0)
+        s.lo = l
+        s.hi = s.hi + hi + c
+    }
+}
+
+priv fn wide_add_i64(mut s: WideSum, v: i64) { wide_add(mut s, v.unsigned_abs(), 0, v < 0) }
+
+priv fn wide_add_decimal(mut s: WideSum, x: decimal.Decimal) {
+    wide_add(mut s, x.mantissa_lo(), x.mantissa_hi().to_u64(), x.is_negative())
+}
+
+/// The sum as a decimal. `.None` beyond 96 bits.
+@overflow(wrap)
+priv fn wide_to_decimal(s: WideSum, scale: u8) -> Option<decimal.Decimal> {
+    let negative = s.hi.to_i64() < 0
+    let lo = s.lo
+    let hi = s.hi
+    if negative {
+        let (l, b) = std.u64.sub_borrow(0, lo, 0)
+        lo = l
+        hi = 0 - hi - b
+    }
+    if hi > std.u32.MAX.to_u64() { return .None }
+    .Some(decimal.Decimal.from_parts(lo, hi.to_u32(), negative, scale) ?? decimal.Decimal.ZERO)
+}

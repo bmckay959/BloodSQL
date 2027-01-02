@@ -1,0 +1,77 @@
+namespace bloodsql.columnar
+
+priv fn oracle(b: Batch, f: Filter, sem: bloodsql.value.Semantics) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    for r in 0..b.len() {
+        let t = bloodsql.value.compare(b.value(r, f.column), f.op, f.operand, sem) catch { e => fail .Value(e) }
+        if t.is_true() { out.push(r) }
+    }
+    out
+}
+
+/// Checks filtering and pruning against row-by-row comparison for every operator.
+priv fn check_against_core(b: Batch, c: u64, x: bloodsql.value.Value, sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) fails { Error } {
+    let z = b.chunk(c).zone()
+    for op in all_ops() {
+        let f = flt(c, op, x.clone())
+        let want = oracle(b, f, sem)?
+        assert b.select([f.clone()], sem)? == want
+        if !want.is_empty() { assert z.may_match(f, sem) }
+        if z.all_match(f, sem) { assert want.len() == b.len() }
+    }
+}
+
+test "filters keep rows where every comparison is true" {
+    let b = int_col([.Some(1), .None, .Some(5), .Some(10)])?
+    assert ints_of(b.filter([flt(0, .Gt, .Int(1)), flt(0, .Lt, .Int(10))])?, 0) == [5i64]
+    assert b.filter([])?.len() == 4
+    assert b.filter([flt(0, .Ne, .Null)])?.is_empty()
+    assert b.filter([flt(0, .Ne, .Int(1))])?.len() == 2
+    assert (try b.filter([flt(1, .Eq, .Int(1))])) is .Err(.ColumnOutOfRange { .. })
+    assert (try b.filter([flt(0, .Eq, txt("1"))])) is .Err(.Value(.Incompatible { .. }))
+    assert (try int_col([])?.filter([flt(0, .Eq, txt("1"))])) is .Err(.Value(.Incompatible { .. }))
+}
+
+test "filters match the core for every kind" {
+    let plain = every_kind(25)?
+    let stored = read_all(write_part(plain)?)?
+    for c in 0..plain.columns.len() {
+        for r in [0u64, 3, 11, 24] {
+            let x = plain.value(r, c)
+            check_against_core(plain, c, x)?
+            check_against_core(stored, c, x)?
+            check_against_core(plain.slice(r, r + 1), c, x)?
+        }
+    }
+}
+
+test "filters mix numeric and temporal kinds" {
+    let b = every_kind(25)?
+    let nums: Vec<bloodsql.value.Value> = [.Int(-3), .Int(0), .Float(2.5), .Float(std.f64.NAN), dec("1.125")?, dec("-7")?]
+    for c in 1..10u64 {
+        for x in nums { check_against_core(b, c, x)? }
+    }
+    let times: Vec<bloodsql.value.Value> = [parse("1970-01-01", .Date)?, parse("1969-12-31 23:59", .Timestamp)?, parse("1970-01-01 00:05Z", .Instant)?]
+    for c in 13..16u64 {
+        for x in times { check_against_core(b, c, x)? }
+    }
+    let big = int_col([.Some(9007199254740992), .Some(9007199254740993)])?
+    check_against_core(big, 0, .Float(9007199254740992.0))?
+    let floats = Chunk.from_data(bloodsql.value.SqlType.FLOAT64, .Float([std.f64.NAN, -0.0, 1.0, std.f64.NEG_INFINITY]))?
+    let fb = Batch.from_chunks([col("f", bloodsql.value.SqlType.FLOAT64)], [floats])?
+    for x in [std.f64.NAN, 0.0, 1.0, std.f64.INFINITY] { check_against_core(fb, 0, .Float(x))? }
+}
+
+test "filters honor case-insensitive and loose semantics" {
+    let ci = bloodsql.value.Semantics { text_match: .IgnoreAsciiCase }
+    let b = one_col(.Text, ["B", "a", "C", "NULL", "b", "_"])?
+    let d = read_all(write_part(one_col(.Text, ["B", "a", "B", "a", "NULL", "C", "C"])?)?)?
+    for x in ["b", "A", "c", "_", "z"] {
+        check_against_core(b, 0, txt(x), ci)?
+        check_against_core(d, 0, txt(x), ci)?
+    }
+    let loose = bloodsql.value.Semantics { coercion: .Loose }
+    check_against_core(int_col([.Some(5), .Some(10), .None])?, 0, txt("7"), loose)?
+    check_against_core(one_col(.Text, ["9", "10", "100", "NULL"])?, 0, .Int(10), loose)?
+    assert (try int_col([])?.filter([flt(0, .Eq, txt("zz"))], loose)) is .Err(.Value(.InvalidInput { .. }))
+}

@@ -1,0 +1,167 @@
+namespace bloodsql.columnar
+
+test "parts round-trip every kind" {
+    let b = every_kind(400)?
+    for compression in [Compression.Zstd, .Uncompressed] {
+        let part = build_part(b, WriteOptions { compression })?
+        assert part_version(part.bytes)? == FORMAT_VERSION
+        assert part.meta.file_len == part.bytes.len()
+        assert read_meta(part.bytes)? == part.meta
+        assert verify_part(part.bytes)? == part.meta
+        assert read_zones(part.bytes)? == part.meta.zones
+        let back = read_all(part.bytes)?
+        assert back.columns == b.columns
+        assert back.to_rows() == b.to_rows()
+        let packed = [c for c in part.meta.chunks if c.compression is .Zstd].len()
+        assert (packed > 0) == (compression is .Zstd)
+        assert part.meta.raw_len() > 0
+    }
+}
+
+test "empty parts round-trip" {
+    let none = read_all(write_part(Batch.new([]))?)?
+    assert none.is_empty() && none.columns.is_empty()
+    let b = every_kind(0)?
+    let back = read_all(write_part(b)?)?
+    assert back.is_empty() && back.columns == b.columns
+    let rows_only = (int_col([.Some(1), .Some(2)])?).project([])?
+    assert read_all(write_part(rows_only)?)?.len() == 2
+}
+
+test "reads decode only projected columns" {
+    let b = every_kind(50)?
+    let part = build_part(b)?
+    let p = read_part(part.bytes, [10, 4, 10])?
+    assert p.columns.len() == 3 && p.columns[1].name == "i64"
+    assert p.to_rows() == b.project([10, 4, 10])?.to_rows()
+    let count = read_part(part.bytes, [])?
+    assert count.len() == 50 && count.columns.is_empty()
+    assert (try read_part(part.bytes, [18])) is .Err(.ColumnOutOfRange { .. })
+    // Damage to an unread column goes unnoticed.
+    let raw = part.bytes.clone()
+    raw[part.meta.chunks[0].offset] ^= 0xff
+    assert read_part(raw, [1])?.len() == 50
+    assert (try read_part(raw, [1, 0])) is .Err(.Corrupt { .. })
+}
+
+test "metadata and single columns read by range" {
+    let b = every_kind(50)?
+    let raw = write_part(b)?
+    let n = metadata_len(raw.view_of()[..HEADER_LEN])?
+    let meta = read_meta(raw.view_of()[..n])?
+    let info = meta.chunks[7]
+    let c = meta.decode_chunk(7, raw.view_of()[info.offset..info.offset + info.stored_len])?
+    assert same_chunk(c, b.chunk(7))
+    assert (try meta.decode_chunk(7, [1u8])).is_err()
+    let out = std.bytes.Bytes.new()
+    meta.encode_into(mut out)
+    meta.zones[8].encode_into(mut out)
+    let r = std.bytes.Reader.new(out)
+    assert PartMeta.decode(mut r)? == meta
+    assert Zone.decode(mut r)? == meta.zones[8]
+}
+
+test "schema checks compare types and nullability" {
+    let meta = read_meta(write_part(int_col([.Some(1), .None])?)?)?
+    meta.check_schema([col("renamed", bloodsql.value.SqlType.INT64)])?
+    assert (try meta.check_schema([col("c", .Text)])) is .Err(.SchemaMismatch { .. })
+    assert (try meta.check_schema([])) is .Err(.ColumnCount { .. })
+    let strict = bloodsql.value.Column { name: "c", ty: bloodsql.value.SqlType.INT64, nullable: false }
+    assert (try meta.check_schema([strict])) is .Err(.Value(.NotNull { .. }))
+}
+
+test "old and foreign formats are refused" {
+    let v1 = std.bytes.Bytes.new()
+    v1.push_bytes(b"BCOL")
+    v1.push_u16_be(1)
+    v1.push_u64_be(10)
+    v1.push_u32_be(1)
+    assert part_version(v1)? == 1
+    assert (try read_all(v1)) is .Err(.UnsupportedVersion { found: 1 })
+    assert (try read_zones(v1)) is .Err(.UnsupportedVersion { found: 1 })
+    assert (try read_all(b"PAR1xxxx")) is .Err(.BadMagic)
+    assert (try read_all([])) is .Err(.BadMagic)
+}
+
+test "truncated and damaged parts are refused" {
+    let raw = write_part(every_kind(12)?)?
+    for n in 0..raw.len() { assert (try read_all(raw.view_of()[..n])).is_err() }
+    for i in 0..raw.len() {
+        let bad = raw.clone()
+        bad[i] ^= 0x10
+        assert (try read_all(bad)).is_err()
+    }
+    let long = raw.clone()
+    long.push(0)
+    assert (try read_all(long)) is .Err(.Corrupt { .. })
+}
+
+/// Rebuilds a part around edited payloads and metadata, with valid checksums.
+priv fn forge(meta: PartMeta, payloads: [Vec<u8>]) -> Vec<u8> {
+    let m = meta.clone()
+    let body = std.bytes.Bytes.new()
+    let total: u64 = 0
+    for i in 0..payloads.len() {
+        m.chunks[i].compression = .Uncompressed
+        m.chunks[i].stored_len = payloads[i].len()
+        m.chunks[i].decoded_len = payloads[i].len()
+        m.chunks[i].crc = std.hash.crc32c(payloads[i])
+        total += payloads[i].len()
+    }
+    push_entries(mut body, m)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(MAGIC)
+    out.push_u16_be(FORMAT_VERSION)
+    out.push_u16_le(0)
+    out.push_u64_le(m.rows)
+    out.push_u32_le(m.columns.len().to_u32())
+    out.push_u32_le(body.len().to_u32())
+    out.push_u64_le(HEADER_LEN + body.len() + total)
+    out.push_u32_le(std.hash.crc32c_from(std.hash.crc32c(out), body))
+    out.push_bytes(body)
+    for p in payloads { out.push_bytes(p) }
+    out.into_vec()
+}
+
+test "verification catches lying zones and bad JSON" {
+    let part = build_part(int_col([.Some(1), .Some(5)])?, WriteOptions { compression: .Uncompressed })?
+    let payload = [payload_of(part.meta, part.bytes, 0).to_vec()]
+    let _ = verify_part(forge(part.meta, payload))?
+    let m = part.meta.clone()
+    m.zones[0].max = .Int(9)
+    assert (try verify_part(forge(m, payload))) is .Err(.Corrupt { .. })
+    m.zones[0].max = .Int(5)
+    m.zones[0].sum = dec("7")?
+    assert (try verify_part(forge(m, payload))) is .Err(.Corrupt { .. })
+
+    let j = build_part(one_col(.Json, ["{}"])?)?
+    let bad: Vec<u8> = [2, 123, 120]
+    assert (try verify_part(forge(j.meta, [bad]))) is .Err(.Corrupt { .. })
+}
+
+test "arbitrary payloads with valid checksums never trap" {
+    let b = every_kind(24)?
+    let part = build_part(b, WriteOptions { compression: .Uncompressed })?
+    let s: u64 = 7
+    for i in 0..b.columns.len() {
+        let good = payload_of(part.meta, part.bytes, i).to_vec()
+        let z = part.meta.zones[i]
+        for _k in 0..60u64 {
+            let bad = good.clone()
+            let at = next_rand(mut s) % bad.len()
+            bad[at] = next_rand(mut s).to_u8()
+            if next_rand(mut s) % 4 == 0 { bad.truncate(at) }
+            for e in [Encoding.Bitmap, .Fixed, .Delta, .Packed, .BytePlanes, .Mantissa, .Plain, .Dictionary] {
+                if !encoding_fits(e, z.ty) { continue }
+                let r: Option<Chunk> = (try decode_chunk(z.ty, e, z.rows, z.null_count, bad)).ok()
+                if r is .Some(c) { assert c.zone().rows == z.rows }
+            }
+        }
+    }
+}
+
+test "the benchmark batch is populated" {
+    let b = bench_batch()
+    assert b.len() == BENCH_ROWS && b.columns.len() == 4
+    assert read_all(write_part(b)?)?.len() == BENCH_ROWS
+}

@@ -1,0 +1,29 @@
+namespace bloodsql.columnar
+
+/// Text held as a dictionary plus one index per row. NULL rows point at an arbitrary entry, or
+/// at 0 when the dictionary is empty, so check `Chunk.is_null` first.
+pub struct Dictionary {
+    priv entries: Vec<str> = [],
+    priv ids: Vec<u32> = [],
+}
+
+pub fn Dictionary.entries(d: Dictionary) -> [str] { d.entries.view_of() }
+
+pub fn Dictionary.ids(d: Dictionary) -> [u32] { d.ids.view_of() }
+
+pub fn Dictionary.at(d: Dictionary, row: u64) -> view str {
+    if d.entries.is_empty() { return "" }
+    d.entries[d.ids[row].to_u64()]
+}
+
+priv fn dictionary_to_flat(d: Dictionary) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(d.ids.len())
+    for i in 0..d.ids.len() { out.push(d.at(i).to_owned()) }
+    out
+}
+
+priv fn take_dictionary(d: Dictionary, rows: [u64]) -> Dictionary {
+    let ids: Vec<u32> = Vec.with_capacity(rows.len())
+    for r in rows { ids.push(d.ids[r]) }
+    Dictionary { entries: d.entries.clone(), ids }
+}

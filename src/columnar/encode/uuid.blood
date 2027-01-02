@@ -1,0 +1,25 @@
+namespace bloodsql.columnar
+
+/// 16 bytes per UUID in RFC 9562 order.
+priv fn push_uuid(mut out: std.bytes.Bytes, u: std.Uuid) {
+    out.push_u64_be(u.hi)
+    out.push_u64_be(u.lo)
+}
+
+priv fn read_uuid(mut r: std.bytes.Reader) -> std.Uuid fails { Error } {
+    let raw = read_bytes(mut r, 16)?
+    std.Uuid { hi: std.bytes.load_u64_be(raw, 0), lo: std.bytes.load_u64_be(raw, 8) }
+}
+
+priv fn encode_uuids(vals: [std.Uuid], mut out: std.bytes.Bytes) {
+    for u in vals { push_uuid(mut out, u) }
+}
+
+priv fn decode_uuids(mut r: std.bytes.Reader, n: u64) -> Vec<std.Uuid> fails { Error } {
+    let raw = read_bytes(mut r, n * 16)?
+    let out: Vec<std.Uuid> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(std.Uuid { hi: std.bytes.load_u64_be(raw, i * 16), lo: std.bytes.load_u64_be(raw, i * 16 + 8) })
+    }
+    out
+}

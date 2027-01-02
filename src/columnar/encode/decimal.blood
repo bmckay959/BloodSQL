@@ -1,0 +1,70 @@
+namespace bloodsql.columnar
+
+// Decimal encodings. A constrained column whose mantissas fit `i64` reuses the integer encodings.
+// Every other column stores each mantissa as a sign-and-length byte plus its significant bytes,
+// followed by a scale byte when the column is unconstrained.
+
+priv fn encode_decimals(vals: [decimal.Decimal], spec: bloodsql.value.DecimalSpec, mut out: std.bytes.Bytes) -> Encoding {
+    if !spec.is_unconstrained() {
+        let small: Vec<i64> = Vec.with_capacity(vals.len())
+        for v in vals {
+            let .Some(m) = small_mantissa(v) else { break }
+            small.push(m)
+        }
+        if small.len() == vals.len() { return encode_ints(small, 8, mut out) }
+    }
+    for v in vals {
+        push_mantissa(mut out, v)
+        if spec.is_unconstrained() { out.push_byte(v.scale()) }
+    }
+    .Mantissa
+}
+
+priv fn decode_decimals(enc: Encoding, mut r: std.bytes.Reader, n: u64, spec: bloodsql.value.DecimalSpec) -> Vec<decimal.Decimal> fails { Error } {
+    let out: Vec<decimal.Decimal> = Vec.with_capacity(std.num.min(n, r.remaining()))
+    if enc is .Mantissa {
+        for _i in 0..n {
+            let (lo, hi, negative) = read_mantissa(mut r)?
+            let scale = if spec.is_unconstrained() { read_u8(mut r)? } else { spec.scale() }
+            out.push(checked_stored_decimal(make_decimal(lo, hi, negative, scale)?, spec)?)
+        }
+        return out
+    }
+    if spec.is_unconstrained() { fail bad_encoding(enc) }
+    let small = decode_ints(enc, mut r, n, 8)?
+    for m in small {
+        out.push(checked_stored_decimal(make_decimal(m.unsigned_abs(), 0, m < 0, spec.scale())?, spec)?)
+    }
+    out
+}
+
+/// A stored decimal must already fit its column exactly.
+priv fn checked_stored_decimal(x: decimal.Decimal, spec: bloodsql.value.DecimalSpec) -> decimal.Decimal fails { Error } {
+    let y = bloodsql.value.check_decimal(x, spec) catch { _ => fail corrupt("decimal $x does not fit its column") }
+    if y != x { fail corrupt("decimal $x does not fit its column") }
+    y
+}
+
+/// Header byte: bit 7 is the sign, bits 0..3 the number of mantissa bytes that follow.
+priv fn push_mantissa(mut out: std.bytes.Bytes, x: decimal.Decimal) {
+    let (lo, hi, negative, _) = x.to_parts()
+    let bits = if hi != 0 { 128 - hi.to_u64().leading_zeros() } else { 64 - lo.leading_zeros() }
+    let len = (bits + 7) / 8
+    out.push_byte(len.to_u8() | (if negative { 128u8 } else { 0u8 }))
+    for k in 0..len {
+        out.push_byte(if k < 8 { (lo >> (k * 8)).to_u8() } else { (hi >> ((k - 8) * 8).to_u32()).to_u8() })
+    }
+}
+
+priv fn read_mantissa(mut r: std.bytes.Reader) -> (u64, u32, bool) fails { Error } {
+    let head = read_u8(mut r)?
+    let len = (head & 127).to_u64()
+    if len > 12 { fail corrupt("decimal mantissa of $len bytes") }
+    let raw = read_bytes(mut r, len)?
+    let lo: u64 = 0
+    let hi: u32 = 0
+    for k in 0..len {
+        if k < 8 { lo |= raw[k].to_u64() << (k * 8) } else { hi |= raw[k].to_u32() << ((k - 8) * 8).to_u32() }
+    }
+    (lo, hi, (head & 128) != 0)
+}

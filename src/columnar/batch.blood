@@ -1,0 +1,172 @@
+namespace bloodsql.columnar
+
+/// Rows held column by column. `chunks[i]` holds the values of `columns[i]`.
+pub struct Batch {
+    pub columns: Vec<bloodsql.value.Column> = [],
+    priv chunks: Vec<Chunk> = [],
+    priv rows: u64 = 0,
+}
+
+/// An empty batch to append rows to.
+pub fn Batch.new(columns: [bloodsql.value.Column]) -> Batch { empty_batch(columns, 0) }
+
+priv fn empty_batch(columns: [bloodsql.value.Column], cap: u64) -> Batch {
+    let chunks: Vec<Chunk> = Vec.with_capacity(columns.len())
+    for c in columns { chunks.push(empty_chunk(c.ty, cap)) }
+    Batch { columns: columns.to_vec(), chunks }
+}
+
+/// Converts every value with `Column.assign` rules.
+pub fn Batch.from_rows(columns: [bloodsql.value.Column], rows: [bloodsql.value.Row], sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) -> Batch fails { Error } {
+    let b = empty_batch(columns, rows.len())
+    for r in rows { b.push_row(r, sem)? }
+    b
+}
+
+/// Assembles a batch from one chunk per column.
+pub fn Batch.from_chunks(columns: [bloodsql.value.Column], move chunks: Vec<Chunk>) -> Batch fails { Error } {
+    if chunks.len() != columns.len() { fail .ColumnCount { expected: columns.len(), got: chunks.len() } }
+    let rows = if chunks.is_empty() { 0u64 } else { chunks[0].rows }
+    for i in 0..chunks.len() {
+        if chunks[i].ty != columns[i].ty {
+            fail mismatch("column '${columns[i].name}' is ${columns[i].ty} but its values are ${chunks[i].ty}")
+        }
+        if chunks[i].rows != rows {
+            fail mismatch("column '${columns[i].name}' has ${chunks[i].rows} rows, expected $rows")
+        }
+        if !columns[i].nullable && chunks[i].null_count() > 0 {
+            fail .Value(.NotNull { column: columns[i].name.clone() })
+        }
+    }
+    Batch { columns: columns.to_vec(), chunks, rows }
+}
+
+pub fn Batch.len(b: Batch) -> u64 { b.rows }
+
+pub fn Batch.is_empty(b: Batch) -> bool { b.rows == 0 }
+
+/// The values of column `i`. Traps when `i` is out of range.
+pub fn Batch.chunk(b: Batch, i: u64) -> view Chunk { b.chunks[i] }
+
+pub fn Batch.chunks(b: Batch) -> [Chunk] { b.chunks.view_of() }
+
+pub fn Batch.value(b: Batch, row: u64, column: u64) -> bloodsql.value.Value { b.chunks[column].value(row) }
+
+pub fn Batch.row(b: Batch, row: u64) -> bloodsql.value.Row {
+    let values: Vec<bloodsql.value.Value> = Vec.with_capacity(b.chunks.len())
+    for c in b.chunks { values.push(c.value(row)) }
+    bloodsql.value.Row { values }
+}
+
+pub fn Batch.to_rows(b: Batch) -> Vec<bloodsql.value.Row> {
+    let out: Vec<bloodsql.value.Row> = Vec.with_capacity(b.rows)
+    for r in 0..b.rows { out.push(b.row(r)) }
+    out
+}
+
+/// The index of the column named `name`.
+pub fn Batch.column_index(b: Batch, name: str) -> Option<u64> {
+    for i in 0..b.columns.len() {
+        if b.columns[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Appends one row. A failure leaves the batch unchanged.
+pub fn Batch.push_row(mut b: Batch, row: bloodsql.value.Row, sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) fails { Error } {
+    check_shape(b)?
+    if row.values.len() != b.chunks.len() { fail .ColumnCount { expected: b.chunks.len(), got: row.values.len() } }
+    let converted: Vec<bloodsql.value.Value> = Vec.with_capacity(b.chunks.len())
+    for i in 0..b.chunks.len() { converted.push(assign_value(b.columns[i], row.values[i], sem)?) }
+    for i in 0..converted.len() { push_value(mut b.chunks[i], converted[i]) }
+    b.rows += 1
+}
+
+/// Appends every row of `other`, whose column types must match.
+pub fn Batch.extend(mut b: Batch, other: Batch) fails { Error } {
+    check_shape(b)?
+    if other.chunks.len() != b.chunks.len() { fail .ColumnCount { expected: b.chunks.len(), got: other.chunks.len() } }
+    for i in 0..b.chunks.len() {
+        if other.chunks[i].ty != b.chunks[i].ty {
+            fail mismatch("column '${b.columns[i].name}' is ${b.chunks[i].ty}, cannot append ${other.chunks[i].ty}")
+        }
+        if !b.columns[i].nullable && other.chunks[i].null_count() > 0 {
+            fail .Value(.NotNull { column: b.columns[i].name.clone() })
+        }
+    }
+    for i in 0..b.chunks.len() { extend_chunk(mut b.chunks[i], other.chunks[i]) }
+    b.rows += other.rows
+}
+
+/// Adds a column after the others.
+pub fn Batch.push_column(mut b: Batch, move column: bloodsql.value.Column, move chunk: Chunk) fails { Error } {
+    check_shape(b)?
+    if chunk.ty != column.ty { fail mismatch("column '${column.name}' is ${column.ty} but its values are ${chunk.ty}") }
+    if chunk.rows != b.rows { fail mismatch("column '${column.name}' has ${chunk.rows} rows, expected ${b.rows}") }
+    if !column.nullable && chunk.null_count() > 0 { fail .Value(.NotNull { column: column.name.clone() }) }
+    b.columns.push(column)
+    b.chunks.push(chunk)
+}
+
+/// The given rows, in the given order.
+pub fn Batch.take(b: Batch, rows: [u64]) -> Batch fails { Error } {
+    check_shape(b)?
+    for r in rows {
+        if r >= b.rows { fail .RowOutOfRange { index: r, count: b.rows } }
+    }
+    take_batch(b, rows)
+}
+
+/// Rows `start..end`, clamped to the batch.
+pub fn Batch.slice(b: Batch, start: u64, end: u64) -> Batch {
+    let hi = std.num.min(end, b.rows)
+    let lo = std.num.min(start, hi)
+    let rows: Vec<u64> = Vec.with_capacity(hi - lo)
+    for r in lo..hi { rows.push(r) }
+    take_batch(b, rows)
+}
+
+/// Only the given columns, in the given order.
+pub fn Batch.project(b: Batch, projection: [u64]) -> Batch fails { Error } {
+    check_shape(b)?
+    let out = Batch { rows: b.rows }
+    for i in projection {
+        check_column(i, b.chunks.len())?
+        out.columns.push(b.columns[i].clone())
+        out.chunks.push(b.chunks[i].clone())
+    }
+    out
+}
+
+/// Drops every row and keeps the columns.
+pub fn Batch.clear(mut b: Batch) {
+    for i in 0..b.chunks.len() {
+        let ty = b.chunks[i].ty
+        b.chunks[i] = empty_chunk(ty, 0)
+    }
+    b.rows = 0
+}
+
+priv fn take_batch(b: Batch, rows: [u64]) -> Batch {
+    let chunks: Vec<Chunk> = Vec.with_capacity(b.chunks.len())
+    for c in b.chunks { chunks.push(take_chunk(c, rows)) }
+    let columns = b.columns.clone()
+    if columns.len() != chunks.len() { columns = [aligned_column(b.columns, i, chunks[i].ty) for i in 0..chunks.len()] }
+    for i in 0..chunks.len() { columns[i].ty = chunks[i].ty }
+    Batch { columns, chunks, rows: rows.len() }
+}
+
+priv fn aligned_column(columns: [bloodsql.value.Column], i: u64, ty: bloodsql.value.SqlType) -> bloodsql.value.Column {
+    if i >= columns.len() { return bloodsql.value.Column { name: "column$i", ty } }
+    columns[i].clone()
+}
+
+/// `columns` is public, so callers can change it out from under the chunks.
+priv fn check_shape(b: Batch) fails { Error } {
+    if b.columns.len() != b.chunks.len() { fail .ColumnCount { expected: b.chunks.len(), got: b.columns.len() } }
+    for i in 0..b.chunks.len() {
+        if b.columns[i].ty != b.chunks[i].ty {
+            fail mismatch("column '${b.columns[i].name}' was changed to ${b.columns[i].ty} but holds ${b.chunks[i].ty}")
+        }
+    }
+}

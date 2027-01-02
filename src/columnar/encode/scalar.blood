@@ -1,0 +1,155 @@
+namespace bloodsql.columnar
+
+// Encodings of single types, columns, and values inside part metadata.
+
+/// `Kind.id`, then the width in bits for numbers or precision and scale for decimals.
+priv fn push_type(mut out: std.bytes.Bytes, ty: bloodsql.value.SqlType) {
+    out.push_byte(ty.kind().id())
+    match ty {
+        .Int(w) => out.push_byte(w.bits()),
+        .Float(w) => out.push_byte(w.bits()),
+        .Decimal(s) => {
+            out.push_byte(s.precision())
+            out.push_byte(s.scale())
+        }
+        _ => {}
+    }
+}
+
+priv fn read_type(mut r: std.bytes.Reader) -> bloodsql.value.SqlType fails { Error } {
+    let id = read_u8(mut r)?
+    let .Some(kind) = bloodsql.value.Kind.from_id(id) else { fail corrupt("unknown type id $id") }
+    match kind {
+        .Int => {
+            let bits = read_u8(mut r)?
+            let .Some(w) = bloodsql.value.IntWidth.from_bits(bits) else { fail corrupt("invalid integer width $bits") }
+            .Int(w)
+        }
+        .Float => {
+            let bits = read_u8(mut r)?
+            let .Some(w) = bloodsql.value.FloatWidth.from_bits(bits) else { fail corrupt("invalid float width $bits") }
+            .Float(w)
+        }
+        .Decimal => {
+            let p = read_u8(mut r)?.to_u64()
+            let s = read_u8(mut r)?.to_u64()
+            if p == 0 && s == 0 { return .Decimal(bloodsql.value.DecimalSpec.UNCONSTRAINED) }
+            .Decimal(bloodsql.value.DecimalSpec.new(p, s) catch { _ => fail corrupt("invalid decimal($p,$s)") })
+        }
+        _ => kind.widest(),
+    }
+}
+
+priv fn push_column(mut out: std.bytes.Bytes, c: bloodsql.value.Column) {
+    push_blob(mut out, c.name)
+    push_type(mut out, c.ty)
+    out.push_byte(if c.nullable { 1 } else { 0 })
+}
+
+priv fn read_column(mut r: std.bytes.Reader) -> bloodsql.value.Column fails { Error } {
+    let name = read_text(mut r)?
+    let ty = read_type(mut r)?
+    let nullable = read_bool(mut r)?
+    bloodsql.value.Column { name, ty, nullable }
+}
+
+/// A non-NULL value whose kind the reader already knows.
+priv fn push_scalar(mut out: std.bytes.Bytes, v: bloodsql.value.Value) {
+    match v {
+        .Null => {}
+        .Bool(x) => out.push_byte(if x { 1 } else { 0 }),
+        .Int(x) => push_varint(mut out, zigzag(x)),
+        .Float(x) => out.push_u64_le(x.to_bits()),
+        .Decimal(x) => {
+            push_mantissa(mut out, x)
+            out.push_byte(x.scale())
+        }
+        .Text(x) => push_blob(mut out, x),
+        .Bytes(x) => push_blob(mut out, x),
+        .Date(x) => push_varint(mut out, zigzag(x.days().to_i64())),
+        .Timestamp(x) => push_varint(mut out, zigzag(x.micros())),
+        .Instant(x) => push_varint(mut out, zigzag(x.micros())),
+        .Uuid(x) => push_uuid(mut out, x),
+        .Json(x) => push_blob(mut out, x.as_str()),
+    }
+}
+
+priv fn read_scalar(mut r: std.bytes.Reader, ty: bloodsql.value.SqlType) -> bloodsql.value.Value fails { Error } {
+    match ty {
+        .Bool => .Bool(read_bool(mut r)?),
+        .Int(w) => {
+            let x = unzigzag(read_varint(mut r)?)
+            .Int(bloodsql.value.check_int(x, w) catch { _ => fail corrupt("integer $x out of range for $ty") })
+        }
+        .Float(w) => {
+            let x = std.f64.from_bits(read_u64(mut r)?)
+            if w is .F32 && !std.f64.is_nan(x) && x.to_f32().to_f64() != x { fail corrupt("float out of range for $ty") }
+            .Float(x)
+        }
+        .Decimal(spec) => {
+            let (lo, hi, negative) = read_mantissa(mut r)?
+            let x = make_decimal(lo, hi, negative, read_u8(mut r)?)?
+            .Decimal(checked_stored_decimal(x, spec)?)
+        }
+        .Text => .Text(read_text(mut r)?),
+        .Bytes => .Bytes(read_blob(mut r)?.to_vec()),
+        .Date => .Date(stored_date(unzigzag(read_varint(mut r)?))?),
+        .Timestamp => .Timestamp(stored_timestamp(unzigzag(read_varint(mut r)?))?),
+        .Instant => .Instant(stored_timestamp(unzigzag(read_varint(mut r)?))?.to_instant()),
+        .Uuid => .Uuid(read_uuid(mut r)?),
+        .Json => .Json(bloodsql.value.Json.from_canonical(read_text(mut r)?)),
+    }
+}
+
+priv fn sum_type(ty: bloodsql.value.SqlType) -> Option<bloodsql.value.SqlType> {
+    match ty {
+        .Int(_) | .Decimal(_) => .Some(.Decimal(bloodsql.value.DecimalSpec.UNCONSTRAINED)),
+        .Float(_) => .Some(bloodsql.value.SqlType.FLOAT64),
+        _ => .None,
+    }
+}
+
+/// Appends a zone so manifests can keep it outside the part.
+pub fn Zone.encode_into(z: Zone, mut out: std.bytes.Bytes) {
+    push_type(mut out, z.ty)
+    push_varint(mut out, z.rows)
+    push_zone_body(mut out, z)
+}
+
+pub fn Zone.decode(mut r: std.bytes.Reader) -> Zone fails { Error } {
+    let ty = read_type(mut r)?
+    let rows = read_varint(mut r)?
+    read_zone_body(mut r, ty, rows)?
+}
+
+priv fn push_zone_body(mut out: std.bytes.Bytes, z: Zone) {
+    push_varint(mut out, z.null_count)
+    if z.null_count >= z.rows { return }
+    push_scalar(mut out, z.min)
+    push_scalar(mut out, z.max)
+    let has_sum = !z.sum.is_null()
+    out.push_byte((if has_sum { 1u8 } else { 0u8 }) | (if z.distinct_count.is_some() { 2u8 } else { 0u8 }))
+    if has_sum { push_scalar(mut out, z.sum) }
+    if z.distinct_count is .Some(d) { push_varint(mut out, d) }
+}
+
+priv fn read_zone_body(mut r: std.bytes.Reader, ty: bloodsql.value.SqlType, rows: u64) -> Zone fails { Error } {
+    let null_count = read_bounded(mut r, rows, "null count")?
+    let z = Zone { ty, rows, null_count }
+    if null_count == rows { return z }
+    z.min = read_scalar(mut r, ty)?
+    z.max = read_scalar(mut r, ty)?
+    if z.min > z.max { fail corrupt("zone minimum exceeds maximum") }
+    let flags = read_u8(mut r)?
+    if flags > 3 { fail corrupt("unknown zone flags $flags") }
+    if (flags & 1) != 0 {
+        let .Some(st) = sum_type(ty) else { fail corrupt("zone sum on a $ty column") }
+        z.sum = read_scalar(mut r, st)?
+    }
+    if (flags & 2) != 0 {
+        let d = read_bounded(mut r, rows - null_count, "distinct count")?
+        if d == 0 { fail corrupt("zero distinct values in a non-empty zone") }
+        z.distinct_count = .Some(d)
+    }
+    z
+}

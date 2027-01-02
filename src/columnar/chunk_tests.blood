@@ -1,0 +1,52 @@
+namespace bloodsql.columnar
+
+test "chunks check native data" {
+    let c = Chunk.from_data(.Int(.I8), .Int([5, 1000]), [false, true])?
+    assert c.value(0) == .Int(5) && c.value(1).is_null()
+    assert c.ty() == .Int(.I8) && c.nulls().count() == 1
+    assert (try Chunk.from_data(.Int(.I8), .Int([1000]))) is .Err(.Value(.Overflow { .. }))
+    assert (try Chunk.from_data(.Text, .Int([1]))) is .Err(.Value(.TypeMismatch { .. }))
+    assert (try Chunk.from_data(.Bool, .Bool([true]), [true, false])) is .Err(.SchemaMismatch { .. })
+    let f = Chunk.from_data(bloodsql.value.SqlType.FLOAT32, .Float([0.1]))?
+    assert f.value(0) == .Float(0.1f64.to_f32().to_f64())
+    let d = Chunk.from_data(dec_type(6, 2)?, .Decimal([decimal.Decimal.from_i64(3)]))?
+    assert d.value(0).to_text() == .Some("3.00")
+}
+
+test "null-filled chunks work for every kind" {
+    let b = every_kind(1)?
+    for c in b.columns {
+        let n = Chunk.null_filled(c.ty, 70)
+        assert n.len() == 70 && n.null_count() == 70 && n.value(69).is_null()
+    }
+}
+
+test "byte arrays and dictionaries" {
+    let a = ByteArray.with_capacity(2)
+    a.push([1, 2])
+    a.push([])
+    assert a.len() == 2 && a.at(0).to_vec() == [1u8, 2] && a.at(1).len() == 0
+    let b = read_all(write_part(one_col(.Text, ["x", "y", "NULL", "x", "y", "x"])?)?)?
+    assert b.chunk(0).data() is .DictText(_)
+    if b.chunk(0).data() is .DictText(d) {
+        assert d.entries().len() == 2 && d.ids().len() == 6 && d.at(1) == "y"
+    }
+    let before = b.to_rows()
+    b.extend(b.clone())?
+    b.push_row(row([txt("z")]))?
+    assert b.len() == 13 && b.row(8) == before[2] && b.value(12, 0) == txt("z")
+}
+
+test "null bitmaps round-trip" {
+    for n in [0u64, 1, 7, 8, 9, 63, 64, 65, 200] {
+        let m = Nulls {}
+        for i in 0..n { if i % 3 == 1 { mark_null(mut m, i) } }
+        let out = std.bytes.Bytes.new()
+        encode_nulls(m, n, mut out)
+        assert out.len() == bitmap_len(n)
+        let back = decode_nulls(out, n)?
+        assert back.count() == m.count()
+        for i in 0..n { assert back.is_null(i) == m.is_null(i) }
+    }
+    assert (try decode_nulls([0x80u8], 3)) is .Err(.Corrupt { .. })
+}
