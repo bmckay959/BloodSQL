@@ -950,7 +950,12 @@ def test_pipes_separate_intake_bucket_and_preshard(tmp: str):
         _, user_tbls, _, ut_err = pg_query(c1, "SHOW TABLES")
         assert ut_err is None and not any(r[0].startswith("sys_") for r in user_tbls), user_tbls
         _, sys_tbls, _, st_err = pg_query(c1, "SHOW SYSTEM TABLES")
-        assert st_err is None and {r[0] for r in sys_tbls} == {"sys_node_metrics", "sys_table_metrics", "sys_query_metrics"}, (sys_tbls, st_err)
+        assert st_err is None and {r[0] for r in sys_tbls} == {"sys_node_metrics", "sys_table_metrics", "sys_query_metrics", "sys_config_events"}, (sys_tbls, st_err)
+        # Verify sys_config_events automatically logged our SET bg_max_cpus & ALTER TABLE opt_ev config changes!
+        _, ce_rows, _, ce_err = pg_query(c1, "SELECT scope, event_kind, summary FROM sys_config_events ORDER BY ts ASC")
+        assert ce_err is None and len(ce_rows) >= 3, (ce_rows, ce_err)
+        assert any(r[0] == "cluster" and "bg_max_cpus" in r[2] for r in ce_rows), ce_rows
+        assert any(r[0] == "opt_ev" and r[1] == "CONFIG" for r in ce_rows), ce_rows
         # Wait up to 3s for both Primaries' initial boot sample to land in `sys_node_metrics`
         sys_nodes_seen = set()
         for _ in range(15):

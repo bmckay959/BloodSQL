@@ -10,7 +10,10 @@ namespace bloodsql
 
 pub fn is_system_table_name(name: str) -> bool {
     let low = std.text.ascii_lower_str(name.trim())
-    low == "sys_node_metrics" || low == "sys_table_metrics" || low == "sys_query_metrics"
+    low == "sys_node_metrics"
+        || low == "sys_table_metrics"
+        || low == "sys_query_metrics"
+        || low == "sys_config_events"
 }
 
 pub fn default_sys_node_metrics_config() -> ColumnarConfig {
@@ -189,8 +192,55 @@ pub fn builtin_sys_query_metrics_schema() -> TableSchema {
     }
 }
 
+pub fn default_sys_config_events_config() -> ColumnarConfig {
+    let cfg = ColumnarConfig.default()
+    cfg.part_rows = 1024
+    cfg.sort_by = "ts_day, scope, ts"
+    cfg.consistency = ColumnConsistency.Strong
+    cfg.ingest_wal = IngestWalMode.Off
+    cfg.ttl_col = "ts"
+    cfg.ttl_seconds = 604800 // 7 days default retention
+    cfg.max_unoptimized_segments = 0
+    cfg.auto_optimize = true
+    cfg.cache_columns = true
+    cfg
+}
+
+pub fn builtin_sys_config_events_schema() -> TableSchema {
+    TableSchema {
+        name: "sys_config_events",
+        columns: [
+            "ts_day",
+            "scope",
+            "node",
+            "ts",
+            "event_kind",
+            "summary",
+        ],
+        col_types: [
+            ColType.Int64,
+            ColType.Text,
+            ColType.Text,
+            ColType.Int64,
+            ColType.Text,
+            ColType.Text,
+        ],
+        pk_idx: 3,
+        shard_idx: 1,
+        shard_hashed: false,
+        engine: TableEngine.Columnar,
+        col_config: default_sys_config_events_config(),
+        indexes: [],
+    }
+}
+
 pub fn builtin_sys_schemas() -> Vec<TableSchema> {
-    [builtin_sys_node_metrics_schema(), builtin_sys_table_metrics_schema(), builtin_sys_query_metrics_schema()]
+    [
+        builtin_sys_node_metrics_schema(),
+        builtin_sys_table_metrics_schema(),
+        builtin_sys_query_metrics_schema(),
+        builtin_sys_config_events_schema(),
+    ]
 }
 
 pub fn find_builtin_sys_schema(name: str) -> Option<TableSchema> {
@@ -204,6 +254,9 @@ pub fn find_builtin_sys_schema(name: str) -> Option<TableSchema> {
     if low == "sys_query_metrics" {
         return .Some(builtin_sys_query_metrics_schema())
     }
+    if low == "sys_config_events" {
+        return .Some(builtin_sys_config_events_schema())
+    }
     .None
 }
 
@@ -211,11 +264,12 @@ priv fn sys_ttl_cfg_path(data_dir: str) -> str {
     std.path.join(data_dir, "sys_metrics_ttl.cfg")
 }
 
-/// Loads persisted custom TTL durations (in seconds) for `sys_node_metrics`, `sys_table_metrics`, and `sys_query_metrics`.
-pub fn load_sys_metrics_ttl_cfg(data_dir: str) -> (u64, u64, u64) needs { std.sys.Fs } {
+/// Loads persisted custom TTL durations (in seconds) for all built-in system telemetry tables.
+pub fn load_sys_metrics_ttl_cfg(data_dir: str) -> (u64, u64, u64, u64) needs { std.sys.Fs } {
     let node_ttl: u64 = 604800
     let tbl_ttl: u64 = 604800
     let qry_ttl: u64 = 604800
+    let cfg_ttl: u64 = 604800
     let path = sys_ttl_cfg_path(data_dir)
     if (try std.sys.Fs.exists(path)) is .Ok(true) {
         if (try std.sys.Fs.read(path)) is .Ok(raw) {
@@ -232,16 +286,19 @@ pub fn load_sys_metrics_ttl_cfg(data_dir: str) -> (u64, u64, u64) needs { std.sy
                 } else if ln.starts_with("sys_query_metrics=") {
                     let p: Option<u64> = try std.num.parse_u64(ln[18..ln.len()].trim())
                     if p is .Some(v) { qry_ttl = v }
+                } else if ln.starts_with("sys_config_events=") {
+                    let p: Option<u64> = try std.num.parse_u64(ln[18..ln.len()].trim())
+                    if p is .Some(v) { cfg_ttl = v }
                 }
             }
         }
     }
-    (node_ttl, tbl_ttl, qry_ttl)
+    (node_ttl, tbl_ttl, qry_ttl, cfg_ttl)
 }
 
 /// Persists custom TTL durations (in seconds) for all built-in system telemetry tables.
-pub fn save_sys_metrics_ttl_cfg(data_dir: str, node_ttl_s: u64, table_ttl_s: u64, query_ttl_s: u64) needs { std.sys.Fs } {
-    let body = "sys_node_metrics=$node_ttl_s\nsys_table_metrics=$table_ttl_s\nsys_query_metrics=$query_ttl_s\n"
+pub fn save_sys_metrics_ttl_cfg(data_dir: str, node_ttl_s: u64, table_ttl_s: u64, query_ttl_s: u64, cfg_ttl_s: u64) needs { std.sys.Fs } {
+    let body = "sys_node_metrics=$node_ttl_s\nsys_table_metrics=$table_ttl_s\nsys_query_metrics=$query_ttl_s\nsys_config_events=$cfg_ttl_s\n"
     let wr = try std.sys.Fs.write_atomic(sys_ttl_cfg_path(data_dir), std.bytes.of_str(body).view_of())
     if wr is .Err(e) { let _ = e }
 }
@@ -260,12 +317,12 @@ pub fn open_builtin_sys_tables_into(
     fails { DbError }
 {
     let scope = if role is .ReadOnly { "" } else { "n${node_id.raw}" }
-    let (node_ttl_s, tbl_ttl_s, qry_ttl_s) = load_sys_metrics_ttl_cfg(data_dir)
+    let (node_ttl_s, tbl_ttl_s, qry_ttl_s, cfg_ttl_s) = load_sys_metrics_ttl_cfg(data_dir)
     let sys_list = builtin_sys_schemas()
     for i in 0..sys_list.len() {
         let sc = sys_list[i]
         let cfg = sc.col_config.clone()
-        cfg.ttl_seconds = if i == 0 { node_ttl_s } else if i == 1 { tbl_ttl_s } else { qry_ttl_s }
+        cfg.ttl_seconds = if i == 0 { node_ttl_s } else if i == 1 { tbl_ttl_s } else if i == 2 { qry_ttl_s } else { cfg_ttl_s }
         let cdir = std.path.join(data_dir, "col_${sc.name}")
         let tbl = ColumnTable.open_scoped(sc.name, cdir, sc.columns, sc.col_types, sc.shard_idx, cfg, scope)?
         tbl.buf_sync_mode = 0
@@ -275,6 +332,35 @@ pub fn open_builtin_sys_tables_into(
         else if slot == 2 { cv2.push(move tbl) }
         else { cv3.push(move tbl) }
     }
+}
+
+/// Records one config or maintenance event marker into `sys_config_events` (0 fsyncs)
+/// so Admin sparklines can overlay exact config-change markers on top of CPU, memory, and segment charts!
+pub fn record_config_event(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    node_id: NodeId,
+    scope: str,
+    event_kind: str,
+    summary: str,
+    now_s: i64
+)
+    needs { std.sys.Fs, ObjectStore }
+{
+    let ts_day = now_s / 86400
+    let clean_sum = summary.trim().replace("\n", " ")
+    let vals: Vec<str> = [
+        "$ts_day",
+        scope.trim().clone(),
+        "node${node_id.raw}",
+        "$now_s",
+        event_kind.trim().clone(),
+        clean_sum,
+    ]
+    let r = try col_stripes_insert_row(c0, c1, c2, c3, "sys_config_events", vals)
+    if r is .Err(e) { let _ = e }
 }
 
 /// Canonical comma-separated filter column signature (e.g. `"tenant,ts"` or `"*"` when unfiltered).

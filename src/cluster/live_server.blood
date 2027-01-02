@@ -499,7 +499,7 @@ priv fn exec_set_max_disk_pct(
     sql_clean: str,
     local_only: bool
 ) -> str
-    needs { std.sys.Fs, std.sys.Net, std.sys.Process, ObjectStore, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, ObjectStore, PeerAuth }
     fails { DbError }
 {
     let eq_pos = sql_clean.find("=") catch { _ => fail .MalformedSql { msg: "usage: SET max_local_disk_pct = <0..100>" } }
@@ -515,6 +515,7 @@ priv fn exec_set_max_disk_pct(
         meta_lock.with { mut m => m.metrics.auto_unpinned_parts += unp }
     }
     if !local_only {
+        record_config_event(c0, c1, c2, c3, self_id, "cluster", "CONFIG", "SET max_local_disk_pct = $pct%", std.time.wall_ns() / 1000000000)
         for ni in 0..cat.nodes.len() {
             let n = cat.nodes[ni]
             if n.id == self_id { continue }
@@ -535,10 +536,14 @@ priv fn exec_set_max_disk_pct(
 /// Updates cluster-wide background maintenance CPU caps (`bg_max_cpus`, `bg_burst_cpus`, or `bg_cpu_idle_max_pct`).
 priv fn exec_set_bg_config(
     meta_lock: std.sync.Mutex<LiveMeta>,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
     sql_clean: str,
     local_only: bool
 ) -> str
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, ObjectStore, PeerAuth }
     fails { DbError }
 {
     let low = std.text.ascii_lower_str(sql_clean.trim())
@@ -572,6 +577,7 @@ priv fn exec_set_bg_config(
     }
     let key_s = if is_cpus { "bg_max_cpus" } else if is_burst { "bg_burst_cpus" } else { "bg_cpu_idle_max_pct" }
     if !local_only {
+        record_config_event(c0, c1, c2, c3, self_id, "cluster", "CONFIG", "SET $key_s = $n", std.time.wall_ns() / 1000000000)
         for ni in 0..cat.nodes.len() {
             let nd = cat.nodes[ni]
             if nd.id == self_id { continue }
@@ -1107,7 +1113,8 @@ priv fn handle_live_peer_req(
                 let snc = col_stripes_get_config(c0, c1, c2, c3, "sys_node_metrics") ?? default_sys_node_metrics_config()
                 let stc = col_stripes_get_config(c0, c1, c2, c3, "sys_table_metrics") ?? default_sys_table_metrics_config()
                 let sqc = col_stripes_get_config(c0, c1, c2, c3, "sys_query_metrics") ?? default_sys_query_metrics_config()
-                let rows = meta_lock.with { m => config_status_rows(m, ft, ObjectStore.is_configured(), snc, stc, sqc) }
+                let sce = col_stripes_get_config(c0, c1, c2, c3, "sys_config_events") ?? default_sys_config_events_config()
+                let rows = meta_lock.with { m => config_status_rows(m, ft, ObjectStore.is_configured(), snc, stc, sqc, sce) }
                 return (encode_sql_reply(RemoteSqlReply {
                     ok: true,
                     message: "SELECT ${rows.len()}",
@@ -1196,7 +1203,7 @@ priv fn handle_live_peer_req(
             || starts_with_ci(sql_clean, "set bg_burst_cpus")
             || starts_with_ci(sql_clean, "set bg_cpu_idle_max_pct")
         {
-            let sres = try exec_set_bg_config(meta_lock, sql_clean, local_only)
+            let sres = try exec_set_bg_config(meta_lock, c0, c1, c2, c3, sql_clean, local_only)
             let rep = match sres {
                 .Ok(msg) => RemoteSqlReply { ok: true, message: msg, columns: [], rows: [] }
                 .Err(e) => RemoteSqlReply { ok: false, message: std.text.show(e), columns: [], rows: [] }
@@ -1480,7 +1487,7 @@ priv fn live_pg_conn(
                 || lower.starts_with("set bg_burst_cpus")
                 || lower.starts_with("set bg_cpu_idle_max_pct")
             {
-                let sres = try exec_set_bg_config(meta_lock, sql_clean, false)
+                let sres = try exec_set_bg_config(meta_lock, c0, c1, c2, c3, sql_clean, false)
                 match sres {
                     .Ok(msg) => send_frame_and_ready(fd, pg_command_complete(msg).view_of())?
                     .Err(e) => send_frame_and_ready(fd, pg_error_response(std.text.show(e)).view_of())?
@@ -1520,7 +1527,8 @@ priv fn live_pg_conn(
                 let snc = col_stripes_get_config(c0, c1, c2, c3, "sys_node_metrics") ?? default_sys_node_metrics_config()
                 let stc = col_stripes_get_config(c0, c1, c2, c3, "sys_table_metrics") ?? default_sys_table_metrics_config()
                 let sqc = col_stripes_get_config(c0, c1, c2, c3, "sys_query_metrics") ?? default_sys_query_metrics_config()
-                let rows = meta_lock.with { m => config_status_rows(m, ft, ObjectStore.is_configured(), snc, stc, sqc) }
+                let sce = col_stripes_get_config(c0, c1, c2, c3, "sys_config_events") ?? default_sys_config_events_config()
+                let rows = meta_lock.with { m => config_status_rows(m, ft, ObjectStore.is_configured(), snc, stc, sqc, sce) }
                 send_rows_and_ready(fd, ["scope", "key", "value"], rows)?
                 continue
             } else if lower_show == "show advisor dismissed" {

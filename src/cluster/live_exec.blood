@@ -662,16 +662,18 @@ pub fn exec_sql_live(
                 let next_cfg = apply_columnar_options(cur_cfg, opts)?
                 col_stripes_set_config(c0, c1, c2, c3, sys_sc.name, next_cfg)?
                 let (self_id, data_dir, cat) = meta_lock.with { m => (m.node_id, m.data_dir.clone(), m.catalog.clone()) }
-                let (mut_nttl, mut_tttl, mut_qttl) = load_sys_metrics_ttl_cfg(data_dir)
+                let (mut_nttl, mut_tttl, mut_qttl, mut_cttl) = load_sys_metrics_ttl_cfg(data_dir)
                 let sl = std.text.ascii_lower_str(sys_sc.name)
                 if sl == "sys_node_metrics" {
                     mut_nttl = next_cfg.ttl_seconds
                 } else if sl == "sys_table_metrics" {
                     mut_tttl = next_cfg.ttl_seconds
-                } else {
+                } else if sl == "sys_query_metrics" {
                     mut_qttl = next_cfg.ttl_seconds
+                } else {
+                    mut_cttl = next_cfg.ttl_seconds
                 }
-                save_sys_metrics_ttl_cfg(data_dir, mut_nttl, mut_tttl, mut_qttl)
+                save_sys_metrics_ttl_cfg(data_dir, mut_nttl, mut_tttl, mut_qttl, mut_cttl)
                 if !local_only {
                     for ni in 0..cat.nodes.len() {
                         let nd = cat.nodes[ni]
@@ -681,6 +683,10 @@ pub fn exec_sql_live(
                             let pr = try peer_exec_sql(paddr, "LOCAL $sql_clean")
                             if pr is .Err(e) { let _ = e }
                         }
+                    }
+                    if sl == "sys_node_metrics" {
+                        let d = next_cfg.ttl_seconds / 86400
+                        record_config_event(c0, c1, c2, c3, self_id, "cluster", "CONFIG", "SET sys_metrics_ttl_days = ${d}d", std.time.wall_ns() / 1000000000)
                     }
                 }
                 return QueryResult.Altered { table: sys_sc.name, summary: next_cfg.summary() }
@@ -732,6 +738,16 @@ pub fn exec_sql_live(
             save_schemas_file(updated_meta.data_dir, updated_meta.schemas)?
             if !local_only && !(updated_meta.role is .ReadOnly) {
                 raft_replicate_meta(meta_lock, NodeId { raw: 0 })
+                let kv_parts: Vec<str> = []
+                for oi in 0..opts.len() {
+                    let opt = opts[oi]
+                    kv_parts.push("${opt.col}=${opt.val}")
+                }
+                record_config_event(
+                    c0, c1, c2, c3, updated_meta.node_id, tname, "CONFIG",
+                    "ALTER $tname: ${std.text.join(kv_parts, ", ")}",
+                    std.time.wall_ns() / 1000000000,
+                )
             }
             QueryResult.Altered { table: tname, summary: next_cfg.summary() }
         }
@@ -1094,11 +1110,15 @@ pub fn exec_sql_live(
                     }
                 }
             }
-            if !(self_role is .ReadOnly) || local_only {
+            let cres = if !(self_role is .ReadOnly) || local_only {
                 col_stripes_compact(c0, c1, c2, c3, table)?
             } else {
-                QueryResult.Compacted { table: table, live_rows: 0, parts: 0, disk_bytes: 0 }
+                QueryResult.Compacted { table: table.clone(), live_rows: 0, parts: 0, disk_bytes: 0 }
             }
+            if !local_only && !(self_role is .ReadOnly) {
+                record_config_event(c0, c1, c2, c3, self_id, table, "MAINT", "COMPACT TABLE $table", std.time.wall_ns() / 1000000000)
+            }
+            cres
         }
         .OptimizeTable { table, fast, workers } => {
             let (self_id, self_role, cat, bg_cpus) = meta_lock.with { m => (m.node_id, m.role, m.catalog.clone(), m.bg_max_cpus) }
@@ -1137,6 +1157,10 @@ pub fn exec_sql_live(
                     }
                 }
             }
+            if !local_only && !(self_role is .ReadOnly) {
+                let ftag = if fast { " FAST" } else { "" }
+                record_config_event(c0, c1, c2, c3, self_id, table, "OPTIMIZE", "OPTIMIZE $table$ftag (in=$tot_in -> out=$tot_out)", std.time.wall_ns() / 1000000000)
+            }
             QueryResult.Optimized {
                 table: table,
                 groups_merged: tot_groups,
@@ -1167,6 +1191,9 @@ pub fn exec_sql_live(
                     }
                 }
             }
+            if !local_only && !(self_role is .ReadOnly) {
+                record_config_event(c0, c1, c2, c3, self_id, table, "MAINT", "DEDUPLICATE $table (deleted=$total_deleted)", std.time.wall_ns() / 1000000000)
+            }
             QueryResult.Deduplicated { table: table, parts_cleaned: total_parts, rows_deleted: total_deleted }
         }
         .PurgeSoftDeletes { table, filters } => {
@@ -1187,6 +1214,9 @@ pub fn exec_sql_live(
                     }
                 }
             }
+            if !local_only && !(self_role is .ReadOnly) {
+                record_config_event(c0, c1, c2, c3, self_id, table, "MAINT", "PURGE SOFT DELETES $table (purged=$total_purged)", std.time.wall_ns() / 1000000000)
+            }
             QueryResult.PurgedSoftDeletes { table: table, rows_purged: total_purged }
         }
         .WarmTable { table, filters, pin } => {
@@ -1203,6 +1233,10 @@ pub fn exec_sql_live(
                     }
                 }
             }
+            if !local_only && !(self_role is .ReadOnly) {
+                let ptag = if pin { " PIN" } else { "" }
+                record_config_event(c0, c1, c2, c3, self_id, table, "TIER", "WARM TABLE $table$ptag", std.time.wall_ns() / 1000000000)
+            }
             QueryResult.Warmed { table: table, warmed_parts: warmed, pinned_parts: pinned }
         }
         .UnpinTable { table, filters } => {
@@ -1218,6 +1252,9 @@ pub fn exec_sql_live(
                         if !rep.ok { fail .MalformedSql { msg: rep.message } }
                     }
                 }
+            }
+            if !local_only && !(self_role is .ReadOnly) {
+                record_config_event(c0, c1, c2, c3, self_id, table, "TIER", "UNPIN TABLE $table", std.time.wall_ns() / 1000000000)
             }
             QueryResult.Unpinned { table: table, unpinned_parts: unpinned }
         }
