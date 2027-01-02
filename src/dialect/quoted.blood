@@ -1,0 +1,132 @@
+namespace bloodsql.dialect
+
+// Decoding of SQL string constants.
+
+priv fn bad_encoding() -> Error {
+    .InvalidEncoding { message: "invalid byte sequence for encoding \"UTF8\"" }
+}
+
+/// Turns decoded bytes into text, refusing invalid UTF-8 and NUL.
+priv fn text_from_bytes(move b: std.bytes.Bytes) -> str fails { Error } {
+    if std.bytes.find_byte_opt(b.view_of(), 0).is_some() { fail bad_encoding() }
+    b.into_str() catch { std.Malformed { .. } => fail bad_encoding() }
+}
+
+priv fn text_from_slice(b: [u8]) -> str fails { Error } {
+    if std.bytes.find_byte_opt(b, 0).is_some() { fail bad_encoding() }
+    std.bytes.to_str(b) catch { std.Malformed { .. } => fail bad_encoding() }
+}
+
+/// The body of a `'...'` constant without its quotes.
+priv fn unquote_plain(body: str) -> str { undouble(body, '\'') }
+
+/// Copies `body`, collapsing each doubled `q`.
+priv fn undouble(body: str, q: u8) -> str {
+    let out = std.text.with_capacity(body.len())
+    let i: u64 = 0
+    while i < body.len() {
+        let stop = std.text.find_byte_in(body, i, body.len(), q)
+        if stop == body.len() {
+            out.push(body[i..])
+            break
+        }
+        out.push(body[i..stop + 1])
+        i = stop + 2
+    }
+    out
+}
+
+/// The value of one to `limit` digits in `radix` at `*at`, advancing `at`.
+priv fn read_radix(s: [u8], mut at: u64, radix: u64, limit: u64) -> u64 {
+    let v: u64 = 0
+    let n: u64 = 0
+    while n < limit && at < s.len() {
+        let .Some(d) = std.enc.hex_nibble(s[at]) else { break }
+        if d.to_u64() >= radix { break }
+        v = v * radix + d.to_u64()
+        at += 1
+        n += 1
+    }
+    v
+}
+
+/// The byte a one-letter backslash escape stands for. Other bytes stand for themselves.
+priv fn simple_escape(b: u8) -> u8 {
+    match b {
+        'b' => 8,
+        'f' => 12,
+        'n' => 10,
+        'r' => 13,
+        't' => 9,
+        _ => b,
+    }
+}
+
+/// Decodes the backslash escape at `at` (the byte after `\`) shared by `E'...'` and `COPY`.
+priv fn push_escape(s: [u8], mut at: u64, mut out: std.bytes.Bytes) {
+    let b = s[at]
+    if b >= '0' && b <= '7' {
+        out.push_byte(read_radix(s, mut at, 8, 3).to_u8())
+        return
+    }
+    at += 1
+    if b == 'x' {
+        let start = at
+        let v = read_radix(s, mut at, 16, 2)
+        if at > start {
+            out.push_byte(v.to_u8())
+            return
+        }
+    }
+    out.push_byte(simple_escape(b))
+}
+
+/// The body of an `E'...'` constant without its quotes.
+priv fn unquote_escaped(body: str) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    let i: u64 = 0
+    while i < body.len() {
+        let b = body.byte(i)
+        if b == '\'' {
+            out.push_byte(b)
+            i += 2
+        } else if b != '\\' || i + 1 >= body.len() {
+            out.push_byte(b)
+            i += 1
+        } else {
+            i += 1
+            let e = body.byte(i)
+            if e == 'u' || e == 'U' {
+                let cp = read_unicode_escape(body, mut i)?
+                if cp >= 0xD800 && cp <= 0xDBFF {
+                    if byte_at(body, i) != '\\' { fail bad_surrogate() }
+                    i += 1
+                    let low = read_unicode_escape(body, mut i)?
+                    if low < 0xDC00 || low > 0xDFFF { fail bad_surrogate() }
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00)
+                } else if cp >= 0xDC00 && cp <= 0xDFFF {
+                    fail bad_surrogate()
+                }
+                let _ = out.push_scalar(cp.to_u32())
+            } else {
+                push_escape(body, mut i, mut out)
+            }
+        }
+    }
+    text_from_bytes(move out)?
+}
+
+priv fn bad_surrogate() -> Error { syntax("invalid Unicode surrogate pair") }
+
+priv fn read_unicode_escape(s: str, mut at: u64) -> u64 fails { Error } {
+    let width: u64 = match byte_at(s, at) {
+        'u' => 4,
+        'U' => 8,
+        _ => fail bad_surrogate(),
+    }
+    at += 1
+    let start = at
+    let cp = read_radix(s, mut at, 16, width)
+    if at - start != width || cp == 0 || cp > 0x10FFFF { fail syntax("invalid Unicode escape value") }
+    cp
+}

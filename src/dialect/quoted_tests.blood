@@ -1,0 +1,17 @@
+namespace bloodsql.dialect
+
+test "escape strings decode" {
+    assert parse_literal(r"E'a\tb\n\\\'\q'")? == .Quoted("a\tb\n\\'q")
+    assert parse_literal(r"e'\x41\x4a\101\60''\xZ'")? == .Quoted("AJA0'xZ")
+    assert parse_literal(r"E'\u00e9\U0001F600\uD83D\uDE00\xc3\xa9é'")? == .Quoted("é😀😀éé")
+    assert parse_literal(r"E'\b\f\r'")? == .Quoted("\u{8}\u{c}\r")
+}
+
+test "bad escape strings fail" {
+    for raw in [r"E'\0'", r"E'\x00'", r"E'\xff'", r"E'\400'"] {
+        assert state(try parse_literal(raw)) == "22021"
+    }
+    for raw in [r"E'\u12'", r"E'\U00110000'", r"E'\uD83D'", r"E'\uD83Dx'", r"E'\uD83D\n'", r"E'\uD83D\u0041'", r"E'\uDE00'", r"E'abc\", "E'abc"] {
+        assert state(try parse_literal(raw)) == "42601"
+    }
+}

@@ -1,0 +1,21 @@
+namespace bloodsql.dialect
+
+/// Accepts 32 hex digits with an optional hyphen after any group of four, optionally in braces.
+priv fn parse_uuid_text(text: str) -> std.Uuid fails { Error } {
+    let s = trim_space(text)
+    let braced = s.len() >= 2 && s.byte(0) == '{' && s.byte(s.len() - 1) == '}'
+    let body: view str = if braced { s[1..s.len() - 1] } else { s }
+    let hi: u64 = 0
+    let lo: u64 = 0
+    let i: u64 = 0
+    for n in 0..16u64 {
+        let .Some(a) = std.enc.hex_nibble(byte_at(body, i)) else { fail invalid_input(.Uuid, text) }
+        let .Some(b) = std.enc.hex_nibble(byte_at(body, i + 1)) else { fail invalid_input(.Uuid, text) }
+        let byte = ((a << 4) | b).to_u64()
+        if n < 8 { hi = (hi << 8) | byte } else { lo = (lo << 8) | byte }
+        i += 2
+        if n % 2 == 1 && n < 15 && byte_at(body, i) == '-' { i += 1 }
+    }
+    if i != body.len() { fail invalid_input(.Uuid, text) }
+    std.Uuid { hi, lo }
+}

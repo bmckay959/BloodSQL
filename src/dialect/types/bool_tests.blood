@@ -1,0 +1,7 @@
+namespace bloodsql.dialect
+
+test "booleans accept unique prefixes" {
+    for w in ["t", "tr", "TRU", "true", " y ", "ye", "Yes", "on", "ON", "1"] { assert input(w, "bool")? == .Bool(true) }
+    for w in ["f", "fa", "fals", "FALSE", "n", "no", "of", "off", "0"] { assert input(w, "bool")? == .Bool(false) }
+    for w in ["", "o", "maybe", "truex", "10", "2", "onn", "é"] { assert input_state(w, "bool") == "22P02" }
+}

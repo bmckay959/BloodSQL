@@ -1,0 +1,13 @@
+namespace bloodsql.dialect
+
+test "startup parameters describe the formats" {
+    let params = D.startup_params("16.0 (test)")
+    assert params[0] == StartupParam { name: "server_version", setting: "16.0 (test)" }
+    assert D.startup_param("datestyle") == .Some("ISO, MDY")
+    assert D.startup_param("TimeZone") == .Some("UTC")
+    assert D.startup_param("integer_datetimes") == .Some("on")
+    assert D.startup_param("client_encoding") == .Some("UTF8")
+    assert D.startup_param("standard_conforming_strings") == .Some("on")
+    assert D.startup_param("server_version") == .Some(DEFAULT_SERVER_VERSION)
+    assert D.startup_param("nope").is_none()
+}

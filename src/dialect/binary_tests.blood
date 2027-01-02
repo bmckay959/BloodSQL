@@ -1,0 +1,79 @@
+namespace bloodsql.dialect
+
+priv fn bin(v: bloodsql.value.Value, t: bloodsql.value.SqlType) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    encode_binary_into(v, t, mut out)?
+    std.enc.hex_str(out)
+}
+
+priv fn unbin(hex: str, t: bloodsql.value.SqlType) -> bloodsql.value.Value fails { Error } {
+    let raw = std.enc.hex_decode_vec(hex) ?? []
+    decode_binary(raw, t)?
+}
+
+test "binary encoding matches postgres" {
+    let cases = [
+        ("boolean", "true", "01"),
+        ("boolean", "false", "00"),
+        ("smallint", "-2", "fffe"),
+        ("integer", "-100000", "fffe7960"),
+        ("bigint", "-9223372036854775808", "8000000000000000"),
+        ("real", "1.5", "3fc00000"),
+        ("double precision", "-0.1", "bfb999999999999a"),
+        ("double precision", "NaN", "7ff8000000000000"),
+        ("text", "héllo", "68c3a96c6c6f"),
+        ("bytea", "\\x00ff", "00ff"),
+        ("date", "1970-01-01", "ffffd533"),
+        ("date", "0001-01-01", "fff4dbf9"),
+        ("date", "9999-12-31", "002c95d3"),
+        ("timestamp", "1970-01-01", "fffca2fec4c82000"),
+        ("timestamp", "2024-02-29 12:34:56.789", "0002b58341728608"),
+        ("timestamptz", "2000-01-01 01:00:01+01", "00000000000f4240"),
+        ("uuid", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "a0eebc999c0b4ef8bb6d6bb9bd380a11"),
+        ("jsonb", "[1,2]", "015b312c325d"),
+    ]
+    for (name, w, hex) in cases {
+        let t = ty(name)?
+        let v = D.parse_input(w, t)?
+        assert bin(v, t)? == hex
+        assert unbin(hex, t)? == v
+    }
+}
+
+test "binary encoding converts and checks values" {
+    assert bin(.Int(258), .Int(.I16))? == "0102"
+    assert bin(.Int(1), .Float(.F64))? == "3ff0000000000000"
+    assert bin(.Text("x"), .Text)? == "78"
+    assert state(try bin(.Int(70000), .Int(.I16))) == "22003"
+    assert state(try bin(.Bool(true), .Int(.I32))) == "42804"
+    assert state(try bin(.Null, .Text)) == "22P03"
+    let edge: Vec<bloodsql.value.Value> = [
+        .Date(bloodsql.value.Date.MIN), .Date(bloodsql.value.Date.MAX),
+        .Timestamp(bloodsql.value.Timestamp.MIN), .Timestamp(bloodsql.value.Timestamp.MAX),
+        .Instant(bloodsql.value.Instant.MIN), .Instant(bloodsql.value.Instant.MAX),
+        .Bytes([]), .Text(""),
+    ]
+    for v in edge {
+        let t = v.inferred_type() ?? .Text
+        assert unbin(bin(v, t)?, t)? == v
+    }
+}
+
+test "malformed binary input fails" {
+    let cases = [
+        ("bool", "", "22P03"), ("int", "0001", "22P03"), ("bigint", "000000000000000000", "22P03"),
+        ("uuid", "00", "22P03"), ("text", "ff", "22021"), ("text", "610062", "22021"),
+        ("date", "7fffffff", "22008"), ("date", "80000000", "22008"),
+        ("timestamp", "7fffffffffffffff", "22008"), ("timestamptz", "8000000000000000", "22008"),
+        ("jsonb", "", "22P03"), ("jsonb", "027b7d", "22P03"), ("jsonb", "017b", "22P02"),
+    ]
+    for (name, hex, want) in cases { assert state(try unbin(hex, ty(name)?)) == want }
+    assert state(try unbin("0100", .Int(.I8))) == "22003"
+}
+
+test "binary parameters follow the declared oid" {
+    assert decode_binary_oid(b"{}", OID_JSON)? == input("{}", "json")?
+    assert decode_binary_oid(b"\x01{}", OID_JSONB)? == input("{}", "json")?
+    assert decode_binary_oid(b"\x00\x00\x00\x07", OID_INT4)? == .Int(7)
+    assert state(try decode_binary_oid(b"", 99999)) == "0A000"
+}

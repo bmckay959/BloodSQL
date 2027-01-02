@@ -1,0 +1,22 @@
+namespace bloodsql.dialect
+
+test "oids, sizes, and modifiers" {
+    let cases: Vec<(bloodsql.value.SqlType, u32, i16)> = [
+        (.Bool, 16, 1), (.Int(.I16), 21, 2), (.Int(.I32), 23, 4), (.Int(.I64), 20, 8),
+        (.Float(.F32), 700, 4), (.Float(.F64), 701, 8), (any_numeric(), 1700, -1), (.Text, 25, -1),
+        (.Bytes, 17, -1), (.Date, 1082, 4), (.Timestamp, 1114, 8), (.Instant, 1184, 8),
+        (.Uuid, 2950, 16), (.Json, 3802, -1),
+    ]
+    for (t, id, size) in cases {
+        assert oid(t) == id
+        assert type_from_oid(id) == .Some(t)
+        assert type_size(t) == size
+        assert type_modifier(t) == -1
+    }
+    assert type_from_oid(OID_VARCHAR) == .Some(.Text)
+    assert type_from_oid(OID_BPCHAR) == .Some(.Text)
+    assert type_from_oid(OID_JSON) == .Some(.Json)
+    assert type_from_oid(OID_UNSPECIFIED).is_none()
+    assert type_from_oid(OID_UNKNOWN).is_none()
+    assert type_modifier(numeric(10, 2)?) == 655366
+}

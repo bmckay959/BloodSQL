@@ -1,0 +1,54 @@
+namespace bloodsql.dialect
+
+priv fn numeric(p: u64, s: u64) -> bloodsql.value.SqlType fails { Error } {
+    .Decimal(lift(try bloodsql.value.DecimalSpec.new(p, s))?)
+}
+
+test "type names map to logical types" {
+    let cases: Vec<(str, bloodsql.value.SqlType)> = [
+        ("bool", .Bool), ("BOOLEAN", .Bool),
+        ("smallint", .Int(.I16)), ("int2", .Int(.I16)), ("SMALLSERIAL", .Int(.I16)), ("serial2", .Int(.I16)),
+        ("int", .Int(.I32)), ("Integer", .Int(.I32)), ("int4", .Int(.I32)), ("SERIAL", .Int(.I32)), ("serial4", .Int(.I32)),
+        ("bigint", .Int(.I64)), ("int8", .Int(.I64)), ("int64", .Int(.I64)), ("BIGSERIAL", .Int(.I64)), ("serial8", .Int(.I64)),
+        ("real", .Float(.F32)), ("float4", .Float(.F32)), ("float(24)", .Float(.F32)),
+        ("DOUBLE PRECISION", .Float(.F64)), ("double\n  precision", .Float(.F64)), ("float8", .Float(.F64)),
+        ("float", .Float(.F64)), ("FLOAT(53)", .Float(.F64)), ("float64", .Float(.F64)),
+        ("numeric", numeric(28, 9)?), ("DECIMAL", numeric(28, 9)?), ("NUMERIC(10,2)", numeric(10, 2)?),
+        ("decimal ( 8 , 3 )", numeric(8, 3)?), ("dec(5)", numeric(5, 0)?),
+        ("text", .Text), ("VARCHAR(20)", .Text), ("varchar", .Text), ("character varying(255)", .Text),
+        ("char(3)", .Text), ("character(3)", .Text), ("bpchar", .Text), ("national character varying(9)", .Text),
+        ("bytea", .Bytes), ("date", .Date),
+        ("timestamp", .Timestamp), ("TIMESTAMP(3)", .Timestamp), ("timestamp without time zone", .Timestamp),
+        ("TIMESTAMP(6) WITHOUT TIME ZONE", .Timestamp),
+        ("timestamptz", .Instant), ("timestamptz(3)", .Instant), ("TIMESTAMP WITH TIME ZONE", .Instant),
+        ("timestamp(3) with time zone", .Instant),
+        ("uuid", .Uuid), ("json", .Json), ("JSONB", .Json),
+        ("  pg_catalog.int4 ", .Int(.I32)), ("\"int8\"", .Int(.I64)),
+    ]
+    for (name, want) in cases { assert ty(name)? == want }
+}
+
+test "type names round trip" {
+    let all: Vec<bloodsql.value.SqlType> = [
+        .Bool, .Int(.I16), .Int(.I32), .Int(.I64), .Float(.F32), .Float(.F64), numeric(10, 2)?, numeric(28, 9)?,
+        .Text, .Bytes, .Date, .Timestamp, .Instant, .Uuid, .Json,
+    ]
+    for t in all { assert ty(D.type_name(t))? == t }
+    assert D.type_name(.Instant) == "timestamp with time zone"
+    assert D.type_name(numeric(10, 2)?) == "numeric(10,2)"
+    assert D.type_name(any_numeric()) == "numeric"
+}
+
+test "bad type names fail" {
+    for name in ["foo", "string", "money", "public.int4", "\"INT4\"", "int int", "\"float\""] {
+        assert state(try ty(name)) == "42704"
+    }
+    for name in ["", "42", "double", "timestamp with zone", "int4(3)", "numeric(", "numeric(5,)", "numeric(1,2,3)", "varchar(1,2)", "numeric(x)", "\"int"] {
+        assert state(try ty(name)) == "42601"
+    }
+    for name in ["numeric(0)", "numeric(40,2)", "numeric(5,6)", "numeric(99999999999999999999999)", "varchar(0)", "varchar(10485761)", "float(0)", "float(54)"] {
+        assert state(try ty(name)) == "22023"
+    }
+    assert state(try ty("int[]")) == "0A000"
+    assert state(try ty("text array")) == "0A000"
+}

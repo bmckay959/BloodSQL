@@ -1,0 +1,69 @@
+namespace bloodsql.dialect
+
+/// How one field travels in a `Bind` or `DataRow` message.
+@derive(Copy, Eq, Hash, Show)
+pub enum WireFormat { Text, Binary }
+
+pub fn WireFormat.from_code(code: u16) -> WireFormat fails { Error } {
+    match code {
+        0 => .Text,
+        1 => .Binary,
+        _ => fail .Protocol { message: "unsupported format code: $code" },
+    }
+}
+
+pub fn WireFormat.code(f: WireFormat) -> u16 {
+    match f {
+        .Text => 0,
+        .Binary => 1,
+    }
+}
+
+/// The format of field `index` under a `Bind` format list: none means text, one applies to
+/// every field, otherwise there is one per field.
+pub fn WireFormat.at(codes: [u16], index: u64) -> WireFormat fails { Error } {
+    if codes.len() == 0 { return .Text }
+    if codes.len() == 1 { return WireFormat.from_code(codes[0])? }
+    if index >= codes.len() {
+        fail .Protocol { message: "bind message has ${codes.len()} formats but needs field ${index + 1}" }
+    }
+    WireFormat.from_code(codes[index])?
+}
+
+/// Appends one `DataRow` field: a 4-byte length, or -1 for NULL, then the value.
+/// On failure `out` keeps its original length.
+pub fn encode_field_into(v: bloodsql.value.Value, ty: bloodsql.value.SqlType, format: WireFormat, mut out: std.bytes.Bytes) fails { Error } {
+    if v.is_null() {
+        out.push_u32_be(std.u32.MAX)
+        return
+    }
+    let at = out.len()
+    errdefer out.truncate(at)
+    out.push_u32_be(0)
+    match format {
+        .Binary => encode_binary_into(v, ty, mut out)?,
+        .Text => match v {
+            .Int(x) => out.push_i64(x),
+            .Text(x) => out.push_str(x),
+            _ => {
+                let text = ""
+                format_text_into(v, ty, mut text)
+                out.push_str(text)
+            },
+        },
+    }
+    let len = out.len() - at - 4
+    if len > std.i32.MAX.to_u64() { fail .Protocol { message: "field is too long" } }
+    out.put_u32_be(at, len.to_u32())
+}
+
+/// Decodes one bound parameter's payload. Pass NULL parameters through without calling this.
+pub fn decode_field(raw: [u8], ty: bloodsql.value.SqlType, format: WireFormat) -> bloodsql.value.Value fails { Error } {
+    match format {
+        .Binary => decode_binary(raw, ty)?,
+        .Text => {
+            if ty is .Text { return .Text(text_from_slice(raw)?) }
+            parse_text(text_from_slice(raw)?, ty)?
+        },
+    }
+}

@@ -1,0 +1,69 @@
+namespace bloodsql.dialect
+
+/// The SQL dialect and client formats a session speaks.
+@derive(Copy, Eq, Hash, Show)
+pub enum Dialect {
+    /// BloodSQL's Postgres-compatible dialect.
+    Blood,
+}
+
+pub fn Dialect.semantics(d: Dialect) -> bloodsql.value.Semantics {
+    match d {
+        .Blood => blood_semantics(),
+    }
+}
+
+/// Maps a type name such as `NUMERIC(10, 2)` or `timestamptz` to a logical type.
+pub fn Dialect.parse_type(d: Dialect, name: str) -> bloodsql.value.SqlType fails { Error } {
+    match d {
+        .Blood => parse_type_name(name)?.ty,
+    }
+}
+
+/// The name clients see for `ty`, such as `timestamp with time zone` or `numeric(10,2)`.
+pub fn Dialect.type_name(d: Dialect, ty: bloodsql.value.SqlType) -> str {
+    match d {
+        .Blood => type_display_name(ty),
+    }
+}
+
+/// Parses non-NULL client text as `ty`.
+pub fn Dialect.parse_input(d: Dialect, text: str, ty: bloodsql.value.SqlType) -> bloodsql.value.Value fails { Error } {
+    match d {
+        .Blood => parse_text(text, ty)?,
+    }
+}
+
+/// Appends the client text form of `v`. NULL appends nothing.
+pub fn Dialect.format_into(d: Dialect, v: bloodsql.value.Value, ty: bloodsql.value.SqlType, mut out: str) {
+    match d {
+        .Blood => format_text_into(v, ty, mut out),
+    }
+}
+
+/// The client text form of `v`, or `.None` for NULL.
+pub fn Dialect.format(d: Dialect, v: bloodsql.value.Value, ty: bloodsql.value.SqlType) -> Option<str> {
+    if v.is_null() { return .None }
+    let out = ""
+    d.format_into(v, ty, mut out)
+    .Some(out)
+}
+
+/// The five-character SQLSTATE for a value core failure.
+pub fn Dialect.sqlstate(d: Dialect, e: bloodsql.value.Error) -> str {
+    match d {
+        .Blood => value_sqlstate(e),
+    }
+}
+
+priv fn blood_semantics() -> bloodsql.value.Semantics {
+    bloodsql.value.Semantics {
+        null_order: .Last,
+        int_division: .Truncate,
+        text_match: .Exact,
+        decimal_rounding: .HalfAwayFromZero,
+        float_rounding: .HalfEven,
+        coercion: .Strict,
+        timestamp_offset: .Ignore,
+    }
+}

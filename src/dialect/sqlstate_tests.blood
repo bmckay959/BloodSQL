@@ -1,0 +1,55 @@
+namespace bloodsql.dialect
+
+test "value errors map to sqlstates" {
+    let cases: Vec<(bloodsql.value.Error, str)> = [
+        (.InvalidInput { kind: .Int, input: "x" }, "22P02"),
+        (.InvalidInput { kind: .Date, input: "x" }, "22007"),
+        (.InvalidType { message: "bad" }, "22023"),
+        (.TypeMismatch { expected: .Int, got: .Bool }, "42804"),
+        (.CannotCast { from: .Date, to: .Int }, "42846"),
+        (.Incompatible { left: .Bool, right: .Int }, "42883"),
+        (.Overflow { kind: .Decimal }, "22003"),
+        (.Overflow { kind: .Instant }, "22008"),
+        (.DivByZero, "22012"),
+        (.NotNull { column: "id" }, "23502"),
+    ]
+    for (e, want) in cases {
+        assert D.sqlstate(e) == want
+        let wrapped = Error.Value(e.clone())
+        assert wrapped.sqlstate() == want
+        assert wrapped.message() == D.error_message(e)
+    }
+}
+
+test "dialect errors map to sqlstates" {
+    let cases: Vec<(Error, str)> = [
+        (.Syntax { message: "m" }, "42601"),
+        (.UnknownType { name: "m" }, "42704"),
+        (.Unsupported { message: "m" }, "0A000"),
+        (.DuplicateColumn { column: "m" }, "42701"),
+        (.UndefinedColumn { column: "m" }, "42703"),
+        (.InvalidDefinition { message: "m" }, "42P16"),
+        (.InvalidEncoding { message: "m" }, "22021"),
+        (.InvalidBinary { message: "m" }, "22P03"),
+        (.BadCopy { message: "m" }, "22P04"),
+        (.Protocol { message: "m" }, "08P01"),
+    ]
+    for (e, want) in cases {
+        assert e.sqlstate() == want
+        assert e.message().contains("m")
+    }
+}
+
+test "messages use dialect type names" {
+    assert D.error_message(.InvalidInput { kind: .Int, input: "zz" }) == "invalid input syntax for type bigint: \"zz\""
+    assert D.error_message(.CannotCast { from: .Date, to: .Int }) == "cannot cast type date to bigint"
+    assert D.error_message(.Overflow { kind: .Decimal }) == "numeric out of range"
+    assert Error.UnknownType { name: "foo" }.message() == "type \"foo\" does not exist"
+}
+
+test "long input is truncated in errors" {
+    let long = std.text.repeat("é", 200)
+    let e = excerpt(long)
+    assert e.len() == MAX_ECHO + 3 && e.ends_with("...")
+    assert excerpt("short") == "short"
+}

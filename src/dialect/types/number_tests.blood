@@ -1,0 +1,15 @@
+namespace bloodsql.dialect
+
+test "numbers accept separators and radix prefixes" {
+    assert trip("1_000_000", "int")? == "1000000"
+    assert trip("-0x10", "int")? == "-16"
+    assert trip(" 0o17 ", "int")? == "15"
+    assert trip("0b101", "int")? == "5"
+    assert trip("0x_ff", "int")? == "255"
+    assert trip("1_234.5_0", "numeric(8,2)")? == "1234.50"
+    assert trip("0x10", "numeric(8,0)")? == "16"
+    assert trip("1_000.5", "float8")? == "1000.5"
+    assert input_state("0x10000", "smallint") == "22003"
+    assert input_state("0xffffffffffffffffffffffffffffffffff", "bigint") == "22003"
+    for w in ["1__0", "_1", "1_", "1_0.5", "0x", "0xZZ"] { assert input_state(w, "int") == "22P02" }
+}

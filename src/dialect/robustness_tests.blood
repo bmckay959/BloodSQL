@@ -1,0 +1,71 @@
+namespace bloodsql.dialect
+
+priv const PIECES: [str; 40] = [
+    "'", "\"", "\\", "$", "(", ")", ",", " ", "-", "+", ".", ":", "e", "E'", "/*", "*/", "--", "\n", "\t", "é",
+    "😀", "0", "1", "9", "2024", "x", "_", "\\u", "\\x", "{", "}", "primary", "key", "not", "null", "int",
+    "numeric", "timestamp", "with", "$$",
+]
+
+priv fn noise(seed: u64) -> str {
+    let x = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    let out = ""
+    for _ in 0..(seed % 14) {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        out.push(PIECES[(x >> 33) % 40])
+    }
+    out
+}
+
+// Arbitrary input may fail but must never trap.
+test "arbitrary text never traps" {
+    let types: Vec<bloodsql.value.SqlType> = [
+        .Bool, .Int(.I32), .Float(.F64), any_numeric(), .Text, .Bytes, .Date, .Timestamp, .Instant, .Uuid, .Json,
+    ]
+    let cols: Vec<bloodsql.value.Column> = [col("a", .Text), col("b", .Int(.I32))]
+    let accepted: u64 = 0
+    for seed in 0..600u64 {
+        let s = noise(seed)
+        if (try parse_literal(s)).is_ok() { accepted += 1 }
+        if (try parse_literal_list(s)).is_ok() { accepted += 1 }
+        if (try D.parse_type(s)).is_ok() { accepted += 1 }
+        if (try parse_column_defs(D, "a $s")).is_ok() { accepted += 1 }
+        if (try find_closing_paren("($s", 0)).is_ok() { accepted += 1 }
+        if (try decode_copy(s, cols)).is_ok() { accepted += 1 }
+        if (try decode_copy(s, cols, CopyOptions.csv())).is_ok() { accepted += 1 }
+        if (try parse_literal("E'$s'")).is_ok() { accepted += 1 }
+        for t in types {
+            if (try D.parse_input(s, t)).is_ok() { accepted += 1 }
+        }
+        let _ = rewrite_civil("2024-01-02$s")
+    }
+    assert accepted > 0
+}
+
+test "arbitrary bytes never trap" {
+    let types: Vec<bloodsql.value.SqlType> = [
+        .Bool, .Int(.I16), .Int(.I64), .Float(.F32), any_numeric(), numeric(10, 2)?, .Text, .Date, .Timestamp, .Instant, .Uuid, .Json,
+    ]
+    let x: u64 = 42
+    let accepted: u64 = 0
+    for n in 0..400u64 {
+        let raw: Vec<u8> = []
+        for _ in 0..(n % 24) {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            raw.push((x >> 40).to_u8())
+        }
+        if raw.len() >= 8 && n % 2 == 0 {
+            // Shape half the inputs like plausible numerics.
+            raw[0] = 0
+            raw[1] = ((raw.len() - 8) / 2).to_u8()
+            raw[4] = 0
+            raw[5] = 0
+            raw[6] = 0
+            let i: u64 = 8
+            while i < raw.len() { raw[i] = raw[i] % 39; i += 2 }
+        }
+        for t in types {
+            if (try decode_binary(raw, t)).is_ok() { accepted += 1 }
+        }
+    }
+    assert accepted > 0
+}

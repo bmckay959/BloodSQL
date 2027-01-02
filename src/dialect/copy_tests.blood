@@ -1,0 +1,82 @@
+namespace bloodsql.dialect
+
+priv fn copy_cols() -> Vec<bloodsql.value.Column> {
+    [bloodsql.value.Column { name: "id", ty: .Int(.I32), nullable: false }, col("note", .Text), col("ok", .Bool)]
+}
+
+test "copy text fields unescape" {
+    let got = split_copy_line("a\\tb\\n\\q\\101\\x41\\xZ\t\\\\N\t\\N\t\t x \r")?
+    let want: Vec<Option<str>> = [.Some("a\tb\nqAAxZ"), .Some("\\N"), .None, .Some(""), .Some(" x ")]
+    assert got == want
+    let esc = split_copy_line("a\\\tb\t\"q\"")?
+    let want2: Vec<Option<str>> = [.Some("a\tb"), .Some("\"q\"")]
+    assert esc == want2
+    let custom = split_copy_line("1||NIL|a\\|b", CopyOptions { delimiter: '|', null: "NIL" })?
+    let want3: Vec<Option<str>> = [.Some("1"), .Some(""), .None, .Some("a|b")]
+    assert custom == want3
+    assert state(try split_copy_line(r"\0")) == "22021"
+    assert state(try split_copy_line(r"\xff")) == "22021"
+}
+
+test "copy csv fields unquote" {
+    let got = split_copy_line("1,,\"\",\"a,\"\"b\"\"\", x ", CopyOptions.csv())?
+    let want: Vec<Option<str>> = [.Some("1"), .None, .Some(""), .Some("a,\"b\""), .Some(" x ")]
+    assert got == want
+    assert state(try split_copy_line("\"abc", CopyOptions.csv())) == "22P04"
+}
+
+test "copy rows decode by column type" {
+    let cols = copy_cols()
+    let row = decode_copy_line("7\thi\tt", cols)?
+    let want: Vec<bloodsql.value.Value> = [.Int(7), .Text("hi"), .Bool(true)]
+    assert row.values == want
+    assert decode_copy_line("7\t\\N\t\\N", cols)?.values[1].is_null()
+    assert state(try decode_copy_line("7\thi", cols)) == "22P04"
+    assert state(try decode_copy_line("7\thi\tt\tx", cols)) == "22P04"
+    assert state(try decode_copy_line("\\N\thi\tt", cols)) == "23502"
+    assert state(try decode_copy_line("x\thi\tt", cols)) == "22P02"
+}
+
+test "whole copy payloads" {
+    let cols = copy_cols()
+    let rows = decode_copy("1\ta\tt\r\n2\t\\N\tf\n\\.\n3\tignored\tt\n", cols)?
+    assert rows.len() == 2 && rows[1].values[1].is_null()
+    let csv = decode_copy("id,note,ok\n1,\"two\nlines\",t\n2,,", cols, CopyOptions { header: true, ..CopyOptions.csv() })?
+    assert csv.len() == 2
+    assert csv[0].values[1] == .Text("two\nlines")
+    assert csv[1].values[2].is_null()
+    assert decode_copy("", cols)?.is_empty()
+    assert is_copy_end("\\.") && !is_copy_end(".")
+}
+
+test "copy output round trips" {
+    let cols: Vec<bloodsql.value.Column> = [col("a", .Text), col("b", .Bytes), col("c", .Instant), col("d", .Text)]
+    let row: Vec<bloodsql.value.Value> = [
+        .Text("t\tn\nr\rb\\q\"c,p|é\u{8}\u{b}\u{c}"), input(r"\x00ff", "bytea")?, input("2024-01-02 03:04:05", "timestamptz")?, .Null,
+    ]
+    let all: Vec<CopyOptions> = [CopyOptions {}, CopyOptions { delimiter: '|' }, CopyOptions.csv()]
+    for o in all {
+        let out = ""
+        encode_copy_line_into(row, cols, mut out, o)?
+        let back = decode_copy(out, cols, o)?
+        assert back.len() == 1 && back[0].values == row
+    }
+    let one: Vec<bloodsql.value.Column> = [col("a", .Text)]
+    for w in ["", "\\.", "\\N"] {
+        for o in all {
+            let out = ""
+            let r: Vec<bloodsql.value.Value> = [.Text(w.clone())]
+            encode_copy_line_into(r, one, mut out, o)?
+            assert decode_copy(out, one, o)?[0].values == r
+        }
+    }
+    let out = ""
+    assert state(try encode_copy_line_into(row, one, mut out)) == "22P04"
+}
+
+test "invalid copy options fail" {
+    assert state(try split_copy_line("a", CopyOptions { delimiter: '\\' })) == "22023"
+    assert state(try split_copy_line("a", CopyOptions { delimiter: 200 })) == "22023"
+    assert state(try split_copy_line("a", CopyOptions { null: "\t" })) == "22023"
+    assert state(try split_copy_line("a", CopyOptions { null: "\n" })) == "22023"
+}

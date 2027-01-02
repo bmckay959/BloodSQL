@@ -1,0 +1,19 @@
+namespace bloodsql.dialect
+
+/// `ty` only chooses the float width. A value of another kind prints in its own form.
+priv fn format_text_into(v: bloodsql.value.Value, ty: bloodsql.value.SqlType, mut out: str) {
+    match v {
+        .Null => (),
+        .Bool(x) => format_bool_text(x, mut out),
+        .Int(x) => std.text.push_i64(mut out, x),
+        .Float(x) => format_float_text(x, if ty is .Float(w) { w } else { .F64 }, mut out),
+        .Decimal(x) => std.Show.show(x, mut out),
+        .Text(x) => out.push(x),
+        .Bytes(x) => format_bytea_text(x, mut out),
+        .Date(x) => x.format_into(mut out),
+        .Timestamp(x) => x.format_into(mut out),
+        .Instant(x) => format_instant_text(x, mut out),
+        .Uuid(x) => x.push_text(mut out),
+        .Json(x) => out.push(x.as_str()),
+    }
+}
