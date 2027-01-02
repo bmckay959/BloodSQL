@@ -1405,18 +1405,20 @@ pub fn col_stripes_explain_tier(
 
 priv fn stripe_drop_table(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str)
     needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
 {
-    bucket.with { mut cts =>
-        let kept: Vec<ColumnTable> = []
-        for i in 0..cts.len() {
-            if std.text.ascii_lower_str(cts[i].name) == want {
-                cts[i].discard_rows()
-            } else {
-                kept.push(cts[i].clone())
+    let r: Result<(), DbError> = bucket.with { mut cts =>
+        try {
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    cts[i].truncate()?
+                    cts.retain { t => std.text.ascii_lower_str(t.name) != want }
+                    break ()
+                }
             }
         }
-        cts = kept
     }
+    if r is .Err(e) { fail e }
 }
 
 pub fn col_stripes_drop_table(
@@ -1427,13 +1429,14 @@ pub fn col_stripes_drop_table(
     table: str
 )
     needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
 {
     let want = std.text.ascii_lower_str(table)
     let slot = col_stripe_slot(table)
-    if slot == 0 { stripe_drop_table(c0, want) }
-    else if slot == 1 { stripe_drop_table(c1, want) }
-    else if slot == 2 { stripe_drop_table(c2, want) }
-    else { stripe_drop_table(c3, want) }
+    if slot == 0 { stripe_drop_table(c0, want)? }
+    else if slot == 1 { stripe_drop_table(c1, want)? }
+    else if slot == 2 { stripe_drop_table(c2, want)? }
+    else { stripe_drop_table(c3, want)? }
 }
 
 priv fn stripe_truncate(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str)

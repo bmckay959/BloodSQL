@@ -578,6 +578,10 @@ priv fn exec_sql_parallel(
         }
         .DropTable { table, if_exists } => {
             let want = std.text.ascii_lower_str(table)
+            // Columnar data goes first, so a failed clear leaves the table in place for a retry.
+            if lookup_schema_cached(mut schema_cache, tables, table) is .Some(cur) && cur.engine is .Columnar {
+                col_stripes_drop_table(c0, c1, c2, c3, cur.name)?
+            }
             let (found_opt, all_schemas): (Option<TableSchema>, Vec<TableSchema>) = tables.with { mut ts =>
                 let f: Option<TableSchema> = .None
                 let kept: Vec<TableSchema> = []
@@ -592,9 +596,7 @@ priv fn exec_sql_parallel(
                 if if_exists { return QueryResult.Dropped { table: table } }
                 fail .TableNotFound { name: table }
             }
-            if sc.engine is .Columnar {
-                col_stripes_drop_table(c0, c1, c2, c3, sc.name)
-            } else {
+            if !(sc.engine is .Columnar) {
                 slots_clear_table(s0, s1, s2, s3, s4, s5, s6, s7, num_shards, sc.name)?
             }
             save_schemas_file(data_dir, all_schemas)?

@@ -16,8 +16,7 @@ priv fn rewrite_parts_with_column(mut tbl: ColumnTable, mut next: ColumnTable, c
     let ids = [p.id for p in tbl.parts]
     let order: Vec<u64> = [i for i in 0..ids.len()]
     order.sort_by { a, b => ids[a].cmp(ids[b]) }
-    // Fresh manifest buckets leave the current ones intact until the root manifest switches.
-    let first = (part_manifest_bucket(tbl.next_part_id) + 1) * manifest_bucket_size()
+    let first = next.next_part_id
     let renamed: Map<u64, u64> = Map.new()
     for k in 0..order.len() { renamed.insert(ids[order[k]], first + k) }
     next.next_part_id = first + order.len()
@@ -40,8 +39,6 @@ priv fn rewrite_parts_with_column(mut tbl: ColumnTable, mut next: ColumnTable, c
         next.parts.push(part)
         save_part_bloom(next.data_dir, next.name, next.remote_scope, id, !(next.config.cold_tier is .None), tbl.parts[pi].dedup_bloom_bits)?
     }
-    let _ = enforce_tier_policy_collect(mut next)?
-    save_col_manifest(next)?
 }
 
 /// Adds a column holding NULL in every existing row, including soft-deleted rows and duplicates
@@ -56,24 +53,15 @@ pub fn ColumnTable.add_typed_column(mut tbl: ColumnTable, col: value.Column)
     with_null_column(mut buf, col)?
 
     if !tbl.parts.is_empty() {
-        let next = scratch_table(tbl)
+        let next = replacement_table(tbl)
         next.columns.push(col.name.clone())
         next.col_types.push(legacy_col_type(col.ty))
         next.cols.push(col.clone())
-        next.rev = tbl.rev + 1
         if (try rewrite_parts_with_column(mut tbl, mut next, col)) is .Err(e) {
-            // The local root may have switched before the remote copy failed.
-            if (try save_col_manifest(tbl)) is .Ok(_) { cleanup_aborted_new_parts(next, next.parts) }
-            tbl.next_part_id = std.num.max(tbl.next_part_id, next.next_part_id)
+            abandon_replacement(mut tbl, next)
             fail e
         }
-        let dead_local: Vec<str> = []
-        let dead_remote: Vec<str> = []
-        for p in tbl.parts { collect_part_files(tbl, p, mut dead_local, mut dead_remote) }
-        tbl.parts = next.parts
-        tbl.next_part_id = next.next_part_id
-        let (ready_local, ready_remote) = tbl.retire_obsolete_files(dead_local, dead_remote)
-        cleanup_obsolete_part_files(ready_local, ready_remote)
+        install_replacement(mut tbl, mut next)?
     }
 
     tbl.columns.push(col.name.clone())

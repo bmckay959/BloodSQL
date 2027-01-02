@@ -1,6 +1,6 @@
 namespace bloodsql
 
-// `DELETE`, `UPDATE`, compaction, and truncation on a columnar table.
+// `DELETE`, `UPDATE`, and compaction on a columnar table.
 
 priv fn part_live_rows(part: ColumnPart) -> Vec<u64> {
     visible_rows(part.total_rows(), part.deleted, [])
@@ -271,43 +271,4 @@ pub fn ColumnTable.compact(mut tbl: ColumnTable) -> ColumnStorageStats
     let (ready_local, ready_remote) = tbl.retire_obsolete_files(dead_local, dead_remote)
     cleanup_obsolete_part_files(ready_local, ready_remote)
     tbl.stats()
-}
-
-/// Removes all parts and buffered rows, keeping the schema and config. Part files are removed
-/// only after the empty manifest is saved; on failure the table keeps its rows.
-pub fn ColumnTable.truncate(mut tbl: ColumnTable)
-    needs { std.sys.Fs, ObjectStore }
-    fails { DbError }
-{
-    clear_buf_wal(tbl.data_dir)?
-    let old = std.mem.take(mut tbl.parts)
-    tbl.rev += 1
-    if (try save_col_manifest(tbl)) is .Err(e) {
-        tbl.parts = old
-        tbl.rev += 1
-        // The original error is the one to report.
-        let _ = (try save_col_manifest(tbl)) is .Err(_)
-        let _ = (try sync_buf_wal(tbl)) is .Err(_)
-        fail e
-    }
-    clear_buf(mut tbl)
-    let dead_local: Vec<str> = []
-    let dead_remote: Vec<str> = []
-    for p in old {
-        collect_part_files(tbl, p, mut dead_local, mut dead_remote)
-        if p.deleted_count == 0 {
-            dead_local.push(p.del_path.clone())
-            if !(tbl.config.cold_tier is .None) { dead_remote.push(col_del_remote_key(tbl.name, tbl.remote_scope, p.id)) }
-        }
-    }
-    let (ready_local, ready_remote) = tbl.retire_obsolete_files(dead_local, dead_remote)
-    cleanup_obsolete_part_files(ready_local, ready_remote)
-}
-
-/// `truncate` for a table that is being dropped. Files stay in place when the manifest cannot
-/// be saved.
-pub fn ColumnTable.discard_rows(mut tbl: ColumnTable)
-    needs { std.sys.Fs, ObjectStore }
-{
-    let _ = (try tbl.truncate()) is .Err(_)
 }

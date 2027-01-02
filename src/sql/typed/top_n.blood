@@ -31,14 +31,14 @@ pub fn plan_top_n(cols: [value.Column], proj: [str], distinct: bool, order_by: [
     let .Some(n) = limit else { return .None }
     if distinct || (order_by.is_empty() && offset == 0) || has_any_window_proj(proj) { return .None }
     if columnar.top_n_fetch(offset, n) > TOP_N_MAX { return .None }
-    let planned: Option<TopNPlan> = try bind_top_n(cols, proj, order_by, offset, n)
+    let planned: Option<TopNPlan> = try bind_top_n(cols, proj, order_by, offset, n, false)
     planned
 }
 
-priv fn bind_top_n(cols: [value.Column], proj: [str], order_by: [expr.OrderTerm], offset: u64, limit: u64) -> TopNPlan fails { DbError } {
+priv fn bind_top_n(cols: [value.Column], proj: [str], order_by: [expr.OrderTerm], offset: u64, limit: u64, whole: bool) -> TopNPlan fails { DbError } {
     let items = bind_projection(proj, cols)?
-    let used: Vec<bool> = Vec.filled(cols.len(), proj.is_empty())
-    if !proj.is_empty() {
+    let used: Vec<bool> = Vec.filled(cols.len(), whole || proj.is_empty())
+    if !whole && !proj.is_empty() {
         for it in items {
             for c in it.source.referenced_columns() { used[c] = true }
         }
@@ -69,11 +69,13 @@ pub fn TopNPlan.peer_suffix(p: TopNPlan) -> str {
     "$order LIMIT ${p.fetch()}"
 }
 
-/// The plan for a `LOCAL SELECT`, whose rows keep every table column. `ORDER BY` positions and
-/// names refer to those columns.
+/// The plan for a `LOCAL SELECT`, whose rows keep every table column.
 pub fn plan_local_top_n(cols: [value.Column], proj: [str], distinct: bool, order_by: [expr.OrderTerm], offset: u64, limit: Option<u64>) -> Option<TopNPlan> {
-    if has_any_window_proj(proj) { return .None }
-    plan_top_n(cols, [], distinct, order_by, offset, limit)
+    let .Some(n) = limit else { return .None }
+    if distinct || (order_by.is_empty() && offset == 0) || has_any_window_proj(proj) { return .None }
+    if columnar.top_n_fetch(offset, n) > TOP_N_MAX { return .None }
+    let planned: Option<TopNPlan> = try bind_top_n(cols, proj, order_by, offset, n, true)
+    planned
 }
 
 pub fn peer_top_n(plan: Option<TopNPlan>) -> Option<TopNPlan> {

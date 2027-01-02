@@ -105,3 +105,33 @@ test "UPDATE settles duplicates held in the write buffer" {
         assert dml_rows(mut tbl)? == ["1|1|10"]
     }
 }
+
+test "a failed TRUNCATE keeps parts and buffered rows" {
+    provide { std.sys.MemFs, ObjectStore.Disabled } {
+        let cfg = ColumnarConfig { part_rows: 2, ..ColumnarConfig.default() }
+        let tbl = dml_table("trunc_fail", cfg)
+        let _ = tbl.insert_batch([["1", "1", "10"], ["2", "1", "20"], ["3", "1", "30"]])?
+        tbl.config.cold_tier = .R2
+        tbl.config.cold_only = true
+        assert (try tbl.truncate()).is_err()
+        let want = ["1|1|10", "2|1|20", "3|1|30"]
+        tbl.config = cfg.clone()
+        assert dml_rows(mut tbl)? == want
+        let again = ColumnTable.open_typed("t", "trunc_fail", tbl.cols, 0, cfg)?
+        assert dml_rows(mut again)? == want
+    }
+}
+
+test "replacing every row swaps the contents durably" {
+    provide { std.sys.MemFs, ObjectStore.Disabled } {
+        let cfg = ColumnarConfig { part_rows: 2, ..ColumnarConfig.default() }
+        let tbl = dml_table("replace", cfg)
+        let _ = tbl.insert_batch([["1", "1", "10"], ["2", "1", "20"], ["3", "1", "30"]])?
+        let keep = [col_cells_row(tbl, ["$i", "2", "0"])? for i in 7..10u64]
+        tbl.replace_rows(keep)?
+        let want = ["7|2|0", "8|2|0", "9|2|0"]
+        assert dml_rows(mut tbl)? == want
+        let again = ColumnTable.open_typed("t", "replace", tbl.cols, 0, cfg)?
+        assert dml_rows(mut again)? == want
+    }
+}

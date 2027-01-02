@@ -186,16 +186,11 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                 fail .TableNotFound { name: table }
             }
             let sc = db.tables[tidx].clone()
-            let kept_t: Vec<TableSchema> = []
-            for i in 0..db.tables.len() {
-                if i != tidx { kept_t.push(db.tables[i].clone()) }
-            }
-            db.tables = kept_t
             if sc.engine is .Columnar {
                 let kept_c: Vec<ColumnTable> = []
                 for i in 0..db.col_tables.len() {
                     if std.text.ascii_lower_str(db.col_tables[i].name) == want {
-                        db.col_tables[i].discard_rows()
+                        db.col_tables[i].truncate()?
                     } else {
                         kept_c.push(db.col_tables[i].clone())
                     }
@@ -204,6 +199,11 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
             } else {
                 db.clear_table(sc.name, now_ms)?
             }
+            let kept_t: Vec<TableSchema> = []
+            for i in 0..db.tables.len() {
+                if i != tidx { kept_t.push(db.tables[i].clone()) }
+            }
+            db.tables = kept_t
             QueryResult.Dropped { table: sc.name }
         }
         .TruncateTable { table } => {
