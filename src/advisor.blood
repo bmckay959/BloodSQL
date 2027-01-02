@@ -846,7 +846,7 @@ pub fn gather_live_advisor_rows(
 }
 
 test "Tuning Advisor detects overlap, wrong sort_by, fragmentation, bloat, honors dismissals, and never suggests TTL" {
-    let sc_bad = TableSchema {
+    let sc_bad = with_typed_cols(TableSchema {
         name: "events",
         columns: ["id", "tenant", "ts", "amt"],
         col_types: [ColType.Int64, ColType.Text, ColType.Int64, ColType.Int64],
@@ -856,12 +856,12 @@ test "Tuning Advisor detects overlap, wrong sort_by, fragmentation, bloat, honor
         engine: TableEngine.Columnar,
         col_config: ColumnarConfig.default(),
         indexes: [],
-    }
+    })
     sc_bad.col_config.part_rows = 10000
     sc_bad.col_config.sort_by = "ts"
     sc_bad.col_config.ttl_seconds = 0
 
-    let sc_ok = TableSchema {
+    let sc_ok = with_typed_cols(TableSchema {
         name: "clean_tbl",
         columns: ["id", "tenant", "ts"],
         col_types: [ColType.Int64, ColType.Text, ColType.Int64],
@@ -871,7 +871,7 @@ test "Tuning Advisor detects overlap, wrong sort_by, fragmentation, bloat, honor
         engine: TableEngine.Columnar,
         col_config: ColumnarConfig.default(),
         indexes: [],
-    }
+    })
     sc_ok.col_config.part_rows = 250000
     sc_ok.col_config.sort_by = "tenant, ts"
     sc_ok.col_config.ttl_seconds = 0

@@ -198,22 +198,7 @@ pub fn encode_schemas_into(mut b: std.bytes.Bytes, schemas: Vec<TableSchema>) {
         b.push_u64_be(s.col_config.optimize_lock_wait_ms)
         push_str_lp(mut b, s.col_config.ttl_col)
         b.push_u64_be(s.col_config.ttl_seconds)
-        b.push_u32_be(s.columns.len().to_u32())
-        for j in 0..s.columns.len() {
-            push_str_lp(mut b, s.columns[j])
-            let ct: u8 = if j < s.col_types.len() {
-                match s.col_types[j] {
-                    .Text => 0
-                    .Int64 => 1
-                    .Bool => 2
-                    .Float64 => 3
-                    .Timestamp => 4
-                    .Uuid => 5
-                    .Jsonb => 6
-                }
-            } else { 0u8 }
-            b.push_byte(ct)
-        }
+        codec.encode_columns_into(s.cols, mut b)
         b.push_u32_be(s.indexes.len().to_u32())
         for j in 0..s.indexes.len() {
             push_str_lp(mut b, s.indexes[j].name)
@@ -284,21 +269,8 @@ pub fn decode_schemas_from(mut r: std.bytes.Reader) -> Vec<TableSchema> fails { 
             ttl_col: ttl_col,
             ttl_seconds: ttl_secs,
         }
-        let .Some(ccount) = r.u32_be() else { fail .CorruptWal { at: 0 } }
-        let cols: Vec<str> = []
-        let col_types: Vec<ColType> = []
-        for _j in 0..ccount.to_u64() {
-            cols.push(read_str_lp(mut r)?)
-            let .Some(ct_b) = r.u8() else { fail .CorruptWal { at: 0 } }
-            let ct = if ct_b == 1 { ColType.Int64 }
-                else if ct_b == 2 { ColType.Bool }
-                else if ct_b == 3 { ColType.Float64 }
-                else if ct_b == 4 { ColType.Timestamp }
-                else if ct_b == 5 { ColType.Uuid }
-                else if ct_b == 6 { ColType.Jsonb }
-                else { ColType.Text }
-            col_types.push(ct)
-        }
+        let cols = lift_codec(try codec.decode_columns(mut r))?
+        if pk_idx >= cols.len() || shard_idx >= cols.len() { fail .CorruptWal { at: 0 } }
         let indexes: Vec<TableIndex> = []
         if r.remaining() >= 4 {
             let .Some(icount) = r.u32_be() else { fail .CorruptWal { at: 0 } }
@@ -308,6 +280,7 @@ pub fn decode_schemas_from(mut r: std.bytes.Reader) -> Vec<TableSchema> fails { 
                 let cidxs: Vec<u64> = []
                 for _k in 0..kcnt.to_u64() {
                     let .Some(ci) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+                    if ci >= cols.len() { fail .CorruptWal { at: 0 } }
                     cidxs.push(ci)
                 }
                 indexes.push(TableIndex { name: iname, col_idxs: cidxs })
@@ -315,8 +288,9 @@ pub fn decode_schemas_from(mut r: std.bytes.Reader) -> Vec<TableSchema> fails { 
         }
         out.push(TableSchema {
             name: name,
-            columns: cols,
-            col_types: col_types,
+            columns: legacy_col_names(cols),
+            col_types: legacy_col_types(cols),
+            cols: cols,
             pk_idx: pk_idx,
             shard_idx: shard_idx,
             shard_hashed: shard_hashed,
@@ -1160,7 +1134,7 @@ test "schemas.bin atomic persistence survives restart" {
             ttl_seconds: 0,
         }
         let schemas: Vec<TableSchema> = [
-            TableSchema {
+            with_typed_cols(TableSchema {
                 name: "users",
                 columns: ["id", "tenant", "name"],
                 col_types: [ColType.Int64, ColType.Text, ColType.Text],
@@ -1170,13 +1144,14 @@ test "schemas.bin atomic persistence survives restart" {
                 engine: TableEngine.Columnar,
                 col_config: custom_cfg.clone(),
                 indexes: [],
-            },
+            }),
         ]
         save_schemas_file("sdata", schemas)?
         let loaded = load_schemas_file("sdata")?
         assert loaded.len() == 1
         assert loaded[0].name == "users"
         assert loaded[0].shard_idx == 1
+        assert loaded[0].cols == schemas[0].cols
         assert loaded[0].col_config == custom_cfg
     }
 }

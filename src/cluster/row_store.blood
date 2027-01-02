@@ -5,7 +5,7 @@ namespace bloodsql
 //     (ZERO `meta_lock` acquisitions and ZERO `CatalogState`/`TableSchema` clones on OLTP hot paths!)
 //   - 16-way lock-striped concurrent MVCC + native B-Tree secondary-index engine (`rstripes[0..15]`):
 //       * Row keys route by `crc32c(key) & 15` (uniform 16-way striping across all cores)
-//       * Secondary index keys route by `crc32c("i/<table>/<idx>/<col0>\x1f") & 15` so equality-prefixed
+//       * Secondary index keys route by `crc32c("i/<table>/<idx>/<col0>/") & 15` so equality-prefixed
 //         index range scans hit ONE stripe with O(log B + LIMIT) native `std.BTreeMap.for_each_range` early-stop!
 //       * Lock-free per-shard inline `Atomic<u64>` LSNs (`RowAtomics`) allocated INSIDE ascending stripe locks
 //         -> 100% linearizable Snapshot Isolation + atomic multi-key visibility + deadlock-free FCW!
@@ -232,22 +232,17 @@ pub fn row_applied_lsn_fast(ratm: RowAtomics, sid: ShardId) -> Lsn {
     Lsn { raw: ratm.lsn_slots[shard_atomic_slot(sid)].load(std.sync.Ordering.Acquire) }
 }
 
-/// Extracts the equality bucket prefix `i/<table>/<idx>/<col0>\x1f` if `key` is a secondary index key
-/// with a `\x1f` separator. Returns `.None` for primary row keys or unbucketed prefixes.
+/// Extracts the equality bucket prefix `i/<table>/<idx>/<col0>/` if `key` is a secondary index key.
+/// Returns `.None` for primary row keys or unbucketed prefixes.
 pub fn idx_bucket_prefix_of(key: [u8]) -> Option<Vec<u8>> {
-    if key.len() < 4 || key[0] != 105 || key[1] != 47 {
-        return .None
+    match codec.index_bucket_len(key) {
+        .Some(n) => .Some(key[0..n].to_vec()),
+        .None => .None,
     }
-    for i in 2..key.len() {
-        if key[i] == 31 {
-            return .Some(key[0..i + 1].to_vec())
-        }
-    }
-    .None
 }
 
 /// Maps any key to one of 16 lock stripes (`0..15`):
-///   - Secondary index keys route by `i/<table>/<idx>/<col0>\x1f` so all entries for one `(table, idx, col0)`
+///   - Secondary index keys route by `i/<table>/<idx>/<col0>/` so all entries for one `(table, idx, col0)`
 ///     live in ONE stripe for 1-stripe parallel B-Tree range scans!
 ///   - Primary row keys route by `crc32c(key) & 15` for uniform 16-way concurrency!
 pub fn row_stripe_for_key(key: [u8]) -> u64 {
@@ -746,7 +741,7 @@ priv fn btree_collect_index_pairs_inner(
 }
 
 /// Native B-Tree secondary index scan returning `(primary_key, optional_local_row_bytes)` in O(log B + LIMIT):
-///   - When `prefix` has a leading equality column (`i/<table>/<idx>/<col0>\x1f`), hits ONLY 1 stripe!
+///   - When `prefix` has a leading equality column (`i/<table>/<idx>/<col0>/`), hits ONLY 1 stripe!
 ///   - Otherwise merges across all 16 stripes.
 pub fn row_scan_index_pks_meta(
     rstripes: Vec<std.sync.Mutex<RowStripe>>,
@@ -1003,7 +998,7 @@ pub fn row_rmw_update_meta(
     fast: FastMeta,
     schema: TableSchema,
     key: Vec<u8>,
-    sets: Vec<WhereFilter>
+    upd: RowUpdate
 ) -> Lsn
     needs { WalSink }
     fails { DbError }
@@ -1021,9 +1016,8 @@ pub fn row_rmw_update_meta(
             let .Some(raw) = stripe_get_at_in_data(stripe.slots[slot_i].data, key.view_of(), .None) else {
                 fail DbError.MalformedSql { msg: "row not found for UPDATE" }
             }
-            let existing = decode_row_values(raw.view_of())?
-            let updated = apply_row_updates(schema, existing, sets)?
-            let enc_new = encode_row_values(updated)
+            let existing = decode_stored_row(schema, raw.view_of())?
+            let enc_new = encode_stored_row(upd.apply(existing)?)
             stripe_apply_single_write(mut stripe, ratm, sm.id, rec_tail, key.clone(), enc_new, false, .None)
         }
     }

@@ -1,0 +1,66 @@
+namespace bloodsql
+
+// Two-table joins over typed rows from any engine.
+
+priv fn join_kind(is_left: bool) -> expr.JoinKind { if is_left { .Left } else { .Inner } }
+
+/// The `ON` condition over the combined columns. `ON a = b` with unqualified names that both
+/// tables have reads `a` from the left table and `b` from the right.
+priv fn bind_join_condition(left: TableSchema, right: TableSchema, cols: [value.Column], on: str) -> expr.Expr fails { DbError } {
+    match try bind_sql(on, cols, .Predicate) {
+        .Ok(e) => e,
+        .Err(.Expr(.AmbiguousColumn { name })) => {
+            let eq: Option<u64> = try on.find("=")
+            if eq is .Some(at) {
+                let l = on[..at].trim()
+                let r = on[at + 1..].trim()
+                if is_plain_col_expr(l) && is_plain_col_expr(r) && !l.contains(".") && !r.contains(".") {
+                    return bind_sql("${left.name}.$l = ${right.name}.$r", cols, .Predicate)?
+                }
+            }
+            fail .Expr(.AmbiguousColumn { name: own_text(name) })
+        },
+        .Err(e) => fail e,
+    }
+}
+
+priv fn join_relation(
+    left: TableSchema,
+    left_rows: [value.Row],
+    right: TableSchema,
+    right_rows: [value.Row],
+    on: str,
+    is_left: bool,
+    proj: [str],
+    filters: str,
+    order_by: [expr.OrderTerm],
+    limit: Option<u64>,
+    offset: u64,
+) -> Relation fails { DbError } {
+    let kind = join_kind(is_left)
+    let cols = expr.join_columns(left.name, left.cols, right.name, right.cols, kind)
+    let cond = bind_join_condition(left, right, cols, on)?
+    let filter = RowFilter.bind(filters, cols)?
+    let keys = cond.join_keys(left.cols.len())
+    let joined = lift_expr(try expr.hash_join(left.cols, left_rows, right.cols, right_rows, keys, kind, sql_semantics(), .Some(cond)))?
+    let kept = filter.apply(move joined, scan_row_limit(proj, false, order_by, offset, limit))?
+    select_relation(cols, move kept, proj, false, order_by, offset, limit)?
+}
+
+pub fn exec_hash_join_rows(
+    left: TableSchema,
+    left_rows: [SqlRow],
+    right: TableSchema,
+    right_rows: [SqlRow],
+    on: str,
+    is_left: bool,
+    proj: [str],
+    filters: str,
+    order_by: [expr.OrderTerm],
+    limit: Option<u64>,
+    offset: u64,
+) -> (Vec<str>, Vec<SqlRow>) fails { DbError } {
+    let l = read_rows(left_rows, left.cols)?
+    let r = read_rows(right_rows, right.cols)?
+    join_relation(left, l, right, r, on, is_left, proj, filters, order_by, limit, offset)?.render()
+}

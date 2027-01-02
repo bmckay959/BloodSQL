@@ -68,7 +68,7 @@ priv fn run_demo() needs { std.sys.Fs, std.sys.Stdio, WalSink, ObjectStore } fai
     let n3 = db.cluster.add_primary_node("127.0.0.1:7403")?
     let (left_id, right_id) = db.cluster.split_and_rebalance(
         ShardId { raw: 0 },
-        encode_shard_prefix("users", "m"),
+        codec.shard_prefix("users", .Text("m"), false),
         n3,
         1200,
     )?

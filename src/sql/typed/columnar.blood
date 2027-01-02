@@ -1,0 +1,156 @@
+namespace bloodsql
+
+// Adapts typed predicates and writes to the columnar engine, which stores integers and text.
+
+/// Filters for a columnar scan. When `exact` is false the caller still applies the full filter.
+pub struct ColScan {
+    pub filters: Vec<PredFilter> = [],
+    pub exact: bool = true,
+}
+
+priv fn legacy_op(op: value.CompareOp) -> CmpOp {
+    match op {
+        .Eq => .Eq,
+        .Ne => .Ne,
+        .Lt => .Lt,
+        .Le => .Le,
+        .Gt => .Gt,
+        .Ge => .Ge,
+    }
+}
+
+/// Whether equal values of `ty` always have equal stored text.
+priv fn text_equality_holds(ty: value.SqlType) -> bool {
+    match ty {
+        .Float(_) | .Json => false,
+        .Decimal(spec) => !spec.is_unconstrained(),
+        _ => true,
+    }
+}
+
+/// Whether the byte order of stored text matches the order of values of `ty`.
+priv fn text_order_holds(ty: value.SqlType) -> bool {
+    ty is .Int(_) | .Text | .Bool | .Uuid | .Date | .Timestamp | .Instant
+}
+
+priv fn col_operand(v: value.Value, ty: value.SqlType) -> Option<str> {
+    if v is .Int(n) && is_col_i64_null(n) { return .None }
+    if ty is .Decimal(_) {
+        // A wider operand has no stored equivalent.
+        let fitted: Option<value.Value> = try v.assign(ty, sql_semantics())
+        if !(fitted is .Some(f) && f == v) { return .None }
+        return .Some(cell_text(fitted ?? .Null, ty))
+    }
+    let s = cell_text(v, ty)
+    if is_sql_null(s) { return .None }
+    .Some(s)
+}
+
+priv fn col_filter(f: expr.ScanFilter, col: value.Column) -> Option<PredFilter> {
+    let name = col.name.clone()
+    match f.cond {
+        .Compare { op, operand } => {
+            let ok = if op is .Eq | .Ne { text_equality_holds(col.ty) } else { text_order_holds(col.ty) }
+            if !ok { return .None }
+            let .Some(val) = col_operand(operand, col.ty) else { return .None }
+            .Some(PredFilter { col: name, op: legacy_op(op), val })
+        },
+        .IsNull { negated } => .Some(PredFilter { col: name, op: if negated { .IsNotNull } else { .IsNull }, val: "" }),
+        .OneOf { list } => {
+            if list.is_empty() || !text_equality_holds(col.ty) { return .None }
+            let items: Vec<str> = []
+            for v in list {
+                let .Some(s) = col_operand(v, col.ty) else { return .None }
+                if s.contains("\u{001f}") { return .None }
+                items.push(s)
+            }
+            .Some(PredFilter { col: name, op: .In, val: std.text.join(items, "\u{001f}") })
+        },
+        .Like { pattern } => .Some(PredFilter { col: name, op: .Like, val: pattern.clone() }),
+    }
+}
+
+pub fn RowFilter.col_scan(f: RowFilter, sc: TableSchema) -> ColScan {
+    let scan = scan_filters_of(f)
+    let out = ColScan { exact: scan.exact }
+    for sf in scan.filters {
+        match col_filter(sf, sc.cols[sf.column]) {
+            .Some(p) => out.filters.push(p),
+            .None => out.exact = false,
+        }
+    }
+    out
+}
+
+/// The limit a scan may stop at.
+pub fn ColScan.limit(c: ColScan, limit: Option<u64>) -> Option<u64> {
+    if c.exact { limit } else { .None }
+}
+
+/// Typed rows from a scan that applied `c`.
+pub fn ColScan.finish(c: ColScan, sc: TableSchema, filter: RowFilter, rows: [SqlRow], limit: Option<u64> = .None) -> Vec<value.Row> fails { DbError } {
+    if c.exact { return read_rows(rows, sc.cols)? }
+    let out: Vec<value.Row> = []
+    for r in rows {
+        if limit is .Some(n) && out.len() >= n { break }
+        let row = cells_row(r.values, sc.cols)?
+        if filter.matches(row.values)? { out.push(row) }
+    }
+    out
+}
+
+/// Filters for a columnar command that cannot recheck rows.
+pub fn col_command_filters(sc: TableSchema, clause: str) -> Vec<PredFilter> fails { DbError } {
+    let scan = RowFilter.bind(clause, sc.cols)?.col_scan(sc)
+    if !scan.exact {
+        fail .MalformedSql { msg: "unsupported WHERE condition for this columnar command: $clause" }
+    }
+    scan.filters
+}
+
+/// Like `col_command_filters`, for commands that look the table up themselves.
+pub fn col_command_filters_for(sc: Option<TableSchema>, clause: str) -> Vec<PredFilter> fails { DbError } {
+    match sc {
+        .Some(s) => col_command_filters(s, clause)?,
+        .None => [],
+    }
+}
+
+/// Constant assignments for a columnar `UPDATE`.
+pub fn col_command_sets(sc: TableSchema, sets: [WhereFilter]) -> Vec<WhereFilter> fails { DbError } {
+    let out: Vec<WhereFilter> = []
+    for a in bind_assignments(sc, sets, false)? {
+        let col = sc.cols[a.col]
+        match a.source {
+            .Const(v) => out.push(WhereFilter { col: col.name.clone(), val: cell_text(v, col.ty) }),
+            .Computed(e) => {
+                if !e.referenced_columns().is_empty() {
+                    fail .MalformedSql { msg: "UPDATE of a columnar table accepts only constant values (column '${col.name}')" }
+                }
+                let v = eval_bound(e, [])?
+                require_present(col, v)?
+                out.push(WhereFilter { col: col.name.clone(), val: cell_text(v, col.ty) })
+            },
+        }
+    }
+    out
+}
+
+/// The rows a columnar `UPDATE` or `DELETE` changes.
+pub struct ColDml {
+    pub filters: Vec<PredFilter> = [],
+    /// The whole clause when `filters` cannot express all of it.
+    pub recheck: Option<ColRecheck> = .None,
+}
+
+pub struct ColRecheck {
+    pub filter: RowFilter,
+    pub cols: Vec<value.Column>,
+}
+
+pub fn col_dml_filters(sc: TableSchema, clause: str) -> ColDml fails { DbError } {
+    let filter = RowFilter.bind(clause, sc.cols)?
+    let scan = filter.col_scan(sc)
+    if scan.exact { return ColDml { filters: scan.filters } }
+    ColDml { filters: scan.filters, recheck: .Some(ColRecheck { filter, cols: sc.cols.clone() }) }
+}

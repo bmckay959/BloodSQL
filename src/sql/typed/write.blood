@@ -1,0 +1,151 @@
+namespace bloodsql
+
+// Stored rows and the values `INSERT` and `UPDATE` write.
+
+pub fn encode_stored_row(row: value.Row) -> Vec<u8> { codec.encode_row(row) }
+
+/// Decodes a stored row, padding columns added after it was written with NULL.
+pub fn decode_stored_row(sc: TableSchema, raw: [u8]) -> value.Row fails { DbError } {
+    let row = lift_codec(try codec.decode_row(raw))?
+    while row.values.len() < sc.cols.len() { row.values.push(.Null) }
+    row
+}
+
+pub fn TableSchema.row_key(sc: TableSchema, row: value.Row) -> Vec<u8> {
+    codec.row_key(sc.name, row.values[sc.shard_idx], row.values[sc.pk_idx], sc.shard_hashed)
+}
+
+pub fn TableSchema.shard_prefix(sc: TableSchema, row: value.Row) -> Vec<u8> {
+    codec.shard_prefix(sc.name, row.values[sc.shard_idx], sc.shard_hashed)
+}
+
+/// Whether a point `DELETE` must read the row first.
+pub fn delete_needs_row(sc: TableSchema, filter: RowFilter) -> bool {
+    !sc.indexes.is_empty() || filter.has_residual(sc)
+}
+
+/// Decodes the row a point `DELETE` targets and checks the rest of its condition.
+pub fn decode_deleted_row(sc: TableSchema, filter: RowFilter, raw: [u8]) -> value.Row fails { DbError } {
+    let row = decode_stored_row(sc, raw)?
+    if !filter.matches(row.values)? { fail .MalformedSql { msg: "row not found for DELETE" } }
+    row
+}
+
+/// Appends the typed form of `cells` to `out` when `filter` accepts it.
+pub fn collect_cell_row(sc: TableSchema, filter: RowFilter, cells: [str], mut out: Vec<value.Row>) fails { DbError } {
+    let row = cells_row(cells, sc.cols)?
+    if filter.matches(row.values)? { out.push(row) }
+}
+
+/// Decodes `raw` and appends it to `out` when `filter` accepts it.
+pub fn collect_stored_row(sc: TableSchema, filter: RowFilter, raw: [u8], mut out: Vec<value.Row>) fails { DbError } {
+    let row = decode_stored_row(sc, raw)?
+    if filter.matches(row.values)? { out.push(row) }
+}
+
+priv fn require_present(col: value.Column, v: value.Value) fails { DbError } {
+    if v.is_null() && !col.nullable { fail .Value(.NotNull { column: col.name.clone() }) }
+}
+
+/// The value a literal or constant expression gives `col`.
+priv fn const_for_column(raw: str, col: value.Column) -> value.Value fails { DbError } {
+    if !raw.is_empty() && simple_literal_end(raw, 0) == raw.len() {
+        if simple_literal(raw, col.ty) is .Some(v) { return v }
+    }
+    let lit: Option<dialect.Literal> = try dialect.parse_literal(raw)
+    if lit is .Some(l) { return lift_dialect(try l.to_column_value(.Blood, col))? }
+    let e = bind_sql(raw, [], .Assign(col.ty))?
+    let v = eval_bound(e, [])?
+    require_present(col, v)?
+    v
+}
+
+/// Converts one `VALUES (...)` tuple.
+pub fn insert_row(sc: TableSchema, items: [str]) -> value.Row fails { DbError } {
+    if items.len() != sc.cols.len() { fail .MalformedSql { msg: "column count mismatch in INSERT" } }
+    let values: Vec<value.Value> = Vec.with_capacity(items.len())
+    for i in 0..items.len() { values.push(const_for_column(items[i], sc.cols[i])?) }
+    value.Row { values }
+}
+
+/// Converts every tuple before any is written.
+pub fn insert_rows(sc: TableSchema, rows: [Vec<str>]) -> Vec<value.Row> fails { DbError } {
+    let out: Vec<value.Row> = Vec.with_capacity(rows.len())
+    for r in rows { out.push(insert_row(sc, r)?) }
+    out
+}
+
+pub fn rows_cells(rows: [value.Row], cols: [value.Column]) -> Vec<Vec<str>> {
+    [row_cells(r, cols) for r in rows]
+}
+
+priv enum Assigned {
+    Const(value.Value),
+    Computed(expr.Expr),
+}
+
+priv struct Assignment {
+    col: u64,
+    source: Assigned,
+}
+
+/// A bound `UPDATE` of one row.
+pub struct RowUpdate {
+    priv cols: Vec<value.Column>,
+    priv sets: Vec<Assignment>,
+    priv filter: RowFilter,
+}
+
+priv fn bind_assignment(raw: str, cols: [value.Column], col: u64) -> Assigned fails { DbError } {
+    let lit: Option<dialect.Literal> = try dialect.parse_literal(raw)
+    if lit.is_some() { return .Const(const_for_column(raw, cols[col])?) }
+    let e = bind_sql(raw, cols, .Assign(cols[col].ty))?
+    if e.constant() is .Some(v) {
+        require_present(cols[col], v)?
+        return .Const(v)
+    }
+    .Computed(e)
+}
+
+priv fn bind_assignments(sc: TableSchema, sets: [WhereFilter], guard_keys: bool) -> Vec<Assignment> fails { DbError } {
+    let out: Vec<Assignment> = []
+    for s in sets {
+        let col = resolve_col(sc.cols, s.col)?
+        if guard_keys && (col == sc.shard_idx || col == sc.pk_idx) {
+            fail .MalformedSql { msg: "updating primary/shard key column '${s.col}' is not supported" }
+        }
+        for prev in out {
+            if prev.col == col { fail .MalformedSql { msg: "multiple assignments to same column \"${s.col}\"" } }
+        }
+        out.push(Assignment { col, source: bind_assignment(s.val, sc.cols, col)? })
+    }
+    out
+}
+
+pub fn RowUpdate.bind(sc: TableSchema, sets: [WhereFilter], move filter: RowFilter) -> RowUpdate fails { DbError } {
+    RowUpdate { cols: sc.cols.clone(), sets: bind_assignments(sc, sets, true)?, filter }
+}
+
+pub fn RowUpdate.touches_index(u: RowUpdate, sc: TableSchema) -> bool {
+    for idx in sc.indexes {
+        for a in u.sets {
+            if idx.col_idxs.contains(a.col) { return true }
+        }
+    }
+    false
+}
+
+/// The updated row. Every right side reads the row as it was before the update.
+pub fn RowUpdate.apply(u: RowUpdate, existing: value.Row) -> value.Row fails { DbError } {
+    if !u.filter.matches(existing.values)? { fail .MalformedSql { msg: "row not found for UPDATE" } }
+    let updated = existing.clone()
+    for a in u.sets {
+        let v = match a.source {
+            .Const(c) => c.clone(),
+            .Computed(e) => eval_bound(e, existing.values)?,
+        }
+        require_present(u.cols[a.col], v)?
+        updated.values[a.col] = v
+    }
+    updated
+}

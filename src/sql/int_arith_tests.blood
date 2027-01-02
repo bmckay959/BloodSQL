@@ -3,7 +3,9 @@ namespace bloodsql
 // Regression tests for integer overflow in SQL expressions, aggregates, and window functions.
 
 priv fn arith_test_eval(expr: str) -> str fails { DbError } {
-    eval_sql_expr(expr, ["lo", "hi"], [ColType.Int64, ColType.Int64], ["${std.i64.MIN}", "${std.i64.MAX}"])?
+    let cols = [value.Column { name: "lo", ty: value.SqlType.INT64 }, value.Column { name: "hi", ty: value.SqlType.INT64 }]
+    let e = bind_sql(expr, cols)?
+    cell_text(eval_bound(e, [.Int(std.i64.MIN), .Int(std.i64.MAX)])?, e.result_type())
 }
 
 priv fn arith_test_rows(mut db: BloodSql, sql: str) -> Vec<str>
@@ -30,12 +32,12 @@ test "integer overflow in expressions is an error" {
         "CASE WHEN (hi + 1) > 0 THEN 1 ELSE 0 END",
     ]
     for e in overflowing {
-        assert (try arith_test_eval(e)) is .Err(.IntOverflow { .. })
+        assert (try arith_test_eval(e)) is .Err(.Value(.Overflow { .. }))
     }
     assert arith_test_eval("hi - 1 + 1")? == "9223372036854775807"
     assert arith_test_eval("-9223372036854775808")? == "-9223372036854775808"
     assert arith_test_eval("lo % -1")? == "0"
-    assert arith_test_eval("hi / 0")? == sql_null_sentinel()
+    assert (try arith_test_eval("hi / 0")) is .Err(.Value(.DivByZero))
     assert arith_test_eval("CASE WHEN hi < 0 THEN hi + 1 ELSE 7 END")? == "7"
     assert arith_test_eval("- 5")? == "-5"
 }
@@ -93,7 +95,7 @@ test "integer overflow in SQL queries is an error on row and columnar tables" {
             ]
             for q in failing {
                 let res = try db.exec(q, 1000)
-                assert res is .Err(.IntOverflow { .. })
+                assert res is .Err(.IntOverflow { .. }) || res is .Err(.Value(.Overflow { .. }))
             }
             assert arith_test_rows(mut db, "SELECT MIN(x), MAX(x) FROM $t")? == ["1,9223372036854775807"]
             assert arith_test_rows(mut db, "SELECT x + 1 FROM $t ORDER BY id LIMIT 1")? == ["2"]

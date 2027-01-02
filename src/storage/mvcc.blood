@@ -810,7 +810,7 @@ pub fn idx_key_passes_bounds(
     // Returns `(matches, past_upper_bound)`
     if key.len() <= prefix_len { return (false, false) }
     let end = prefix_len
-    while end < key.len() && key[end] != 31 {
+    while end < key.len() && key[end] != '/' {
         end += 1
     }
     let seg = key[prefix_len..end]

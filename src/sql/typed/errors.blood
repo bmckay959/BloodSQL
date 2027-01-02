@@ -1,0 +1,43 @@
+namespace bloodsql
+
+// Raises failures from the typed-value modules as `DbError`. Value-core failures always arrive
+// as `DbError.Value`, whichever module reported them.
+
+pub fn lift_value<T>(move r: Result<T, value.Error>) -> T fails { DbError } {
+    match move r {
+        .Ok(v) => v,
+        .Err(e) => fail .Value(e),
+    }
+}
+
+pub fn lift_dialect<T>(move r: Result<T, dialect.Error>) -> T fails { DbError } {
+    match move r {
+        .Ok(v) => v,
+        .Err(.Value(e)) => fail .Value(e),
+        .Err(e) => fail .Dialect(e),
+    }
+}
+
+pub fn lift_expr<T>(move r: Result<T, expr.Error>) -> T fails { DbError } {
+    match move r {
+        .Ok(v) => v,
+        .Err(.Value(e)) => fail .Value(e),
+        .Err(e) => fail .Expr(e),
+    }
+}
+
+pub fn lift_codec<T>(move r: Result<T, codec.Error>) -> T fails { DbError } {
+    match move r {
+        .Ok(v) => v,
+        .Err(.Value(e)) => fail .Value(e),
+        .Err(.InvalidSplit { message }) => fail .InvalidSplit { msg: message },
+        .Err(e) => fail .Codec(e),
+    }
+}
+
+/// An independent copy of `s` that carries no borrow.
+priv fn own_text(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    out.push(s)
+    out
+}

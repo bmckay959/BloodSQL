@@ -1,0 +1,133 @@
+namespace bloodsql
+
+// Materialized `WITH` queries. Each executor runs the bodies that read only base tables and
+// hands their results here.
+
+priv struct CteTable {
+    key: str,
+    schema: TableSchema,
+    rows: Vec<value.Row>,
+}
+
+pub struct CteScope {
+    priv tables: Vec<CteTable> = [],
+}
+
+/// The tables a query reads.
+pub fn stmt_tables(stmt: SqlStmt) -> Vec<str> {
+    match stmt {
+        .Select { table, .. } | .SelectAgg { table, .. } => [table.clone()],
+        .SelectJoin { left_table, right_table, .. } => [left_table.clone(), right_table.clone()],
+        _ => [],
+    }
+}
+
+priv fn cte_find(s: CteScope, name: str) -> Option<u64> {
+    let key = std.text.ascii_lower_str(name)
+    for i in 0..s.tables.len() {
+        if s.tables[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cte_require(s: CteScope, name: str) -> u64 fails { DbError } {
+    cte_find(s, name) ?? fail .TableNotFound { name: name.clone() }
+}
+
+/// Whether `stmt` reads a table held here.
+pub fn CteScope.is_used_by(s: CteScope, stmt: SqlStmt) -> bool {
+    for t in stmt_tables(stmt) {
+        if cte_find(s, t).is_some() { return true }
+    }
+    false
+}
+
+/// Tables `stmt` reads that are not held here.
+pub fn CteScope.missing(s: CteScope, stmt: SqlStmt) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in stmt_tables(stmt) {
+        let key = std.text.ascii_lower_str(t)
+        if cte_find(s, key).is_none() && !out.contains(key) { out.push(key) }
+    }
+    out
+}
+
+priv fn cte_store(mut s: CteScope, name: str, move schema: TableSchema, move rows: Vec<value.Row>) {
+    let entry = CteTable { key: std.text.ascii_lower_str(name), schema, rows }
+    match cte_find(s, name) {
+        .Some(i) => s.tables[i] = entry,
+        .None => s.tables.push(entry),
+    }
+}
+
+priv fn cte_define(mut s: CteScope, name: str, move rel: Relation) {
+    let cols = [value.Column { name: c.name.clone(), ty: c.ty } for c in rel.cols]
+    cte_store(mut s, name, TableSchema.from_cols(name, move cols), rel.rows)
+}
+
+/// Adds every row of a base table.
+pub fn CteScope.add_base(mut s: CteScope, name: str, move schema: TableSchema, res: QueryResult) fails { DbError } {
+    let rows = match res {
+        .Rows { rows, .. } => read_rows(rows, schema.cols)?,
+        _ => [],
+    }
+    cte_store(mut s, name, move schema, move rows)
+}
+
+/// The columns `stmt` returns over `bases`, which follow the order of `stmt_tables`.
+priv fn output_cols(stmt: SqlStmt, bases: [TableSchema]) -> Vec<value.Column> fails { DbError } {
+    match stmt {
+        .Select { proj_cols, .. } if bases.len() == 1 => select_relation(bases[0].cols, [], proj_cols, false, [], 0, .None)?.cols,
+        .SelectAgg { aggs, group_by, .. } if bases.len() == 1 => agg_output_cols(bases[0].cols, aggs, group_by)?,
+        .SelectJoin { is_left, proj_cols, .. } if bases.len() == 2 => {
+            let cols = expr.join_columns(bases[0].name, bases[0].cols, bases[1].name, bases[1].cols, join_kind(is_left))
+            select_relation(cols, [], proj_cols, false, [], 0, .None)?.cols
+        },
+        _ => fail .MalformedSql { msg: "CTE body must be a SELECT statement" },
+    }
+}
+
+/// Adds the result an executor produced for `stmt` over `bases`.
+pub fn CteScope.add_result(mut s: CteScope, name: str, stmt: SqlStmt, bases: [TableSchema], res: QueryResult) fails { DbError } {
+    let cols = output_cols(stmt, bases)?
+    let .Rows { rows, .. } = res else { fail .MalformedSql { msg: "CTE body must be a SELECT statement" } }
+    let typed: Vec<value.Row> = Vec.with_capacity(rows.len())
+    let first_agg = match stmt {
+        .SelectAgg { aggs, .. } => cols.len() - aggs.len(),
+        _ => cols.len(),
+    }
+    for r in rows { typed.push(read_agg_row(r.values, cols, first_agg)?) }
+    cte_define(mut s, name, Relation { cols, rows: typed })
+}
+
+priv fn cte_run(s: CteScope, stmt: SqlStmt) -> Relation fails { DbError } {
+    match stmt {
+        .Select { table, proj_cols, distinct, filters, order_by, limit, offset, .. } => {
+            let t = s.tables[cte_require(s, table)?]
+            let filter = RowFilter.bind(filters, t.schema.cols)?
+            let kept = filter.apply(t.rows.clone(), scan_row_limit(proj_cols, distinct, order_by, offset, limit))?
+            select_relation(t.schema.cols, move kept, proj_cols, distinct, order_by, offset, limit)?
+        },
+        .SelectAgg { table, aggs, filters, group_by, having, order_by, limit, .. } => {
+            let t = s.tables[cte_require(s, table)?]
+            let kept = RowFilter.bind(filters, t.schema.cols)?.apply(t.rows.clone())?
+            aggregate_relation(t.schema.cols, kept, aggs, group_by, having, order_by, limit)?
+        },
+        .SelectJoin { left_table, right_table, on, is_left, proj_cols, filters, order_by, limit, offset } => {
+            let l = s.tables[cte_require(s, left_table)?]
+            let r = s.tables[cte_require(s, right_table)?]
+            join_relation(l.schema, l.rows, r.schema, r.rows, on, is_left, proj_cols, filters, order_by, limit, offset)?
+        },
+        _ => fail .MalformedSql { msg: "CTE main query must be a SELECT statement" },
+    }
+}
+
+/// Runs `stmt` over the tables held here and stores the result as `name`.
+pub fn CteScope.define(mut s: CteScope, name: str, stmt: SqlStmt) fails { DbError } {
+    let rel = cte_run(s, stmt)?
+    cte_define(mut s, name, move rel)
+}
+
+pub fn CteScope.run(s: CteScope, stmt: SqlStmt) -> (Vec<str>, Vec<SqlRow>) fails { DbError } {
+    cte_run(s, stmt)?.render()
+}

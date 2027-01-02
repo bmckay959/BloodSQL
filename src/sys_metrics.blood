@@ -45,7 +45,7 @@ pub fn default_sys_table_metrics_config() -> ColumnarConfig {
 }
 
 pub fn builtin_sys_node_metrics_schema() -> TableSchema {
-    TableSchema {
+    with_typed_cols(TableSchema {
         name: "sys_node_metrics",
         columns: [
             "ts_day",
@@ -81,11 +81,11 @@ pub fn builtin_sys_node_metrics_schema() -> TableSchema {
         engine: TableEngine.Columnar,
         col_config: default_sys_node_metrics_config(),
         indexes: [],
-    }
+    })
 }
 
 pub fn builtin_sys_table_metrics_schema() -> TableSchema {
-    TableSchema {
+    with_typed_cols(TableSchema {
         name: "sys_table_metrics",
         columns: [
             "ts_day",
@@ -131,7 +131,7 @@ pub fn builtin_sys_table_metrics_schema() -> TableSchema {
         engine: TableEngine.Columnar,
         col_config: default_sys_table_metrics_config(),
         indexes: [],
-    }
+    })
 }
 
 pub fn default_sys_query_metrics_config() -> ColumnarConfig {
@@ -149,7 +149,7 @@ pub fn default_sys_query_metrics_config() -> ColumnarConfig {
 }
 
 pub fn builtin_sys_query_metrics_schema() -> TableSchema {
-    TableSchema {
+    with_typed_cols(TableSchema {
         name: "sys_query_metrics",
         columns: [
             "ts_day",
@@ -189,7 +189,7 @@ pub fn builtin_sys_query_metrics_schema() -> TableSchema {
         engine: TableEngine.Columnar,
         col_config: default_sys_query_metrics_config(),
         indexes: [],
-    }
+    })
 }
 
 pub fn default_sys_config_events_config() -> ColumnarConfig {
@@ -207,7 +207,7 @@ pub fn default_sys_config_events_config() -> ColumnarConfig {
 }
 
 pub fn builtin_sys_config_events_schema() -> TableSchema {
-    TableSchema {
+    with_typed_cols(TableSchema {
         name: "sys_config_events",
         columns: [
             "ts_day",
@@ -231,7 +231,7 @@ pub fn builtin_sys_config_events_schema() -> TableSchema {
         engine: TableEngine.Columnar,
         col_config: default_sys_config_events_config(),
         indexes: [],
-    }
+    })
 }
 
 pub fn builtin_sys_schemas() -> Vec<TableSchema> {

@@ -1,0 +1,206 @@
+namespace bloodsql
+
+// Tests for typed schemas, writes, and execution through the embedded engine.
+
+priv fn typed_rows(mut db: BloodSql, sql: str) -> Vec<str>
+    needs { std.sys.Fs, WalSink, ObjectStore }
+    fails { DbError }
+{
+    match db.exec(sql, 1000)? {
+        .Rows { rows, .. } => [std.text.join([if is_sql_null(v) { "NULL" } else { v.clone() } for v in r.values], "|") for r in rows],
+        _ => fail .MalformedSql { msg: "expected rows from $sql" },
+    }
+}
+
+priv fn typed_col(name: str, ty: str) -> value.Column fails { DbError } {
+    value.Column { name: name.clone(), ty: lift_dialect(try dialect.Dialect.Blood.parse_type(ty))? }
+}
+
+priv fn typed_schema() -> TableSchema fails { DbError } {
+    TableSchema.from_cols("t", [
+        typed_col("id", "bigint")?,
+        typed_col("f", "double precision")?,
+        typed_col("n", "numeric(10,2)")?,
+        typed_col("d", "date")?,
+        typed_col("s", "text")?,
+    ])
+}
+
+priv fn typed_seed(mut db: BloodSql, t: str, engine: str)
+    needs { std.sys.Fs, WalSink, ObjectStore }
+    fails { DbError }
+{
+    let _ = db.exec("CREATE TABLE $t (id BIGINT PRIMARY KEY, f DOUBLE PRECISION, n NUMERIC(10,2), b BOOL, ts TIMESTAMPTZ, d DATE, s TEXT, u UUID)$engine", 1000)?
+    let _ = db.exec("INSERT INTO $t VALUES (1, 9.5, 0.1, true, '2026-01-01T10:00:00Z', '2026-01-01', 'it''s', 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'), (2, 10.5, 20.25, 'f', '2026-01-02 10:00:00+02', '2026-01-02', 'abc', NULL), (3, 0, NULL, NULL, NULL, NULL, NULL, NULL), (10, 100, 5, false, '2025-12-31', '2025-12-31', '', NULL)", 1000)?
+    if !engine.is_empty() { let _ = db.exec("FLUSH TABLE $t", 1000)? }
+}
+
+test "typed values round trip and filter on row and columnar tables" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Disabled } {
+        let db = BloodSql.single_node("typed_sql", "127.0.0.1:7996", 1000)?
+        for engine in ["", " ENGINE = COLUMNAR"] {
+            let t = if engine.is_empty() { "r" } else { "c" }
+            typed_seed(mut db, t, engine)?
+            assert typed_rows(mut db, "SELECT * FROM $t WHERE id = 1")? == ["1|9.5|0.10|t|2026-01-01 10:00:00+00|2026-01-01|it's|a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"]
+            assert typed_rows(mut db, "SELECT ts FROM $t WHERE id = 2")? == ["2026-01-02 08:00:00+00"]
+            assert typed_rows(mut db, "SELECT id, n, s FROM $t WHERE id = 3")? == ["3|NULL|NULL"]
+            let cases = [
+                ("f > 10", "2 10"),
+                ("f = 0", "3"),
+                ("n > 1", "2 10"),
+                ("n = 5", "10"),
+                ("n BETWEEN 0 AND 5", "1 10"),
+                ("id > 2.5", "3 10"),
+                ("b", "1"),
+                ("NOT b", "2 10"),
+                ("ts < '2026-01-02 09:00:00+00'", "1 2 10"),
+                ("d IN ('2026-01-01', '2026-01-02')", "1 2"),
+                ("s LIKE 'a%'", "2"),
+                ("s ILIKE 'A%'", "2"),
+                ("s LIKE 'a_c'", "2"),
+                ("s = ''", "10"),
+                ("s IS NULL", "3"),
+                ("id IN (1, 10)", "1 10"),
+                ("id = 1 OR id = 10", "1 10"),
+                ("id != NULL", ""),
+                ("id = 1 AND f > 100", ""),
+                ("length(s) > 2", "1 2"),
+            ]
+            for (cond, want) in cases {
+                let got = typed_rows(mut db, "SELECT id FROM $t WHERE $cond ORDER BY id")?
+                assert std.text.join(got, " ") == want
+            }
+            assert typed_rows(mut db, "SELECT id FROM $t WHERE f > 50 LIMIT 1")? == ["10"]
+            assert typed_rows(mut db, "SELECT id FROM $t ORDER BY n DESC NULLS LAST")? == ["2", "10", "1", "3"]
+            assert typed_rows(mut db, "SELECT DISTINCT b FROM $t ORDER BY b")? == ["f", "t", "NULL"]
+            assert typed_rows(mut db, "SELECT id AS k, n + 1, upper(s) FROM $t WHERE id < 3 ORDER BY k DESC LIMIT 1 OFFSET 1")? == ["1|1.10|IT'S"]
+            assert typed_rows(mut db, "SELECT b, COUNT(*) FROM $t GROUP BY b ORDER BY b")? == ["f|2", "t|1", "NULL|1"]
+            assert typed_rows(mut db, "SELECT COUNT(*) FROM $t WHERE f > 10")? == ["2"]
+            assert typed_rows(mut db, "SELECT d, COUNT(*) AS cnt FROM $t GROUP BY d HAVING d >= '2026-01-01' ORDER BY d")? == ["2026-01-01|1", "2026-01-02|1"]
+            assert typed_rows(mut db, "WITH x AS (SELECT id, n FROM $t WHERE n > 1) SELECT id FROM x ORDER BY n")? == ["10", "2"]
+            assert typed_rows(mut db, "WITH x AS (SELECT b, COUNT(*) AS cnt FROM $t GROUP BY b) SELECT SUM(cnt) FROM x")? == ["4"]
+            assert typed_rows(mut db, "SELECT id, ROW_NUMBER() OVER (ORDER BY f DESC) AS rn FROM $t ORDER BY rn LIMIT 2")? == ["10|1", "2|2"]
+            assert (try db.exec("INSERT INTO $t VALUES (NULL, 1, 1, true, NULL, NULL, NULL, NULL)", 1000)).is_err()
+            assert (try db.exec("INSERT INTO $t VALUES ('x', 1, 1, true, NULL, NULL, NULL, NULL)", 1000)).is_err()
+            assert (try db.exec("SELECT id FROM $t WHERE nope = 1", 1000)).is_err()
+            let _ = db.exec("ALTER TABLE $t ADD COLUMN extra NUMERIC(6,1)", 1000)?
+            assert (try db.exec("ALTER TABLE $t ADD COLUMN extra INT", 1000)).is_err()
+            let _ = db.exec("UPDATE $t SET extra = 2 WHERE id = 1", 1000)?
+            assert typed_rows(mut db, "SELECT id, extra FROM $t WHERE id < 3 ORDER BY id")? == ["1|2.0", "2|NULL"]
+        }
+        assert typed_rows(mut db, "SELECT r.id, c.n FROM r JOIN c ON r.id = c.id WHERE r.f > 10 ORDER BY r.id")? == ["2|20.25", "10|5.00"]
+    }
+}
+
+test "typed updates, deletes, and index scans on row tables" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Disabled } {
+        let db = BloodSql.single_node("typed_rows", "127.0.0.1:7996", 1000)?
+        typed_seed(mut db, "r", "")?
+        let _ = db.exec("CREATE INDEX ix ON r (n)", 1000)?
+        assert typed_rows(mut db, "SELECT id FROM r WHERE n > 1 ORDER BY id")? == ["2", "10"]
+        assert typed_rows(mut db, "SELECT id FROM r WHERE n = 5")? == ["10"]
+        assert typed_rows(mut db, "SELECT id FROM r WHERE n > 1 AND f > 50")? == ["10"]
+        let _ = db.exec("UPDATE r SET n = n + 1, s = 'q' WHERE id = 2", 1000)?
+        let _ = try db.exec("UPDATE r SET s = 'no' WHERE id = 2 AND n = 100", 1000)
+        assert typed_rows(mut db, "SELECT n, s FROM r WHERE n = 21.25")? == ["21.25|q"]
+        let _ = try db.exec("DELETE FROM r WHERE id = 3 AND f > 5", 1000)
+        assert typed_rows(mut db, "SELECT id FROM r WHERE id = 3")? == ["3"]
+        let _ = db.exec("DELETE FROM r WHERE id = 3 AND f < 5", 1000)?
+        assert typed_rows(mut db, "SELECT id FROM r WHERE id = 3")?.is_empty()
+    }
+}
+
+test "columnar updates and deletes honor conditions the engine cannot apply" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Disabled } {
+        let db = BloodSql.single_node("typed_cols", "127.0.0.1:7996", 1000)?
+        typed_seed(mut db, "c", " ENGINE = COLUMNAR")?
+        let _ = db.exec("INSERT INTO c VALUES (20, 50.5, 1, true, NULL, NULL, 'z', NULL)", 1000)?
+        assert (db.exec("UPDATE c SET s = 'big' WHERE f > 10", 1000)?) is .ColUpdated { count: 3, .. }
+        assert typed_rows(mut db, "SELECT id FROM c WHERE s = 'big' ORDER BY id")? == ["2", "10", "20"]
+        assert (try db.exec("DELETE FROM c WHERE 10 / (id - 10) > -100", 1000)).is_err()
+        assert typed_rows(mut db, "SELECT COUNT(*) FROM c")? == ["5"]
+        assert (db.exec("DELETE FROM c WHERE id >= 1 AND f > 1000", 1000)?) is .ColDeleted { count: 0, .. }
+        assert (db.exec("DELETE FROM c WHERE id = 1 OR n > 20", 1000)?) is .ColDeleted { count: 2, .. }
+        assert (db.exec("DELETE FROM c WHERE id > 5 AND f > 20", 1000)?) is .ColDeleted { count: 2, .. }
+        assert typed_rows(mut db, "SELECT id FROM c")? == ["3"]
+    }
+}
+
+test "comparisons across numeric and temporal kinds reach indexes when exact" {
+    let sc = typed_schema()?
+    sc.indexes.push(TableIndex { name: "ix", col_idxs: [2] })
+    for cond in ["n > 1", "n = 5", "f >= 3", "f < 2.5", "id = 4.0", "d >= CAST('2026-01-01' AS TIMESTAMP)"] {
+        let f = RowFilter.bind(cond, sc.cols)?
+        assert f.exact && f.filters.len() == 1
+    }
+    for cond in ["id > 2.5", "id > CAST(2 AS DOUBLE PRECISION)", "d > CAST('2026-01-01 12:00:00' AS TIMESTAMP)"] {
+        let f = RowFilter.bind(cond, sc.cols)?
+        assert !f.exact && f.filters.is_empty()
+    }
+    let plan = find_best_index_plan(sc, RowFilter.bind("n > 1", sc.cols)?)
+    assert plan is .Some(p) && p.is_range && p.exact
+}
+
+test "simple filters agree with the general binder" {
+    let sc = typed_schema()?
+    let row: Vec<value.Value> = [.Int(5), .Null, .Null, .Null, .Text("m")]
+    for cond in ["id = 5", "id<>5", "id != 4 AND s >= 'a'", "id < -1", "id <= 5 and s > 'm'", "s = 'm' AND id > 4"] {
+        let fast = RowFilter.bind(cond, sc.cols)?
+        let slow = RowFilter.bind("($cond)", sc.cols)?
+        assert fast.matches(row)? == slow.matches(row)?
+        assert fast.filters == slow.filters
+    }
+}
+
+test "typed schemas survive the cluster encoding" {
+    let sc = typed_schema()?
+    sc.cols[0].nullable = false
+    sc.cols.push(typed_col("at", "timestamptz")?)
+    sc.columns.push("at")
+    sc.col_types.push(.Timestamp)
+    let b = std.bytes.Bytes.new()
+    encode_schemas_into(mut b, [sc.clone()])
+    let raw = std.bytes.Bytes.into_vec(move b)
+    let r = std.bytes.Reader.new(raw.view_of())
+    let back = decode_schemas_from(mut r)?
+    assert back.len() == 1 && back[0].cols == sc.cols && back[0].col_types == sc.col_types
+}
+
+test "COPY loading accepts records split at any byte" {
+    let cols = [typed_col("id", "int")?, typed_col("s", "text")?]
+    let data: [u8] = "id,s\n1,\"a\nb\"\"c\"\n2,\n3,x"
+    for cut in 0..data.len() {
+        let l = CopyLoader.new(cols, dialect.CopyOptions { header: true, ..dialect.CopyOptions.csv() })
+        let out: Vec<value.Row> = []
+        l.feed(data[..cut], mut out)?
+        l.feed(data[cut..], mut out)?
+        l.finish(mut out)?
+        assert out.len() == 3
+        assert out[0].values[1] == .Text("a\nb\"c")
+        assert out[1].values[1].is_null()
+        assert out[2].values[0] == .Int(3)
+    }
+    let text: [u8] = "1\ta\\tb\n2\t\\N\n\\.\n3\tignored\n"
+    for cut in 0..text.len() {
+        let l = CopyLoader.new(cols, dialect.CopyOptions {})
+        let out: Vec<value.Row> = []
+        l.feed(text[..cut], mut out)?
+        l.feed(text[cut..], mut out)?
+        l.finish(mut out)?
+        assert out.len() == 2
+        assert out[0].values[1] == .Text("a\tb")
+        assert out[1].values[1].is_null()
+    }
+}
+
+test "automatic presplit points fit every range-sharded type" {
+    for ty in ["smallint", "bigint", "double precision", "numeric(10,2)", "numeric(4,2)", "date", "timestamp", "timestamptz", "text", "uuid"] {
+        let sc = TableSchema.from_cols("t", [typed_col("k", ty)?])
+        let points = table_presplit_points(sc, 4, [])?
+        assert points.len() == 3
+        for i in 0..points.len() {
+            if i > 0 { assert std.bytes.cmp(points[i - 1].token(), points[i].token()) is .Less }
+            assert table_split_point(sc, split_point_literal(points[i]))?.token() == points[i].token()
+        }
+    }
+}

@@ -1,0 +1,134 @@
+namespace bloodsql.expr
+
+/// A condition on one column that a storage scan can evaluate by itself.
+@derive(Eq, Show)
+pub enum ColumnTest {
+    Compare { op: bloodsql.value.CompareOp, operand: bloodsql.value.Value },
+    IsNull { negated: bool },
+    /// Equal to one of `list`, which holds no NULLs.
+    OneOf { list: Vec<bloodsql.value.Value> },
+    /// Case-sensitive `LIKE` whose only wildcard is `%`.
+    Like { pattern: str },
+}
+
+@derive(Eq, Show)
+pub struct ScanFilter {
+    pub column: u64,
+    pub cond: ColumnTest,
+}
+
+/// Conditions joined by top-level `AND` that a scan can apply, and whether they cover the
+/// whole expression.
+pub struct ScanFilters {
+    pub filters: Vec<ScanFilter> = [],
+    pub exact: bool = true,
+}
+
+pub fn Expr.scan_filters(e: Expr) -> ScanFilters {
+    let out = ScanFilters {}
+    if e.sem.text_match is .IgnoreAsciiCase {
+        out.exact = false
+        return out
+    }
+    collect_scan(e.root, mut out)
+    out
+}
+
+priv fn push_scan(mut out: ScanFilters, arg: Node, move cond: ColumnTest) {
+    if arg.op is .Col(column) {
+        out.filters.push(ScanFilter { column, cond })
+    } else {
+        out.exact = false
+    }
+}
+
+/// `v` in the kind of `ty` when comparing with the result gives the same answers, as for the
+/// integer in `price > 1` over a numeric column.
+priv fn scan_operand(v: bloodsql.value.Value, ty: bloodsql.value.SqlType) -> Option<bloodsql.value.Value> {
+    let .Some(k) = v.kind() else { return .None }
+    let want = ty.kind()
+    if k == want { return .Some(v.clone()) }
+    if !(k.is_numeric() && want.is_numeric()) && !(k.is_temporal() && want.is_temporal()) { return .None }
+    let cast: Option<bloodsql.value.Value> = try v.cast(want.widest())
+    let .Some(c) = cast else { return .None }
+    // Mixed comparisons with a float happen in float.
+    if want is .Float { return .Some(c) }
+    if k is .Float { return .None }
+    let same: Option<bool> = try bloodsql.value.is_not_distinct(v, c)
+    if same ?? false { .Some(c) } else { .None }
+}
+
+/// The comparisons in `s`, for index lookups.
+pub fn ScanFilters.comparisons(s: ScanFilters) -> Vec<ColumnFilter> {
+    let out: Vec<ColumnFilter> = []
+    for f in s.filters {
+        if f.cond is .Compare { op, operand } { out.push(ColumnFilter { column: f.column, op, operand: operand.clone() }) }
+    }
+    out
+}
+
+priv fn push_scan_cmp(mut out: ScanFilters, arg: Node, op: bloodsql.value.CompareOp, other: Node) {
+    if other.op is .Const(v) && scan_operand(v, arg.ty) is .Some(operand) {
+        push_scan(mut out, arg, .Compare { op, operand })
+    } else {
+        out.exact = false
+    }
+}
+
+priv fn collect_scan(n: Node, mut out: ScanFilters) {
+    match n.op {
+        .And(xs) => for x in xs { collect_scan(x, mut out) },
+        .Const(.Bool(true)) => (),
+        .Col(column) if n.ty is .Bool => out.filters.push(ScanFilter { column, cond: .Compare { op: .Eq, operand: .Bool(true) } }),
+        .Cmp { op, left, right } => {
+            if left.op is .Col(_) {
+                push_scan_cmp(mut out, left, op, right)
+            } else {
+                push_scan_cmp(mut out, right, flip(op), left)
+            }
+        },
+        .Between { arg, lo, hi, negated, symmetric } if !negated && !symmetric => {
+            push_scan_cmp(mut out, arg, .Ge, lo)
+            push_scan_cmp(mut out, arg, .Le, hi)
+        },
+        .IsNull { arg, negated } => push_scan(mut out, arg, .IsNull { negated }),
+        .InSet { arg, set, negated, .. } if !negated => {
+            let list: Vec<bloodsql.value.Value> = [v.clone() for v in set.items_view()]
+            push_scan(mut out, arg, .OneOf { list })
+        },
+        .InConst { arg, list, negated } if !negated => {
+            let kept: Vec<bloodsql.value.Value> = []
+            for v in list {
+                if v.is_null() { continue }
+                let .Some(operand) = scan_operand(v, arg.ty) else {
+                    out.exact = false
+                    return
+                }
+                kept.push(operand)
+            }
+            push_scan(mut out, arg, .OneOf { list: kept })
+        },
+        .LikeConst { arg, pattern, negated } if !negated => match plain_pattern(pattern) {
+            .Some(p) => push_scan(mut out, arg, .Like { pattern: p }),
+            .None => out.exact = false,
+        },
+        _ => out.exact = false,
+    }
+}
+
+/// The pattern text when it is ASCII, case-sensitive, and uses no `_` or escaped wildcards.
+priv fn plain_pattern(p: Pattern) -> Option<str> {
+    if !(p.fold is .Exact) { return .None }
+    let out = std.bytes.Bytes.with_capacity(p.items.len())
+    for item in p.items {
+        match item {
+            .Any => out.push_byte('%'),
+            .One => return .None,
+            .Char(c) => {
+                if c >= 128 || c == '%' || c == '_' { return .None }
+                out.push_byte(c.to_u8())
+            },
+        }
+    }
+    .Some(out.into_str_lossy())
+}

@@ -1,0 +1,115 @@
+namespace bloodsql
+
+// Evaluates a typed `WHERE` clause over columnar rows before an `UPDATE` or `DELETE` changes any.
+
+/// Which rows satisfy a `ColRecheck`. Inactive when there is nothing to recheck.
+priv struct RecheckMask {
+    active: bool = false,
+    parts: Vec<Vec<bool>> = [],
+    buf: Vec<bool> = [],
+}
+
+priv fn recheck_part_hit(m: RecheckMask, pi: u64, row: u64) -> bool {
+    !m.active || (row < m.parts[pi].len() && m.parts[pi][row])
+}
+
+priv fn recheck_buf_hit(m: RecheckMask, row: u64) -> bool { !m.active || m.buf[row] }
+
+priv fn recheck_int(v: i64, ty: value.SqlType) -> value.Value fails { DbError } {
+    if is_col_i64_null(v) { return .Null }
+    if ty is .Int(_) { return .Int(v) }
+    cell_value("$v", ty)?
+}
+
+priv fn part_passes(part: ColumnPart, compiled: Vec<CompiledFilter>, row: u64) -> bool {
+    for cf in compiled {
+        if cf.is_int {
+            if !cmp_i64_op(part.int_cols[cf.col_idx][row], cf.op, cf.i64_val, cf.str_val) { return false }
+        } else {
+            let did = part.dict_cols[cf.col_idx].ids[row].to_u64()
+            if !cmp_str_op(part.dict_cols[cf.col_idx].dict[did], cf.op, cf.str_val) { return false }
+        }
+    }
+    true
+}
+
+priv fn buf_passes(tbl: ColumnTable, compiled: Vec<CompiledFilter>, row: u64) -> bool {
+    for cf in compiled {
+        if cf.is_int {
+            if !cmp_i64_op(tbl.buf_ints[cf.col_idx][row], cf.op, cf.i64_val, cf.str_val) { return false }
+        } else if !cmp_str_op(tbl.buf_strs[cf.col_idx][row], cf.op, cf.str_val) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn recheck_mask(mut tbl: ColumnTable, filters: Vec<PredFilter>, compiled: Vec<CompiledFilter>, recheck: Option<ColRecheck>) -> RecheckMask
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    let .Some(r) = recheck else { return RecheckMask {} }
+    if r.cols.len() != tbl.columns.len() {
+        fail .MalformedSql { msg: "columnar table '${tbl.name}' does not match its schema" }
+    }
+    let used = r.filter.columns()
+    let row_vals: Vec<value.Value> = [.Null for _ in r.cols]
+    let mask = RecheckMask { active: true }
+    for pi in 0..tbl.parts.len() {
+        if tbl.parts[pi].live_count == 0 || (compiled.len() > 0 && !part_may_match_filters(tbl, tbl.parts[pi], filters)?) {
+            mask.parts.push([])
+            continue
+        }
+        for cf in compiled {
+            ensure_part_column_loaded(mut tbl.parts[pi], cf.col_idx, tbl.col_types[cf.col_idx])?
+        }
+        for c in used {
+            ensure_part_column_loaded(mut tbl.parts[pi], c, tbl.col_types[c])?
+        }
+        let hits = part_hits_of(tbl.parts[pi], tbl.col_types, compiled, r, used, mut row_vals)?
+        mask.parts.push(hits)
+        if !tbl.config.cache_columns { evict_part_columns(mut tbl.parts[pi]) }
+    }
+    for row in 0..tbl.buf_rows {
+        if (tbl.buf_deleted_count > 0 && tbl.buf_deleted[row]) || !buf_passes(tbl, compiled, row) {
+            mask.buf.push(false)
+            continue
+        }
+        for c in used {
+            row_vals[c] = if tbl.col_types[c] is .Int64 {
+                recheck_int(tbl.buf_ints[c][row], r.cols[c].ty)?
+            } else {
+                cell_value(tbl.buf_strs[c][row], r.cols[c].ty)?
+            }
+        }
+        mask.buf.push(r.filter.matches(row_vals)?)
+    }
+    mask
+}
+
+priv fn part_hits_of(part: ColumnPart, types: Vec<ColType>, compiled: Vec<CompiledFilter>, r: ColRecheck, used: Vec<u64>, mut row_vals: Vec<value.Value>) -> Vec<bool> fails { DbError } {
+    // Each dictionary entry is decoded once.
+    let decoded: Vec<Vec<value.Value>> = []
+    for c in used {
+        let vals: Vec<value.Value> = []
+        if !(types[c] is .Int64) {
+            for s in part.dict_cols[c].dict { vals.push(cell_value(s, r.cols[c].ty)?) }
+        }
+        decoded.push(vals)
+    }
+    let rc = part.total_rows()
+    let hits: Vec<bool> = Vec.filled(rc, false)
+    for row in 0..rc {
+        if (part.deleted_count > 0 && part.deleted[row]) || !part_passes(part, compiled, row) { continue }
+        for k in 0..used.len() {
+            let c = used[k]
+            row_vals[c] = if types[c] is .Int64 {
+                recheck_int(part.int_cols[c][row], r.cols[c].ty)?
+            } else {
+                decoded[k][part.dict_cols[c].ids[row].to_u64()].clone()
+            }
+        }
+        hits[row] = r.filter.matches(row_vals)?
+    }
+    hits
+}

@@ -135,6 +135,15 @@ priv fn shard_slot_for(shard_val: str, num_shards: u64) -> u64 {
     std.hash.crc32c(std.bytes.of_str(shard_val).view_of()).to_u64() % num_shards
 }
 
+/// The slot holding row key `key`, chosen by its shard token.
+priv fn key_slot(key: [u8], num_shards: u64) -> u64 {
+    if num_shards <= 1 { return 0 }
+    match extract_shard_val_from_key(key) {
+        .Some(sv) => shard_slot_for(sv, num_shards),
+        .None => 0,
+    }
+}
+
 priv fn slot_put(
     s0: std.sync.Mutex<ShardEngine>,
     s1: std.sync.Mutex<ShardEngine>,
@@ -526,29 +535,8 @@ priv fn exec_sql_parallel(
             }
             QueryResult.TxCommitted { writes: writes.len() + col_sqls.len() }
         }
-        .CreateTable { name, columns, col_types, shard_col, shard_hashed, engine, config } => {
-            let want_sc = std.text.ascii_lower_str(shard_col)
-            let shard_idx_opt: Option<u64> = for i in 0..columns.len() {
-                if std.text.ascii_lower_str(columns[i]) == want_sc {
-                    break .Some(i)
-                }
-            } else {
-                .None
-            }
-            let .Some(shard_idx) = shard_idx_opt else {
-                fail .MalformedSql { msg: "SHARD BY column '$shard_col' not in table columns" }
-            }
-            let schema = TableSchema {
-                name: name.clone(),
-                columns: columns.clone(),
-                col_types: col_types.clone(),
-                pk_idx: 0,
-                shard_idx: shard_idx,
-                shard_hashed: shard_hashed,
-                engine: engine,
-                col_config: config.clone(),
-                indexes: [],
-            }
+        .CreateTable { name, cols, pk_idx, shard_col, shard_hashed, engine, config } => {
+            let schema = TableSchema.from_create(name, cols, pk_idx, shard_col, shard_hashed, engine, config)?
             let (create_res, all_schemas): (Result<(), DbError>, Vec<TableSchema>) = tables.with { mut ts =>
                 let r = try {
                     let want = std.text.ascii_lower_str(name)
@@ -566,7 +554,7 @@ priv fn exec_sql_parallel(
             }
             if engine is .Columnar {
                 let cdir = std.path.join(data_dir, "col_$name")
-                let tbl = ColumnTable.new(name, cdir, columns, col_types, shard_idx, config)
+                let tbl = ColumnTable.new(name, cdir, schema.columns, schema.col_types, schema.shard_idx, config)
                 col_stripes_insert_table(c0, c1, c2, c3, move tbl)
             }
             save_schemas_file(data_dir, all_schemas)?
@@ -653,13 +641,15 @@ priv fn exec_sql_parallel(
             }
             QueryResult.Truncated { table: sc.name }
         }
-        .AlterTableAddCol { table, col_name, col_type } => {
+        .AlterTableAddCol { table, col } => {
+            if lookup_schema_cached(mut schema_cache, tables, table) is .Some(cur) { cur.check_new_column(col)? }
+            let col_name = col.name.clone()
+            let col_type = legacy_col_type(col.ty)
             let want = std.text.ascii_lower_str(table)
             let (found_opt, all_schemas): (Option<(str, bool)>, Vec<TableSchema>) = tables.with { mut ts =>
                 let res: Option<(str, bool)> = for i in 0..ts.len() {
                     if std.text.ascii_lower_str(ts[i].name) == want {
-                        ts[i].columns.push(col_name.clone())
-                        ts[i].col_types.push(col_type)
+                        if find_col_idx(ts[i], col_name).is_none() { ts[i].add_column(col) }
                         break .Some((ts[i].name.clone(), ts[i].engine is .Columnar))
                     }
                 } else { .None }
@@ -702,7 +692,7 @@ priv fn exec_sql_parallel(
                 for slot in 0..num_shards {
                     let kvs = slot_scan(s0, s1, s2, s3, s4, s5, s6, s7, slot, tp.view_of())?
                     for i in 0..kvs.len() {
-                        let vals = decode_row_values(kvs[i].val.view_of())?
+                        let vals = decode_stored_row(sc, kvs[i].val.view_of())?
                         if encode_idx_key_opt(sc, new_idx, vals) is .Some(ik) {
                             let _ = slot_put(s0, s1, s2, s3, s4, s5, s6, s7, slot, ik, kvs[i].key.clone())?
                         }
@@ -717,21 +707,18 @@ priv fn exec_sql_parallel(
             let .Some(schema) = lookup_schema_cached(mut schema_cache, tables, table) else {
                 fail .TableNotFound { name: table }
             }
-            if values.len() != schema.columns.len() {
-                fail .MalformedSql { msg: "column count mismatch in INSERT" }
-            }
+            let values = insert_row(schema, values)?
             if schema.engine is .Columnar {
                 if tx.active {
                     tx.col_sqls.push(sql_clean.clone())
                     return QueryResult.Inserted { shard: ShardId { raw: 0 }, primary: NodeId { raw: 1 }, lsn: Lsn { raw: 0 } }
                 }
-                col_stripes_insert_row(c0, c1, c2, c3, schema.name, values)?
+                col_stripes_insert_row(c0, c1, c2, c3, schema.name, row_cells(values, schema.cols))?
                 return QueryResult.Inserted { shard: ShardId { raw: 0 }, primary: NodeId { raw: 1 }, lsn: Lsn { raw: 0 } }
             }
-            let shard_val = values[schema.shard_idx]
-            let slot = shard_slot_for(shard_val, num_shards)
-            let key = encode_row_key(schema.name, shard_key_token(schema, shard_val), values[schema.pk_idx])
-            let val = encode_row_values(values)
+            let key = schema.row_key(values)
+            let slot = key_slot(key, num_shards)
+            let val = encode_stored_row(values)
             if tx.active {
                 tx.stage_write(TxWrite { table: schema.name, key: key, val: val, is_delete: false })
                 return QueryResult.Inserted { shard: ShardId { raw: slot }, primary: NodeId { raw: 1 }, lsn: Lsn { raw: 0 } }
@@ -744,27 +731,24 @@ priv fn exec_sql_parallel(
             }
             QueryResult.Inserted { shard: ShardId { raw: slot }, primary: NodeId { raw: 1 }, lsn: lsn }
         }
-        .InsertBatch { table, rows } => {
+        .InsertBatch { table, rows: raw_rows } => {
             let .Some(schema) = lookup_schema_cached(mut schema_cache, tables, table) else {
                 fail .TableNotFound { name: table }
             }
+            let rows = insert_rows(schema, raw_rows)?
             if schema.engine is .Columnar {
                 if tx.active {
                     tx.col_sqls.push(sql_clean.clone())
                     return QueryResult.BatchInserted { count: rows.len() }
                 }
-                let cnt = col_stripes_insert_batch(c0, c1, c2, c3, schema.name, rows)?
+                let cnt = col_stripes_insert_batch(c0, c1, c2, c3, schema.name, rows_cells(rows, schema.cols))?
                 return QueryResult.BatchInserted { count: cnt }
             }
             for ri in 0..rows.len() {
                 let vals = rows[ri]
-                if vals.len() != schema.columns.len() {
-                    fail .MalformedSql { msg: "column count mismatch in INSERT" }
-                }
-                let sv = vals[schema.shard_idx]
-                let slot = shard_slot_for(sv, num_shards)
-                let key = encode_row_key(schema.name, shard_key_token(schema, sv), vals[schema.pk_idx])
-                let enc = encode_row_values(vals)
+                let key = schema.row_key(vals)
+                let slot = key_slot(key, num_shards)
+                let enc = encode_stored_row(vals)
                 if tx.active {
                     tx.stage_write(TxWrite { table: schema.name.clone(), key: key, val: enc, is_delete: false })
                 } else {
@@ -789,11 +773,13 @@ priv fn exec_sql_parallel(
                 rows_rewritten: st.rows_rewritten,
             }
         }
-        .WarmTable { table, filters, pin } => {
+        .WarmTable { table, filters: clause, pin } => {
+            let filters = col_command_filters_for(lookup_schema_cached(mut schema_cache, tables, table), clause)?
             let (warmed, pinned) = col_stripes_warm_parts(c0, c1, c2, c3, table, filters, pin)?
             QueryResult.Warmed { table: table, warmed_parts: warmed, pinned_parts: pinned }
         }
-        .UnpinTable { table, filters } => {
+        .UnpinTable { table, filters: clause } => {
+            let filters = col_command_filters_for(lookup_schema_cached(mut schema_cache, tables, table), clause)?
             let unpinned = col_stripes_unpin_parts(c0, c1, c2, c3, table, filters)?
             QueryResult.Unpinned { table: table, unpinned_parts: unpinned }
         }
@@ -801,36 +787,37 @@ priv fn exec_sql_parallel(
             let (parts_cleaned, rows_deleted) = col_stripes_deduplicate_table(c0, c1, c2, c3, table, true)?
             QueryResult.Deduplicated { table: table, parts_cleaned: parts_cleaned, rows_deleted: rows_deleted }
         }
-        .PurgeSoftDeletes { table, filters } => {
+        .PurgeSoftDeletes { table, filters: clause } => {
+            let filters = col_command_filters_for(lookup_schema_cached(mut schema_cache, tables, table), clause)?
             let purged = col_stripes_purge_soft_deletes(c0, c1, c2, c3, table, filters)?
             QueryResult.PurgedSoftDeletes { table: table, rows_purged: purged }
         }
         .SelectAgg { table, aggs, filters, group_by, having, order_by, limit, include_soft_deletes } => {
             let .Some(schema) = lookup_schema_cached(mut schema_cache, tables, table) else { fail .TableNotFound { name: table } }
-            if (schema.engine is .Columnar) && !agg_needs_row_eval(aggs, group_by) {
+            let filter = RowFilter.bind(filters, schema.cols)?
+            if col_agg_filters(schema, aggs, group_by, filter) is .Some(filters) {
                 let (cols, rows) = col_stripes_exec_agg_opts(c0, c1, c2, c3, table, aggs, filters, group_by, include_soft_deletes)?
-                let (fcols, frows) = apply_agg_post(cols, rows, having, order_by, limit)?
+                let (fcols, frows) = apply_agg_post(schema, aggs, group_by, cols, rows, having, order_by, limit)?
                 return QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
             }
-            let src_rows: Vec<SqlRow> = if schema.engine is .Columnar {
-                col_stripes_select_rows_opts(c0, c1, c2, c3, schema.name, filters, .None, include_soft_deletes)?
+            let src_rows: Vec<value.Row> = if schema.engine is .Columnar {
+                let cs = filter.col_scan(schema)
+                cs.finish(schema, filter, col_stripes_select_rows_opts(c0, c1, c2, c3, schema.name, cs.filters, .None, include_soft_deletes)?)?
             } else {
                 let tp = encode_table_prefix(schema.name)
-                let out: Vec<SqlRow> = []
+                let out: Vec<value.Row> = []
                 for slot in 0..num_shards {
                     let kvs = slot_scan(s0, s1, s2, s3, s4, s5, s6, s7, slot, tp.view_of())?
                     for i in 0..kvs.len() {
-                        let vals = decode_row_values(kvs[i].val.view_of())?
-                        if row_matches_preds(schema, vals, filters) { out.push(SqlRow { values: vals }) }
+                        collect_stored_row(schema, filter, kvs[i].val.view_of(), mut out)?
                     }
                 }
                 out
             }
-            let (cols, rows) = exec_rows_aggregate(schema, src_rows, aggs, group_by)?
-            let (fcols, frows) = apply_agg_post(cols, rows, having, order_by, limit)?
+            let (fcols, frows) = exec_rows_aggregate(schema, src_rows, aggs, group_by, having, order_by, limit)?
             QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
         }
-        .SelectJoin { left_table, right_table, left_col, right_col, is_left, proj_cols, filters, order_by, limit, offset } => {
+        .SelectJoin { left_table, right_table, on, is_left, proj_cols, filters, order_by, limit, offset } => {
             let .Some(ls) = lookup_schema_cached(mut schema_cache, tables, left_table) else { fail .TableNotFound { name: left_table } }
             let .Some(rs) = lookup_schema_cached(mut schema_cache, tables, right_table) else { fail .TableNotFound { name: right_table } }
             let lrows = match exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, mut tx_seq, "SELECT * FROM ${ls.name}")? {
@@ -841,48 +828,38 @@ priv fn exec_sql_parallel(
                 .Rows { rows, .. } => rows
                 _ => []
             }
-            let (jcols, jrows) = exec_hash_join_rows(ls, lrows, rs, rrows, left_col, right_col, is_left, proj_cols, filters, order_by, limit, offset)?
+            let (jcols, jrows) = exec_hash_join_rows(ls, lrows, rs, rrows, on, is_left, proj_cols, filters, order_by, limit, offset)?
             QueryResult.Rows { columns: jcols, rows: jrows, served_by: [NodeId { raw: 1 }] }
         }
         .WithCte { ctes, main_sql } => {
-            let vschemas: Map<str, TableSchema> = Map.new()
-            let vrows: Map<str, Vec<SqlRow>> = Map.new()
-            for ci in 0..ctes.len() {
-                let (cname, csql) = ctes[ci]
+            let scope = CteScope {}
+            for (cname, csql) in ctes {
                 let cstmt = parse_sql(csql)?
-                let (ccols, crows): (Vec<str>, Vec<SqlRow>) = match try exec_stmt_on_virtual_tables(cstmt, vschemas, vrows) {
-                    .Ok(res) => res
-                    .Err(.IntOverflow { msg }) => fail .IntOverflow { msg }
-                    .Err(_) => match exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, mut tx_seq, csql)? {
-                        .Rows { columns, rows, .. } => (columns, rows)
-                        _ => ([], [])
+                let bases: Vec<TableSchema> = []
+                if scope.is_used_by(cstmt) {
+                    for need in scope.missing(cstmt) {
+                        if lookup_schema_cached(mut schema_cache, tables, need) is .Some(sc) {
+                            let res = exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, mut tx_seq, "SELECT * FROM ${sc.name}")?
+                            scope.add_base(need, move sc, res)?
+                        }
                     }
+                    scope.define(cname, cstmt)?
+                } else {
+                    let res = exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, mut tx_seq, csql)?
+                    for need in stmt_tables(cstmt) {
+                        if lookup_schema_cached(mut schema_cache, tables, need) is .Some(sc) { bases.push(sc) }
+                    }
+                    scope.add_result(cname, cstmt, bases, res)?
                 }
-                let ck = std.text.ascii_lower_str(cname)
-                vschemas.insert(ck.clone(), infer_cte_schema(cname, ccols, crows))
-                vrows.insert(ck, crows)
             }
             let mstmt = parse_sql(main_sql)?
-            let needed_tbls: Vec<str> = match mstmt {
-                .Select { table, .. } => [table.clone()]
-                .SelectAgg { table, .. } => [table.clone()]
-                .SelectJoin { left_table, right_table, .. } => [left_table.clone(), right_table.clone()]
-                _ => []
-            }
-            for ni in 0..needed_tbls.len() {
-                let nk = std.text.ascii_lower_str(needed_tbls[ni])
-                if vschemas.lookup(nk).is_none() {
-                    if lookup_schema_cached(mut schema_cache, tables, needed_tbls[ni]) is .Some(sc) {
-                        let br = match exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, mut tx_seq, "SELECT * FROM ${sc.name}")? {
-                            .Rows { rows, .. } => rows
-                            _ => []
-                        }
-                        vschemas.insert(nk.clone(), sc)
-                        vrows.insert(nk, br)
-                    }
+            for need in scope.missing(mstmt) {
+                if lookup_schema_cached(mut schema_cache, tables, need) is .Some(sc) {
+                    let res = exec_sql_parallel(data_dir, num_shards, tables, c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7, mut schema_cache, mut tx, mut tx_seq, "SELECT * FROM ${sc.name}")?
+                    scope.add_base(need, move sc, res)?
                 }
             }
-            let (fcols, frows) = exec_stmt_on_virtual_tables(mstmt, vschemas, vrows)?
+            let (fcols, frows) = scope.run(mstmt)?
             QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
         }
         .Update { table, sets, filters } => {
@@ -890,21 +867,19 @@ priv fn exec_sql_parallel(
                 fail .TableNotFound { name: table }
             }
             if schema.engine is .Columnar {
+                let sets = col_command_sets(schema, sets)?
+                let dml = col_dml_filters(schema, filters)?
                 if tx.active {
                     tx.col_sqls.push(sql_clean.clone())
                     return QueryResult.ColUpdated { count: 0 }
                 }
-                let cnt = col_stripes_update_rows(c0, c1, c2, c3, schema.name, sets, filters)?
+                let cnt = col_stripes_update_rows(c0, c1, c2, c3, schema.name, sets, dml.filters, dml.recheck)?
                 return QueryResult.ColUpdated { count: cnt }
             }
-            let .Some(shard_val) = find_eq_pred_val(filters, schema.columns[schema.shard_idx]) else {
-                fail .MalformedSql { msg: "UPDATE must filter by shard key" }
-            }
-            let .Some(pk_val) = find_eq_pred_val(filters, schema.columns[schema.pk_idx]) else {
-                fail .MalformedSql { msg: "UPDATE must filter by primary key" }
-            }
-            let slot = shard_slot_for(shard_val, num_shards)
-            let key = encode_row_key(schema.name, shard_key_token(schema, shard_val), pk_val)
+            let filter = RowFilter.bind(filters, schema.cols)?
+            let key = filter.require_point_key(schema, "UPDATE")?
+            let slot = key_slot(key, num_shards)
+            let upd = RowUpdate.bind(schema, sets, move filter)?
             if tx.active {
                 let raw_opt: Option<Vec<u8>> = match tx.lookup_staged(key.view_of()) {
                     .Some(ov) => ov
@@ -913,17 +888,17 @@ priv fn exec_sql_parallel(
                 let .Some(raw) = raw_opt else {
                     fail .MalformedSql { msg: "row not found for UPDATE" }
                 }
-                let existing = decode_row_values(raw.view_of())?
-                let updated = apply_row_updates(schema, existing, sets)?
-                tx.stage_write(TxWrite { table: schema.name, key: key, val: encode_row_values(updated), is_delete: false })
+                let existing = decode_stored_row(schema, raw.view_of())?
+                let updated = upd.apply(existing)?
+                tx.stage_write(TxWrite { table: schema.name, key: key, val: encode_stored_row(updated), is_delete: false })
                 return QueryResult.Updated { shard: ShardId { raw: slot }, primary: NodeId { raw: 1 }, lsn: Lsn { raw: 0 } }
             }
             let .Some(raw) = slot_get(s0, s1, s2, s3, s4, s5, s6, s7, slot, key.view_of())? else {
                 fail .MalformedSql { msg: "row not found for UPDATE" }
             }
-            let existing = decode_row_values(raw.view_of())?
-            let updated = apply_row_updates(schema, existing, sets)?
-            let lsn = slot_put(s0, s1, s2, s3, s4, s5, s6, s7, slot, key, encode_row_values(updated))?
+            let existing = decode_stored_row(schema, raw.view_of())?
+            let updated = upd.apply(existing)?
+            let lsn = slot_put(s0, s1, s2, s3, s4, s5, s6, s7, slot, key, encode_stored_row(updated))?
             for ii in 0..schema.indexes.len() {
                 let idx = schema.indexes[ii]
                 if index_cols_changed(idx, existing, updated) {
@@ -942,28 +917,31 @@ priv fn exec_sql_parallel(
                 fail .TableNotFound { name: table }
             }
             if schema.engine is .Columnar {
+                let dml = col_dml_filters(schema, filters)?
                 if tx.active {
                     tx.col_sqls.push(sql_clean.clone())
                     return QueryResult.ColDeleted { count: 0 }
                 }
-                let cnt = col_stripes_delete_rows(c0, c1, c2, c3, schema.name, filters)?
+                let cnt = col_stripes_delete_rows(c0, c1, c2, c3, schema.name, dml.filters, dml.recheck)?
                 return QueryResult.ColDeleted { count: cnt }
             }
-            let .Some(shard_val) = find_eq_pred_val(filters, schema.columns[schema.shard_idx]) else {
-                fail .MalformedSql { msg: "DELETE must filter by shard key" }
-            }
-            let .Some(pk_val) = find_eq_pred_val(filters, schema.columns[schema.pk_idx]) else {
-                fail .MalformedSql { msg: "DELETE must filter by primary key" }
-            }
-            let slot = shard_slot_for(shard_val, num_shards)
-            let key = encode_row_key(schema.name, shard_key_token(schema, shard_val), pk_val)
+            let filter = RowFilter.bind(filters, schema.cols)?
+            let key = filter.require_point_key(schema, "DELETE")?
+            let slot = key_slot(key, num_shards)
             if tx.active {
+                if filter.has_residual(schema) {
+                    let prev: Option<Vec<u8>> = match tx.lookup_staged(key.view_of()) {
+                        .Some(ov) => ov
+                        .None => slot_get_at(s0, s1, s2, s3, s4, s5, s6, s7, slot, key.view_of(), tx.snapshot_lsns.lookup(ShardId { raw: slot }))?
+                    }
+                    if prev is .Some(raw) { let _ = decode_deleted_row(schema, filter, raw.view_of())? }
+                }
                 tx.stage_write(TxWrite { table: schema.name, key: key, val: [], is_delete: true })
                 return QueryResult.Deleted { shard: ShardId { raw: slot }, primary: NodeId { raw: 1 }, lsn: Lsn { raw: 0 } }
             }
-            if schema.indexes.len() > 0 {
+            if delete_needs_row(schema, filter) {
                 if slot_get(s0, s1, s2, s3, s4, s5, s6, s7, slot, key.view_of())? is .Some(raw) {
-                    let existing = decode_row_values(raw.view_of())?
+                    let existing = decode_deleted_row(schema, filter, raw.view_of())?
                     for ii in 0..schema.indexes.len() {
                         if encode_idx_key_opt(schema, schema.indexes[ii], existing) is .Some(old_ik) {
                             let _ = slot_delete(s0, s1, s2, s3, s4, s5, s6, s7, slot, old_ik)?
@@ -974,32 +952,21 @@ priv fn exec_sql_parallel(
             let lsn = slot_delete(s0, s1, s2, s3, s4, s5, s6, s7, slot, key)?
             QueryResult.Deleted { shard: ShardId { raw: slot }, primary: NodeId { raw: 1 }, lsn: lsn }
         }
-        .Select { table, proj_cols, distinct, filters, or_branches, order_by, limit, offset, include_soft_deletes } => {
+        .Select { table, proj_cols, distinct, filters, order_by, limit, offset, include_soft_deletes } => {
             let .Some(schema) = lookup_schema_cached(mut schema_cache, tables, table) else {
                 fail .TableNotFound { name: table }
             }
-            let needs_full_post = distinct || order_by.len() > 0 || offset > 0
-            let scan_limit: Option<u64> = if needs_full_post { .None } else { limit }
+            let filter = RowFilter.bind(filters, schema.cols)?
+            let scan_limit = scan_row_limit(proj_cols, distinct, order_by, offset, limit)
             if schema.engine is .Columnar {
-                let raw_rows = if or_branches.len() > 0 {
-                    let all_r = col_stripes_select_rows_opts(c0, c1, c2, c3, schema.name, [], .None, include_soft_deletes)?
-                    let matched: Vec<SqlRow> = []
-                    for ri in 0..all_r.len() {
-                        if row_matches_where(schema, all_r[ri].values, filters, or_branches) { matched.push(all_r[ri].clone()) }
-                    }
-                    matched
-                } else {
-                    col_stripes_select_rows_opts(c0, c1, c2, c3, schema.name, filters, scan_limit, include_soft_deletes)?
-                }
-                let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, raw_rows, proj_cols, distinct, order_by, offset, limit)?
+                let cs = filter.col_scan(schema)
+                let scanned = col_stripes_select_rows_opts(c0, c1, c2, c3, schema.name, cs.filters, cs.limit(scan_limit), include_soft_deletes)?
+                let raw_rows = cs.finish(schema, filter, scanned, scan_limit)?
+                let (fcols, frows) = apply_select_post(schema.cols, move raw_rows, proj_cols, distinct, order_by, offset, limit)?
                 return QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
             }
-            let shard_val_opt: Option<str> = if or_branches.len() == 0 { find_eq_pred_val(filters, schema.columns[schema.shard_idx]) } else { .None }
-            let pk_val_opt: Option<str> = if or_branches.len() == 0 { find_eq_pred_val(filters, schema.columns[schema.pk_idx]) } else { .None }
-
-            if shard_val_opt is .Some(sv) && pk_val_opt is .Some(pkv) {
-                let slot = shard_slot_for(sv, num_shards)
-                let key = encode_row_key(schema.name, shard_key_token(schema, sv), pkv)
+            if filter.point_key(schema) is .Some(key) {
+                let slot = key_slot(key, num_shards)
                 let raw_opt: Option<Vec<u8>> = if tx.active {
                     match tx.lookup_staged(key.view_of()) {
                         .Some(ov) => ov
@@ -1008,49 +975,46 @@ priv fn exec_sql_parallel(
                 } else {
                     slot_get(s0, s1, s2, s3, s4, s5, s6, s7, slot, key.view_of())?
                 }
-                let rows: Vec<SqlRow> = []
+                let rows: Vec<value.Row> = []
                 if raw_opt is .Some(raw) {
-                    let vals = decode_row_values(raw.view_of())?
-                    if row_matches_where(schema, vals, filters, or_branches) { rows.push(SqlRow { values: vals }) }
+                    collect_stored_row(schema, filter, raw.view_of(), mut rows)?
                 }
-                let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, rows, proj_cols, distinct, order_by, offset, limit)?
+                let (fcols, frows) = apply_select_post(schema.cols, move rows, proj_cols, distinct, order_by, offset, limit)?
                 return QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
             }
 
-            if shard_val_opt is .Some(sv) {
-                let slot = shard_slot_for(sv, num_shards)
-                let prefix = encode_shard_prefix(schema.name, shard_key_token(schema, sv))
+            if filter.eq_value(schema.shard_idx).is_some() {
+                let prefix = filter.scan_prefix(schema)
+                let slot = key_slot(prefix, num_shards)
                 let kvs = if tx.active {
                     let base = slot_scan_at(s0, s1, s2, s3, s4, s5, s6, s7, slot, prefix.view_of(), tx.snapshot_lsns.lookup(ShardId { raw: slot }))?
                     tx.overlay_scan(prefix.view_of(), base)
                 } else {
                     slot_scan(s0, s1, s2, s3, s4, s5, s6, s7, slot, prefix.view_of())?
                 }
-                let rows: Vec<SqlRow> = []
+                let rows: Vec<value.Row> = []
                 for i in 0..kvs.len() {
                     if scan_limit is .Some(lim) && rows.len() >= lim { break }
-                    let vals = decode_row_values(kvs[i].val.view_of())?
-                    if row_matches_where(schema, vals, filters, or_branches) { rows.push(SqlRow { values: vals }) }
+                    collect_stored_row(schema, filter, kvs[i].val.view_of(), mut rows)?
                 }
-                let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, rows, proj_cols, distinct, order_by, offset, limit)?
+                let (fcols, frows) = apply_select_post(schema.cols, move rows, proj_cols, distinct, order_by, offset, limit)?
                 return QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
             }
 
             // Composite Secondary Index fast scan across slots if predicate matches an index prefix/range
-            if or_branches.len() == 0 && !tx.active {
-                if find_best_index_plan(schema, filters) is .Some(iplan) {
-                    let rows: Vec<SqlRow> = []
+            if !tx.active {
+                if find_best_index_plan(schema, filter) is .Some(iplan) {
+                    let rows: Vec<value.Row> = []
                     for slot in 0..num_shards {
                         let ikvs = slot_scan(s0, s1, s2, s3, s4, s5, s6, s7, slot, iplan.prefix.view_of())?
                         for i in 0..ikvs.len() {
                             if !idx_key_in_plan_range(ikvs[i].key.view_of(), iplan) { continue }
                             if slot_get(s0, s1, s2, s3, s4, s5, s6, s7, slot, ikvs[i].val.view_of())? is .Some(raw) {
-                                let vals = decode_row_values(raw.view_of())?
-                                if row_matches_preds(schema, vals, filters) { rows.push(SqlRow { values: vals }) }
+                                collect_stored_row(schema, filter, raw.view_of(), mut rows)?
                             }
                         }
                     }
-                    let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, rows, proj_cols, distinct, order_by, offset, limit)?
+                    let (fcols, frows) = apply_select_post(schema.cols, move rows, proj_cols, distinct, order_by, offset, limit)?
                     return QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
                 }
             }
@@ -1068,13 +1032,12 @@ priv fn exec_sql_parallel(
                 }
             }
             let merged = if tx.active { tx.overlay_scan(prefix.view_of(), base_all) } else { base_all }
-            let rows: Vec<SqlRow> = []
+            let rows: Vec<value.Row> = []
             for i in 0..merged.len() {
                 if scan_limit is .Some(lim) && rows.len() >= lim { break }
-                let vals = decode_row_values(merged[i].val.view_of())?
-                if row_matches_where(schema, vals, filters, or_branches) { rows.push(SqlRow { values: vals }) }
+                collect_stored_row(schema, filter, merged[i].val.view_of(), mut rows)?
             }
-            let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, rows, proj_cols, distinct, order_by, offset, limit)?
+            let (fcols, frows) = apply_select_post(schema.cols, move rows, proj_cols, distinct, order_by, offset, limit)?
             QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
         }
     }
@@ -1288,9 +1251,8 @@ priv fn handle_blood_conn_parallel(
                 continue
             }
             send_all(fd, blood_copy_in_response(schema.columns.len()).view_of())?
-            let carry = std.bytes.Bytes.with_capacity(16384)
-            let skip_hdr = cspec.has_header
-            let batch: Vec<Vec<str>> = []
+            let loader = CopyLoader.new(schema.cols, cspec.options)
+            let batch: Vec<value.Row> = []
             let total_rows: u64 = 0
             let copy_err: Option<str> = .None
             while true {
@@ -1304,11 +1266,11 @@ priv fn handle_blood_conn_parallel(
                 rx.pos += plen
                 if ctag == 100 { // 'd' CopyData
                     if copy_err.is_none() {
-                        let fr = try feed_copy_chunk(mut carry, rx.buf.view_range(cstart, cstart + plen), cspec.delimiter, mut skip_hdr, mut batch)
+                        let fr = try loader.feed(rx.buf.view_range(cstart, cstart + plen), mut batch)
                         if fr is .Err(e) { copy_err = .Some(std.text.show(e)) }
                         if batch.len() >= 4096 && copy_err.is_none() {
                             if schema.engine is .Columnar {
-                                let ir = try col_stripes_insert_batch(c0, c1, c2, c3, schema.name, batch)
+                                let ir = try col_stripes_insert_batch(c0, c1, c2, c3, schema.name, rows_cells(batch, schema.cols))
                                 match ir {
                                     .Ok(n) => total_rows += n
                                     .Err(e) => copy_err = .Some(std.text.show(e))
@@ -1317,10 +1279,9 @@ priv fn handle_blood_conn_parallel(
                                 let ir: Result<u64, DbError> = try {
                                     for ri in 0..batch.len() {
                                         let vs = batch[ri]
-                                        let sv = vs[schema.shard_idx]
-                                        let slot = shard_slot_for(sv, num_shards)
-                                        let k = encode_row_key(schema.name, shard_key_token(schema, sv), vs[schema.pk_idx])
-                                        let _ = slot_put(s0, s1, s2, s3, s4, s5, s6, s7, slot, k, encode_row_values(vs))?
+                                        let k = schema.row_key(vs)
+                                        let slot = key_slot(k, num_shards)
+                                        let _ = slot_put(s0, s1, s2, s3, s4, s5, s6, s7, slot, k, encode_stored_row(vs))?
                                     }
                                     batch.len()
                                 }
@@ -1334,11 +1295,11 @@ priv fn handle_blood_conn_parallel(
                     }
                 } else if ctag == 99 { // 'c' CopyDone
                     if copy_err.is_none() {
-                        let fr = try finish_copy_carry(mut carry, cspec.delimiter, mut skip_hdr, mut batch)
+                        let fr = try loader.finish(mut batch)
                         if fr is .Err(e) { copy_err = .Some(std.text.show(e)) }
                         if batch.len() > 0 && copy_err.is_none() {
                             if schema.engine is .Columnar {
-                                let ir = try col_stripes_insert_batch(c0, c1, c2, c3, schema.name, batch)
+                                let ir = try col_stripes_insert_batch(c0, c1, c2, c3, schema.name, rows_cells(batch, schema.cols))
                                 match ir {
                                     .Ok(n) => total_rows += n
                                     .Err(e) => copy_err = .Some(std.text.show(e))
@@ -1347,10 +1308,9 @@ priv fn handle_blood_conn_parallel(
                                 let ir: Result<u64, DbError> = try {
                                     for ri in 0..batch.len() {
                                         let vs = batch[ri]
-                                        let sv = vs[schema.shard_idx]
-                                        let slot = shard_slot_for(sv, num_shards)
-                                        let k = encode_row_key(schema.name, shard_key_token(schema, sv), vs[schema.pk_idx])
-                                        let _ = slot_put(s0, s1, s2, s3, s4, s5, s6, s7, slot, k, encode_row_values(vs))?
+                                        let k = schema.row_key(vs)
+                                        let slot = key_slot(k, num_shards)
+                                        let _ = slot_put(s0, s1, s2, s3, s4, s5, s6, s7, slot, k, encode_stored_row(vs))?
                                     }
                                     batch.len()
                                 }

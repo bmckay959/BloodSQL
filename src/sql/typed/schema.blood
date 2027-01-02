@@ -1,0 +1,154 @@
+namespace bloodsql
+
+// Typed table schemas and conversion between typed values and the text cells that results,
+// peers, and the columnar engine still exchange.
+
+pub fn sql_dialect() -> dialect.Dialect { .Blood }
+
+pub fn sql_semantics() -> value.Semantics { dialect.Dialect.Blood.semantics() }
+
+/// The storage class the columnar engine and wire layer use for `ty`.
+pub fn legacy_col_type(ty: value.SqlType) -> ColType {
+    match ty {
+        .Int(_) => .Int64,
+        .Bool => .Bool,
+        .Float(_) | .Decimal(_) => .Float64,
+        .Date | .Timestamp | .Instant => .Timestamp,
+        .Uuid => .Uuid,
+        .Json => .Jsonb,
+        .Text | .Bytes => .Text,
+    }
+}
+
+priv fn legacy_sql_type(ct: ColType) -> value.SqlType {
+    match ct {
+        .Int64 => value.SqlType.INT64,
+        .Bool => .Bool,
+        .Float64 => value.SqlType.FLOAT64,
+        .Timestamp => .Timestamp,
+        .Uuid => .Uuid,
+        .Jsonb => .Json,
+        .Text => .Text,
+    }
+}
+
+pub fn legacy_col_names(cols: [value.Column]) -> Vec<str> { [c.name.clone() for c in cols] }
+
+pub fn legacy_col_types(cols: [value.Column]) -> Vec<ColType> { [legacy_col_type(c.ty) for c in cols] }
+
+/// Fills `cols` from `columns` and `col_types`, for schemas declared with fixed storage classes.
+pub fn with_typed_cols(move sc: TableSchema) -> TableSchema {
+    sc.cols = [value.Column { name: sc.columns[i].clone(), ty: legacy_sql_type(sc.col_types[i]) } for i in 0..sc.columns.len()]
+    sc
+}
+
+/// A row-engine schema over `cols`.
+pub fn TableSchema.from_cols(name: str, move cols: Vec<value.Column>) -> TableSchema {
+    TableSchema {
+        name: own_text(name),
+        columns: legacy_col_names(cols),
+        col_types: legacy_col_types(cols),
+        cols,
+        pk_idx: 0,
+        shard_idx: 0,
+        shard_hashed: false,
+        engine: .Row,
+        col_config: ColumnarConfig.default(),
+        indexes: [],
+    }
+}
+
+/// The schema a `CREATE TABLE` statement declares.
+pub fn TableSchema.from_create(
+    name: str,
+    cols: Vec<value.Column>,
+    pk_idx: u64,
+    shard_col: str,
+    shard_hashed: bool,
+    engine: TableEngine,
+    config: ColumnarConfig,
+) -> TableSchema fails { DbError } {
+    let sc = TableSchema.from_cols(name, cols.clone())
+    let .Some(shard_idx) = find_col_idx(sc, shard_col) else {
+        fail .MalformedSql { msg: "SHARD BY column '$shard_col' not in table columns" }
+    }
+    if engine is .Columnar { validate_dedup_config(sc.columns, shard_idx, config)? }
+    TableSchema { pk_idx, shard_idx, shard_hashed, engine, col_config: config.clone(), ..sc }
+}
+
+pub fn TableSchema.check_new_column(sc: TableSchema, col: value.Column) fails { DbError } {
+    if find_col_idx(sc, col.name).is_some() {
+        fail .Dialect(.DuplicateColumn { column: col.name.clone() })
+    }
+}
+
+pub fn TableSchema.add_column(mut sc: TableSchema, col: value.Column) {
+    sc.columns.push(col.name.clone())
+    sc.col_types.push(legacy_col_type(col.ty))
+    sc.cols.push(col.clone())
+}
+
+/// The client text of `v`, with the NULL sentinel for NULL.
+pub fn cell_text(v: value.Value, ty: value.SqlType) -> str {
+    match v {
+        .Null => sql_null_sentinel(),
+        .Text(s) => s.clone(),
+        .Int(n) => "$n",
+        _ => dialect.Dialect.Blood.format(v, ty) ?? sql_null_sentinel(),
+    }
+}
+
+/// Reads back a cell written by `cell_text`.
+pub fn cell_value(s: str, ty: value.SqlType) -> value.Value fails { DbError } {
+    if is_sql_null(s) { return .Null }
+    if ty is .Text { return .Text(own_text(s)) }
+    lift_dialect(try dialect.Dialect.Blood.parse_input(s, ty))?
+}
+
+pub fn row_cells(row: value.Row, cols: [value.Column]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(row.values.len())
+    for i in 0..row.values.len() {
+        let ty = if i < cols.len() { cols[i].ty } else { row.values[i].inferred_type() ?? value.SqlType.Text }
+        out.push(cell_text(row.values[i], ty))
+    }
+    out
+}
+
+pub fn cells_row(cells: [str], cols: [value.Column]) -> value.Row fails { DbError } {
+    let values: Vec<value.Value> = Vec.with_capacity(cols.len())
+    for i in 0..cols.len() {
+        if i < cells.len() {
+            values.push(cell_value(cells[i], cols[i].ty)?)
+        } else {
+            values.push(.Null)
+        }
+    }
+    value.Row { values }
+}
+
+pub fn render_rows(rows: [value.Row], cols: [value.Column]) -> Vec<SqlRow> {
+    [SqlRow { values: row_cells(r, cols) } for r in rows]
+}
+
+pub fn read_rows(rows: [SqlRow], cols: [value.Column]) -> Vec<value.Row> fails { DbError } {
+    let out: Vec<value.Row> = Vec.with_capacity(rows.len())
+    for r in rows { out.push(cells_row(r.values, cols)?) }
+    out
+}
+
+/// A cell as a SQL literal that reads back as the same value.
+pub fn quote_cell(s: str) -> str {
+    if is_sql_null(s) { return "NULL" }
+    let out = std.text.with_capacity(s.len() + 2)
+    out.push("'")
+    if s.contains("'") { out.push(s.replace("'", "''")) } else { out.push(s) }
+    out.push("'")
+    out
+}
+
+/// The type shown for a column in `SHOW COLUMNS`.
+pub fn column_type_label(ty: value.SqlType) -> str {
+    let ct = legacy_col_type(ty)
+    if ty == legacy_sql_type(ct) { return col_type_name(ct) }
+    std.text.ascii_upper_str(dialect.Dialect.Blood.type_name(ty))
+}

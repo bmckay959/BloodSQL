@@ -119,7 +119,7 @@ pub fn has_window_over(expr: str) -> bool {
 }
 
 /// Returns `true` when any item in `proj_cols` contains a window function.
-pub fn has_any_window_proj(proj_cols: Vec<str>) -> bool {
+pub fn has_any_window_proj(proj_cols: [str]) -> bool {
     for i in 0..proj_cols.len() {
         if has_window_over(proj_cols[i]) {
             return true
@@ -377,31 +377,17 @@ priv fn parse_window_spec(fn_name_raw: str, args_raw: str, over_body_raw: str) -
     }
 }
 
-priv fn win_result_col_type(spec: WindowSpec, cols: Vec<str>, col_types: Vec<ColType>) -> ColType {
-    match spec.fn_kind {
-        .RowNumber | .Rank | .DenseRank | .Ntile | .CountAll | .Count | .Sum => ColType.Int64
-        .Avg => ColType.Text
-        _ => {
-            if is_plain_col_expr(spec.arg_expr) {
-                if find_col_in_list(cols, spec.arg_expr) is .Some(ci) && ci < col_types.len() {
-                    return col_types[ci]
-                }
-            }
-            ColType.Text
-        }
-    }
-}
-
-priv fn win_eval_expr_fast(
-    expr: str,
-    plain_idx: Option<u64>,
-    cols: Vec<str>,
-    col_types: Vec<ColType>,
-    row_vals: Vec<str>
-) -> str fails { DbError } {
-    match plain_idx {
-        .Some(ci) => if ci < row_vals.len() { row_vals[ci].clone() } else { sql_null_sentinel() }
-        .None => eval_sql_expr(expr, cols, col_types, row_vals)?
+/// Orders two key components, with NULL last.
+priv fn cmp_sql_cell(a: str, b: str) -> i64 {
+    let an = is_sql_null(a)
+    let bn = is_sql_null(b)
+    if an && bn { return 0 }
+    if an { return 1 }
+    if bn { return -1 }
+    match std.bytes.cmp(a, b) {
+        .Less => -1,
+        .Equal => 0,
+        .Greater => 1,
     }
 }
 
@@ -413,8 +399,7 @@ priv fn win_cmp_keys(
     for i in 0..modes.len() {
         let mode = modes[i]
         let desc = (mode & 1) != 0
-        let is_int = (mode & 2) != 0
-        let c = cmp_sql_cell(ka[i], kb[i], is_int)
+        let c = cmp_sql_cell(ka[i], kb[i])
         if c != 0 {
             return if desc { -c } else { c }
         }
@@ -540,71 +525,29 @@ priv fn win_frame_bounds(
     .Some((clamped_lo, clamped_hi))
 }
 
-/// Evaluates one `WindowSpec` over `rows`, returning one output string per input row (in original row order!).
-pub fn eval_window_column(
-    spec: WindowSpec,
-    cols: Vec<str>,
-    col_types: Vec<ColType>,
-    rows: Vec<SqlRow>
-) -> Vec<str>
-    fails { DbError }
-{
-    let n = rows.len()
+/// Inputs of one window call, evaluated ahead of time. Each inner list holds one cell per row.
+priv struct WindowInputs {
+    partition: Vec<Vec<str>> = [],
+    order: Vec<Vec<str>> = [],
+    arg: Vec<str> = [],
+    arg_int: bool = false,
+    fallback: Option<Vec<str>> = .None,
+}
+
+/// Evaluates one `WindowSpec` over `n` rows, returning one output string per input row (in original row order!).
+priv fn eval_window_column(spec: WindowSpec, n: u64, inputs: WindowInputs) -> Vec<str> fails { DbError } {
     if n == 0 { return [] }
     if n > 2000000 {
         fail .MalformedSql { msg: "window function input ($n rows) exceeds 2,000,000-row safety limit; filter with WHERE or pre-aggregate in a CTE" }
     }
 
     let out: Vec<str> = Vec.filled(n, sql_null_sentinel())
-
-    // Pre-resolve plain column indices for PARTITION BY, ORDER BY, and argument expressions
-    let pb_idxs: Vec<Option<u64>> = []
-    for i in 0..spec.partition_by.len() {
-        let pe = spec.partition_by[i]
-        if is_plain_col_expr(pe) {
-            let .Some(ci) = find_col_in_list(cols, pe) else {
-                fail .MalformedSql { msg: "unknown column '$pe' in PARTITION BY" }
-            }
-            pb_idxs.push(.Some(ci))
-        } else {
-            pb_idxs.push(.None)
-        }
-    }
-
-    let ob_idxs: Vec<Option<u64>> = []
     let ob_modes: Vec<u8> = []
     for i in 0..spec.order_by.len() {
-        let (oe, desc) = spec.order_by[i]
-        let is_int = if is_plain_col_expr(oe) {
-            let .Some(ci) = find_col_in_list(cols, oe) else {
-                fail .MalformedSql { msg: "unknown column '$oe' in window ORDER BY" }
-            }
-            ob_idxs.push(.Some(ci))
-            ci < col_types.len() && (col_types[ci] is .Int64)
-        } else {
-            ob_idxs.push(.None)
-            let sample = eval_sql_expr(oe, cols, col_types, rows[0].values)?
-            let pn: Option<i64> = try std.num.parse_i64(sample.trim())
-            pn.is_some()
-        }
-        ob_modes.push((if desc { 1u8 } else { 0u8 }) | (if is_int { 2u8 } else { 0u8 }))
+        let (_, desc) = spec.order_by[i]
+        ob_modes.push(if desc { 1u8 } else { 0u8 })
     }
-
-    let arg_plain: Option<u64> = if !spec.arg_expr.is_empty() && is_plain_col_expr(spec.arg_expr) {
-        let .Some(ci) = find_col_in_list(cols, spec.arg_expr) else {
-            fail .MalformedSql { msg: "unknown column '${spec.arg_expr}' in window function" }
-        }
-        .Some(ci)
-    } else {
-        .None
-    }
-    let arg_is_int = match arg_plain {
-        .Some(ci) => ci < col_types.len() && (col_types[ci] is .Int64)
-        .None => match spec.fn_kind {
-            .Sum | .Avg => true
-            _ => false
-        }
-    }
+    let arg_is_int = inputs.arg_int
 
     // 1. Group row indices into partitions
     let part_groups: Vec<Vec<u64>> = []
@@ -617,7 +560,7 @@ pub fn eval_window_column(
         for ri in 0..n {
             let kparts: Vec<str> = Vec.with_capacity(spec.partition_by.len())
             for pi in 0..spec.partition_by.len() {
-                kparts.push(win_eval_expr_fast(spec.partition_by[pi], pb_idxs[pi], cols, col_types, rows[ri].values)?)
+                kparts.push(inputs.partition[pi][ri].clone())
             }
             let pkey = std.text.join(kparts, "\u{001f}")
             let slot = match pmap.lookup(pkey) {
@@ -642,11 +585,9 @@ pub fn eval_window_column(
         let p_keys: Vec<Vec<str>> = []
         if spec.order_by.len() > 0 {
             for p in 0..m {
-                let rvals = rows[p_idxs[p]].values
                 let kv: Vec<str> = Vec.with_capacity(spec.order_by.len())
                 for oi in 0..spec.order_by.len() {
-                    let (oe, _) = spec.order_by[oi]
-                    kv.push(win_eval_expr_fast(oe, ob_idxs[oi], cols, col_types, rvals)?)
+                    kv.push(inputs.order[oi][p_idxs[p]].clone())
                 }
                 p_keys.push(kv)
             }
@@ -714,7 +655,7 @@ pub fn eval_window_column(
         let arg_vals: Vec<str> = Vec.with_capacity(m)
         if !(spec.fn_kind is .CountAll) {
             for p in 0..m {
-                arg_vals.push(win_eval_expr_fast(spec.arg_expr, arg_plain, cols, col_types, rows[p_idxs[p]].values)?)
+                arg_vals.push(inputs.arg[p_idxs[p]].clone())
             }
         }
 
@@ -724,8 +665,8 @@ pub fn eval_window_column(
                 for p in 0..m {
                     if p >= off {
                         out[p_idxs[p]] = arg_vals[p - off].clone()
-                    } else if spec.default_expr is .Some(def_e) {
-                        out[p_idxs[p]] = eval_sql_expr(def_e, cols, col_types, rows[p_idxs[p]].values)?
+                    } else if inputs.fallback is .Some(def_v) {
+                        out[p_idxs[p]] = def_v[p_idxs[p]].clone()
                     } else {
                         out[p_idxs[p]] = sql_null_sentinel()
                     }
@@ -736,8 +677,8 @@ pub fn eval_window_column(
                 for p in 0..m {
                     if off < m - p {
                         out[p_idxs[p]] = arg_vals[p + off].clone()
-                    } else if spec.default_expr is .Some(def_e) {
-                        out[p_idxs[p]] = eval_sql_expr(def_e, cols, col_types, rows[p_idxs[p]].values)?
+                    } else if inputs.fallback is .Some(def_v) {
+                        out[p_idxs[p]] = def_v[p_idxs[p]].clone()
                     } else {
                         out[p_idxs[p]] = sql_null_sentinel()
                     }
@@ -783,8 +724,8 @@ pub fn eval_window_column(
                                     let pv: Option<i64> = try std.num.parse_i64(v.trim())
                                     if pv is .Some(iv) { acc.add(iv) }
                                 } else {
-                                    if acc.count == 0 || cmp_sql_cell(v, min_s, false) < 0 { min_s = v.clone() }
-                                    if acc.count == 0 || cmp_sql_cell(v, max_s, false) > 0 { max_s = v.clone() }
+                                    if acc.count == 0 || cmp_sql_cell(v, min_s) < 0 { min_s = v.clone() }
+                                    if acc.count == 0 || cmp_sql_cell(v, max_s) > 0 { max_s = v.clone() }
                                     acc.count += 1
                                 }
                             }
@@ -814,8 +755,8 @@ pub fn eval_window_column(
                                         let pv: Option<i64> = try std.num.parse_i64(v.trim())
                                         if pv is .Some(iv) { acc.add(iv) }
                                     } else {
-                                        if acc.count == 0 || cmp_sql_cell(v, min_s, false) < 0 { min_s = v.clone() }
-                                        if acc.count == 0 || cmp_sql_cell(v, max_s, false) > 0 { max_s = v.clone() }
+                                        if acc.count == 0 || cmp_sql_cell(v, min_s) < 0 { min_s = v.clone() }
+                                        if acc.count == 0 || cmp_sql_cell(v, max_s) > 0 { max_s = v.clone() }
                                         acc.count += 1
                                     }
                                 }
@@ -854,8 +795,8 @@ pub fn eval_window_column(
                                                 let pv: Option<i64> = try std.num.parse_i64(v.trim())
                                                 if pv is .Some(iv) { acc.add(iv) }
                                             } else {
-                                                if acc.count == 0 || cmp_sql_cell(v, min_s, false) < 0 { min_s = v.clone() }
-                                                if acc.count == 0 || cmp_sql_cell(v, max_s, false) > 0 { max_s = v.clone() }
+                                                if acc.count == 0 || cmp_sql_cell(v, min_s) < 0 { min_s = v.clone() }
+                                                if acc.count == 0 || cmp_sql_cell(v, max_s) > 0 { max_s = v.clone() }
                                                 acc.count += 1
                                             }
                                         }
@@ -871,55 +812,6 @@ pub fn eval_window_column(
     }
 
     out
-}
-
-/// Evaluates all window sub-expressions across `proj_cols`, appends their computed values as synthetic
-/// columns (`__win_0`, `__win_1`, ...) to `(cols, col_types, rows)`, and returns the rewritten projection list!
-/// Supports both standalone window functions and compound expressions like `amt - LAG(amt, 1, 0) OVER (...) AS delta`.
-pub fn materialize_window_columns(
-    cols: Vec<str>,
-    col_types: Vec<ColType>,
-    rows: Vec<SqlRow>,
-    proj_cols: Vec<str>
-) -> (Vec<str>, Vec<ColType>, Vec<SqlRow>, Vec<str>)
-    fails { DbError }
-{
-    let wcols = cols.clone()
-    let wtypes = col_types.clone()
-    let wrows = rows.clone()
-    let rewritten_proj: Vec<str> = []
-    let win_idx: u64 = 0
-
-    for pi in 0..proj_cols.len() {
-        let orig_item = proj_cols[pi]
-        let (body_in, alias_opt) = split_expr_alias(orig_item)
-        if !has_window_over(body_in) {
-            rewritten_proj.push(orig_item.clone())
-            continue
-        }
-        let cur_expr = body_in.clone()
-        while find_first_over_clause(cur_expr) is .Some((over_start, lparen, rparen)) {
-            let (fn_start, fn_name, args_raw) = locate_preceding_window_call(cur_expr, over_start)?
-            let over_body = cur_expr[lparen + 1..rparen]
-            let spec = parse_window_spec(fn_name, args_raw, over_body)?
-            let wvals = eval_window_column(spec, cols, col_types, rows)?
-            let wcol_name = "__win_$win_idx"
-            win_idx += 1
-            let wtype = win_result_col_type(spec, cols, col_types)
-            wcols.push(wcol_name.clone())
-            wtypes.push(wtype)
-            for ri in 0..wrows.len() {
-                wrows[ri].values.push(wvals[ri].clone())
-            }
-            let prefix = cur_expr[0..fn_start]
-            let suffix = cur_expr[rparen + 1..cur_expr.len()]
-            cur_expr = "$prefix$wcol_name$suffix"
-        }
-        let label = alias_opt ?? body_in
-        rewritten_proj.push("$cur_expr AS $label")
-    }
-
-    (wcols, wtypes, wrows, rewritten_proj)
 }
 
 test "Window functions: ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG/LEAD, FIRST/LAST_VALUE, running/sliding aggregates, expressions & CTE top-N" {

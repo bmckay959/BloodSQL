@@ -61,8 +61,7 @@ pub fn blood_copy_in_response(num_cols: u64) -> Vec<u8> {
 
 pub struct CopyInSpec {
     pub table: str,
-    pub delimiter: u8,
-    pub has_header: bool,
+    pub options: dialect.CopyOptions,
 }
 
 /// Parses `COPY <table> FROM STDIN [(FORMAT csv|text, DELIMITER ',', HEADER [true|false]) | CSV | HEADER]`.
@@ -93,106 +92,8 @@ pub fn parse_copy_from_stdin(sql_clean: str) -> Option<CopyInSpec> {
     } else if (try opts.find("delimiter '|'")).is_ok() {
         delim = 124
     }
-    .Some(CopyInSpec { table: tbl, delimiter: delim, has_header: has_header })
-}
-
-/// Fast streaming CSV/TSV line splitter for `COPY FROM STDIN` (zero SQL parser overhead!).
-pub fn parse_copy_line(line: str, delimiter: u8) -> Vec<str> {
-    let bytes = std.bytes.of_str(line)
-    let n = bytes.len()
-    let end = if n > 0 && bytes[n - 1] == 13 { n - 1 } else { n } // strip '\r'
-    let out: Vec<str> = []
-    let start: u64 = 0
-    let in_q = false
-    let i: u64 = 0
-    while i < end {
-        let b = bytes[i]
-        if b == 34 { // '"'
-            in_q = !in_q
-        } else if !in_q && b == delimiter {
-            let cell = line[start..i].trim()
-            if cell.len() >= 2 && cell.starts_with("\"") && cell.ends_with("\"") {
-                out.push(cell[1..cell.len() - 1].clone())
-            } else {
-                out.push(cell.clone())
-            }
-            start = i + 1
-        }
-        i += 1
-    }
-    let last = line[start..end].trim()
-    if last.len() >= 2 && last.starts_with("\"") && last.ends_with("\"") {
-        out.push(last[1..last.len() - 1].clone())
-    } else {
-        out.push(last.clone())
-    }
-    out
-}
-
-/// Appends an incoming `CopyData` byte chunk to `carry`, extracting all complete lines into `batch_out`.
-pub fn feed_copy_chunk(
-    mut carry: std.bytes.Bytes,
-    chunk: [u8],
-    delimiter: u8,
-    mut skip_header: bool,
-    mut batch_out: Vec<Vec<str>>
-) fails { DbError } {
-    carry.push_bytes(chunk)
-    let total = carry.len()
-    let line_start: u64 = 0
-    let i: u64 = 0
-    while i < total {
-        if carry.byte(i) == 10 { // '\n'
-            let line = std.bytes.to_str(carry.view_range(line_start, i)) catch {
-                _ => fail .MalformedSql { msg: "invalid utf8 in COPY data" }
-            }
-            line_start = i + 1
-            if line == "\\." || line == "\\.\r" {
-                i += 1
-                continue
-            }
-            if skip_header {
-                skip_header = false
-                i += 1
-                continue
-            }
-            if !line.trim().is_empty() {
-                batch_out.push(parse_copy_line(line, delimiter))
-            }
-        }
-        i += 1
-    }
-    if line_start > 0 {
-        if line_start == total {
-            carry.clear()
-        } else {
-            carry.consume(line_start)
-        }
-    }
-}
-
-/// Flushes any final unterminated line left in `carry` when `CopyDone` arrives.
-pub fn finish_copy_carry(
-    mut carry: std.bytes.Bytes,
-    delimiter: u8,
-    mut skip_header: bool,
-    mut batch_out: Vec<Vec<str>>
-) fails { DbError } {
-    if carry.len() == 0 {
-        return
-    }
-    let line = std.bytes.to_str(carry.view_of()) catch {
-        _ => fail .MalformedSql { msg: "invalid utf8 in COPY tail" }
-    }
-    carry.clear()
-    if line == "\\." || line == "\\.\r" || line.trim().is_empty() {
-        return
-    }
-    if skip_header {
-        skip_header = false
-        return
-    }
-    batch_out.push(parse_copy_line(line, delimiter))
+    let base = if is_csv { dialect.CopyOptions.csv() } else { dialect.CopyOptions {} }
+    .Some(CopyInSpec { table: tbl, options: dialect.CopyOptions { delimiter: delim, header: has_header, ..base } })
 }
 
 priv fn blood_command_complete(tag_text: str) -> Vec<u8> {
@@ -683,9 +584,8 @@ priv fn handle_blood_connection(
                 continue
             }
             send_all(fd, blood_copy_in_response(schema.columns.len()).view_of())?
-            let carry = std.bytes.Bytes.with_capacity(8192)
-            let skip_hdr = cspec.has_header
-            let batch: Vec<Vec<str>> = []
+            let loader = CopyLoader.new(schema.cols, cspec.options)
+            let batch: Vec<value.Row> = []
             let total_rows: u64 = 0
             let copy_err: Option<str> = .None
             while true {
@@ -699,7 +599,7 @@ priv fn handle_blood_connection(
                 rx.pos += plen
                 if ctag == 100 { // 'd' CopyData
                     if copy_err.is_none() {
-                        let fr = try feed_copy_chunk(mut carry, rx.buf.view_range(cstart, cstart + plen), cspec.delimiter, mut skip_hdr, mut batch)
+                        let fr = try loader.feed(rx.buf.view_range(cstart, cstart + plen), mut batch)
                         if fr is .Err(e) { copy_err = .Some(std.text.show(e)) }
                         if batch.len() >= 4096 && copy_err.is_none() {
                             let ir = state.with { mut db =>
@@ -708,14 +608,14 @@ priv fn handle_blood_connection(
                                         let want = std.text.ascii_lower_str(schema.name)
                                         for ci in 0..db.col_tables.len() {
                                             if std.text.ascii_lower_str(db.col_tables[ci].name) == want {
-                                                break db.col_tables[ci].insert_batch(batch)?
+                                                break db.col_tables[ci].insert_batch(rows_cells(batch, schema.cols))?
                                             }
                                         } else { fail .TableNotFound { name: schema.name.clone() } }
                                     } else {
                                         for ri in 0..batch.len() {
                                             let vs = batch[ri]
-                                            let k = encode_row_key(schema.name, shard_key_token(schema, vs[schema.shard_idx]), vs[schema.pk_idx])
-                                            let _ = db.cluster.put(k, encode_row_values(vs), 1000)?
+                                            let k = schema.row_key(vs)
+                                            let _ = db.cluster.put(k, encode_stored_row(vs), 1000)?
                                         }
                                         batch.len()
                                     }
@@ -730,7 +630,7 @@ priv fn handle_blood_connection(
                     }
                 } else if ctag == 99 { // 'c' CopyDone
                     if copy_err.is_none() {
-                        let fr = try finish_copy_carry(mut carry, cspec.delimiter, mut skip_hdr, mut batch)
+                        let fr = try loader.finish(mut batch)
                         if fr is .Err(e) { copy_err = .Some(std.text.show(e)) }
                         if batch.len() > 0 && copy_err.is_none() {
                             let ir = state.with { mut db =>
@@ -739,14 +639,14 @@ priv fn handle_blood_connection(
                                         let want = std.text.ascii_lower_str(schema.name)
                                         for ci in 0..db.col_tables.len() {
                                             if std.text.ascii_lower_str(db.col_tables[ci].name) == want {
-                                                break db.col_tables[ci].insert_batch(batch)?
+                                                break db.col_tables[ci].insert_batch(rows_cells(batch, schema.cols))?
                                             }
                                         } else { fail .TableNotFound { name: schema.name.clone() } }
                                     } else {
                                         for ri in 0..batch.len() {
                                             let vs = batch[ri]
-                                            let k = encode_row_key(schema.name, shard_key_token(schema, vs[schema.shard_idx]), vs[schema.pk_idx])
-                                            let _ = db.cluster.put(k, encode_row_values(vs), 1000)?
+                                            let k = schema.row_key(vs)
+                                            let _ = db.cluster.put(k, encode_stored_row(vs), 1000)?
                                         }
                                         batch.len()
                                     }
