@@ -1,0 +1,189 @@
+namespace bloodsql.expr
+
+priv fn cell(row: [bloodsql.value.Value], i: u64) -> bloodsql.value.Value {
+    if i < row.len() { row[i].clone() } else { .Null }
+}
+
+priv fn raw_param(params: [bloodsql.value.Value], i: u64) -> bloodsql.value.Value fails { Error } {
+    if i >= params.len() { fail .MissingParam { index: i + 1 } }
+    params[i].clone()
+}
+
+/// Reads a parameter. Values of the expected kind pass through unchanged; text is parsed and
+/// other kinds are converted.
+priv fn eval_param(params: [bloodsql.value.Value], i: u64, ty: bloodsql.value.SqlType, sem: bloodsql.value.Semantics) -> bloodsql.value.Value fails { Error } {
+    if i >= params.len() { fail .MissingParam { index: i + 1 } }
+    let v = params[i]
+    let .Some(k) = v.kind() else { return .Null }
+    if k == ty.kind() { return v.clone() }
+    if v is .Text(s) {
+        let wide = if ty is .Float(_) { ty } else { ty.kind().widest() }
+        return core_parse(s, wide, sem)?
+    }
+    core_assign(v, ty, sem)?
+}
+
+priv fn maybe_not(t: bloodsql.value.Truth, negated: bool) -> bloodsql.value.Value {
+    if negated { t.not().to_value() } else { t.to_value() }
+}
+
+priv fn eval_truth(n: Node, row: [bloodsql.value.Value], params: [bloodsql.value.Value], sem: bloodsql.value.Semantics) -> bloodsql.value.Truth fails { Error } {
+    match n.op {
+        .Cmp { op, left, right } => eval_cmp(op, left, right, row, params, sem)?,
+        .And(xs) => {
+            let acc: bloodsql.value.Truth = .True
+            for x in xs {
+                let t = eval_truth(x, row, params, sem)?
+                if t is .False { return .False }
+                acc = acc.and(t)
+            }
+            acc
+        },
+        .Or(xs) => {
+            let acc: bloodsql.value.Truth = .False
+            for x in xs {
+                let t = eval_truth(x, row, params, sem)?
+                if t is .True { return .True }
+                acc = acc.or(t)
+            }
+            acc
+        },
+        .Not(x) => eval_truth(x, row, params, sem)?.not(),
+        _ => core_truth(eval_node(n, row, params, sem))?,
+    }
+}
+
+priv fn eval_cmp(op: bloodsql.value.CompareOp, left: Node, right: Node, row: [bloodsql.value.Value], params: [bloodsql.value.Value], sem: bloodsql.value.Semantics) -> bloodsql.value.Truth fails { Error } {
+    // Compare columns and constants in place.
+    if left.op is .Col(i) && i < row.len() {
+        if right.op is .Const(c) { return core_compare(row[i], op, c, sem)? }
+        if right.op is .Col(j) && j < row.len() { return core_compare(row[i], op, row[j], sem)? }
+    }
+    let l = eval_node(left, row, params, sem)?
+    let r = eval_node(right, row, params, sem)?
+    core_compare(l, op, r, sem)?
+}
+
+priv fn eval_all(xs: [Node], row: [bloodsql.value.Value], params: [bloodsql.value.Value], sem: bloodsql.value.Semantics) -> Vec<bloodsql.value.Value> fails { Error } {
+    let out: Vec<bloodsql.value.Value> = Vec.with_capacity(xs.len())
+    for x in xs { out.push(eval_node(x, row, params, sem)?) }
+    out
+}
+
+priv fn eval_node(n: Node, row: [bloodsql.value.Value], params: [bloodsql.value.Value], sem: bloodsql.value.Semantics) -> bloodsql.value.Value fails { Error } {
+    match n.op {
+        .Const(v) => v.clone(),
+        .Col(i) => cell(row, i),
+        .Param(i) => eval_param(params, i, n.ty, sem)?,
+        .Neg(a) => narrow(core_negate(eval_node(a, row, params, sem)?)?, n.ty)?,
+        .Not(_) | .And(_) | .Or(_) | .Cmp { .. } => eval_truth(n, row, params, sem)?.to_value(),
+        .Arith { op, left, right } => {
+            let l = eval_node(left, row, params, sem)?
+            let r = eval_node(right, row, params, sem)?
+            narrow(core_arith(op, l, r, sem)?, n.ty)?
+        },
+        .Concat(left, right) => {
+            let l = eval_node(left, row, params, sem)?
+            let r = eval_node(right, row, params, sem)?
+            concat_pair(l, r)
+        },
+        .IsNull { arg, negated } => {
+            let v = if arg.op is .Param(i) { raw_param(params, i)? } else { eval_node(arg, row, params, sem)? }
+            .Bool(v.is_null() != negated)
+        },
+        .IsBool { arg, want, negated } => .Bool((eval_truth(arg, row, params, sem)? == want) != negated),
+        .Distinct { left, right, negated } => {
+            let l = eval_node(left, row, params, sem)?
+            let r = eval_node(right, row, params, sem)?
+            .Bool(core_not_distinct(l, r, sem)? == negated)
+        },
+        .Between { arg, lo, hi, negated, symmetric } => {
+            let v = eval_node(arg, row, params, sem)?
+            let l = eval_node(lo, row, params, sem)?
+            let h = eval_node(hi, row, params, sem)?
+            let t = core_between(v, l, h, sem)?
+            if symmetric { t = t.or(core_between(v, h, l, sem)?) }
+            maybe_not(t, negated)
+        },
+        .In { arg, list, negated } => {
+            let v = eval_node(arg, row, params, sem)?
+            let items = eval_all(list, row, params, sem)?
+            maybe_not(core_in_list(v, items, sem)?, negated)
+        },
+        .InConst { arg, list, negated } => maybe_not(core_in_list(eval_node(arg, row, params, sem)?, list, sem)?, negated),
+        .InSet { arg, set, has_null, negated } => {
+            let v = eval_node(arg, row, params, sem)?
+            let t: bloodsql.value.Truth = if v.is_null() {
+                .Unknown
+            } else if set.contains(v) {
+                .True
+            } else if has_null {
+                .Unknown
+            } else {
+                .False
+            }
+            maybe_not(t, negated)
+        },
+        .LikeConst { arg, pattern, negated } => {
+            let v = eval_node(arg, row, params, sem)?
+            if v.is_null() { return .Null }
+            .Bool(like_match(pattern, want_text(v)?) != negated)
+        },
+        .Like { arg, pattern, escape, fold, negated } => {
+            let v = eval_node(arg, row, params, sem)?
+            let p = eval_node(pattern, row, params, sem)?
+            let esc: Option<u32> = .Some('\\')
+            if escape is .Some(e) {
+                let ev = eval_node(e, row, params, sem)?
+                if ev.is_null() { return .Null }
+                esc = like_escape(want_text(ev)?)?
+            }
+            if v.is_null() || p.is_null() { return .Null }
+            let compiled = compile_like(want_text(p)?, esc, fold)?
+            .Bool(like_match(compiled, want_text(v)?) != negated)
+        },
+        .Cast(a) => core_cast(eval_node(a, row, params, sem)?, n.ty, sem)?,
+        .Assign(a) => core_assign(eval_node(a, row, params, sem)?, n.ty, sem)?,
+        .Case { operand, branches, otherwise } => {
+            match operand {
+                .None => for br in branches {
+                    if eval_truth(br.cond, row, params, sem)?.is_true() { return eval_node(br.then, row, params, sem)? }
+                },
+                .Some(o) => {
+                    let subject = eval_node(o, row, params, sem)?
+                    if !subject.is_null() {
+                        for br in branches {
+                            let c = eval_node(br.cond, row, params, sem)?
+                            if core_compare(subject, .Eq, c, sem)?.is_true() { return eval_node(br.then, row, params, sem)? }
+                        }
+                    }
+                },
+            }
+            eval_node(otherwise, row, params, sem)?
+        },
+        .Coalesce(xs) => {
+            for x in xs {
+                let v = eval_node(x, row, params, sem)?
+                if !v.is_null() { return v }
+            }
+            .Null
+        },
+        .NullIf(left, right) => {
+            let l = eval_node(left, row, params, sem)?
+            let r = eval_node(right, row, params, sem)?
+            if core_compare(l, .Eq, r, sem)?.is_true() { .Null } else { l }
+        },
+        .Extreme { args, greatest } => {
+            let best: bloodsql.value.Value = .Null
+            let want: Ordering = if greatest { .Greater } else { .Less }
+            for x in args {
+                let v = eval_node(x, row, params, sem)?
+                if v.is_null() { continue }
+                if best.is_null() || core_order(v, best, sem)? == Option.Some(want) { best = v }
+            }
+            best
+        },
+        .Call { func, args } => narrow(eval_func(func, eval_all(args, row, params, sem)?, sem)?, n.ty)?,
+        .DateTrunc { unit, arg } => date_trunc(unit, eval_node(arg, row, params, sem)?)?,
+    }
+}

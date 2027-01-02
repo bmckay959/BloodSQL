@@ -1,0 +1,113 @@
+namespace bloodsql.expr
+
+priv fn check_arity(name: str, got: u64, lo: u64, hi: u64) fails { Error } {
+    if got < lo || got > hi { fail .WrongArity { name: own(name), got } }
+}
+
+priv fn bind_call(mut b: Binder, name: str, args: [Ast]) -> Node fails { Error } {
+    match name {
+        "coalesce" => {
+            check_arity(name, args.len(), 1, std.u64.MAX)?
+            let (ty, nodes) = unify_all(mut b, bind_list(mut b, args)?)?
+            return node(ty, .Coalesce(nodes))
+        },
+        "greatest" | "least" => {
+            check_arity(name, args.len(), 1, std.u64.MAX)?
+            let (ty, nodes) = unify_all(mut b, bind_list(mut b, args)?)?
+            return node(ty, .Extreme { args: nodes, greatest: name == "greatest" })
+        },
+        "nullif" => {
+            check_arity(name, args.len(), 2, 2)?
+            let (l, r) = bind_pair(mut b, args[0], args[1])?
+            let ty = l.ty
+            return node(ty, .NullIf(l, r))
+        },
+        _ => (),
+    }
+    let .Some(f) = lookup_func(name) else { fail .UnknownFunction { name: own(name) } }
+    let (lo, hi) = func_arity(f)
+    check_arity(name, args.len(), lo, hi)?
+    match f {
+        .DateTrunc => bind_date_trunc(mut b, args[0], args[1])?,
+        .Abs | .Floor | .Ceil => {
+            let fallback = if f is .Abs { decimal_type() } else { bloodsql.value.SqlType.FLOAT64 }
+            let n = expect_number(mut b, args[0], fallback)?
+            let ty = n.ty
+            node(ty, .Call { func: f, args: [n] })
+        },
+        .Round => {
+            if args.len() == 1 {
+                let n = expect_number(mut b, args[0], bloodsql.value.SqlType.FLOAT64)?
+                let ty = n.ty
+                return node(ty, .Call { func: f, args: [n] })
+            }
+            let n = convert_to(b, expect_number(mut b, args[0], decimal_type())?, decimal_type())?
+            let digits = expect_int(mut b, args[1])?
+            node(decimal_type(), .Call { func: f, args: [n, digits] })
+        },
+        .Lower | .Upper => node(.Text, .Call { func: f, args: [expect(mut b, args[0], .Text)?] }),
+        .Length | .OctetLength => {
+            let n = adopt(mut b, bind_operand(mut b, args[0])?, .Text)?
+            let arg = if n.ty is .Bytes && (name == "length" || f is .OctetLength) { n } else { require_kind(b, move n, .Text)? }
+            node(.Int(.I32), .Call { func: f, args: [arg] })
+        },
+        .Trim | .LTrim | .RTrim | .Replace => {
+            let nodes: Vec<Node> = []
+            for a in args {
+                let n = expect(mut b, a, .Text)?
+                nodes.push(n)
+            }
+            node(.Text, .Call { func: f, args: nodes })
+        },
+        .Substr => {
+            let nodes: Vec<Node> = [expect(mut b, args[0], .Text)?]
+            for i in 1..args.len() {
+                let n = expect_int(mut b, args[i])?
+                nodes.push(n)
+            }
+            node(.Text, .Call { func: f, args: nodes })
+        },
+        .Concat => {
+            let nodes: Vec<Node> = []
+            for a in args {
+                let n = adopt(mut b, bind_operand(mut b, a)?, .Text)?
+                nodes.push(n)
+            }
+            node(.Text, .Call { func: f, args: nodes })
+        },
+    }
+}
+
+priv fn expect_number(mut b: Binder, ast: Ast, fallback: bloodsql.value.SqlType) -> Node fails { Error } {
+    let n = adopt_default(mut b, bind_operand(mut b, ast)?, fallback)?
+    require_number(b, move n)?
+}
+
+priv fn expect_int(mut b: Binder, ast: Ast) -> Node fails { Error } {
+    let n = adopt(mut b, bind_operand(mut b, ast)?, .Int(.I32))?
+    if n.ty.is_numeric() { return convert_to(b, move n, .Int(.I64))? }
+    require_kind(b, move n, .Int)?
+}
+
+priv fn bind_date_trunc(mut b: Binder, unit: Ast, arg: Ast) -> Node fails { Error } {
+    let u = expect(mut b, unit, .Text)?
+    let o = bind_operand(mut b, arg)?
+    let target = adopt(mut b, move o, .Timestamp)?
+    let n = require_truncatable(b, move target)?
+    let ty: bloodsql.value.SqlType = match n.ty {
+        .Int(_) => .Int(.I64),
+        .Instant => .Instant,
+        _ => .Timestamp,
+    }
+    if u.op is .Const(.Text(text)) {
+        let parsed = parse_trunc_unit(text)?
+        return node(ty, .DateTrunc { unit: parsed, arg: n })
+    }
+    node(ty, .Call { func: .DateTrunc, args: [u, n] })
+}
+
+priv fn require_truncatable(b: Binder, move n: Node) -> Node fails { Error } {
+    let k = n.ty.kind()
+    if k is .Int || k.is_temporal() { return n }
+    require_kind(b, move n, .Timestamp)?
+}

@@ -1,0 +1,27 @@
+namespace bloodsql.expr
+
+/// What the bound expression is used for.
+@derive(Copy, Eq, Show)
+pub enum Target {
+    /// Any type. An untyped result becomes `Text`.
+    Any,
+    /// A condition, as in `WHERE` or `HAVING`. The result must be `Bool`, and empty text is true.
+    Predicate,
+    /// A value stored in a column of this type, as in `UPDATE ... SET`. The result is converted
+    /// with `Value.assign`.
+    Assign(bloodsql.value.SqlType),
+}
+
+/// Settings for `bind_with`.
+pub struct Options {
+    pub target: Target = .Any,
+    /// Parameter types already known, by zero-based index. `.None` entries are inferred.
+    pub params: Vec<Option<bloodsql.value.SqlType>> = [],
+    /// The table or alias that may qualify plain column names. Empty accepts any qualifier.
+    pub table: str = "",
+    /// Maps a normalized type name, such as `numeric(10,2)` or `double precision`, to a type.
+    /// `.None` uses the built-in SQL names.
+    pub parse_type: Option<fn(move str) -> Result<bloodsql.value.SqlType, bloodsql.value.Error>> = .None,
+    /// Parses a quoted literal as the given type. `.None` uses `Value.parse`.
+    pub parse_input: Option<fn(move str, move bloodsql.value.SqlType) -> Result<bloodsql.value.Value, bloodsql.value.Error>> = .None,
+}

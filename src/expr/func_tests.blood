@@ -1,0 +1,71 @@
+namespace bloodsql.expr
+
+test "text functions" {
+    assert check_all([
+        ("lower(name)", "alice"),
+        ("UPPER(name)", "ALICE"),
+        ("length('héllo')", "5"),
+        ("char_length(name)", "5"),
+        ("octet_length('héllo')", "6"),
+        ("length(raw)", "2"),
+        ("trim('  a b  ')", "a b"),
+        ("btrim('xxaxx', 'x')", "a"),
+        ("ltrim('  a ')", "a "),
+        ("rtrim(' a  ')", " a"),
+        ("trim('   ')", ""),
+        ("substr(name, 2)", "lice"),
+        ("substring(name, 2, 3)", "lic"),
+        ("substr(name, 0, 3)", "Al"),
+        ("substr(name, -5, 2)", ""),
+        ("substr(name, 10)", ""),
+        ("substr('héllo', 2, 2)", "él"),
+        ("substr(name, 2, 9223372036854775807)", "lice"),
+        ("replace('aXbX', 'X', '--')", "a--b--"),
+        ("replace('abc', '', 'x')", "abc"),
+        ("concat(name, missing, ':', id)", "Alice:7"),
+        ("lower(NULL)", "NULL"),
+    ]) == ""
+    assert err("substr(name, 1, -1)") is .Some(.InvalidArgument { .. })
+    assert err("lower(id)") == Option.Some(mismatch(.Text, .Int))
+    assert err("char_length(raw)") == Option.Some(mismatch(.Text, .Bytes))
+    assert err("lower()") == Option.Some(Error.WrongArity { name: "lower", got: 0 })
+    assert err("nope(1)") == Option.Some(Error.UnknownFunction { name: "nope" })
+    assert err("sum(id)") == Option.Some(Error.AggregateNotAllowed { name: "sum" })
+}
+
+test "numeric functions" {
+    assert check_all([
+        ("abs(-id)", "7"),
+        ("abs(-2.50)", "2.50"),
+        ("abs(-score)", "2.5"),
+        ("abs('-3')", "3"),
+        ("round(2.5)", "3"),
+        ("round(score)", "2"),
+        ("round(price, 1)", "20.0"),
+        ("round(price, 5)", "19.99"),
+        ("round(1250, -2)", "1300"),
+        ("round(5, -40)", "0"),
+        ("floor(-1.5)", "-2"),
+        ("ceil(score)", "3"),
+        ("ceiling(id)", "7"),
+    ]) == ""
+    assert err("abs(-2147483648)") == Option.Some(overflow(.Int))
+    assert err("abs(name)") == Option.Some(mismatch(.Int, .Text))
+}
+
+test "conditional functions" {
+    assert check_all([
+        ("COALESCE(missing, id)", "7"),
+        ("COALESCE(missing, '9')", "9"),
+        ("COALESCE(NULL, NULL)", "NULL"),
+        ("COALESCE(missing, 1.5)", "1.5"),
+        ("NULLIF(id, 7)", "NULL"),
+        ("NULLIF(id, 8)", "7"),
+        ("NULLIF(id, NULL)", "7"),
+        ("id / NULLIF(qty, 3)", "NULL"),
+        ("GREATEST(id, qty, missing)", "7"),
+        ("LEAST(id, qty, missing)", "3"),
+        ("GREATEST(missing, NULL)", "NULL"),
+    ]) == ""
+    assert err("COALESCE()") is .Some(.WrongArity { .. })
+}

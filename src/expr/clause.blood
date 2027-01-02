@@ -1,0 +1,122 @@
+namespace bloodsql.expr
+
+/// Splits a comma-separated list of expressions, ignoring commas inside quotes and parentheses.
+/// Empty text gives an empty list.
+pub fn split_list(text: str) -> Vec<str> fails { Error } {
+    let toks = tokenize(text)?
+    let out: Vec<str> = []
+    if toks.len() == 1 { return out }
+    let depth: u64 = 0
+    let first: u64 = 0
+    for i in 0..toks.len() {
+        let k = toks[i].kind
+        if k is .LParen {
+            depth += 1
+        } else if k is .RParen {
+            if depth == 0 { fail syntax("unexpected ')'", toks[i].start) }
+            depth -= 1
+        } else if k is .End || (k is .Comma && depth == 0) {
+            if k is .End && depth > 0 { fail syntax("unexpected end of input", toks[i].start) }
+            if i == first { fail syntax("expected an expression", toks[i].start) }
+            out.push(own(text[toks[first].start..toks[i - 1].end]))
+            first = i + 1
+        }
+    }
+    out
+}
+
+/// One item of a select list.
+@derive(Eq, Show)
+pub struct Item {
+    /// The expression text, ready for `bind`.
+    pub expr: str,
+    pub alias: Option<str> = .None,
+    /// The output name: the alias, the column or function name, or the expression text.
+    pub label: str,
+}
+
+priv fn span(text: str, toks: [Token], from: u64, to: u64) -> str { own(text[toks[from].start..toks[to - 1].end]) }
+
+priv fn default_label(ast: Ast, text: str) -> str {
+    match ast {
+        .Col(parts) => parts[parts.len() - 1].name.clone(),
+        .Call { name, .. } => name.clone(),
+        .Case { .. } => "case",
+        .Cast { arg, target } => if arg is .Col(_) | .Call { .. } { default_label(arg, text) } else { target.clone() },
+        _ => own(text),
+    }
+}
+
+/// Parses `<expr> [AS <alias>]` or `<expr> <alias>`.
+pub fn parse_item(text: str) -> Item fails { Error } {
+    let p = Parser { toks: tokenize(text)? }
+    let ast = p_expr(mut p)?
+    let expr = span(text, p.toks, 0, p.pos)
+    let alias: Option<str> = .None
+    if p_eat_word(mut p, "as") || p_kind(p) is .Quoted || (p_kind(p) is .Word && !is_reserved(p.toks[p.pos].text)) {
+        let id = p_ident(mut p)?
+        alias = .Some(id.name)
+    }
+    p_end(p)?
+    let label = alias.clone() ?? default_label(ast, expr)
+    Item { expr, alias, label }
+}
+
+/// Whether `text` is a plain, possibly qualified, column reference.
+pub fn is_column_ref(text: str) -> bool {
+    let ast: Option<Ast> = try parse_ast(text)
+    ast is .Some(.Col(_))
+}
+
+/// One parsed `ORDER BY` term.
+@derive(Eq, Show)
+pub struct OrderTerm {
+    pub expr: str,
+    pub order: bloodsql.value.SortOrder,
+}
+
+/// Parses `<expr> [ASC | DESC] [NULLS FIRST | LAST]`.
+pub fn parse_order_term(text: str) -> OrderTerm fails { Error } {
+    let p = Parser { toks: tokenize(text)? }
+    let _ = p_expr(mut p)?
+    let expr = span(text, p.toks, 0, p.pos)
+    let order = bloodsql.value.SortOrder {}
+    if p_eat_word(mut p, "desc") {
+        order.direction = .Desc
+    } else {
+        let _ = p_eat_word(mut p, "asc")
+    }
+    if p_eat_word(mut p, "nulls") {
+        if p_eat_word(mut p, "first") {
+            order.nulls = .Some(.First)
+        } else if p_eat_word(mut p, "last") {
+            order.nulls = .Some(.Last)
+        } else {
+            fail p_unexpected(p)
+        }
+    }
+    p_end(p)?
+    OrderTerm { expr, order }
+}
+
+/// Binds a whole `ORDER BY` list. A bare integer names an output column by position.
+pub fn bind_order_by(text: str, columns: [bloodsql.value.Column], sem: bloodsql.value.Semantics) -> Vec<SortExpr> fails { Error } {
+    let out: Vec<SortExpr> = []
+    for part in split_list(text)? {
+        let term = parse_order_term(part)?
+        let ast = parse_ast(term.expr)?
+        if ast is .Num(digits) && (digits.starts_with("-") || !digits.contains(".") && !digits.contains("e") && !digits.contains("E")) {
+            let n = std.num.parse_u64(digits) ?? 0
+            if n == 0 || n > columns.len() { fail invalid("ORDER BY", "position $digits is not in select list") }
+            out.push(SortExpr { expr: column_expr(n - 1, columns[n - 1].ty, sem), order: term.order })
+        } else {
+            out.push(SortExpr { expr: bind_root(ast, columns, sem, Options {})?, order: term.order })
+        }
+    }
+    out
+}
+
+/// An expression that reads column `index`.
+pub fn column_expr(index: u64, ty: bloodsql.value.SqlType, sem: bloodsql.value.Semantics) -> Expr {
+    Expr { root: node(ty, .Col(index)), params: [], inferred: [], sem }
+}

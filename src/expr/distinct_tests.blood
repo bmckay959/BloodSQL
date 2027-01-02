@@ -1,0 +1,14 @@
+namespace bloodsql.expr
+
+test "distinct_rows keeps first occurrences" {
+    let rows: Vec<bloodsql.value.Row> = [r2(2, 1), r2(1, 1), r2(2, 1), row([.Null, .Null]), row([.Null, .Null])]
+    assert show_rows(distinct_rows(rows)) == "2,1;1,1;NULL,NULL"
+    let decs: Vec<bloodsql.value.Row> = [row([lit("1.0", decimal_type())?]), row([lit("1.00", decimal_type())?])]
+    assert show_rows(distinct_rows(decs)) == "1.0"
+    assert distinct_rows([]).is_empty()
+}
+
+test "distinct_on works" {
+    let rows: Vec<bloodsql.value.Row> = [r2(1, 1), r2(1, 2), r2(2, 3), r2(2, 4)]
+    assert show_rows(distinct_on(rows, [0])) == "1,1;2,3"
+}

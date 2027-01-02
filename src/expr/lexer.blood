@@ -1,0 +1,219 @@
+namespace bloodsql.expr
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn is_word_start(b: u8) -> bool { std.text.is_ascii_alpha(b) || b == '_' || b >= 128 }
+
+priv fn is_word_byte(b: u8) -> bool { is_word_start(b) || is_digit(b) || b == '$' }
+
+priv fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+priv fn byte_at(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+
+/// Splits `s` into tokens. The last token is always `.End`.
+priv fn tokenize(s: str) -> Vec<Token> fails { Error } {
+    let out: Vec<Token> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        let next = byte_at(s, i + 1)
+        let start = i
+        if is_space(b) {
+            i += 1
+        } else if b == '-' && next == '-' {
+            while i < n && s.byte(i) != '\n' { i += 1 }
+        } else if b == '/' && next == '*' {
+            i = skip_block_comment(s, i)?
+        } else if b == '\'' {
+            let (text, end) = read_quoted(s, i, '\'')?
+            out.push(Token { kind: .Str, text, start, end })
+            i = end
+        } else if b == '"' {
+            let (text, end) = read_quoted(s, i, '"')?
+            if text.is_empty() { fail syntax("zero-length delimited identifier", start) }
+            out.push(Token { kind: .Quoted, text, start, end })
+            i = end
+        } else if (b == 'e' || b == 'E') && next == '\'' {
+            let (text, end) = read_escaped(s, i)?
+            out.push(Token { kind: .Str, text, start, end })
+            i = end
+        } else if is_digit(b) || (b == '.' && is_digit(next)) {
+            i = scan_number(s, i)?
+            out.push(Token { kind: .Num, text: s[start..i].clone(), start, end: i })
+        } else if is_word_start(b) {
+            while i < n && is_word_byte(s.byte(i)) { i += 1 }
+            out.push(Token { kind: .Word, text: std.text.ascii_lower_str(s[start..i].clone()), start, end: i })
+        } else if b == '$' {
+            i += 1
+            while i < n && is_digit(s.byte(i)) { i += 1 }
+            if i == start + 1 { fail syntax("expected a parameter number after '$'", start) }
+            if i < n && is_word_byte(s.byte(i)) { fail syntax("trailing junk after parameter", start) }
+            out.push(Token { kind: .Param, text: s[start + 1..i].clone(), start, end: i })
+        } else {
+            let (kind, width) = scan_symbol(s, i)?
+            i += width
+            out.push(Token { kind, start, end: i })
+        }
+    }
+    out.push(Token { kind: .End, start: n, end: n })
+    out
+}
+
+priv fn skip_block_comment(s: str, start: u64) -> u64 fails { Error } {
+    let depth: u64 = 1
+    let i = start + 2
+    while i + 1 < s.len() {
+        let b = s.byte(i)
+        let next = s.byte(i + 1)
+        if b == '/' && next == '*' {
+            depth += 1
+            i += 2
+        } else if b == '*' && next == '/' {
+            depth -= 1
+            i += 2
+            if depth == 0 { return i }
+        } else {
+            i += 1
+        }
+    }
+    fail syntax("unterminated /* comment", start)
+}
+
+priv fn read_quoted(s: str, start: u64, q: u8) -> (str, u64) fails { Error } {
+    let out = ""
+    let seg = start + 1
+    let i = seg
+    while i < s.len() {
+        if s.byte(i) == q {
+            if byte_at(s, i + 1) == q {
+                out.push(s[seg..i + 1])
+                i += 2
+                seg = i
+                continue
+            }
+            out.push(s[seg..i])
+            return (out, i + 1)
+        }
+        i += 1
+    }
+    fail syntax(if q == '"' { "unterminated quoted identifier" } else { "unterminated quoted string" }, start)
+}
+
+/// Reads an `E'...'` string with backslash escapes.
+priv fn read_escaped(s: str, start: u64) -> (str, u64) fails { Error } {
+    let out: Vec<u8> = []
+    let i = start + 2
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\'' {
+            if byte_at(s, i + 1) == '\'' {
+                out.push('\'')
+                i += 2
+                continue
+            }
+            let text = std.text.from_utf8(out) catch { _ => fail syntax("invalid byte sequence in escape string", start) }
+            return (text, i + 1)
+        }
+        if b != '\\' {
+            out.push(b)
+            i += 1
+            continue
+        }
+        if i + 1 >= s.len() { break }
+        let c = s.byte(i + 1)
+        i += 2
+        match c {
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            'b' => out.push(8),
+            'f' => out.push(12),
+            'x' if std.text.is_ascii_hexdigit(byte_at(s, i)) => {
+                let v = hex_value(s.byte(i))
+                i += 1
+                if std.text.is_ascii_hexdigit(byte_at(s, i)) {
+                    v = v * 16 + hex_value(s.byte(i))
+                    i += 1
+                }
+                if v == 0 { fail syntax("invalid byte sequence in escape string", start) }
+                out.push(v.to_u8())
+            },
+            'u' | 'U' => {
+                let width: u64 = if c == 'u' { 4 } else { 8 }
+                let v: u32 = 0
+                for _ in 0..width {
+                    let h = byte_at(s, i)
+                    if !std.text.is_ascii_hexdigit(h) { fail syntax("invalid Unicode escape", i) }
+                    v = v * 16 + hex_value(h)
+                    i += 1
+                }
+                if v == 0 || v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF) { fail syntax("invalid Unicode escape value", i) }
+                let _ = out.push_scalar(v)
+            },
+            _ => {
+                if c >= '0' && c <= '7' {
+                    let v = (c - '0').to_u32()
+                    let k: u64 = 1
+                    while k < 3 && byte_at(s, i) >= '0' && byte_at(s, i) <= '7' {
+                        v = v * 8 + (s.byte(i) - '0').to_u32()
+                        i += 1
+                        k += 1
+                    }
+                    if v == 0 || v > 255 { fail syntax("invalid byte sequence in escape string", start) }
+                    out.push(v.to_u8())
+                } else {
+                    out.push(c)
+                }
+            },
+        }
+    }
+    fail syntax("unterminated quoted string", start)
+}
+
+priv fn hex_value(b: u8) -> u32 {
+    if is_digit(b) { (b - '0').to_u32() } else { (std.text.ascii_lower(b) - 'a').to_u32() + 10 }
+}
+
+priv fn scan_number(s: str, start: u64) -> u64 fails { Error } {
+    let i = start
+    while is_digit(byte_at(s, i)) { i += 1 }
+    if byte_at(s, i) == '.' && byte_at(s, i + 1) != '.' {
+        i += 1
+        while is_digit(byte_at(s, i)) { i += 1 }
+    }
+    let e = byte_at(s, i)
+    if e == 'e' || e == 'E' {
+        let j = i + 1
+        let sign = byte_at(s, j)
+        if sign == '+' || sign == '-' { j += 1 }
+        if !is_digit(byte_at(s, j)) { fail syntax("trailing junk after numeric literal", start) }
+        i = j
+        while is_digit(byte_at(s, i)) { i += 1 }
+    }
+    if is_word_byte(byte_at(s, i)) { fail syntax("trailing junk after numeric literal", start) }
+    i
+}
+
+priv fn scan_symbol(s: str, i: u64) -> (Tok, u64) fails { Error } {
+    let b = s.byte(i)
+    let next = byte_at(s, i + 1)
+    match b {
+        '(' => (.LParen, 1),
+        ')' => (.RParen, 1),
+        ',' => (.Comma, 1),
+        '.' => (.Dot, 1),
+        '+' => (.Plus, 1),
+        '-' => (.Minus, 1),
+        '*' => (.Star, 1),
+        '/' => (.Slash, 1),
+        '%' => (.Percent, 1),
+        '=' => (.Eq, 1),
+        '|' if next == '|' => (.Concat, 2),
+        ':' if next == ':' => (.Cast, 2),
+        '!' if next == '=' => (.Ne, 2),
+        '<' => if next == '=' { (.Le, 2) } else if next == '>' { (.Ne, 2) } else { (.Lt, 1) },
+        '>' => if next == '=' { (.Ge, 2) } else { (.Gt, 1) },
+        _ => fail syntax("unexpected character '${s[i..i + 1]}'", i),
+    }
+}

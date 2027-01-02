@@ -1,0 +1,62 @@
+namespace bloodsql.expr
+
+test "IN lists" {
+    assert check_all([
+        ("id IN (1, 7)", "true"),
+        ("id IN ('1', '7')", "true"),
+        ("id NOT IN (1, 2)", "true"),
+        ("id IN (1, NULL)", "NULL"),
+        ("id NOT IN (1, NULL)", "NULL"),
+        ("id IN (7, NULL)", "true"),
+        ("missing IN (1, 2)", "NULL"),
+        ("id IN (qty, qty + 4)", "true"),
+        ("id IN (7.0, 8)", "true"),
+        ("'3' IN (qty, 4)", "true"),
+        ("name IN ('Bob', 'Alice')", "true"),
+        ("'x' IN ('x', 'y')", "true"),
+    ]) == ""
+    assert err("id IN (1, name)") == Option.Some(incompatible(.Int, .Text))
+}
+
+test "long constant IN lists use a set" {
+    let list = "(1, 2, 3, 4, 5, 6, 7, 8)"
+    let with_null = "(1, 2, 3, 4, 5, 6, 8, 9, NULL)"
+    assert bound("id IN $list")?.root.op is .InSet { .. }
+    assert check_all([
+        ("id IN $list", "true"),
+        ("id NOT IN $list", "false"),
+        ("id + 10 IN $list", "false"),
+        ("id IN $with_null", "NULL"),
+        ("missing IN $list", "NULL"),
+        ("price IN (1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 19.990)", "true"),
+    ]) == ""
+    let names = "name IN ('a', 'b', 'c', 'd', 'e', 'f', 'g', 'ALICE')"
+    assert ev(names)? == "false"
+    assert ev_with(names, nocase())? == "true"
+}
+
+test "BETWEEN" {
+    assert check_all([
+        ("id BETWEEN 7 AND 9", "true"),
+        ("id BETWEEN 9 AND 7", "false"),
+        ("id BETWEEN SYMMETRIC 9 AND 7", "true"),
+        ("id NOT BETWEEN 1 AND 5", "true"),
+        ("id BETWEEN 8 AND NULL", "false"),
+        ("id BETWEEN 1 AND NULL", "NULL"),
+        ("born BETWEEN '2024-01-01' AND '2024-12-31'", "true"),
+    ]) == ""
+}
+
+test "CASE" {
+    assert check_all([
+        ("CASE WHEN id > 10 THEN 'big' WHEN id > 5 THEN 'mid' ELSE 'small' END", "mid"),
+        ("CASE WHEN id > 10 THEN 1 END", "NULL"),
+        ("CASE WHEN missing = 1 THEN 1 ELSE 2 END", "2"),
+        ("CASE id WHEN 1 THEN 'one' WHEN '7' THEN 'seven' END", "seven"),
+        ("CASE missing WHEN NULL THEN 1 ELSE 2 END", "2"),
+        ("CASE WHEN active THEN qty ELSE 2.5 END", "3"),
+        ("CASE WHEN active THEN '4' ELSE qty END", "4"),
+    ]) == ""
+    assert err("CASE WHEN active THEN 1 ELSE name END") == Option.Some(incompatible(.Int, .Text))
+    assert err("CASE WHEN id THEN 1 END") == Option.Some(mismatch(.Bool, .Int))
+}

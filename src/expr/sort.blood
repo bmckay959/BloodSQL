@@ -1,0 +1,75 @@
+namespace bloodsql.expr
+
+@derive(Copy, Eq, Show)
+pub struct SortKey {
+    pub column: u64,
+    pub order: bloodsql.value.SortOrder,
+}
+
+/// An `ORDER BY` term over any expression.
+pub struct SortExpr {
+    pub expr: Expr,
+    pub order: bloodsql.value.SortOrder,
+}
+
+priv fn cmp_cells(a: [bloodsql.value.Value], b: [bloodsql.value.Value], i: u64, order: bloodsql.value.SortOrder, sem: bloodsql.value.Semantics) -> Ordering {
+    if i < a.len() && i < b.len() { return bloodsql.value.sort_cmp(a[i], b[i], order, sem) }
+    bloodsql.value.sort_cmp(cell(a, i), cell(b, i), order, sem)
+}
+
+/// Orders two rows by `keys`.
+pub fn compare_rows(a: [bloodsql.value.Value], b: [bloodsql.value.Value], keys: [SortKey], sem: bloodsql.value.Semantics) -> Ordering {
+    for k in keys {
+        let o = cmp_cells(a, b, k.column, k.order, sem)
+        if !(o is .Equal) { return o }
+    }
+    .Equal
+}
+
+/// Stable multi-key sort. Each column should hold one kind.
+pub fn sort_rows(mut rows: Vec<bloodsql.value.Row>, keys: [SortKey], sem: bloodsql.value.Semantics) {
+    if rows.len() < 2 || keys.len() == 0 { return }
+    rows.sort_by { a, b => compare_rows(a.values, b.values, keys, sem) }
+}
+
+/// Stable sort by expressions, evaluating each once per row.
+pub fn sort_rows_by(mut rows: Vec<bloodsql.value.Row>, keys: [SortExpr], params: [bloodsql.value.Value], sem: bloodsql.value.Semantics) fails { Error } {
+    if rows.len() < 2 || keys.len() == 0 { return }
+    let plain: Vec<SortKey> = []
+    for k in keys {
+        if k.expr.column_index() is .Some(c) { plain.push(SortKey { column: c, order: k.order }) }
+    }
+    if plain.len() == keys.len() {
+        sort_rows(mut rows, plain, sem)
+        return
+    }
+    let computed: Vec<Vec<bloodsql.value.Value>> = Vec.with_capacity(rows.len())
+    for r in rows {
+        let vals: Vec<bloodsql.value.Value> = Vec.with_capacity(keys.len())
+        for k in keys { vals.push(k.expr.eval(r.values, params)?) }
+        computed.push(vals)
+    }
+    let idx: Vec<u64> = [i for i in 0..rows.len()]
+    idx.sort_by { a, b => {
+        let o: Ordering = .Equal
+        for k in 0..keys.len() {
+            o = bloodsql.value.sort_cmp(computed[a][k], computed[b][k], keys[k].order, sem)
+            if !(o is .Equal) { break }
+        }
+        o
+    } }
+    let out: Vec<bloodsql.value.Row> = Vec.with_capacity(rows.len())
+    for i in idx {
+        let moved = rows.replace(i, bloodsql.value.Row {}) ?? bloodsql.value.Row {}
+        out.push(moved)
+    }
+    rows = out
+}
+
+/// Applies `OFFSET` and `LIMIT`.
+pub fn slice_rows(move rows: Vec<bloodsql.value.Row>, offset: u64, limit: Option<u64>) -> Vec<bloodsql.value.Row> {
+    if offset >= rows.len() { return [] }
+    rows.drop_front(offset)
+    if limit is .Some(n) && n < rows.len() { rows.truncate(n) }
+    rows
+}

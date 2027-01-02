@@ -1,0 +1,126 @@
+namespace bloodsql.expr
+
+/// The column index when the expression is a plain column reference.
+pub fn Expr.column_index(e: Expr) -> Option<u64> {
+    if e.root.op is .Col(i) { .Some(i) } else { .None }
+}
+
+/// The value when the expression is a constant.
+pub fn Expr.constant(e: Expr) -> Option<bloodsql.value.Value> {
+    if e.root.op is .Const(v) { .Some(v.clone()) } else { .None }
+}
+
+/// Every column the expression reads, ascending and without repeats.
+pub fn Expr.referenced_columns(e: Expr) -> Vec<u64> {
+    let out: Vec<u64> = []
+    collect_columns(e.root, mut out)
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// `column op operand`, one condition every matching row satisfies.
+@derive(Eq, Show)
+pub struct ColumnFilter {
+    pub column: u64,
+    pub op: bloodsql.value.CompareOp,
+    pub operand: bloodsql.value.Value,
+}
+
+priv fn flip(op: bloodsql.value.CompareOp) -> bloodsql.value.CompareOp {
+    match op {
+        .Lt => .Gt,
+        .Le => .Ge,
+        .Gt => .Lt,
+        .Ge => .Le,
+        .Eq | .Ne => op,
+    }
+}
+
+priv fn fixed_value(n: Node, params: [bloodsql.value.Value], sem: bloodsql.value.Semantics) -> Option<bloodsql.value.Value> fails { Error } {
+    match n.op {
+        .Const(v) => .Some(v.clone()),
+        .Param(i) => .Some(eval_param(params, i, n.ty, sem)?),
+        _ => .None,
+    }
+}
+
+priv fn push_filter(mut out: Vec<ColumnFilter>, col: Node, op: bloodsql.value.CompareOp, other: Node, params: [bloodsql.value.Value], sem: bloodsql.value.Semantics) fails { Error } {
+    let .Col(i) = col.op else { return }
+    if col.ty is .Text && sem.text_match is .IgnoreAsciiCase { return }
+    let .Some(v) = fixed_value(other, params, sem)? else { return }
+    if v.kind() != Option.Some(col.ty.kind()) { return }
+    out.push(ColumnFilter { column: i, op, operand: v })
+}
+
+priv fn collect_filters(n: Node, params: [bloodsql.value.Value], sem: bloodsql.value.Semantics, mut out: Vec<ColumnFilter>) fails { Error } {
+    match n.op {
+        .And(xs) => for x in xs { collect_filters(x, params, sem, mut out)? },
+        .Cmp { op, left, right } => {
+            if left.op is .Col(_) {
+                push_filter(mut out, left, op, right, params, sem)?
+            } else {
+                push_filter(mut out, right, flip(op), left, params, sem)?
+            }
+        },
+        .Between { arg, lo, hi, negated, symmetric } if !negated && !symmetric => {
+            push_filter(mut out, arg, .Ge, lo, params, sem)?
+            push_filter(mut out, arg, .Le, hi, params, sem)?
+        },
+        .Col(i) => out.push(ColumnFilter { column: i, op: .Eq, operand: .Bool(true) }),
+        _ => (),
+    }
+}
+
+/// Simple comparisons joined by top-level `AND`, for index lookups and pruning. Operands are
+/// constants or parameters of the column's own kind. Other conditions are left out, so callers
+/// still evaluate the full expression unless `Expr.is_exact_filter` holds.
+pub fn Expr.column_filters(e: Expr, params: [bloodsql.value.Value]) -> Vec<ColumnFilter> fails { Error } {
+    let out: Vec<ColumnFilter> = []
+    if !(e.root.ty is .Bool) { return out }
+    collect_filters(e.root, params, e.sem, mut out)?
+    out
+}
+
+priv fn conjunct_count(n: Node) -> u64 {
+    match n.op {
+        .And(xs) => {
+            let total: u64 = 0
+            for x in xs { total += conjunct_count(x) }
+            total
+        },
+        .Between { negated, symmetric, .. } if !negated && !symmetric => 2,
+        _ => 1,
+    }
+}
+
+/// Whether `column_filters` covers the whole condition.
+pub fn Expr.is_exact_filter(e: Expr, params: [bloodsql.value.Value]) -> bool fails { Error } {
+    let found = e.column_filters(params)?
+    !found.is_empty() && found.len() == conjunct_count(e.root)
+}
+
+/// Equalities between a left and a right column in a condition bound over `join_columns`,
+/// where the first `left_width` columns belong to the left side.
+pub fn Expr.join_keys(e: Expr, left_width: u64) -> Vec<JoinKey> {
+    let out: Vec<JoinKey> = []
+    collect_join_keys(e.root, left_width, mut out)
+    out
+}
+
+priv fn collect_join_keys(n: Node, w: u64, mut out: Vec<JoinKey>) {
+    match n.op {
+        .And(xs) => for x in xs { collect_join_keys(x, w, mut out) },
+        .Cmp { op: .Eq, left, right } => match (left.op, right.op) {
+            (.Col(a), .Col(b)) => {
+                if a < w && b >= w {
+                    out.push(JoinKey { left: a, right: b - w })
+                } else if b < w && a >= w {
+                    out.push(JoinKey { left: b, right: a - w })
+                }
+            },
+            _ => (),
+        },
+        _ => (),
+    }
+}

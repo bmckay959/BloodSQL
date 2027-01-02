@@ -1,0 +1,91 @@
+namespace bloodsql.expr
+
+/// A bound and typed expression node.
+priv struct Node {
+    ty: bloodsql.value.SqlType,
+    op: Op,
+}
+
+priv struct Branch {
+    cond: Node,
+    then: Node,
+}
+
+priv enum Op {
+    Const(bloodsql.value.Value),
+    Col(u64),
+    /// Zero-based parameter index.
+    Param(u64),
+    Neg(Node),
+    Not(Node),
+    And(Vec<Node>),
+    Or(Vec<Node>),
+    Arith { op: bloodsql.value.ArithOp, left: Node, right: Node },
+    Concat(Node, Node),
+    Cmp { op: bloodsql.value.CompareOp, left: Node, right: Node },
+    IsNull { arg: Node, negated: bool },
+    IsBool { arg: Node, want: bloodsql.value.Truth, negated: bool },
+    Distinct { left: Node, right: Node, negated: bool },
+    Between { arg: Node, lo: Node, hi: Node, negated: bool, symmetric: bool },
+    In { arg: Node, list: Vec<Node>, negated: bool },
+    /// `IN` over constants only.
+    InConst { arg: Node, list: Vec<bloodsql.value.Value>, negated: bool },
+    /// `IN` over constants whose equality matches the total order.
+    InSet { arg: Node, set: Set<bloodsql.value.Value>, has_null: bool, negated: bool },
+    Like { arg: Node, pattern: Node, escape: Option<Node>, fold: Fold, negated: bool },
+    LikeConst { arg: Node, pattern: Pattern, negated: bool },
+    Cast(Node),
+    Assign(Node),
+    Case { operand: Option<Node>, branches: Vec<Branch>, otherwise: Node },
+    Coalesce(Vec<Node>),
+    NullIf(Node, Node),
+    Extreme { args: Vec<Node>, greatest: bool },
+    Call { func: Func, args: Vec<Node> },
+    DateTrunc { unit: TruncUnit, arg: Node },
+}
+
+priv fn node(ty: bloodsql.value.SqlType, move op: Op) -> Node { Node { ty, op } }
+
+priv fn const_node(ty: bloodsql.value.SqlType, move v: bloodsql.value.Value) -> Node { Node { ty, op: .Const(v) } }
+
+priv fn bool_node(move op: Op) -> Node { Node { ty: .Bool, op } }
+
+priv fn collect_columns(n: Node, mut out: Vec<u64>) {
+    match n.op {
+        .Col(i) => out.push(i),
+        .Const(_) | .Param(_) => (),
+        .Neg(a) | .Not(a) | .Cast(a) | .Assign(a) => collect_columns(a, mut out),
+        .IsNull { arg, .. } | .IsBool { arg, .. } | .InConst { arg, .. } | .InSet { arg, .. }
+        | .LikeConst { arg, .. } | .DateTrunc { arg, .. } => collect_columns(arg, mut out),
+        .And(xs) | .Or(xs) | .Coalesce(xs) | .Extreme { args: xs, .. } | .Call { args: xs, .. } => {
+            for x in xs { collect_columns(x, mut out) }
+        },
+        .Concat(a, b) | .NullIf(a, b) | .Arith { left: a, right: b, .. } | .Cmp { left: a, right: b, .. }
+        | .Distinct { left: a, right: b, .. } => {
+            collect_columns(a, mut out)
+            collect_columns(b, mut out)
+        },
+        .Between { arg, lo, hi, .. } => {
+            collect_columns(arg, mut out)
+            collect_columns(lo, mut out)
+            collect_columns(hi, mut out)
+        },
+        .In { arg, list, .. } => {
+            collect_columns(arg, mut out)
+            for x in list { collect_columns(x, mut out) }
+        },
+        .Like { arg, pattern, escape, .. } => {
+            collect_columns(arg, mut out)
+            collect_columns(pattern, mut out)
+            if escape is .Some(e) { collect_columns(e, mut out) }
+        },
+        .Case { operand, branches, otherwise } => {
+            if operand is .Some(o) { collect_columns(o, mut out) }
+            for b in branches {
+                collect_columns(b.cond, mut out)
+                collect_columns(b.then, mut out)
+            }
+            collect_columns(otherwise, mut out)
+        },
+    }
+}

@@ -1,0 +1,24 @@
+namespace bloodsql.expr
+
+test "column resolution" {
+    let cols = [col("id", .Text), col("Mixed", .Text), col("a.x", .Text), col("b.x", .Text), col("b.y", .Text)]
+    assert find_column(cols, "ID")? == 0
+    assert find_column(cols, "t.id")? == 0
+    assert find_column(cols, "\"Mixed\"")? == 1
+    assert find_column(cols, "mixed")? == 1
+    assert (try find_column(cols, "\"mixed\"")).err() is .Some(.UnknownColumn { .. })
+    assert find_column(cols, "b.x")? == 3
+    assert find_column(cols, "y")? == 4
+    assert (try find_column(cols, "x")).err() == Option.Some(Error.AmbiguousColumn { name: "x" })
+    assert (try find_column(cols, "c.x")).err() is .Some(.UnknownColumn { .. })
+    assert (try find_column(cols, "1")).err() is .Some(.UnknownColumn { .. })
+    assert (try find_column(cols, "sum(x)")).err() is .Some(.UnknownColumn { .. })
+}
+
+test "precomputed call columns" {
+    let cols = [col("SUM(score)", .Int(.I64)), col("COUNT(*)", .Int(.I64)), col("count(distinct \"K\")", .Int(.I64)), col("odd (", .Text)]
+    let r: Vec<bloodsql.value.Value> = [.Int(150), .Int(3), .Int(2), .Null]
+    assert bind("sum( score ) >= 100 AND count(*) = 3 AND COUNT(DISTINCT \"K\") = 2", cols, sem())?.matches(r, [])?
+    assert find_column(cols, "count(*)")? == 1
+    assert (try bind("max(score)", cols, sem())).err() is .Some(.AggregateNotAllowed { .. })
+}

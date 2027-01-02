@@ -1,0 +1,12 @@
+namespace bloodsql.expr
+
+test "filter, project, and extend rows" {
+    let rows: Vec<bloodsql.value.Row> = [r2(1, 10), r2(2, 20), r2(3, 30)]
+    let kept = filter_rows(rows.clone(), ab_expr("a > $1")?, [.Int(1)])?
+    assert show_rows(kept) == "2,20;3,30"
+    assert (try filter_rows([], ab_expr("a")?, [])).err().is_some()
+    let exprs = [ab_expr("b")?, ab_expr("a * 2")?]
+    assert show_rows(project_rows(exprs, kept, [])?) == "20,4;30,6"
+    extend_rows(mut rows, [ab_expr("a + b")?, column_expr(2, .Int(.I64), sem())], [])?
+    assert show_rows(rows[..1]) == "1,10,11,NULL"
+}

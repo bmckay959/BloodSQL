@@ -1,0 +1,122 @@
+namespace bloodsql.expr
+
+priv const HASHED_IN_MIN: u64 = 8
+
+/// The type untyped members of a comparison group take: the subject's, else the first known.
+priv fn group_context(b: Binder, ops: [Operand]) -> Option<bloodsql.value.SqlType> {
+    for o in ops {
+        if operand_type(b, o) is .Some(t) { return .Some(t) }
+    }
+    .None
+}
+
+/// Types a subject followed by the operands it is compared with.
+priv fn compare_group(mut b: Binder, move ops: Vec<Operand>) -> Vec<Node> fails { Error } {
+    let ctx = group_context(b, ops)
+    let out: Vec<Node> = Vec.with_capacity(ops.len())
+    for o in move ops {
+        let n = match ctx {
+            .Some(t) => {
+                if operand_type(b, o) is .Some(known) { adopt(mut b, move o, known)? } else { adopt_operand(mut b, move o, t)? }
+            },
+            .None => adopt_default(mut b, move o, .Text)?,
+        }
+        if !out.is_empty() { check_comparable(b, out[0].ty, n.ty)? }
+        out.push(n)
+    }
+    out
+}
+
+priv fn bind_between(mut b: Binder, arg: Ast, lo: Ast, hi: Ast, negated: bool, symmetric: bool) -> Node fails { Error } {
+    let ops = compare_group(mut b, [bind_operand(mut b, arg)?, bind_operand(mut b, lo)?, bind_operand(mut b, hi)?])?
+    let h = ops.try_pop() ?? const_node(.Text, .Null)
+    let l = ops.try_pop() ?? const_node(.Text, .Null)
+    let a = ops.try_pop() ?? const_node(.Text, .Null)
+    bool_node(.Between { arg: a, lo: l, hi: h, negated, symmetric })
+}
+
+priv fn bind_in(mut b: Binder, arg: Ast, list: [Ast], negated: bool) -> Node fails { Error } {
+    let subject = bind_operand(mut b, arg)?
+    let ops: Vec<Operand> = [subject]
+    ops.append_move(bind_list(mut b, list)?)
+    let nodes = compare_group(mut b, move ops)?
+    let subject_node = nodes.try_remove(0) ?? const_node(.Text, .Null)
+    let all_const = nodes.all { n => n.op is .Const(_) }
+    if !all_const { return bool_node(.In { arg: subject_node, list: nodes, negated }) }
+    let values: Vec<bloodsql.value.Value> = Vec.with_capacity(nodes.len())
+    for n in move nodes {
+        if move n.op is .Const(v) { values.push(v) }
+    }
+    let kind = subject_node.ty.kind()
+    let exact = !(kind is .Text && b.sem.text_match is .IgnoreAsciiCase)
+    let uniform = values.all { v => v.is_null() || v.kind() == Option.Some(kind) }
+    if values.len() >= HASHED_IN_MIN && exact && uniform {
+        let set: Set<bloodsql.value.Value> = Set.with_capacity(values.len())
+        let has_null = false
+        for v in move values {
+            if v.is_null() { has_null = true } else { let _ = set.insert(v) }
+        }
+        return bool_node(.InSet { arg: subject_node, set, has_null, negated })
+    }
+    bool_node(.InConst { arg: subject_node, list: values, negated })
+}
+
+priv fn bind_like(mut b: Binder, arg: Ast, pattern: Ast, escape: Option<Ast>, ci: bool, negated: bool) -> Node fails { Error } {
+    let subject = expect(mut b, arg, .Text)?
+    let pat = expect(mut b, pattern, .Text)?
+    let esc: Option<Node> = match escape {
+        .Some(e) => .Some(expect(mut b, e, .Text)?),
+        .None => .None,
+    }
+    let fold: Fold = if ci { .Unicode } else if b.sem.text_match is .IgnoreAsciiCase { .Ascii } else { .Exact }
+    if pat.op is .Const(.Text(text)) {
+        match esc {
+            .None => return bool_node(.LikeConst { arg: subject, pattern: compile_like(text, .Some('\\'), fold)?, negated }),
+            .Some(e) => if e.op is .Const(.Text(ch)) {
+                let compiled = compile_like(text, like_escape(ch)?, fold)?
+                return bool_node(.LikeConst { arg: subject, pattern: compiled, negated })
+            },
+        }
+    }
+    bool_node(.Like { arg: subject, pattern: pat, escape: esc, fold, negated })
+}
+
+priv fn bind_case(mut b: Binder, operand: Option<Ast>, whens: [When], otherwise: Option<Ast>) -> Node fails { Error } {
+    let conds: Vec<Node> = []
+    let subject: Option<Node> = .None
+    match operand {
+        .None => for w in whens {
+            let c = bind_bool(mut b, w.cond)?
+            conds.push(c)
+        },
+        .Some(o) => {
+            let ops: Vec<Operand> = [bind_operand(mut b, o)?]
+            for w in whens {
+                let c = bind_operand(mut b, w.cond)?
+                ops.push(c)
+            }
+            conds = compare_group(mut b, move ops)?
+            subject = conds.try_remove(0)
+        },
+    }
+    let results: Vec<Operand> = []
+    for w in whens {
+        let r = bind_operand(mut b, w.then)?
+        results.push(r)
+    }
+    let fallback: Operand = match otherwise {
+        .Some(e) => bind_operand(mut b, e)?,
+        .None => .Null,
+    }
+    results.push(fallback)
+    let (ty, nodes) = unify_all(mut b, move results)?
+    let other = nodes.try_pop() ?? const_node(ty, .Null)
+    let branches: Vec<Branch> = Vec.with_capacity(nodes.len())
+    let i: u64 = 0
+    for then in move nodes {
+        let c = conds.replace(i, const_node(.Bool, .Null)) ?? const_node(.Bool, .Null)
+        branches.push(Branch { cond: c, then })
+        i += 1
+    }
+    node(ty, .Case { operand: subject, branches, otherwise: other })
+}

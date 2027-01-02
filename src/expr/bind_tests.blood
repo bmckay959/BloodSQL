@@ -1,0 +1,65 @@
+namespace bloodsql.expr
+
+priv fn ptypes(text: str) -> str fails { Error } {
+    let names = ["$t" for t in bound(text)?.param_types()]
+    std.text.join(names, ",")
+}
+
+test "parameter inference" {
+    for (text, want) in [
+        ("id = $1", "int64"),
+        ("$1 = qty", "int32"),
+        ("price > $1", "decimal"),
+        ("born = $1 AND name = $2", "date,text"),
+        ("at > $2", "text,instant"),
+        ("id + $1", "int64"),
+        ("born + $1", "int32"),
+        ("$1::date", "date"),
+        ("id IN ($1, $2)", "int64,int64"),
+        ("$1 IN (id, 2)", "int64"),
+        ("id BETWEEN $1 AND $2", "int64,int64"),
+        ("name LIKE $1", "text"),
+        ("$1 AND active", "bool"),
+        ("COALESCE($1, uid)", "uuid"),
+        ("CASE WHEN $1 THEN $2 ELSE score END", "bool,float64"),
+        ("substr(name, $1)", "int32"),
+        ("date_trunc('day', $1)", "timestamp"),
+        ("$1", "text"),
+        ("$1 = $2 AND $2 = id", "int64,int64"),
+        ("$1 = $2 AND $2 = $3 AND $3 = born", "date,date,date"),
+        ("-$1 > 0 AND $1 = id", "int64"),
+        ("$1 + $2 > 0 AND $1 = id", "int64,int64"),
+        ("$1 IS NULL OR $1 = id", "int64"),
+        ("abs($1) > 0 AND $1 = score", "float64"),
+        ("($1 = $2) IS NULL AND $2 = id", "int64,int64"),
+    ] {
+        let got = ptypes(text) catch { e => "error: ${e.message()}" }
+        assert "$text: $got" == "$text: $want"
+    }
+    assert err("$1 + $2") is .Some(.AmbiguousType { .. })
+}
+
+test "parameter evaluation" {
+    let r = sample()?
+    let e = bound("id = $1")?
+    assert e.matches(r, [.Int(7)])?
+    assert e.matches(r, [.Text("7")])?
+    assert !e.matches(r, [.Null])?
+    assert (try e.matches(r, [])).err() == Option.Some(Error.MissingParam { index: 1 })
+    assert (try e.matches(r, [.Text("x")])).err() is .Some(.Value(.InvalidInput { .. }))
+    assert bound("name = $1")?.matches(r, [.Text("Alice")])?
+    assert "${bound("$1")?.eval(r, [.Int(3)])?}" == "3"
+    assert bound("$1 IS NULL")?.matches(r, [.Null])?
+    assert !bound("$1 IS NULL")?.matches(r, [.Int(3)])?
+    assert (try bound("$1 IS NULL")?.matches(r, [])).err() is .Some(.MissingParam { .. })
+}
+
+test "shared parameter types" {
+    let first = bound("id = $2")?
+    assert first.inferred_params() == [Option.None, .Some(bloodsql.value.SqlType.INT64)]
+    let opts = Options { params: first.inferred_params() }
+    let second = bind_with("-$2", schema(), sem(), opts)?
+    assert second.result_type() == bloodsql.value.SqlType.INT64
+    let third = bind_with("$1 = born", schema(), sem(), opts)?
+    assert third.param_types() == [bloodsql.value.SqlType.Date, .Int(.I64)]
+}

@@ -1,0 +1,35 @@
+namespace bloodsql.expr
+
+test "LIKE and ILIKE" {
+    assert check_all([
+        ("name LIKE 'A%'", "true"),
+        ("name LIKE 'a%'", "false"),
+        ("name ILIKE 'a%E'", "true"),
+        ("name NOT ILIKE 'a%'", "false"),
+        ("name LIKE '_l_c_'", "true"),
+        ("name LIKE '%i%c%'", "true"),
+        ("name LIKE '%%'", "true"),
+        ("name NOT LIKE 'B%'", "true"),
+        ("'aXbXc' LIKE '%b%c'", "true"),
+        ("'aaaab' LIKE '%aab'", "true"),
+        ("'' LIKE '%'", "true"),
+        ("'' LIKE '_'", "false"),
+        ("'é' LIKE '_'", "true"),
+        ("'ÉCOLE' ILIKE 'école'", "true"),
+        ("'50%' LIKE '50\\%'", "true"),
+        ("'500' LIKE '50\\%'", "false"),
+        ("'a_c' LIKE 'a#_c' ESCAPE '#'", "true"),
+        ("'abc' LIKE 'a#_c' ESCAPE '#'", "false"),
+        ("'a\\' LIKE 'a\\' ESCAPE ''", "true"),
+        ("name LIKE NULL", "NULL"),
+        ("NULL LIKE 'a'", "NULL"),
+        ("name LIKE '%' || 'ice'", "true"),
+        ("'Alice' LIKE name", "true"),
+        ("'Alice' LIKE name ESCAPE NULL", "NULL"),
+        ("'Alice' NOT LIKE lower(name)", "true"),
+    ]) == ""
+    assert ev_with("name LIKE 'al%'", nocase())? == "true"
+    assert err("name LIKE 'a\\'") is .Some(.InvalidArgument { .. })
+    assert err("name LIKE 'a' ESCAPE 'xy'") is .Some(.InvalidArgument { .. })
+    assert err("id LIKE '1%'") == Option.Some(mismatch(.Text, .Int))
+}

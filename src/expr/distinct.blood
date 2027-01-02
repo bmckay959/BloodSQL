@@ -1,0 +1,21 @@
+namespace bloodsql.expr
+
+/// Keeps the first of each group of equal rows, in input order. NULL equals NULL.
+pub fn distinct_rows(move rows: Vec<bloodsql.value.Row>) -> Vec<bloodsql.value.Row> {
+    if rows.len() < 2 { return rows }
+    let seen: Set<Vec<bloodsql.value.Value>> = Set.with_capacity(rows.len())
+    rows.retain { r => !seen.contains(r.values) && seen.insert(r.values.clone()) }
+    rows
+}
+
+/// Keeps the first row for each distinct combination of `columns`, as `DISTINCT ON` does.
+pub fn distinct_on(move rows: Vec<bloodsql.value.Row>, columns: [u64]) -> Vec<bloodsql.value.Row> {
+    if rows.len() < 2 { return rows }
+    let seen: Set<Vec<bloodsql.value.Value>> = Set.with_capacity(rows.len())
+    rows.retain { r => seen.insert(project_cells(r.values, columns)) }
+    rows
+}
+
+priv fn project_cells(row: [bloodsql.value.Value], columns: [u64]) -> Vec<bloodsql.value.Value> {
+    [cell(row, c) for c in columns]
+}

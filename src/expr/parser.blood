@@ -1,0 +1,469 @@
+namespace bloodsql.expr
+
+/// Deepest nesting the parser accepts, so hostile input cannot exhaust the stack.
+priv const MAX_DEPTH: u64 = 200
+priv const MAX_PARAM: u64 = 65535
+
+priv struct Parser {
+    toks: Vec<Token>,
+    pos: u64 = 0,
+    depth: u64 = 0,
+    /// Height bound of the subtree parsed last.
+    height: u64 = 0,
+}
+
+priv fn parse_ast(text: str) -> Ast fails { Error } {
+    let p = Parser { toks: tokenize(text)? }
+    let ast = p_expr(mut p)?
+    p_end(p)?
+    ast
+}
+
+priv fn p_kind(p: Parser) -> Tok { p.toks[p.pos].kind }
+
+priv fn p_kind_at(p: Parser, ahead: u64) -> Tok {
+    let i = p.pos + ahead
+    if i < p.toks.len() { p.toks[i].kind } else { .End }
+}
+
+priv fn p_at(p: Parser) -> u64 { p.toks[p.pos].start }
+
+priv fn p_is(p: Parser, w: str) -> bool { is_word(p.toks[p.pos], w) }
+
+priv fn p_is_at(p: Parser, ahead: u64, w: str) -> bool {
+    let i = p.pos + ahead
+    i < p.toks.len() && is_word(p.toks[i], w)
+}
+
+priv fn p_next(mut p: Parser) {
+    if p.pos + 1 < p.toks.len() { p.pos += 1 }
+}
+
+priv fn p_eat(mut p: Parser, k: Tok) -> bool {
+    if p_kind(p) == k {
+        p_next(mut p)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn p_eat_word(mut p: Parser, w: str) -> bool {
+    if p_is(p, w) {
+        p_next(mut p)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn p_unexpected(p: Parser) -> Error {
+    let t = p.toks[p.pos]
+    if t.kind is .End { syntax("unexpected end of input", t.start) } else { syntax("unexpected '${describe(t)}'", t.start) }
+}
+
+priv fn p_expect(mut p: Parser, k: Tok) fails { Error } {
+    if !p_eat(mut p, k) { fail p_unexpected(p) }
+}
+
+priv fn p_expect_word(mut p: Parser, w: str) fails { Error } {
+    if !p_eat_word(mut p, w) { fail p_unexpected(p) }
+}
+
+priv fn p_end(p: Parser) fails { Error } {
+    if !(p_kind(p) is .End) { fail p_unexpected(p) }
+}
+
+priv fn p_enter(mut p: Parser) fails { Error } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH { fail .TooDeep }
+}
+
+/// Records one more link of a left-deep chain such as `a + b + c` over a left side `below` high.
+priv fn p_link(mut p: Parser, below: u64) -> u64 fails { Error } {
+    let h = std.num.max(below, p.height) + 1
+    if h > MAX_DEPTH { fail .TooDeep }
+    p.height = h
+    h
+}
+
+/// Parses a sibling, leaving `p.height` at the tallest sibling so far.
+priv fn p_sibling(mut p: Parser) -> Ast fails { Error } {
+    let top = p.height
+    let e = p_expr(mut p)?
+    p.height = std.num.max(top, p.height)
+    e
+}
+
+priv fn p_expr(mut p: Parser) -> Ast fails { Error } {
+    p_enter(mut p)?
+    p.height = 0
+    let first = p_and(mut p)?
+    let top = p.height
+    if !p_is(p, "or") {
+        p.depth -= 1
+        let _ = p_link(mut p, 0)?
+        return first
+    }
+    let items: Vec<Ast> = [first]
+    while p_eat_word(mut p, "or") {
+        p.height = 0
+        let item = p_and(mut p)?
+        top = std.num.max(top, p.height)
+        items.push(item)
+    }
+    p.depth -= 1
+    p.height = top
+    let _ = p_link(mut p, 0)?
+    .Or(items)
+}
+
+priv fn p_and(mut p: Parser) -> Ast fails { Error } {
+    let first = p_not(mut p)?
+    if !p_is(p, "and") { return first }
+    let top = p.height
+    let items: Vec<Ast> = [first]
+    while p_eat_word(mut p, "and") {
+        p.height = 0
+        let item = p_not(mut p)?
+        top = std.num.max(top, p.height)
+        items.push(item)
+    }
+    p.height = top
+    .And(items)
+}
+
+priv fn p_not(mut p: Parser) -> Ast fails { Error } {
+    if p_eat_word(mut p, "not") {
+        p_enter(mut p)?
+        let inner = p_not(mut p)?
+        p.depth -= 1
+        let _ = p_link(mut p, 0)?
+        return .Not(inner)
+    }
+    p_is_test(mut p)?
+}
+
+priv fn p_is_test(mut p: Parser) -> Ast fails { Error } {
+    let left = p_compare(mut p)?
+    let h = p.height
+    while p_eat_word(mut p, "is") {
+        p.height = 0
+        let negated = p_eat_word(mut p, "not")
+        if p_eat_word(mut p, "null") {
+            left = .IsNull { arg: left, negated }
+        } else if p_eat_word(mut p, "true") {
+            left = .IsBool { arg: left, want: .True, negated }
+        } else if p_eat_word(mut p, "false") {
+            left = .IsBool { arg: left, want: .False, negated }
+        } else if p_eat_word(mut p, "unknown") {
+            left = .IsBool { arg: left, want: .Unknown, negated }
+        } else if p_eat_word(mut p, "distinct") {
+            p_expect_word(mut p, "from")?
+            let right = p_compare(mut p)?
+            left = .Distinct { left, right, negated }
+        } else {
+            fail p_unexpected(p)
+        }
+        h = p_link(mut p, h)?
+    }
+    p.height = h
+    left
+}
+
+priv fn compare_op(k: Tok) -> Option<bloodsql.value.CompareOp> {
+    match k {
+        .Eq => .Some(.Eq),
+        .Ne => .Some(.Ne),
+        .Lt => .Some(.Lt),
+        .Le => .Some(.Le),
+        .Gt => .Some(.Gt),
+        .Ge => .Some(.Ge),
+        _ => .None,
+    }
+}
+
+priv fn p_compare(mut p: Parser) -> Ast fails { Error } {
+    let left = p_predicate(mut p)?
+    let .Some(op) = compare_op(p_kind(p)) else { return left }
+    p_next(mut p)
+    let right = p_predicate(mut p)?
+    // Comparisons do not associate.
+    if compare_op(p_kind(p)).is_some() { fail p_unexpected(p) }
+    .Cmp { op, left, right }
+}
+
+priv fn is_predicate_word(t: Token) -> bool {
+    t.kind is .Word && (t.text == "between" || t.text == "in" || t.text == "like" || t.text == "ilike")
+}
+
+priv fn p_predicate(mut p: Parser) -> Ast fails { Error } {
+    let left = p_concat(mut p)?
+    let negated = p_is(p, "not") && is_predicate_word(p.toks[p.pos + 1])
+    if negated { p_next(mut p) }
+    if p_eat_word(mut p, "between") {
+        let symmetric = p_eat_word(mut p, "symmetric")
+        if !symmetric { let _ = p_eat_word(mut p, "asymmetric") }
+        let lo = p_concat(mut p)?
+        p_expect_word(mut p, "and")?
+        let hi = p_concat(mut p)?
+        return .Between { arg: left, lo, hi, negated, symmetric }
+    }
+    if p_eat_word(mut p, "in") {
+        p_expect(mut p, .LParen)?
+        if p_is(p, "select") || p_is(p, "with") || p_is(p, "values") {
+            fail syntax("subqueries are not supported in expressions", p_at(p))
+        }
+        let list = p_list(mut p)?
+        return .In { arg: left, list, negated }
+    }
+    let ci = p_is(p, "ilike")
+    if p_eat_word(mut p, "like") || p_eat_word(mut p, "ilike") {
+        let pattern = p_concat(mut p)?
+        let escape: Option<Ast> = if p_eat_word(mut p, "escape") { .Some(p_concat(mut p)?) } else { .None }
+        return .Like { arg: left, pattern, escape, ci, negated }
+    }
+    left
+}
+
+/// One or more comma-separated expressions and the closing parenthesis.
+priv fn p_list(mut p: Parser) -> Vec<Ast> fails { Error } {
+    let items: Vec<Ast> = []
+    while true {
+        let item = p_sibling(mut p)?
+        items.push(item)
+        if !p_eat(mut p, .Comma) { break }
+    }
+    p_expect(mut p, .RParen)?
+    items
+}
+
+priv fn p_concat(mut p: Parser) -> Ast fails { Error } {
+    let left = p_additive(mut p)?
+    let h = p.height
+    while p_eat(mut p, .Concat) {
+        p.height = 0
+        let right = p_additive(mut p)?
+        left = .Concat(left, right)
+        h = p_link(mut p, h)?
+    }
+    p.height = h
+    left
+}
+
+priv fn p_additive(mut p: Parser) -> Ast fails { Error } {
+    let left = p_multiplicative(mut p)?
+    let h = p.height
+    while p_kind(p) is .Plus | .Minus {
+        p.height = 0
+        let op: bloodsql.value.ArithOp = if p_kind(p) is .Plus { .Add } else { .Sub }
+        p_next(mut p)
+        let right = p_multiplicative(mut p)?
+        left = .Arith { op, left, right }
+        h = p_link(mut p, h)?
+    }
+    p.height = h
+    left
+}
+
+priv fn p_multiplicative(mut p: Parser) -> Ast fails { Error } {
+    let left = p_unary(mut p)?
+    let h = p.height
+    while p_kind(p) is .Star | .Slash | .Percent {
+        p.height = 0
+        let op: bloodsql.value.ArithOp = match p_kind(p) {
+            .Star => .Mul,
+            .Slash => .Div,
+            _ => .Rem,
+        }
+        p_next(mut p)
+        let right = p_unary(mut p)?
+        left = .Arith { op, left, right }
+        h = p_link(mut p, h)?
+    }
+    p.height = h
+    left
+}
+
+priv fn p_unary(mut p: Parser) -> Ast fails { Error } {
+    let k = p_kind(p)
+    if !(k is .Plus | .Minus) { return p_postfix(mut p)? }
+    p_next(mut p)
+    p_enter(mut p)?
+    let inner = p_unary(mut p)?
+    p.depth -= 1
+    let _ = p_link(mut p, 0)?
+    if k is .Plus { return .Plus(inner) }
+    match move inner {
+        .Num(digits) => if digits.starts_with("-") { .Num(digits[1..].clone()) } else { .Num("-$digits") },
+        other => .Neg(other),
+    }
+}
+
+priv fn p_postfix(mut p: Parser) -> Ast fails { Error } {
+    let e = p_primary(mut p)?
+    let h = p.height
+    while p_eat(mut p, .Cast) {
+        p.height = 0
+        let target = p_type_name(mut p)?
+        e = .Cast { arg: e, target }
+        h = p_link(mut p, h)?
+    }
+    p.height = h
+    e
+}
+
+priv fn p_primary(mut p: Parser) -> Ast fails { Error } {
+    let start = p.pos
+    let t = p.toks[start].clone()
+    match t.kind {
+        .Num => {
+            p_next(mut p)
+            .Num(t.text)
+        },
+        .Str => {
+            p_next(mut p)
+            .Str(t.text)
+        },
+        .Param => {
+            p_next(mut p)
+            let n = std.num.parse_u64(t.text) ?? 0
+            if n == 0 || n > MAX_PARAM { fail syntax("parameter number must be between 1 and $MAX_PARAM", t.start) }
+            .Param(n)
+        },
+        .LParen => {
+            p_next(mut p)
+            if p_is(p, "select") { fail syntax("subqueries are not supported in expressions", p_at(p)) }
+            let inner = p_expr(mut p)?
+            p_expect(mut p, .RParen)?
+            inner
+        },
+        .Quoted => p_column(mut p)?,
+        .Word => p_word(mut p, t.text)?,
+        _ => fail p_unexpected(p),
+    }
+}
+
+priv fn p_word(mut p: Parser, w: str) -> Ast fails { Error } {
+    match w {
+        "null" => {
+            p_next(mut p)
+            return .Null
+        },
+        "true" | "false" => {
+            p_next(mut p)
+            return .Bool(w == "true")
+        },
+        "case" => return p_case(mut p)?,
+        "cast" if p_kind_at(p, 1) is .LParen => {
+            p.pos += 2
+            let arg = p_expr(mut p)?
+            p_expect_word(mut p, "as")?
+            let target = p_type_name(mut p)?
+            p_expect(mut p, .RParen)?
+            return .Cast { arg, target }
+        },
+        _ => {},
+    }
+    // `end` is a common column name and is unambiguous where an operand is expected.
+    if is_reserved(w) && w != "end" { fail p_unexpected(p) }
+    if p_kind_at(p, 1) is .LParen { return p_call(mut p)? }
+    if p_kind_at(p, 1) is .Str {
+        // A typed literal such as DATE '2026-01-31'.
+        p_next(mut p)
+        let text = p.toks[p.pos].text.clone()
+        p_next(mut p)
+        return .Cast { arg: .Str(text), target: w.clone() }
+    }
+    p_column(mut p)?
+}
+
+/// Words that cannot name a column without quotes.
+priv fn is_reserved(w: str) -> bool {
+    match w {
+        "and" | "or" | "not" | "is" | "in" | "like" | "ilike" | "between" | "as" | "when" | "then"
+        | "else" | "end" | "from" | "where" | "select" | "distinct" => true,
+        _ => false,
+    }
+}
+
+priv fn p_ident(mut p: Parser) -> Ident fails { Error } {
+    let t = p.toks[p.pos]
+    let id = match t.kind {
+        .Word => Ident { name: t.text.clone() },
+        .Quoted => Ident { name: t.text.clone(), quoted: true },
+        _ => fail p_unexpected(p),
+    }
+    p_next(mut p)
+    id
+}
+
+priv fn p_column(mut p: Parser) -> Ast fails { Error } {
+    let first = p_ident(mut p)?
+    let parts: Vec<Ident> = [first]
+    while p_eat(mut p, .Dot) {
+        let part = p_ident(mut p)?
+        parts.push(part)
+    }
+    .Col(parts)
+}
+
+priv fn p_case(mut p: Parser) -> Ast fails { Error } {
+    p_next(mut p)
+    let operand: Option<Ast> = if p_is(p, "when") { .None } else { .Some(p_expr(mut p)?) }
+    let whens: Vec<When> = []
+    if !p_is(p, "when") { fail p_unexpected(p) }
+    while p_eat_word(mut p, "when") {
+        let cond = p_sibling(mut p)?
+        p_expect_word(mut p, "then")?
+        let then = p_sibling(mut p)?
+        whens.push(When { cond, then })
+    }
+    let otherwise: Option<Ast> = if p_eat_word(mut p, "else") { .Some(p_sibling(mut p)?) } else { .None }
+    p_expect_word(mut p, "end")?
+    .Case { operand, whens, otherwise }
+}
+
+priv fn p_call(mut p: Parser) -> Ast fails { Error } {
+    let start = p.pos
+    let name = p.toks[start].text.clone()
+    p.pos += 2
+    let args: Vec<Ast> = []
+    let star = false
+    let distinct = false
+    if p_eat(mut p, .Star) {
+        star = true
+        p_expect(mut p, .RParen)?
+    } else if !p_eat(mut p, .RParen) {
+        distinct = p_eat_word(mut p, "distinct")
+        if !distinct { let _ = p_eat_word(mut p, "all") }
+        args = p_list(mut p)?
+    }
+    let key = token_key(p.toks[start..p.pos])
+    .Call { name, args, key, star, distinct }
+}
+
+/// Call text with case and spacing normalized.
+priv fn token_key(toks: [Token]) -> str {
+    let out = ""
+    let prev_word = false
+    for t in toks {
+        let word = t.kind is .Word | .Num
+        if word && prev_word { out.push(" ") }
+        prev_word = word
+        match t.kind {
+            .Str => {
+                out.push("'")
+                out.push(t.text.replace("'", "''"))
+                out.push("'")
+            },
+            .Quoted => {
+                out.push("\"")
+                out.push(t.text.replace("\"", "\"\""))
+                out.push("\"")
+            },
+            _ => out.push(describe(t)),
+        }
+    }
+    out
+}

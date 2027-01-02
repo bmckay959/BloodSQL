@@ -1,0 +1,29 @@
+namespace bloodsql.expr
+
+test "type names" {
+    assert check_types([
+        ("NULL::boolean", "bool"),
+        ("NULL::smallint", "int16"),
+        ("NULL::INTEGER", "int32"),
+        ("NULL::int8", "int64"),
+        ("NULL::real", "float32"),
+        ("NULL::float(10)", "float32"),
+        ("NULL::float(40)", "float64"),
+        ("NULL::double precision", "float64"),
+        ("NULL::numeric", "decimal"),
+        ("NULL::decimal(8)", "decimal(8,0)"),
+        ("NULL::numeric(10, 2)", "decimal(10,2)"),
+        ("NULL::varchar(20)", "text"),
+        ("NULL::character varying", "text"),
+        ("NULL::bytea", "bytes"),
+        ("NULL::timestamp(3)", "timestamp"),
+        ("NULL::timestamp without time zone", "timestamp"),
+        ("NULL::timestamp(3) with time zone", "instant"),
+        ("NULL::instant", "instant"),
+        ("NULL::uuid", "uuid"),
+        ("NULL::jsonb", "json"),
+    ]) == ""
+    for bad in ["int(3)", "float(99)", "numeric(1,2,3)", "numeric(99)", "varchar(1,2)", "timestamp(1,2)", "timestamptz(1,2)", "numeric(1.5)", "wat"] {
+        assert err("NULL::$bad") is .Some(.Value(.InvalidType { .. }))
+    }
+}

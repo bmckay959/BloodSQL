@@ -1,0 +1,29 @@
+namespace bloodsql.expr
+
+priv fn odd_type(move name: str) -> Result<bloodsql.value.SqlType, bloodsql.value.Error> {
+    if name == "money" { return .Ok(.Int(.I16)) }
+    .Err(.InvalidType { message: "no $name" })
+}
+
+priv fn odd_input(move text: str, move ty: bloodsql.value.SqlType) -> Result<bloodsql.value.Value, bloodsql.value.Error> {
+    if text == "seven" { return .Ok(.Int(7)) }
+    if text == "wrong" { return .Ok(.Bool(true)) }
+    try bloodsql.value.Value.parse(text, ty)
+}
+
+test "dialect hooks" {
+    let opts = Options { parse_type: .Some(odd_type), parse_input: .Some(odd_input) }
+    let e = bind_with("id = 'seven'", schema(), sem(), opts)?
+    assert e.matches(sample()?, [])?
+    assert bind_with("id::money", schema(), sem(), opts)?.result_type() == bloodsql.value.SqlType.INT16
+    assert bind_with("name = 'seven'", schema(), sem(), opts)?.result_type() == bloodsql.value.SqlType.Bool
+    assert (try bind_with("id::int", schema(), sem(), opts)).err() == Option.Some(bad_type("no int"))
+    assert (try bind_with("id = 'wrong'", schema(), sem(), opts)).err() == Option.Some(mismatch(.Int, .Bool))
+}
+
+test "table qualifier" {
+    let opts = Options { table: "t" }
+    assert bind_with("t.id", schema(), sem(), opts)?.column_index() == Option.Some(0)
+    assert bind_with("public.t.id", schema(), sem(), opts)?.column_index() == Option.Some(0)
+    assert (try bind_with("u.id", schema(), sem(), opts)).err() == Option.Some(Error.UnknownColumn { name: "u.id" })
+}

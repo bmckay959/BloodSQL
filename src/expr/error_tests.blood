@@ -1,0 +1,17 @@
+namespace bloodsql.expr
+
+test "error messages" {
+    assert err_text("nope") == "column \"nope\" does not exist"
+    assert err_text("1 / 0") == "division by zero"
+    assert err_text("id = name") == "types int64 and text cannot be matched"
+    assert Error.MissingParam { index: 2 }.message() == "there is no parameter $$2"
+    assert Error.TooDeep.message() == "expression is nested too deeply"
+    let all: Vec<Error> = [
+        syntax("m", 1), .AmbiguousColumn { name: "a" }, .ColumnOutOfRange { index: 1 },
+        .UnknownFunction { name: "f" }, .AggregateNotAllowed { name: "f" }, .WrongArity { name: "f", got: 1 },
+        .AmbiguousType { context: "c" }, invalid("c", "m"), overflow(.Int), mismatch(.Int, .Text),
+        bad_type("t"), .Value(.InvalidInput { kind: .Int, input: "x" }),
+        .Value(.CannotCast { from: .Int, to: .Date }), .Value(.NotNull { column: "c" }),
+    ]
+    for e in all { assert !e.message().is_empty() }
+}

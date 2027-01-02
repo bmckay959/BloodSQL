@@ -1,0 +1,35 @@
+namespace bloodsql.expr
+
+/// Keeps the rows `pred` accepts.
+pub fn filter_rows(move rows: Vec<bloodsql.value.Row>, pred: Expr, params: [bloodsql.value.Value]) -> Vec<bloodsql.value.Row> fails { Error } {
+    if !(pred.root.ty is .Bool) { fail mismatch(.Bool, pred.root.ty.kind()) }
+    let out: Vec<bloodsql.value.Row> = []
+    for r in move rows {
+        if pred.matches(r.values, params)? { out.push(r) }
+    }
+    out
+}
+
+/// One output row holding each expression's value.
+pub fn project_row(exprs: [Expr], row: [bloodsql.value.Value], params: [bloodsql.value.Value]) -> bloodsql.value.Row fails { Error } {
+    let values: Vec<bloodsql.value.Value> = Vec.with_capacity(exprs.len())
+    for e in exprs { values.push(e.eval(row, params)?) }
+    bloodsql.value.Row { values }
+}
+
+pub fn project_rows(exprs: [Expr], rows: [bloodsql.value.Row], params: [bloodsql.value.Value]) -> Vec<bloodsql.value.Row> fails { Error } {
+    let out: Vec<bloodsql.value.Row> = Vec.with_capacity(rows.len())
+    for r in rows { out.push(project_row(exprs, r.values, params)?) }
+    out
+}
+
+/// Appends each expression's value to every row, for example to precompute aggregate inputs.
+pub fn extend_rows(mut rows: Vec<bloodsql.value.Row>, exprs: [Expr], params: [bloodsql.value.Value]) fails { Error } {
+    for r in mut rows {
+        let width = r.values.len()
+        for e in exprs {
+            let v = e.eval(r.values.view_of()[..width], params)?
+            r.values.push(v)
+        }
+    }
+}

@@ -1,0 +1,146 @@
+namespace bloodsql.expr
+
+/// Scalar functions evaluated eagerly over all their arguments.
+@derive(Copy, Eq, Show)
+priv enum Func {
+    Abs,
+    Lower,
+    Upper,
+    Length,
+    OctetLength,
+    Trim,
+    LTrim,
+    RTrim,
+    Substr,
+    Replace,
+    Concat,
+    Round,
+    Floor,
+    Ceil,
+    DateTrunc,
+}
+
+priv fn lookup_func(name: str) -> Option<Func> {
+    match name {
+        "abs" => .Some(.Abs),
+        "lower" => .Some(.Lower),
+        "upper" => .Some(.Upper),
+        "length" | "char_length" | "character_length" => .Some(.Length),
+        "octet_length" => .Some(.OctetLength),
+        "btrim" | "trim" => .Some(.Trim),
+        "ltrim" => .Some(.LTrim),
+        "rtrim" => .Some(.RTrim),
+        "substr" | "substring" => .Some(.Substr),
+        "replace" => .Some(.Replace),
+        "concat" => .Some(.Concat),
+        "round" => .Some(.Round),
+        "floor" => .Some(.Floor),
+        "ceil" | "ceiling" => .Some(.Ceil),
+        "date_trunc" => .Some(.DateTrunc),
+        _ => .None,
+    }
+}
+
+priv fn is_aggregate(name: str) -> bool {
+    match name {
+        "count" | "sum" | "min" | "max" | "avg" => true,
+        _ => false,
+    }
+}
+
+/// Fewest and most arguments `f` takes.
+priv fn func_arity(f: Func) -> (u64, u64) {
+    match f {
+        .Abs | .Lower | .Upper | .Length | .OctetLength | .Floor | .Ceil => (1, 1),
+        .Trim | .LTrim | .RTrim | .Round => (1, 2),
+        .Substr => (2, 3),
+        .Replace => (3, 3),
+        .Concat => (1, std.u64.MAX),
+        .DateTrunc => (2, 2),
+    }
+}
+
+priv fn eval_func(f: Func, args: [bloodsql.value.Value], sem: bloodsql.value.Semantics) -> bloodsql.value.Value fails { Error } {
+    if f is .Concat { return concat_all(args) }
+    for a in args {
+        if a.is_null() { return .Null }
+    }
+    match f {
+        .Abs => func_abs(args[0])?,
+        .Lower => .Text(std.text.lower(want_text(args[0])?)),
+        .Upper => .Text(std.text.upper(want_text(args[0])?)),
+        .Length => match args[0] {
+            .Bytes(b) => .Int(b.len().to_i64()),
+            _ => .Int(std.text.char_count(want_text(args[0])?).to_i64()),
+        },
+        .OctetLength => match args[0] {
+            .Bytes(b) => .Int(b.len().to_i64()),
+            _ => .Int(want_text(args[0])?.len().to_i64()),
+        },
+        .Trim | .LTrim | .RTrim => {
+            let s = want_text(args[0])?
+            let left = !(f is .RTrim)
+            let right = !(f is .LTrim)
+            if args.len() == 2 { .Text(trim_chars(s, want_text(args[1])?, left, right)) } else { .Text(trim_chars(s, " ", left, right)) }
+        },
+        .Substr => {
+            let s = want_text(args[0])?
+            let from = want_int(args[1])?
+            let count: Option<i64> = if args.len() == 3 { .Some(want_int(args[2])?) } else { .None }
+            .Text(substring(s, from, count)?)
+        },
+        .Replace => .Text(replace_all(want_text(args[0])?, want_text(args[1])?, want_text(args[2])?)),
+        .Round => {
+            let digits: Option<i64> = if args.len() == 2 { .Some(want_int(args[1])?) } else { .None }
+            func_round(args[0], digits, sem)?
+        },
+        .Floor => func_floor_ceil(args[0], false)?,
+        .Ceil => func_floor_ceil(args[0], true)?,
+        .DateTrunc => date_trunc(parse_trunc_unit(want_text(args[0])?)?, args[1])?,
+        .Concat => concat_all(args),
+    }
+}
+
+priv fn want_text(v: bloodsql.value.Value) -> view str fails { Error } {
+    v.as_text() ?? fail mismatch(.Text, v.kind() ?? .Text)
+}
+
+priv fn want_int(v: bloodsql.value.Value) -> i64 fails { Error } {
+    v.as_int() ?? fail mismatch(.Int, v.kind() ?? .Int)
+}
+
+/// `CONCAT(...)` skips NULLs.
+priv fn concat_all(args: [bloodsql.value.Value]) -> bloodsql.value.Value {
+    let out = ""
+    for a in args {
+        let _ = a.format_into(mut out)
+    }
+    .Text(out)
+}
+
+priv fn concat_pair(a: bloodsql.value.Value, b: bloodsql.value.Value) -> bloodsql.value.Value {
+    if a.is_null() || b.is_null() { return .Null }
+    match (a, b) {
+        (.Bytes(x), .Bytes(y)) => {
+            let out = x.clone()
+            out.append_copy(y)
+            .Bytes(out)
+        },
+        (.Text(x), .Text(y)) => .Text(std.text.concat(x, y)),
+        _ => {
+            let out = ""
+            let _ = a.format_into(mut out)
+            let _ = b.format_into(mut out)
+            .Text(out)
+        },
+    }
+}
+
+priv fn func_abs(v: bloodsql.value.Value) -> bloodsql.value.Value fails { Error } {
+    match v {
+        .Int(x) => if x < 0 { core_negate(v)? } else { .Int(x) },
+        .Float(x) => .Float(x.abs()),
+        .Decimal(x) => .Decimal(x.abs()),
+        _ => fail mismatch(.Int, v.kind() ?? .Int),
+    }
+}

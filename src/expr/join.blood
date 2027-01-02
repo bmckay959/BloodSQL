@@ -1,0 +1,174 @@
+namespace bloodsql.expr
+
+/// One equality between a left and a right column.
+@derive(Copy, Eq, Show)
+pub struct JoinKey {
+    pub left: u64,
+    pub right: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum JoinKind { Inner, Left, Right, Full }
+
+/// A pair of matching row indexes. A missing side is padded with NULLs.
+@derive(Copy, Eq, Show)
+pub struct JoinPair {
+    pub left: Option<u64>,
+    pub right: Option<u64>,
+}
+
+/// Rows of one side indexed by their join key. Rows with a NULL key never match.
+pub struct JoinIndex {
+    priv probe_cols: Vec<u64>,
+    priv types: Vec<bloodsql.value.SqlType>,
+    priv sem: bloodsql.value.Semantics,
+    priv buckets: Map<Vec<bloodsql.value.Value>, Vec<u64>>,
+}
+
+/// The type both sides of a join key convert to before hashing.
+pub fn join_key_type(left: bloodsql.value.SqlType, right: bloodsql.value.SqlType, sem: bloodsql.value.Semantics) -> bloodsql.value.SqlType fails { Error } {
+    if bloodsql.value.common_type(left, right) is .Some(t) { return t }
+    if sem.coercion is .Loose {
+        if left is .Text { return right.kind().widest() }
+        if right is .Text { return left.kind().widest() }
+    }
+    fail incompatible(left.kind(), right.kind())
+}
+
+priv fn key_cell(row: [bloodsql.value.Value], i: u64, ty: bloodsql.value.SqlType, sem: bloodsql.value.Semantics) -> bloodsql.value.Value fails { Error } {
+    if i >= row.len() { return .Null }
+    let v = row[i]
+    let .Some(k) = v.kind() else { return .Null }
+    if v is .Text(s) && ty is .Text && sem.text_match is .IgnoreAsciiCase {
+        return .Text(own(std.text.ascii_lower_str(s)))
+    }
+    if k == ty.kind() { return v.clone() }
+    core_assign(v, ty, sem)?
+}
+
+priv fn join_key(row: [bloodsql.value.Value], cols: [u64], types: [bloodsql.value.SqlType], sem: bloodsql.value.Semantics, mut out: Vec<bloodsql.value.Value>) -> bool fails { Error } {
+    out.clear()
+    for k in 0..cols.len() {
+        let v = key_cell(row, cols[k], types[k], sem)?
+        if v.is_null() { return false }
+        out.push(v)
+    }
+    true
+}
+
+/// Indexes `build` on the `right` side of each key, to be probed with rows of the `left` side.
+pub fn JoinIndex.build(probe_columns: [bloodsql.value.Column], build_columns: [bloodsql.value.Column], build: [bloodsql.value.Row], keys: [JoinKey], sem: bloodsql.value.Semantics) -> JoinIndex fails { Error } {
+    let build_cols: Vec<u64> = []
+    let probe_cols: Vec<u64> = []
+    let types: Vec<bloodsql.value.SqlType> = []
+    for k in keys {
+        if k.left >= probe_columns.len() { fail .ColumnOutOfRange { index: k.left } }
+        if k.right >= build_columns.len() { fail .ColumnOutOfRange { index: k.right } }
+        types.push(join_key_type(probe_columns[k.left].ty, build_columns[k.right].ty, sem)?)
+        probe_cols.push(k.left)
+        build_cols.push(k.right)
+    }
+    let buckets: Map<Vec<bloodsql.value.Value>, Vec<u64>> = Map.with_capacity(build.len())
+    let key: Vec<bloodsql.value.Value> = Vec.with_capacity(keys.len())
+    for i in 0..build.len() {
+        if join_key(build[i].values, build_cols, types, sem, mut key)? {
+            buckets.push_entry(key.clone(), i)
+        }
+    }
+    JoinIndex { probe_cols, types, sem, buckets }
+}
+
+/// Indexes of the built rows whose key equals that of `probe`, ascending.
+pub fn JoinIndex.probe(idx: JoinIndex, probe: [bloodsql.value.Value]) -> Vec<u64> fails { Error } {
+    let key: Vec<bloodsql.value.Value> = Vec.with_capacity(idx.probe_cols.len())
+    if !join_key(probe, idx.probe_cols, idx.types, idx.sem, mut key)? { return [] }
+    idx.buckets.lookup(key) ?? []
+}
+
+priv fn probe_into(idx: JoinIndex, probe: [bloodsql.value.Value], mut key: Vec<bloodsql.value.Value>, mut out: Vec<u64>) fails { Error } {
+    out.clear()
+    if !join_key(probe, idx.probe_cols, idx.types, idx.sem, mut key)? { return }
+    if idx.buckets.get_view(key) is .Some(hits) {
+        for h in hits { out.push(h) }
+    }
+}
+
+/// Matching pairs in left order, followed by unmatched right rows for `Right` and `Full`.
+/// With no keys every pair matches.
+pub fn hash_join_pairs(left_columns: [bloodsql.value.Column], left: [bloodsql.value.Row], right_columns: [bloodsql.value.Column], right: [bloodsql.value.Row], keys: [JoinKey], kind: JoinKind, sem: bloodsql.value.Semantics) -> Vec<JoinPair> fails { Error } {
+    join_pairs(left_columns, left, right_columns, right, keys, kind, .None, [], sem)?
+}
+
+priv fn join_pairs(left_columns: [bloodsql.value.Column], left: [bloodsql.value.Row], right_columns: [bloodsql.value.Column], right: [bloodsql.value.Row], keys: [JoinKey], kind: JoinKind, residual: Option<Expr>, params: [bloodsql.value.Value], sem: bloodsql.value.Semantics) -> Vec<JoinPair> fails { Error } {
+    let idx = JoinIndex.build(left_columns, right_columns, right, keys, sem)?
+    let keep_left = kind is .Left | .Full
+    let keep_right = kind is .Right | .Full
+    let matched: Vec<bool> = if keep_right { Vec.filled(right.len(), false) } else { [] }
+    let out: Vec<JoinPair> = []
+    let key: Vec<bloodsql.value.Value> = []
+    let hits: Vec<u64> = []
+    for l in 0..left.len() {
+        probe_into(idx, left[l].values, mut key, mut hits)?
+        let any = false
+        for r in hits {
+            if residual is .Some(cond) {
+                let joined = join_row(left[l].values, left_columns.len(), right[r].values, right_columns.len())
+                if !cond.matches(joined.values, params)? { continue }
+            }
+            any = true
+            if keep_right { matched[r] = true }
+            out.push(JoinPair { left: .Some(l), right: .Some(r) })
+        }
+        if !any && keep_left { out.push(JoinPair { left: .Some(l), right: .None }) }
+    }
+    if keep_right {
+        for r in 0..right.len() {
+            if !matched[r] { out.push(JoinPair { left: .None, right: .Some(r) }) }
+        }
+    }
+    out
+}
+
+priv fn push_side(mut out: Vec<bloodsql.value.Value>, row: [bloodsql.value.Value], width: u64) {
+    for i in 0..width { out.push(cell(row, i)) }
+}
+
+priv fn join_row(left: [bloodsql.value.Value], lw: u64, right: [bloodsql.value.Value], rw: u64) -> bloodsql.value.Row {
+    let values: Vec<bloodsql.value.Value> = Vec.with_capacity(lw + rw)
+    push_side(mut values, left, lw)
+    push_side(mut values, right, rw)
+    bloodsql.value.Row { values }
+}
+
+/// Builds the combined row for `pair`: left columns, then right columns.
+pub fn join_pair_row(pair: JoinPair, left: [bloodsql.value.Row], left_width: u64, right: [bloodsql.value.Row], right_width: u64) -> bloodsql.value.Row {
+    let values: Vec<bloodsql.value.Value> = Vec.with_capacity(left_width + right_width)
+    match pair.left {
+        .Some(l) if l < left.len() => push_side(mut values, left[l].values, left_width),
+        _ => push_side(mut values, [], left_width),
+    }
+    match pair.right {
+        .Some(r) if r < right.len() => push_side(mut values, right[r].values, right_width),
+        _ => push_side(mut values, [], right_width),
+    }
+    bloodsql.value.Row { values }
+}
+
+/// Hash equi-join producing combined rows. `residual` is a further `ON` condition over the
+/// combined row; pairs it rejects do not count as matches.
+pub fn hash_join(left_columns: [bloodsql.value.Column], left: [bloodsql.value.Row], right_columns: [bloodsql.value.Column], right: [bloodsql.value.Row], keys: [JoinKey], kind: JoinKind, sem: bloodsql.value.Semantics, residual: Option<Expr> = .None, params: [bloodsql.value.Value] = []) -> Vec<bloodsql.value.Row> fails { Error } {
+    let pairs = join_pairs(left_columns, left, right_columns, right, keys, kind, residual, params, sem)?
+    [join_pair_row(p, left, left_columns.len(), right, right_columns.len()) for p in pairs]
+}
+
+/// Combined `table.column` names for a join's output. Padded sides become nullable.
+pub fn join_columns(left_name: str, left: [bloodsql.value.Column], right_name: str, right: [bloodsql.value.Column], kind: JoinKind) -> Vec<bloodsql.value.Column> {
+    let out: Vec<bloodsql.value.Column> = Vec.with_capacity(left.len() + right.len())
+    for c in left {
+        out.push(bloodsql.value.Column { name: "$left_name.${c.name}", ty: c.ty, nullable: c.nullable || kind is .Right | .Full })
+    }
+    for c in right {
+        out.push(bloodsql.value.Column { name: "$right_name.${c.name}", ty: c.ty, nullable: c.nullable || kind is .Left | .Full })
+    }
+    out
+}

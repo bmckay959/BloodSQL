@@ -1,0 +1,82 @@
+namespace bloodsql.expr
+
+/// One part of a possibly qualified name.
+@derive(Eq, Show)
+priv struct Ident {
+    /// Lowercased unless quoted.
+    name: str,
+    quoted: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+priv enum BoolTest { True, False, Unknown }
+
+@derive(Eq, Show)
+priv struct When {
+    cond: Ast,
+    then: Ast,
+}
+
+/// An unbound expression tree.
+@derive(Eq, Show)
+priv enum Ast {
+    Null,
+    Bool(bool),
+    /// Digits as written, with a leading `-` when negated.
+    Num(str),
+    Str(str),
+    /// One-based parameter number.
+    Param(u64),
+    Col(Vec<Ident>),
+    Neg(Ast),
+    Plus(Ast),
+    Not(Ast),
+    And(Vec<Ast>),
+    Or(Vec<Ast>),
+    Arith { op: bloodsql.value.ArithOp, left: Ast, right: Ast },
+    Concat(Ast, Ast),
+    Cmp { op: bloodsql.value.CompareOp, left: Ast, right: Ast },
+    IsNull { arg: Ast, negated: bool },
+    IsBool { arg: Ast, want: BoolTest, negated: bool },
+    Distinct { left: Ast, right: Ast, negated: bool },
+    Between { arg: Ast, lo: Ast, hi: Ast, negated: bool, symmetric: bool },
+    In { arg: Ast, list: Vec<Ast>, negated: bool },
+    Like { arg: Ast, pattern: Ast, escape: Option<Ast>, ci: bool, negated: bool },
+    Cast { arg: Ast, target: str },
+    Case { operand: Option<Ast>, whens: Vec<When>, otherwise: Option<Ast> },
+    /// `key` is the normalized call text, used to find precomputed columns.
+    Call { name: str, args: Vec<Ast>, key: str, star: bool, distinct: bool },
+}
+
+/// The highest parameter number in `ast`, or 0.
+priv fn max_param(ast: Ast) -> u64 {
+    match ast {
+        .Param(n) => n,
+        .Null | .Bool(_) | .Num(_) | .Str(_) | .Col(_) => 0,
+        .Neg(a) | .Plus(a) | .Not(a) | .IsNull { arg: a, .. } | .IsBool { arg: a, .. } | .Cast { arg: a, .. } => max_param(a),
+        .And(xs) | .Or(xs) | .Call { args: xs, .. } => max_param_all(xs),
+        .Concat(a, b) | .Arith { left: a, right: b, .. } | .Cmp { left: a, right: b, .. }
+        | .Distinct { left: a, right: b, .. } => std.num.max(max_param(a), max_param(b)),
+        .Between { arg, lo, hi, .. } => std.num.max(max_param(arg), std.num.max(max_param(lo), max_param(hi))),
+        .In { arg, list, .. } => std.num.max(max_param(arg), max_param_all(list)),
+        .Like { arg, pattern, escape, .. } => std.num.max(max_param(arg), std.num.max(max_param(pattern), max_param_opt(escape))),
+        .Case { operand, whens, otherwise } => {
+            let top = std.num.max(max_param_opt(operand), max_param_opt(otherwise))
+            for w in whens { top = std.num.max(top, std.num.max(max_param(w.cond), max_param(w.then))) }
+            top
+        },
+    }
+}
+
+priv fn max_param_all(xs: [Ast]) -> u64 {
+    let top: u64 = 0
+    for x in xs { top = std.num.max(top, max_param(x)) }
+    top
+}
+
+priv fn max_param_opt(x: Option<Ast>) -> u64 {
+    match x {
+        .Some(a) => max_param(a),
+        .None => 0,
+    }
+}
