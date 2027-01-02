@@ -1,0 +1,46 @@
+namespace bloodsql.columnar
+
+test "a zone's best value follows direction and NULL placement" {
+    let z = zone_of(bloodsql.value.SqlType.INT64, ["3", "NULL", "8"])?
+    assert z.best(bloodsql.value.SortOrder {}) == .Some(.Int(3))
+    assert z.best(bloodsql.value.SortOrder { direction: .Desc }) == .Some(.Null)
+    assert z.best(bloodsql.value.SortOrder { direction: .Desc, nulls: .Some(.Last) }) == .Some(.Int(8))
+    assert zone_of(bloodsql.value.SqlType.INT64, ["NULL"])?.best(bloodsql.value.SortOrder {}) == .Some(.Null)
+    assert zone_of(bloodsql.value.SqlType.INT64, [])?.best(bloodsql.value.SortOrder {}).is_none()
+}
+
+priv fn int_zones(parts: [Batch]) -> Vec<Zone> { [p.chunk(0).zone() for p in parts] }
+
+priv fn visited(parts: [Batch], keys: [SortKey], limit: u64) -> Vec<u64> fails { Error } {
+    let v = VisitOrder.new(int_zones(parts), keys)?
+    let t = TopN.new(parts[0].columns, keys, limit)?
+    let seen: Vec<u64> = []
+    while v.next(t) is .Some(i) {
+        seen.push(i)
+        t.push_from(parts[i], i)?
+    }
+    assert v.remaining() == 0
+    seen
+}
+
+test "parts are visited best first and the walk stops early" {
+    let parts = [int_col([.Some(20), .Some(25)])?, int_col([])?, int_col([.Some(1), .Some(5)])?, int_col([.Some(10), .Some(12)])?]
+    assert VisitOrder.new(int_zones(parts), [key(0)])?.parts().to_vec() == [2u64, 3, 0]
+    assert visited(parts, [key(0)], 2)? == [2u64]
+    assert visited(parts, [key(0)], 3)? == [2u64, 3]
+    assert visited(parts, [desc_key(0)], 2)? == [0u64]
+    assert visited(parts, [key(0)], 0)?.is_empty()
+    assert visited(parts, [], 2)? == [0u64]
+    assert visited(parts, [key(0)], 100)? == [2u64, 3, 0]
+}
+
+test "ties on the bound do not stop the walk too soon" {
+    // Part 0 ties with part 1's bound and wins the tie.
+    let parts = [int_col([.Some(5)])?, int_col([.Some(1), .Some(5)])?]
+    assert visited(parts, [key(0)], 2)? == [1u64, 0]
+    let later = [int_col([.Some(1), .Some(5)])?, int_col([.Some(5)])?]
+    assert visited(later, [key(0)], 2)? == [0u64]
+    assert visited(later, [key(0), desc_key(0)], 2)? == [0u64, 1]
+    assert (try VisitOrder.new([zone_of(.Text, ["a"])?, zone_of(.Bool, ["true"])?], [key(0)])).is_err()
+    assert (try VisitOrder.new([Zone { ty: bloodsql.value.SqlType.INT64, rows: 3 }], [key(0)])).is_err()
+}

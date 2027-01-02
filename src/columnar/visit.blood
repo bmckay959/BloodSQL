@@ -1,0 +1,90 @@
+namespace bloodsql.columnar
+
+/// The order in which to read parts for a top-N query, most promising first.
+pub struct VisitOrder {
+    priv key: Option<SortKey>,
+    priv sem: bloodsql.value.Semantics,
+    /// Part indices, best first.
+    priv parts: Vec<u64> = [],
+    /// The best leading key each part in `parts` can hold.
+    priv best: Vec<bloodsql.value.Value> = [],
+    /// The lowest part index among `parts[i..]`.
+    priv lowest_rest: Vec<u64> = [],
+    priv next: u64 = 0,
+}
+
+/// The value of a zone that sorts first under `order`. `.None` when the zone has no rows.
+pub fn Zone.best(z: Zone, order: bloodsql.value.SortOrder, sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) -> Option<bloodsql.value.Value> {
+    if z.rows == 0 { return .None }
+    if z.count() == 0 || (z.null_count > 0 && nulls_first(order, sem)) { return .Some(.Null) }
+    .Some(if order.direction is .Desc { z.max.clone() } else { z.min.clone() })
+}
+
+/// Orders parts by the best value their zone of the leading sort key allows. `zones[i]` is that
+/// column's zone in part `i`. Empty parts are left out. Without keys, parts keep their order.
+pub fn VisitOrder.new(zones: [Zone], keys: [SortKey], sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) -> VisitOrder fails { Error } {
+    if keys.len() == 0 {
+        let parts = [i for i in 0..zones.len() if zones[i].rows > 0]
+        return visit_order(.None, sem, parts, [])
+    }
+    let key = keys[0]
+    let parts: Vec<u64> = []
+    let kind: Option<bloodsql.value.Kind> = .None
+    for i in 0..zones.len() {
+        if kind is .Some(k) && k != zones[i].ty.kind() { fail mismatch("part $i holds ${zones[i].ty} in the sort column") }
+        kind = .Some(zones[i].ty.kind())
+        let z = zones[i]
+        if z.count() > 0 && (z.min.is_null() || z.max.is_null()) { fail mismatch("part $i has no bounds for the sort column") }
+        if z.rows > 0 { parts.push(i) }
+    }
+    let best: Vec<bloodsql.value.Value> = [z.best(key.order, sem) ?? .Null for z in zones]
+    parts.sort_by { a, b => bloodsql.value.sort_cmp(best[a], best[b], key.order, sem).then(a.cmp(b)) }
+    let sorted_best: Vec<bloodsql.value.Value> = [best[p].clone() for p in parts]
+    visit_order(.Some(key), sem, parts, sorted_best)
+}
+
+priv fn visit_order(key: Option<SortKey>, sem: bloodsql.value.Semantics, move parts: Vec<u64>, move best: Vec<bloodsql.value.Value>) -> VisitOrder {
+    let lowest: Vec<u64> = Vec.filled(parts.len(), 0)
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        lowest[i] = if i + 1 < parts.len() { std.num.min(parts[i], lowest[i + 1]) } else { parts[i] }
+    }
+    VisitOrder { key, sem, parts, best, lowest_rest: lowest }
+}
+
+/// Every part in visiting order, ignoring early stopping.
+pub fn VisitOrder.parts(v: VisitOrder) -> [u64] { v.parts.view_of() }
+
+/// Parts neither visited nor ruled out yet.
+pub fn VisitOrder.remaining(v: VisitOrder) -> u64 { v.parts.len() - v.next }
+
+/// The next part to read, or `.None` once no remaining part can add a row to `t`. Feed each
+/// part to `t` with its index as `source`. `t` must use the same keys.
+pub fn VisitOrder.next(mut v: VisitOrder, t: TopN) -> Option<u64> {
+    if v.next >= v.parts.len() { return .None }
+    if exhausted(v, t) {
+        v.next = v.parts.len()
+        return .None
+    }
+    v.next += 1
+    .Some(v.parts[v.next - 1])
+}
+
+priv fn exhausted(v: VisitOrder, t: TopN) -> bool {
+    if !t.is_full() { return false }
+    if t.capacity == 0 { return true }
+    let worst = t.refs[t.heap[0]]
+    let later = v.lowest_rest[v.next] > worst.source
+    let .Some(key) = v.key else { return t.keys.is_empty() && later }
+    if t.keys.is_empty() || t.keys[0] != key || t.sem != v.sem { return false }
+    let bound = t.held[key.column].value(t.heap[0])
+    let best = v.best[v.next]
+    if !best.is_null() && !bound.is_null() && best.kind() != bound.kind() { return false }
+    match bloodsql.value.sort_cmp(best, bound, key.order, v.sem) {
+        .Greater => true,
+        .Less => false,
+        // Equal leading keys can still win on later keys or on an earlier source.
+        .Equal => t.keys.len() == 1 && later,
+    }
+}

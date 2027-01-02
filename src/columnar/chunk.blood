@@ -278,3 +278,33 @@ priv fn extend_text(mut a: Vec<str>, other: Data) {
         _ => {}
     }
 }
+
+priv fn push_from<T: std.Clone>(move a: Vec<T>, b: [T], r: u64) -> Vec<T> {
+    a.push(b[r].clone())
+    a
+}
+
+/// Appends row `r` of `other`, which has the same type. `c` must not hold a dictionary.
+priv fn push_from_chunk(mut c: Chunk, other: Chunk, r: u64) {
+    if other.nulls.is_null(r) { mark_null(mut c.nulls, c.rows) }
+    let data = std.mem.replace(mut c.data, Data.Int([]))
+    c.data = match (move data, other.data) {
+        (.Bool(a), .Bool(b)) => .Bool(push_from(a, b, r)),
+        (.Int(a), .Int(b)) => .Int(push_from(a, b, r)),
+        (.Float(a), .Float(b)) => .Float(push_from(a, b, r)),
+        (.Decimal(a), .Decimal(b)) => .Decimal(push_from(a, b, r)),
+        (.Date(a), .Date(b)) => .Date(push_from(a, b, r)),
+        (.Timestamp(a), .Timestamp(b)) => .Timestamp(push_from(a, b, r)),
+        (.Instant(a), .Instant(b)) => .Instant(push_from(a, b, r)),
+        (.Uuid(a), .Uuid(b)) => .Uuid(push_from(a, b, r)),
+        (.Json(a), .Json(b)) => .Json(push_from(a, b, r)),
+        (.Text(a), .Text(b)) => .Text(push_from(a, b, r)),
+        (.Text(a), .DictText(b)) => {
+            a.push(if other.nulls.is_null(r) { "" } else { b.at(r).to_owned() })
+            .Text(a)
+        }
+        (.Bytes(a), .Bytes(b)) => { a.push(b.at(r)); .Bytes(a) }
+        (a, _) => a,
+    }
+    c.rows += 1
+}

@@ -1,0 +1,133 @@
+namespace bloodsql.columnar
+
+/// Merges inputs that are each already sorted by `keys`, such as the results of peers that ran
+/// the query with `LIMIT top_n_fetch(offset, limit)`, and returns `LIMIT limit OFFSET offset`.
+/// Ties go to the earlier input. `.None` for `limit` returns every remaining row.
+pub fn merge_sorted(columns: [bloodsql.value.Column], inputs: [Batch], keys: [SortKey], limit: Option<u64> = .None, offset: u64 = 0, sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) -> Batch fails { Error } {
+    for k in keys { check_column(k.column, columns.len())? }
+    let total: u64 = 0
+    for b in inputs {
+        check_shape(b)?
+        check_same_types(columns, b.columns)?
+        total += b.rows
+    }
+    let available = total.saturating_sub(offset)
+    let want = std.num.min(limit ?? available, available)
+    let out = empty_batch(columns, want)
+    if want == 0 { return out }
+
+    let heads: Vec<u64> = Vec.filled(inputs.len(), 0)
+    let heap: Vec<u64> = [i for i in 0..inputs.len() if inputs[i].rows > 0]
+    let j = heap.len() / 2
+    while j > 0 {
+        j -= 1
+        merge_sift(mut heap, j, inputs, heads, keys, sem)
+    }
+    let skip = offset
+    while out.rows < want {
+        let i = heap[0]
+        let r = heads[i]
+        if skip > 0 {
+            skip -= 1
+        } else {
+            for c in 0..out.chunks.len() { push_from_chunk(mut out.chunks[c], inputs[i].chunks[c], r) }
+            out.rows += 1
+        }
+        heads[i] = r + 1
+        if heads[i] == inputs[i].rows {
+            let last = heap.try_pop() ?? i
+            if heap.is_empty() { break }
+            heap[0] = last
+        }
+        merge_sift(mut heap, 0, inputs, heads, keys, sem)
+    }
+    out
+}
+
+priv fn merge_before(inputs: [Batch], heads: [u64], keys: [SortKey], sem: bloodsql.value.Semantics, a: u64, b: u64) -> bool {
+    cmp_keys_across(inputs[a].chunks, heads[a], inputs[b].chunks, heads[b], keys, sem).then(a.cmp(b)) is .Less
+}
+
+priv fn merge_sift(mut heap: Vec<u64>, start: u64, inputs: [Batch], heads: [u64], keys: [SortKey], sem: bloodsql.value.Semantics) {
+    let n = heap.len()
+    let i = start
+    while true {
+        let l = 2 * i + 1
+        if l >= n { return }
+        let r = l + 1
+        let c = if r < n && merge_before(inputs, heads, keys, sem, heap[r], heap[l]) { r } else { l }
+        if !merge_before(inputs, heads, keys, sem, heap[c], heap[i]) { return }
+        heap.swap(i, c)
+        i = c
+    }
+}
+
+/// Whether the rows of `b` are in the order `keys` give.
+pub fn Batch.is_sorted(b: Batch, keys: [SortKey], sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) -> bool fails { Error } {
+    check_shape(b)?
+    for k in keys { check_column(k.column, b.chunks.len())? }
+    for r in 1..b.rows {
+        if cmp_keys(b, keys, r - 1, r, sem) is .Greater { return false }
+    }
+    true
+}
+
+/// Maps sort keys over a table's columns onto the columns of a projected batch, so that
+/// `merge_sorted` can merge projected peer results. Fails when a key column was not projected.
+pub fn remap_keys(keys: [SortKey], projection: [u64]) -> Vec<SortKey> fails { Error } {
+    let out: Vec<SortKey> = Vec.with_capacity(keys.len())
+    for k in keys {
+        let at = for i in 0..projection.len() {
+            if projection[i] == k.column { break i }
+        } else {
+            fail mismatch("sort column ${k.column} is not in the projection")
+        }
+        out.push(SortKey { column: at, order: k.order })
+    }
+    out
+}
+
+/// `projection` followed by any sort columns it lacks. Peers return these columns so the
+/// coordinator can merge; the first `projection.len()` are the user's result.
+pub fn with_key_columns(projection: [u64], keys: [SortKey]) -> Vec<u64> {
+    let out = projection.to_vec()
+    for k in keys {
+        if !out.contains(k.column) { out.push(k.column) }
+    }
+    out
+}
+
+/// The query each peer runs for `options`: no offset, a limit covering the offset, and every
+/// sort column included. Combine the replies with `merge_peers`.
+pub fn TopNOptions.for_peer(options: TopNOptions) -> TopNOptions {
+    let peer = options.clone()
+    peer.limit = if options.limit == 0 { 0u64 } else { top_n_fetch(options.offset, options.limit) }
+    peer.offset = 0
+    if options.projection is .Some(p) { peer.projection = .Some(with_key_columns(p, options.keys)) }
+    peer
+}
+
+/// Merges the replies of peers that ran `options.for_peer()` over a table with `columns`.
+/// Fails when a reply is out of order.
+pub fn merge_peers(columns: [bloodsql.value.Column], replies: [Batch], options: TopNOptions) -> Batch fails { Error } {
+    for k in options.keys { check_column(k.column, columns.len())? }
+    let .Some(projection) = options.projection else {
+        check_replies(columns, replies, options.keys, options.semantics)?
+        return merge_sorted(columns, replies, options.keys, .Some(options.limit), options.offset, options.semantics)?
+    }
+    for i in projection { check_column(i, columns.len())? }
+    let wide = with_key_columns(projection, options.keys)
+    let wide_cols: Vec<bloodsql.value.Column> = [columns[i].clone() for i in wide]
+    let keys = remap_keys(options.keys, wide)?
+    check_replies(wide_cols, replies, keys, options.semantics)?
+    let merged = merge_sorted(wide_cols, replies, keys, .Some(options.limit), options.offset, options.semantics)?
+    if wide.len() == projection.len() { return merged }
+    merged.project(all_columns(projection.len()))?
+}
+
+priv fn check_replies(columns: [bloodsql.value.Column], replies: [Batch], keys: [SortKey], sem: bloodsql.value.Semantics) fails { Error } {
+    for i in 0..replies.len() {
+        check_same_types(columns, replies[i].columns)?
+        if !replies[i].is_sorted(keys, sem)? { fail mismatch("reply $i is not sorted by the query's keys") }
+    }
+}

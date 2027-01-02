@@ -1,0 +1,56 @@
+namespace bloodsql.columnar
+
+/// Eight consecutive parts of 5,000 rows with a rising id and a scattered amount.
+priv fn bench_parts() -> (Vec<bloodsql.value.Column>, Vec<Vec<u8>>) {
+    let cols: Vec<bloodsql.value.Column> = [
+        bloodsql.value.Column { name: "id", ty: bloodsql.value.SqlType.INT64 }, bloodsql.value.Column { name: "amount", ty: bloodsql.value.SqlType.INT64 },
+        bloodsql.value.Column { name: "label", ty: .Text },
+    ]
+    let parts: Vec<Vec<u8>> = []
+    for p in 0..8u64 {
+        let ids: Vec<i64> = [(p * 5000 + i).to_i64() for i in 0..5000u64]
+        let amounts: Vec<i64> = [(std.hash.mix64(p * 5000 + i) % 100_000).to_i64() for i in 0..5000u64]
+        let labels: Vec<str> = ["label-${i % 50}" for i in 0..5000u64]
+        let chunks: Vec<Chunk> = [
+            Chunk.from_data(bloodsql.value.SqlType.INT64, .Int(ids)) ?? empty_chunk(bloodsql.value.SqlType.INT64, 0),
+            Chunk.from_data(bloodsql.value.SqlType.INT64, .Int(amounts)) ?? empty_chunk(bloodsql.value.SqlType.INT64, 0),
+            Chunk.from_data(.Text, .Text(labels)) ?? empty_chunk(.Text, 0),
+        ]
+        parts.push(write_part(Batch.from_chunks(cols, chunks) ?? Batch {}) ?? [])
+    }
+    (cols, parts)
+}
+
+priv fn bench_top_n(mut b: std.perf.Bencher, column: u64) -> u64 {
+    let (cols, parts) = bench_parts()
+    let o = TopNOptions { keys: [SortKey { column }], limit: 100 }
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add((top_n_parts(cols, parts, o) ?? Batch {}).len()) }
+    acc
+}
+
+pub fn bench_top_n_pruned(mut b: std.perf.Bencher) -> u64 { bench_top_n(mut b, 0) }
+
+pub fn bench_top_n_unpruned(mut b: std.perf.Bencher) -> u64 { bench_top_n(mut b, 1) }
+
+pub fn bench_full_sort_then_limit(mut b: std.perf.Bencher) -> u64 {
+    let (cols, parts) = bench_parts()
+    let acc: u64 = 0
+    while b.step() {
+        let all = Batch.new(cols)
+        for p in parts { all.extend(read_all(p) ?? Batch.new(cols)) ?? () }
+        let order = all.sort_order([SortKey { column: 1 }]) ?? []
+        acc = acc.wrapping_add((all.take(order.view_of()[..100]) ?? Batch {}).len())
+    }
+    acc
+}
+
+pub fn bench_merge_sorted(mut b: std.perf.Bencher) -> u64 {
+    let (_, parts) = bench_parts()
+    let keys = [SortKey { column: 1 }]
+    let inputs: Vec<Batch> = [(read_all(p) ?? Batch {}).sorted(keys) ?? Batch {} for p in parts]
+    let cols = inputs[0].columns.clone()
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add((merge_sorted(cols, inputs, keys, .Some(1000)) ?? Batch {}).len()) }
+    acc
+}
