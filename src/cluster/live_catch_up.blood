@@ -1,0 +1,67 @@
+namespace bloodsql
+
+// Bringing a resumed node up to date with the catalog and schemas its peers hold.
+
+/// Whether `theirs` holds everything in `mine` and more tables, columns or indexes.
+priv fn schemas_extend(theirs: [TableSchema], mine: [TableSchema]) -> bool {
+    if theirs.len() < mine.len() { return false }
+    let more = theirs.len() > mine.len()
+    for sc in mine {
+        let found = for t in theirs {
+            if t.name != sc.name { continue }
+            if t.columns.len() < sc.columns.len() || t.indexes.len() < sc.indexes.len() { return false }
+            if t.columns.len() > sc.columns.len() || t.indexes.len() > sc.indexes.len() { more = true }
+            break true
+        } else { false }
+        if !found { return false }
+    }
+    more
+}
+
+/// Whether a node holding `cat` and `schemas` should adopt the schemas in `pkt`. Schema changes
+/// leave the catalog version alone, so at an equal version only additions are taken. That keeps
+/// a peer that is behind from undoing a change made here.
+priv fn takes_peer_schemas(cat: CatalogState, schemas: [TableSchema], pkt: ClusterMetaPacket) -> bool {
+    if pkt.catalog.version > cat.version { return pkt.schemas.len() >= schemas.len() && pkt.schemas.view_of() != schemas }
+    pkt.catalog.version == cat.version && schemas_extend(pkt.schemas, schemas)
+}
+
+/// Takes over a newer catalog and schemas from reachable peers, such as a failover or a new
+/// table from while this node was down. Returns false while no peer has answered.
+pub fn live_catch_up(
+    meta: std.sync.Mutex<LiveMeta>,
+    fast: FastMeta,
+    ratm: RowAtomics,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>
+) -> bool
+    needs { std.sys.Fs, std.sys.Net, PeerAuth, PeerPool }
+{
+    let (self_id, role, data_dir, cat) = meta.with { m => (m.node_id, m.role, m.data_dir.clone(), m.catalog.clone()) }
+    let peers = [n.clone() for n in cat.nodes if n.id != self_id && n.role is .PrimaryCapable]
+    let reached = peers.is_empty()
+    for n in peers {
+        let .Ok(addr) = try resolve_peer_addr(n.addr) else { continue }
+        let .Ok(pkt) = try rpc_get_cluster_state(addr) else { continue }
+        reached = true
+        if !knows_same_node(cat, pkt.catalog, self_id) { continue }
+        let (newer, adopted) = meta.with { mut m =>
+            let newer = pkt.catalog.version > m.catalog.version
+            let adopted = takes_peer_schemas(m.catalog, m.schemas, pkt)
+            if adopted { m.schemas = pkt.schemas.clone() }
+            if newer { m.catalog = pkt.catalog.clone() }
+            if newer || adopted { m.persist_quietly() }
+            (newer, adopted)
+        }
+        if newer {
+            for r in pkt.catalog.shards {
+                if r.primary == self_id { row_set_shard_epoch(ratm, r.id, r.epoch) }
+            }
+        }
+        if adopted { ensure_local_col_tables(self_id, role, data_dir, pkt.schemas, c0, c1, c2, c3) }
+        if newer || adopted { FastMeta.bump(fast) }
+    }
+    reached
+}

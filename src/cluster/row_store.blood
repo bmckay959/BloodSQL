@@ -40,22 +40,21 @@ pub struct RowAtomics {
     pub lsn_slots: Vec<std.sync.Atomic<u64>>,
     pub epoch_slots: Vec<std.sync.Atomic<u64>>,
     pub max_epoch_slots: Vec<std.sync.Atomic<u64>>,
+    /// The ID plus one of the shard owning each slot, or 0 while the slot is free.
+    pub owners: Vec<std.sync.Atomic<u64>>,
+    /// Whether some slot serves more than one shard.
+    pub shared: std.sync.Atomic<bool>,
 }
 
 pub fn RowAtomics.new() -> RowAtomics {
-    let lsns: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(256)
-    let eps: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(256)
-    let meps: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(256)
-    for _i in 0..256u64 {
-        lsns.push(std.sync.Atomic.new(0u64))
-        eps.push(std.sync.Atomic.new(1u64))
-        meps.push(std.sync.Atomic.new(1u64))
-    }
+    let n = row_counter_slots()
     RowAtomics {
         sync_mode: std.sync.Atomic.new(1u64),
-        lsn_slots: move lsns,
-        epoch_slots: move eps,
-        max_epoch_slots: move meps,
+        lsn_slots: [std.sync.Atomic.new(0u64) for _i in 0..n],
+        epoch_slots: [std.sync.Atomic.new(1u64) for _i in 0..n],
+        max_epoch_slots: [std.sync.Atomic.new(1u64) for _i in 0..n],
+        owners: [std.sync.Atomic.new(0u64) for _i in 0..n],
+        shared: std.sync.Atomic.new(false),
     }
 }
 
@@ -223,13 +222,9 @@ pub fn close_row_stripes(move stripes: Vec<std.sync.Mutex<RowStripe>>) {
     }
 }
 
-priv fn shard_atomic_slot(sid: ShardId) -> u64 {
-    sid.raw & 255
-}
-
 /// Lock-free O(1) read of a shard's current applied LSN (zero mutexes!).
 pub fn row_applied_lsn_fast(ratm: RowAtomics, sid: ShardId) -> Lsn {
-    Lsn { raw: ratm.lsn_slots[shard_atomic_slot(sid)].load(std.sync.Ordering.Acquire) }
+    Lsn { raw: ratm.lsn_slots[shard_atomic_slot(ratm, sid)].load(std.sync.Ordering.Acquire) }
 }
 
 /// Extracts the equality bucket prefix `i/<table>/<idx>/<col0>/` if `key` is a secondary index key.
@@ -455,10 +450,7 @@ pub fn row_install_from_snapshot(
             }
         }
     }
-    let aslot = shard_atomic_slot(sid)
-    ratm.lsn_slots[aslot].store(snapshot_lsn.raw, std.sync.Ordering.Release)
-    ratm.epoch_slots[aslot].store(epoch, std.sync.Ordering.Release)
-    ratm.max_epoch_slots[aslot].store(epoch, std.sync.Ordering.Release)
+    init_counters(ratm, sid, snapshot_lsn.raw, epoch)
     ratm.sync_mode.store(sync_mode.to_u64(), std.sync.Ordering.Release)
     let meta = LiveShardMeta {
         id: sid,
@@ -536,7 +528,7 @@ pub fn row_set_sync_all(ratm: RowAtomics, mode: u8) {
 }
 
 pub fn row_set_shard_epoch(ratm: RowAtomics, sid: ShardId, new_epoch: u64) {
-    let aslot = shard_atomic_slot(sid)
+    let aslot = shard_atomic_slot(ratm, sid)
     let cur = ratm.epoch_slots[aslot].load(std.sync.Ordering.Acquire)
     if new_epoch > cur {
         ratm.epoch_slots[aslot].store(new_epoch, std.sync.Ordering.Release)
@@ -945,7 +937,7 @@ priv fn stripe_apply_single_write(
     unprepare_tx_id: Option<u64>
 ) -> (Lsn, Vec<u8>) {
     let slot_i = stripe_ensure_slot(mut stripe, sid.raw)
-    let aslot = shard_atomic_slot(sid)
+    let aslot = shard_atomic_slot(ratm, sid)
     let ep = ratm.epoch_slots[aslot].load(std.sync.Ordering.Acquire)
     let lsn_raw = ratm.lsn_slots[aslot].fetch_add(1u64, std.sync.Ordering.AcqRel) + 1
     let lsn = Lsn { raw: lsn_raw }
@@ -1223,7 +1215,7 @@ pub fn row_commit_batch_atomic_meta(
     needs { WalSink }
     fails { DbError }
 {
-    let aslot = shard_atomic_slot(sm.id)
+    let aslot = shard_atomic_slot(ratm, sm.id)
     if writes.len() == 0 {
         return Lsn { raw: ratm.lsn_slots[aslot].load(std.sync.Ordering.Acquire) }
     }
@@ -1425,7 +1417,7 @@ priv fn apply_put_batch_to_one_stripe(
     pairs: Vec<(Vec<u8>, Vec<u8>)>
 ) -> Vec<u8> {
     if pairs.len() == 0 { return [] }
-    let aslot = shard_atomic_slot(sm.id)
+    let aslot = shard_atomic_slot(ratm, sm.id)
     let ep = ratm.epoch_slots[aslot].load(std.sync.Ordering.Acquire)
     rstripes[st].with { mut stripe =>
         let slot_i = stripe_ensure_slot(mut stripe, sm.id.raw)
@@ -1611,7 +1603,7 @@ pub fn row_apply_wal_frames(
 {
     let .Some(sm) = row_get_meta(rmeta, sid) else { return 0 }
     if frames.len() == 0 { return 0 }
-    let aslot = shard_atomic_slot(sid)
+    let aslot = shard_atomic_slot(ratm, sid)
     let rec_tail = fast.has_peers.load(std.sync.Ordering.Acquire)
     let cur_lsn = ratm.lsn_slots[aslot].load(std.sync.Ordering.Acquire)
     let cur_max_ep = ratm.max_epoch_slots[aslot].load(std.sync.Ordering.Acquire)
@@ -1689,7 +1681,7 @@ pub fn row_get_snapshot(
     sid: ShardId
 ) -> Option<SnapshotPacket> {
     if !row_has_shard(rmeta, sid) { return .None }
-    let aslot = shard_atomic_slot(sid)
+    let aslot = shard_atomic_slot(ratm, sid)
     let all: Vec<MvccEntry> = []
     for st in 0..16u64 {
         let part: Vec<MvccEntry> = rstripes[st].with { stripe =>
@@ -1763,7 +1755,7 @@ pub fn row_split_shard(
     if sm.start_key.len() > 0 && std.bytes.eq(mid_key.view_of(), sm.start_key.view_of()) {
         fail .InvalidSplit { msg: "split key equals shard start_key" }
     }
-    let aslot = shard_atomic_slot(sid)
+    let aslot = shard_atomic_slot(ratm, sid)
     let next_epoch = ratm.epoch_slots[aslot].load(std.sync.Ordering.Acquire) + 1
     let split_lsn = Lsn { raw: ratm.lsn_slots[aslot].fetch_add(1u64, std.sync.Ordering.AcqRel) + 1 }
     let marker = WalFrame {

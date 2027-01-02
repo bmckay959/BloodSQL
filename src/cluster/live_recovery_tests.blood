@@ -262,6 +262,70 @@ test "recovery: a lost DONE record does not replay over newer writes" {
     }
 }
 
+test "recovery: a split that cannot save its layout leaves the old shard in place" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Direct, ObjectStore.Disabled, PeerAuth.Open, PeerPool.Direct } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodsql_rec_undo_")?
+        defer { let _ = try tmp.close() }
+        let dir = std.path.join(tmp.path(), "n")
+        let tx = TxSession.idle()
+        let split = "SPLIT TABLE acct AT 'm' TO node1"
+        {
+            let n = rec_boot(dir)?
+            defer { LiveNode.close(move n) }
+            live_setup(n, false)?
+            rec_run(n, mut tx, ["INSERT INTO acct VALUES (1, 'a', 10, 'x'), (2, 'z', 20, 'x')"])?
+            // A directory in the way makes the save fail.
+            let state = live_state_path(dir)
+            let kept = std.sys.Fs.read(state)?
+            std.sys.Fs.remove(state)?
+            std.sys.Fs.make_dir_all("$state/block")?
+            assert (try rec_run(n, mut tx, [split.clone()])) is .Err(_)
+            assert live_cache(n).catalog.shards.len() == 1
+            rec_check_layout(n)?
+            rec_run(n, mut tx, ["UPDATE acct SET bal = 21 WHERE tenant = 'z' AND id = 2"])?
+            rec_expect(n, rec_all(), "1|10 2|21")?
+            std.sys.Fs.remove("$state/block")?
+            std.sys.Fs.remove(state)?
+            std.sys.Fs.write(state, kept)?
+        }
+        {
+            let n = rec_boot(dir)?
+            defer { LiveNode.close(move n) }
+            rec_expect(n, rec_all(), "1|10 2|21")?
+            rec_run(n, mut tx, [split.clone()])?
+        }
+        let n = rec_boot(dir)?
+        defer { LiveNode.close(move n) }
+        assert live_cache(n).catalog.shards.len() == 2
+        rec_check_layout(n)?
+        rec_expect(n, rec_all(), "1|10 2|21")?
+    }
+}
+
+test "recovery: dropped tables and new indexes survive a restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Direct, ObjectStore.Disabled, PeerAuth.Open, PeerPool.Direct } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodsql_rec_ddl_")?
+        defer { let _ = try tmp.close() }
+        let dir = std.path.join(tmp.path(), "n")
+        let tx = TxSession.idle()
+        let known: Vec<TableSchema> = []
+        {
+            let n = rec_boot(dir)?
+            defer { LiveNode.close(move n) }
+            rec_run(n, mut tx, [
+                "CREATE TABLE gone (id BIGINT, tenant TEXT) SHARD BY tenant",
+                "CREATE TABLE kept (id BIGINT, tenant TEXT, bal BIGINT) SHARD BY tenant",
+                "DROP TABLE gone",
+                "CREATE INDEX by_bal ON kept (bal)",
+            ])?
+            known = n.meta.with { m => m.schemas.clone() }
+        }
+        let n = rec_boot(dir)?
+        defer { LiveNode.close(move n) }
+        assert known.len() == 1 && n.meta.with { m => m.schemas.clone() } == known
+    }
+}
+
 /// Serves a node until it is shut down. Its ports close with it, so peers see it as down.
 priv fn rec_serve(dir: str, port: u16, seed: Option<std.sys.SocketAddr>, ready: std.sync.Channel<bool>)
     needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth, PeerPool }
@@ -376,7 +440,7 @@ test "recovery: a joined node resumes its shards and receives replayed writes" {
             defer { LiveNode.close(move n1) }
             rec_expect(n1, "SELECT bal FROM acct WHERE tenant = 'a' AND id = 1", "500")?
             assert n1.meta.with { m => m.pending_replay.len() } == 1
-            assert !live_catch_up(n1.meta, n1.fast, n1.ratm)
+            assert !live_catch_up(n1.meta, n1.fast, n1.ratm, n1.c0, n1.c1, n1.c2, n1.c3)
             live_retry_replay(n1.meta, n1.fast, n1.rmeta, n1.ratm, n1.rstripes)
             assert n1.meta.with { m => m.pending_replay.len() } == 1
             assert recover_committed_2pc_txs(d1)?.len() == 1
@@ -395,7 +459,15 @@ test "recovery: a joined node resumes its shards and receives replayed writes" {
                 defer { LiveNode.close(move n1) }
                 // Boot never waits on a peer; the background retry delivers the rest.
                 assert n1.meta.with { m => m.pending_replay.len() } == 1
-                assert live_catch_up(n1.meta, n1.fast, n1.ratm)
+                // Schemas missed while down come back from the peer, even at the same catalog version.
+                let known = n1.meta.with { m => m.schemas.clone() }
+                n1.meta.with { mut m => m.schemas[0].indexes = [] }
+                assert live_catch_up(n1.meta, n1.fast, n1.ratm, n1.c0, n1.c1, n1.c2, n1.c3)
+                assert n1.meta.with { m => m.schemas.clone() } == known
+                n1.meta.with { mut m => m.schemas = [] }
+                save_schemas_file(d1, [])?
+                assert live_catch_up(n1.meta, n1.fast, n1.ratm, n1.c0, n1.c1, n1.c2, n1.c3)
+                assert n1.meta.with { m => m.schemas.clone() } == known
                 live_retry_replay(n1.meta, n1.fast, n1.rmeta, n1.ratm, n1.rstripes)
                 assert n1.meta.with { m => m.pending_replay.is_empty() }
                 assert recover_committed_2pc_txs(d1)?.is_empty()

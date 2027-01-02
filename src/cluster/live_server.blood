@@ -2589,7 +2589,7 @@ priv fn live_wal_tailer(
     let disk_sec_ticks: u64 = 0
     let sync_ticks: u64 = 0
     let wal_hot = true
-    let caught_up = meta_lock.with { m => (m.role is .ReadOnly) || m.catalog.nodes.len() <= 1 }
+    let caught_up = meta_lock.with { m => !m.catch_up }
 
     while !stop.load(std.sync.Ordering.Acquire) {
         let do_periodic_sync = (sync_ticks % 5) == 0
@@ -2615,7 +2615,7 @@ priv fn live_wal_tailer(
             }
         }
         if do_periodic_sync {
-            if !caught_up { caught_up = live_catch_up(meta_lock, fast, ratm) }
+            if !caught_up { caught_up = live_catch_up(meta_lock, fast, ratm, c0, c1, c2, c3) }
             live_retry_replay(meta_lock, fast, rmeta, ratm, rstripes)
         }
         let (self_id, role, seed_opt, data_dir, cat) = meta_lock.with { m =>

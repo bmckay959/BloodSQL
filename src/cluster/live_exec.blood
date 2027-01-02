@@ -119,107 +119,111 @@ priv fn exec_live_split_sql(
         snap_meta.sync_mode,
     )?
 
-    // Compute updated catalog (CommitSplit + optional CommitHandoff to target_id)
-    let cat1 = snap_meta.catalog.apply(CatalogOp.CommitSplit {
-        old_shard: route.id,
-        left_id: left_id,
-        right_id: right_id,
-        mid_key: mid_key.clone(),
-        expected_epoch: route.epoch,
-    })?
+    let done: Result<(), DbError> = try {
+        // Compute updated catalog (CommitSplit + optional CommitHandoff to target_id)
+        let cat1 = snap_meta.catalog.apply(CatalogOp.CommitSplit {
+            old_shard: route.id,
+            left_id: left_id,
+            right_id: right_id,
+            mid_key: mid_key.clone(),
+            expected_epoch: route.epoch,
+        })?
 
-    let final_cat = if target_id != snap_meta.node_id {
-        let .Some(rr) = cat1.find_shard(right_id) else {
-            fail .ShardNotFound { shard_id: right_id.raw }
-        }
-        let cat2 = cat1.apply(CatalogOp.CommitHandoff {
-            shard: right_id,
-            new_primary: target_id,
-            expected_epoch: rr.epoch,
-            now_ms: 1000,
-            graceful: true,
-        })?
-        let .Some(final_right_route) = cat2.find_shard(right_id) else {
-            fail .ShardNotFound { shard_id: right_id.raw }
-        }
-        let target_addr = resolve_peer_addr(target_info.addr) catch {
-            _ => fail .Io { msg: "bad target peer addr" }
-        }
-        let right_entries: Vec<MvccEntry> = []
-        for ei in 0..split.entries.len() {
-            let e = split.entries[ei]
-            if key_in_bounds(e.key.view_of(), mid_key.view_of(), split.right_end.view_of()) {
-                right_entries.push(e.clone())
+        let final_cat = if target_id != snap_meta.node_id {
+            let .Some(rr) = cat1.find_shard(right_id) else {
+                fail .ShardNotFound { shard_id: right_id.raw }
             }
-        }
-        rpc_install_shard(target_addr, InstallShardPacket {
-            route: final_right_route,
-            lsn: split.split_lsn,
-            entries: right_entries,
-            schemas: snap_meta.schemas.clone(),
-        })?
-        // P4.2: If splitting a Columnar table, migrate existing local rows >= split_val to target node!
-        if find_live_schema(snap_meta.schemas, table_name) is .Some(csc) {
-            if csc.engine is .Columnar {
-                if split_col_filter(csc, point) is .Some(gf) {
-                    let ge_filter: Vec<PredFilter> = [gf]
-                    let move_rows = col_stripes_select_rows(c0, c1, c2, c3, csc.name, ge_filter, .None)?
-                    if move_rows.len() > 0 {
-                        let raw_batch: Vec<Vec<str>> = Vec.with_capacity(move_rows.len())
-                        for ri in 0..move_rows.len() { raw_batch.push(move_rows[ri].values.clone()) }
-                        let ship_sql = format_col_insert_sql(csc, raw_batch)
-                        let ship_rep = peer_exec_sql(target_addr, ship_sql)?
-                        if !ship_rep.ok { fail .InvalidSplit { msg: ship_rep.message } }
-                        let _ = col_stripes_delete_rows(c0, c1, c2, c3, csc.name, ge_filter)?
-                    }
-                } else {
-                    let all_local = col_stripes_select_rows(c0, c1, c2, c3, csc.name, [], .None)?
-                    let move_batch: Vec<Vec<str>> = []
-                    let keep_batch: Vec<Vec<str>> = []
-                    for ri in 0..all_local.len() {
-                        if split_moves_cell(csc, point, all_local[ri].values[csc.shard_idx])? {
-                            move_batch.push(all_local[ri].values.clone())
-                        } else {
-                            keep_batch.push(all_local[ri].values.clone())
+            let cat2 = cat1.apply(CatalogOp.CommitHandoff {
+                shard: right_id,
+                new_primary: target_id,
+                expected_epoch: rr.epoch,
+                now_ms: 1000,
+                graceful: true,
+            })?
+            let .Some(final_right_route) = cat2.find_shard(right_id) else {
+                fail .ShardNotFound { shard_id: right_id.raw }
+            }
+            let target_addr = resolve_peer_addr(target_info.addr) catch {
+                _ => fail .Io { msg: "bad target peer addr" }
+            }
+            let right_entries: Vec<MvccEntry> = []
+            for ei in 0..split.entries.len() {
+                let e = split.entries[ei]
+                if key_in_bounds(e.key.view_of(), mid_key.view_of(), split.right_end.view_of()) {
+                    right_entries.push(e.clone())
+                }
+            }
+            rpc_install_shard(target_addr, InstallShardPacket {
+                route: final_right_route,
+                lsn: split.split_lsn,
+                entries: right_entries,
+                schemas: snap_meta.schemas.clone(),
+            })?
+            // P4.2: If splitting a Columnar table, migrate existing local rows >= split_val to target node!
+            if find_live_schema(snap_meta.schemas, table_name) is .Some(csc) {
+                if csc.engine is .Columnar {
+                    if split_col_filter(csc, point) is .Some(gf) {
+                        let ge_filter: Vec<PredFilter> = [gf]
+                        let move_rows = col_stripes_select_rows(c0, c1, c2, c3, csc.name, ge_filter, .None)?
+                        if move_rows.len() > 0 {
+                            let raw_batch: Vec<Vec<str>> = Vec.with_capacity(move_rows.len())
+                            for ri in 0..move_rows.len() { raw_batch.push(move_rows[ri].values.clone()) }
+                            let ship_sql = format_col_insert_sql(csc, raw_batch)
+                            let ship_rep = peer_exec_sql(target_addr, ship_sql)?
+                            if !ship_rep.ok { fail .InvalidSplit { msg: ship_rep.message } }
+                            let _ = col_stripes_delete_rows(c0, c1, c2, c3, csc.name, ge_filter)?
                         }
-                    }
-                    if move_batch.len() > 0 {
-                        let ship_sql = format_col_insert_sql(csc, move_batch)
-                        let ship_rep = peer_exec_sql(target_addr, ship_sql)?
-                        if !ship_rep.ok { fail .InvalidSplit { msg: ship_rep.message } }
-                        col_stripes_truncate(c0, c1, c2, c3, csc.name)
-                        if keep_batch.len() > 0 {
-                            let _ = col_stripes_insert_batch(c0, c1, c2, c3, csc.name, keep_batch)?
+                    } else {
+                        let all_local = col_stripes_select_rows(c0, c1, c2, c3, csc.name, [], .None)?
+                        let move_batch: Vec<Vec<str>> = []
+                        let keep_batch: Vec<Vec<str>> = []
+                        for ri in 0..all_local.len() {
+                            if split_moves_cell(csc, point, all_local[ri].values[csc.shard_idx])? {
+                                move_batch.push(all_local[ri].values.clone())
+                            } else {
+                                keep_batch.push(all_local[ri].values.clone())
+                            }
+                        }
+                        if move_batch.len() > 0 {
+                            let ship_sql = format_col_insert_sql(csc, move_batch)
+                            let ship_rep = peer_exec_sql(target_addr, ship_sql)?
+                            if !ship_rep.ok { fail .InvalidSplit { msg: ship_rep.message } }
+                            col_stripes_truncate(c0, c1, c2, c3, csc.name)
+                            if keep_batch.len() > 0 {
+                                let _ = col_stripes_insert_batch(c0, c1, c2, c3, csc.name, keep_batch)?
+                            }
                         }
                     }
                 }
             }
+            cat2
+        } else {
+            row_install_durable(
+                rmeta,
+                ratm,
+                rstripes,
+                right_id,
+                mid_key,
+                split.right_end,
+                split.new_epoch,
+                split.split_lsn,
+                right_wal,
+                snap_meta.sync_mode,
+                split.entries,
+            )?
+            cat1
         }
-        cat2
-    } else {
-        row_install_durable(
-            rmeta,
-            ratm,
-            rstripes,
-            right_id,
-            mid_key,
-            split.right_end,
-            split.new_epoch,
-            split.split_lsn,
-            right_wal,
-            snap_meta.sync_mode,
-            split.entries,
-        )?
-        cat1
-    }
 
-    // The new layout must be on disk before any write can reach the new shards.
-    let saved: Result<(), DbError> = meta_lock.with { mut m =>
-        m.catalog = final_cat
-        try m.persist()
+        // The new layout must be on disk before any write can reach the new shards.
+        let saved: Result<(), DbError> = meta_lock.with { mut m => try m.publish_catalog(final_cat) }
+        saved?
+    }
+    if done is .Err(e) {
+        let wal = live_wal_path(snap_meta.data_dir, snap_meta.node_id, route.id)
+        row_undo_split(rmeta, ratm, rstripes, route, left_id, right_id, wal, split)
+        fail e
     }
     FastMeta.bump(fast)
-    if saved is .Err(e) { fail e }
     raft_replicate_meta(meta_lock, NodeId { raw: 0 })
     "SPLIT shard ${route.id.raw} -> left=${left_id.raw}(node${snap_meta.node_id.raw}), right=${right_id.raw}(node${target_id.raw})"
 }
@@ -774,7 +778,7 @@ pub fn exec_sql_live_cached(
                 tbl.remote_scope = if updated_meta.role is .ReadOnly { "" } else { "n${updated_meta.node_id.raw}" }
                 col_stripes_insert_table(c0, c1, c2, c3, move tbl)
             }
-            save_schemas_file(updated_meta.data_dir, updated_meta.schemas)?
+            live_save_schemas(meta_lock, updated_meta.data_dir, updated_meta.schemas)?
             FastMeta.bump(fast)
             if !local_only && !(updated_meta.role is .ReadOnly) {
                 raft_replicate_meta(meta_lock, NodeId { raw: 0 })
@@ -895,7 +899,7 @@ pub fn exec_sql_live_cached(
                 .Err(e) => fail e
             }
             col_stripes_set_config(c0, c1, c2, c3, tname, next_cfg)?
-            save_schemas_file(updated_meta.data_dir, updated_meta.schemas)?
+            live_save_schemas(meta_lock, updated_meta.data_dir, updated_meta.schemas)?
             FastMeta.bump(fast)
             if !local_only && !(updated_meta.role is .ReadOnly) {
                 raft_replicate_meta(meta_lock, NodeId { raw: 0 })
@@ -948,7 +952,7 @@ pub fn exec_sql_live_cached(
             if sc.engine is .Columnar {
                 col_stripes_drop_table(c0, c1, c2, c3, sc.name)
             }
-            save_schemas_file(updated_meta.data_dir, updated_meta.schemas)?
+            live_save_schemas(meta_lock, updated_meta.data_dir, updated_meta.schemas)?
             FastMeta.bump(fast)
             if !local_only && !(updated_meta.role is .ReadOnly) {
                 raft_replicate_meta(meta_lock, NodeId { raw: 0 })
@@ -1003,7 +1007,7 @@ pub fn exec_sql_live_cached(
             if is_col {
                 col_stripes_add_column(c0, c1, c2, c3, tname, col_name, col_type)?
             }
-            save_schemas_file(updated_meta.data_dir, updated_meta.schemas)?
+            live_save_schemas(meta_lock, updated_meta.data_dir, updated_meta.schemas)?
             FastMeta.bump(fast)
             if !local_only && !(updated_meta.role is .ReadOnly) {
                 raft_replicate_meta(meta_lock, NodeId { raw: 0 })
@@ -1116,7 +1120,7 @@ pub fn exec_sql_live_cached(
                     }
                 }
             }
-            save_schemas_file(updated_meta.data_dir, updated_meta.schemas)?
+            live_save_schemas(meta_lock, updated_meta.data_dir, updated_meta.schemas)?
             FastMeta.bump(fast)
             if !local_only && !(updated_meta.role is .ReadOnly) {
                 raft_replicate_meta(meta_lock, NodeId { raw: 0 })

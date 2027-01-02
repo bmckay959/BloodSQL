@@ -24,37 +24,6 @@ pub fn live_can_resume(st: LiveNodeState) -> bool {
     st.catalog.nodes.len() > 1 && st.catalog.find_node(st.node_id).is_some()
 }
 
-/// Takes over a newer catalog that a reachable peer holds, such as a failover decided while
-/// this node was down. Returns false while no peer has answered.
-pub fn live_catch_up(meta: std.sync.Mutex<LiveMeta>, fast: FastMeta, ratm: RowAtomics) -> bool
-    needs { std.sys.Fs, std.sys.Net, PeerAuth, PeerPool }
-{
-    let (self_id, cat) = meta.with { m => (m.node_id, m.catalog.clone()) }
-    let peers = [n.clone() for n in cat.nodes if n.id != self_id && n.role is .PrimaryCapable]
-    let reached = peers.is_empty()
-    for n in peers {
-        let .Ok(addr) = try resolve_peer_addr(n.addr) else { continue }
-        let .Ok(pkt) = try rpc_get_cluster_state(addr) else { continue }
-        reached = true
-        if !knows_same_node(cat, pkt.catalog, self_id) { continue }
-        let changed = meta.with { mut m =>
-            let ch = pkt.catalog.version > m.catalog.version
-            if ch {
-                m.catalog = pkt.catalog.clone()
-                m.persist_quietly()
-            }
-            ch
-        }
-        if changed {
-            for r in pkt.catalog.shards {
-                if r.primary == self_id { row_set_shard_epoch(ratm, r.id, r.epoch) }
-            }
-            FastMeta.bump(fast)
-        }
-    }
-    reached
-}
-
 /// Loads the state this node had before it stopped, or creates it on first start.
 pub fn recover_live_state(
     data_dir: str,
@@ -68,11 +37,17 @@ pub fn recover_live_state(
     let fresh = saved.is_none()
     let st = saved.clone() ?? LiveNodeState { node_id: NodeId { raw: 1 }, catalog: CatalogState.single_node(self_peer_addr, 1000), schemas: [] }
     let raft = load_raft_state(data_dir, st.node_id)? ?? RaftState.new_seed(st.node_id, st.catalog, on_disk)
-    if raft_committed_entry(raft) is .Some(e) {
-        if fresh || e.catalog.version > st.catalog.version { st.catalog = e.catalog.clone() }
-        if e.schemas.len() > st.schemas.len() { st.schemas = e.schemas.clone() }
+    if fresh {
+        st.schemas = on_disk
+        if raft_committed_entry(raft) is .Some(e) {
+            st.catalog = e.catalog.clone()
+            if e.schemas.len() > st.schemas.len() { st.schemas = e.schemas.clone() }
+        }
+    } else if raft_committed_entry(raft) is .Some(e) && e.catalog.version > st.catalog.version {
+        // The saved state is written first, so it is otherwise the newest copy.
+        st.catalog = e.catalog.clone()
+        if e.schemas.len() >= st.schemas.len() { st.schemas = e.schemas.clone() }
     }
-    if on_disk.len() >= st.schemas.len() { st.schemas = on_disk }
     st.received = unlisted_shards(st.catalog, st.received)
     if st.catalog.voters.len() <= 1 {
         // A lone node may come back on another address.
@@ -81,7 +56,7 @@ pub fn recover_live_state(
         raft.leader_id = .Some(st.node_id)
         let logged = raft_committed_entry(raft)
         let current = match logged {
-            .Some(e) => e.catalog == st.catalog,
+            .Some(e) => e.catalog == st.catalog && e.schemas == st.schemas,
             .None => false,
         }
         if !current { let _ = raft.append_leader_entry(st.catalog, st.schemas, st.catalog.voters) }

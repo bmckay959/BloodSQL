@@ -30,6 +30,8 @@ pub struct LiveMeta {
     pub pipes: PipeState,
     /// Shards received from another node that `catalog` does not list yet.
     pub received: Vec<ShardRoute> = [],
+    /// Whether this resumed node still has to compare its state with a peer's.
+    pub catch_up: bool = false,
     /// Committed writes recovered at startup that their owners have not taken yet.
     pub pending_replay: Vec<Pending2pcTx> = [],
 }
@@ -239,6 +241,7 @@ pub fn LiveNode.boot(
         }
     }
 
+    let resumed = saved.is_some()
     let (st, raft_seed) = recover_live_state(data_dir, self_peer_addr, saved)?
     let n1 = st.node_id
     let init_cat = st.catalog.clone()
@@ -292,6 +295,7 @@ pub fn LiveNode.boot(
         bg_cpu_idle_max_pct: 60,
         pipes: tf_seed,
         received: st.received.clone(),
+        catch_up: resumed && st.catalog.nodes.len() > 1,
     }
     let meta_lock = std.sync.Mutex.new(move meta)
     match try live_replay_pending(meta_lock, fast_seed, rmeta, ratm, rstripes, log.pending, false) {

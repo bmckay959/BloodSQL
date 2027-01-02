@@ -1,0 +1,75 @@
+namespace bloodsql
+
+// Assigns each shard its own LSN and epoch counters in `RowAtomics`. Shard IDs grow with every
+// split, so indexing the counters by ID alone would make unrelated shards share them.
+
+pub fn row_counter_slots() -> u64 { 2048 }
+
+priv fn counter_home(sid: ShardId) -> u64 { sid.raw & (row_counter_slots() - 1) }
+
+/// The slot holding the counters of `sid`. Slots are claimed when a shard is installed and
+/// stay with it, so a lookup needs no lock.
+priv fn shard_atomic_slot(ratm: RowAtomics, sid: ShardId) -> u64 {
+    let want = sid.raw + 1
+    let home = counter_home(sid)
+    for i in 0..row_counter_slots() {
+        let slot = (home + i) & (row_counter_slots() - 1)
+        let owner = ratm.owners[slot].load(std.sync.Ordering.Acquire)
+        if owner == want { return slot }
+        if owner == 0 { return home }
+    }
+    home
+}
+
+/// Claims a slot for `sid`. Returns the slot and whether another shard shares it, which only
+/// happens once every slot is taken.
+priv fn claim_counter_slot(ratm: RowAtomics, sid: ShardId) -> (u64, bool) {
+    let want = sid.raw + 1
+    let home = counter_home(sid)
+    for i in 0..row_counter_slots() {
+        let slot = (home + i) & (row_counter_slots() - 1)
+        let owner = ratm.owners[slot].load(std.sync.Ordering.Acquire)
+        if owner == want { return (slot, false) }
+        if owner == 0 {
+            let (seen, won) = ratm.owners[slot].compare_exchange(0, want, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+            if won || seen == want { return (slot, false) }
+        }
+    }
+    (home, true)
+}
+
+/// Sets the counters of a shard being installed. A shared LSN counter never moves back, so
+/// every later write of either shard lands above any LSN read before it.
+priv fn init_counters(ratm: RowAtomics, sid: ShardId, lsn: u64, epoch: u64) {
+    let (slot, shared) = claim_counter_slot(ratm, sid)
+    if shared {
+        ratm.shared.store(true, std.sync.Ordering.Release)
+    }
+    if ratm.shared.load(std.sync.Ordering.Acquire) {
+        while true {
+            let cur = ratm.lsn_slots[slot].load(std.sync.Ordering.Acquire)
+            if cur >= lsn { break }
+            let (_, won) = ratm.lsn_slots[slot].compare_exchange(cur, lsn, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+            if won { break }
+        }
+    } else {
+        ratm.lsn_slots[slot].store(lsn, std.sync.Ordering.Release)
+    }
+    ratm.epoch_slots[slot].store(epoch, std.sync.Ordering.Release)
+    ratm.max_epoch_slots[slot].store(epoch, std.sync.Ordering.Release)
+}
+
+test "shards whose IDs are far apart keep separate LSN counters" {
+    let ratm = RowAtomics.new()
+    let a = ShardId { raw: 3 }
+    let b = ShardId { raw: 3 + 256 }
+    let c = ShardId { raw: 3 + row_counter_slots() }
+    init_counters(ratm, a, 100, 1)
+    init_counters(ratm, b, 7, 1)
+    init_counters(ratm, c, 5, 1)
+    assert row_applied_lsn_fast(ratm, a).raw == 100
+    assert row_applied_lsn_fast(ratm, b).raw == 7
+    assert row_applied_lsn_fast(ratm, c).raw == 5
+    init_counters(ratm, c, 9, 2)
+    assert row_applied_lsn_fast(ratm, c).raw == 9 && row_applied_lsn_fast(ratm, a).raw == 100
+}
