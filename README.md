@@ -111,7 +111,7 @@ Columns accept Postgres type names: `SMALLINT`, `INT`, `BIGINT`, `REAL`, `DOUBLE
 
 `INSERT`, `UPDATE`, `COPY`, and pipes reject values that do not fit their column. Filters, sorting, joins, and expressions follow Postgres rules. `DATE_TRUNC` and `TTL` also accept `BIGINT` Unix epoch seconds.
 
-Row tables store typed binary rows. Data directories written before this format cannot be opened, so start from an empty directory and upgrade every node in a cluster together.
+Row tables store typed binary rows, and columnar tables store typed values in `.bcol` v2 parts. Data directories written before this format cannot be opened, so start from an empty directory and upgrade every node in a cluster together.
 
 ---
 
@@ -119,9 +119,10 @@ Row tables store typed binary rows. Data directories written before this format 
 
 BloodSQL supports compressed, analytics-optimized columnar tables alongside operational row tables in the same database:
 
-* **Encodings & Compression**: `BIGINT`/`INT` columns use **Delta + ZigZag + LEB128 + Zstd**; `TEXT` columns use **Dictionary + RLE + Zstd** (configurable `'zstd'` or `'none'` per table).
+* **Encodings & Compression**: Every column is stored in its native type with a NULL bitmap. Integer and temporal columns pick the smallest of **Delta + ZigZag**, bit-packed offsets, and fixed width; `TEXT`, `BYTEA`, and `JSONB` use **Dictionary + RLE** or plain storage; floats use byte planes and booleans use bitmaps. Zstd compression is configurable per table (`'zstd'` or `'none'`).
+* **Bounded `ORDER BY ... LIMIT`**: Row and columnar scans keep only the `OFFSET + LIMIT` rows they need, and each peer does the same before the coordinator merges. Columnar scans read the most promising parts first and stop once the remaining parts cannot contribute.
 * **Zone Maps & Column Pruning**: Every immutable `.bcol` part stores `[min, max, sum, distinct]` zone maps and exact per-column byte offsets. Unfiltered aggregations answer in $O(\text{parts})$ from metadata; filtered queries skip non-matching parts and lazily read only referenced columns via `Fs.read_at` (local) or **HTTP `Range: bytes=start-end`** (R2/S3).
-* **Full `UPDATE`, `DELETE`, and `COMPACT TABLE`**: Mutations never rewrite immutable `.bcol` parts—deletes persist packed CRC32C positional delete bitmaps (`.del`), updates use delete-bitmap + copy-on-write version appends, and `COMPACT TABLE` (manual or automatic via `auto_compact_dead_pct`) rewrites dirty parts and deletes obsolete local & remote objects.
+* **Full `UPDATE`, `DELETE`, and `COMPACT TABLE`**: Mutations never rewrite immutable `.bcol` parts—deletes persist packed CRC32C positional delete bitmaps (`.del`), updates (including expressions such as `SET n = n + 1`) use delete-bitmap + copy-on-write version appends, and `COMPACT TABLE` (manual or automatic via `auto_compact_dead_pct`) rewrites dirty parts and deletes obsolete local & remote objects.
 * **Crash-Restart & Stateless Cold-Tier Durability**: Every columnar table persists an atomic CRC32C `col_manifest.bin`, `.del` delete bitmaps, and a torn-tail-safe `buf.wal` (honoring `SET synchronous_commit = off|on|stable`). When R2/S3 cold tiering is enabled, `_meta/schemas.bin`, `col_manifest.bin`, and `.del` bitmaps are mirrored to object storage so a fresh node can boot statelessly on an empty disk.
 * **High-Throughput Eventual Columnar Ingest (300B-Scale Architecture)**:
   * **Eventually Consistent Mode**: Set `consistency = 'eventual'`, `publish_interval_s = 30`, and `ingest_wal = 'batched' | 'off'` so writers append at RAM speed with zero reader–writer contention while readers scan only published immutable `.bcol` snapshots (zero hot-buffer copying!).
