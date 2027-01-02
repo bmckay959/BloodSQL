@@ -529,6 +529,8 @@ pub fn row_set_sync_all(ratm: RowAtomics, mode: u8) {
 
 pub fn row_set_shard_epoch(ratm: RowAtomics, sid: ShardId, new_epoch: u64) {
     let aslot = shard_atomic_slot(ratm, sid)
+    // A shard that was never installed here has no counters of its own.
+    if ratm.owners[aslot].load(std.sync.Ordering.Acquire) != sid.raw + 1 && !ratm.shared.load(std.sync.Ordering.Acquire) { return }
     let cur = ratm.epoch_slots[aslot].load(std.sync.Ordering.Acquire)
     if new_epoch > cur {
         ratm.epoch_slots[aslot].store(new_epoch, std.sync.Ordering.Release)

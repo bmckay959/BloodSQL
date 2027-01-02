@@ -78,4 +78,9 @@ test "shards whose IDs are far apart keep separate LSN counters" {
     assert row_applied_lsn_fast(ratm, c).raw == 5
     init_counters(ratm, c, 9, 2)
     assert row_applied_lsn_fast(ratm, c).raw == 9 && row_applied_lsn_fast(ratm, a).raw == 100
+    // An epoch for a shard that was never installed leaves the shard in its home slot alone.
+    row_set_shard_epoch(ratm, ShardId { raw: 3 + 2 * row_counter_slots() }, 50)
+    assert ratm.epoch_slots[3].load(std.sync.Ordering.Acquire) == 1
+    row_set_shard_epoch(ratm, a, 4)
+    assert ratm.epoch_slots[3].load(std.sync.Ordering.Acquire) == 4
 }
