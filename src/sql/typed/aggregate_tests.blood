@@ -1,0 +1,129 @@
+namespace bloodsql
+
+priv fn agg_seed(mut db: BloodSql, t: str, engine: str)
+    needs { std.sys.Fs, WalSink, ObjectStore }
+    fails { DbError }
+{
+    let _ = db.exec("CREATE TABLE $t (id BIGINT PRIMARY KEY, g TEXT, x BIGINT, n NUMERIC(10,2), f DOUBLE PRECISION, d DATE)$engine", 1000)?
+    let _ = db.exec("INSERT INTO $t VALUES (1, 'a', 10, 1.50, 0.5, '2026-01-01'), (2, 'a', 20, 2.25, 1.5, '2026-01-02'), (3, 'b', 30, NULL, 2.0, '2026-01-05'), (4, 'b', NULL, 4.00, NULL, NULL), (5, NULL, 5, 0.25, 4.0, '2026-01-03')", 1000)?
+    if !engine.is_empty() { let _ = db.exec("FLUSH TABLE $t", 1000)? }
+}
+
+priv fn agg_check(mut db: BloodSql, t: str, cases: [(str, str)])
+    needs { std.sys.Fs, WalSink, ObjectStore }
+    fails { DbError }
+{
+    for (q, want) in cases {
+        let sql = q.replace("T", t)
+        let got = match try typed_rows(mut db, sql) {
+            .Ok(rows) => std.text.join(rows, " "),
+            .Err(e) => "error: $e",
+        }
+        if got != want { fail .MalformedSql { msg: "$sql: got [$got], want [$want]" } }
+    }
+}
+
+priv fn agg_fails(mut db: BloodSql, sql: str) -> str
+    needs { std.sys.Fs, WalSink, ObjectStore }
+{
+    match try db.exec(sql, 1000) {
+        .Ok(_) => "ok",
+        .Err(e) => "$e",
+    }
+}
+
+test "typed aggregates agree on row and columnar tables" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Disabled } {
+        let db = BloodSql.single_node("agg_sql", "127.0.0.1:7997", 1000)?
+        for engine in ["", " ENGINE = COLUMNAR"] {
+            let t = if engine.is_empty() { "r" } else { "c" }
+            agg_seed(mut db, t, engine)?
+            agg_check(mut db, t, [
+                ("select count(*), count(x), sum(x), avg(x), min(x), max(x) from T", "5|4|65|16.25|5|30"),
+                ("select count(*), sum(x), avg(x), min(x), max(g) from T where id > 100", "0|NULL|NULL|NULL|NULL"),
+                ("select sum(n), avg(n), min(n), max(n) from T", "8.00|2.00|0.25|4.00"),
+                ("select sum(f), avg(f), max(f) from T", "8|2|4"),
+                ("select min(g), max(g), min(d), max(d) from T", "a|b|2026-01-01|2026-01-05"),
+                ("select count(distinct g), count(distinct x / 10), max(distinct x) from T", "2|4|30"),
+                ("select sum(null), avg(null), count(null), count(1) from T", "NULL|NULL|0|5"),
+                ("select g, count(*), sum(x) from T group by g order by g", "a|2|30 b|2|30 NULL|1|5"),
+                ("select count(*), g from T group by g order by 2 desc nulls first", "1|NULL 2|b 2|a"),
+                ("select g from T group by g order by g", "a b NULL"),
+                ("select x > 15 as big, count(*) from T group by 1 order by big", "f|2 t|2 NULL|1"),
+                ("select x > 15 as big, count(*) from T group by big having big", "t|2"),
+                ("select sum(x) / count(x), coalesce(sum(x), 0) + 1, case when count(*) > 3 then 'many' end from T", "16|66|many"),
+                ("select upper(g) || '!' from T group by g having g is not null order by 1", "A! B!"),
+                ("select g from T group by g having count(*) > 1 order by max(x) desc", "b a"),
+                ("select g, sum(x) as total from T group by g having total > 10 order by g limit 1 offset 1", "b|30"),
+                ("select 1 from T having count(*) = 5", "1"),
+                ("select 1 from T having count(*) = 6", ""),
+                ("select distinct count(*) from T group by g order by 1", "1 2"),
+                ("select g, x from T where id < 3 group by g, x order by x desc", "a|20 a|10"),
+                ("select T.g, sum(T.x) from T where g = 'a' group by T.g", "a|30"),
+                ("select count(*) from T where f > 1", "3"),
+                ("select g, count(*) from T group by g having false", ""),
+                ("with q as (select g, avg(x) as a, sum(n) as s from T group by g) select g, a + 0.5, s from q where a > 10 order by g", "a|15.5|3.75 b|30.5|4.00"),
+                ("with q as (select * from T) select g, max(x) from q group by g order by g limit 1", "a|20"),
+                ("select g, rank() over (order by sum(x) desc, g) as rk from T group by g order by rk", "a|1 b|2 NULL|3"),
+                ("select g, sum(sum(x)) over () from T where id = 1 group by g", "a|10"),
+            ])?
+            let res = db.exec("SELECT g, COUNT(*), SUM(x) + 1, MAX(x) AS top FROM $t GROUP BY g", 1000)?
+            assert res is .Rows { columns, .. } && columns == ["g", "COUNT(*)", "SUM(x) + 1", "top"]
+            assert agg_fails(mut db, "SELECT g, COUNT(*) FROM $t").contains("must appear in the GROUP BY")
+            assert agg_fails(mut db, "SELECT SUM(g) FROM $t").contains("does not exist")
+            assert agg_fails(mut db, "SELECT SUM(SUM(x)) FROM $t").contains("not allowed")
+            assert agg_fails(mut db, "SELECT COUNT(*) FROM $t GROUP BY 9").contains("not in select list")
+            assert agg_fails(mut db, "SELECT COUNT(*) FROM $t GROUP BY SUM(x)").contains("not allowed")
+            assert agg_fails(mut db, "SELECT SUM(DISTINCT x) FROM $t").contains("not supported")
+            assert agg_fails(mut db, "SELECT MAX(x > 1) FROM $t").contains("does not exist")
+            assert agg_fails(mut db, "SELECT SUM(10 / (x - 10)) FROM $t").contains("division by zero")
+        }
+        assert typed_rows(mut db, "SELECT id, g FROM r WHERE id = 1 GROUP BY id")? == ["1|a"]
+        assert agg_fails(mut db, "WITH q AS (SELECT id, g FROM r) SELECT id, g FROM q GROUP BY id").contains("must appear")
+    }
+}
+
+test "columnar integer sums beyond 64 bits stay exact" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Disabled } {
+        let db = BloodSql.single_node("agg_wide", "127.0.0.1:7997", 1000)?
+        let _ = db.exec("CREATE TABLE w (id BIGINT, g TEXT, x BIGINT) ENGINE = COLUMNAR", 1000)?
+        let _ = db.exec("INSERT INTO w VALUES (1, 'a', -9000000000000000000), (2, 'a', -9000000000000000001)", 1000)?
+        let _ = db.exec("FLUSH TABLE w", 1000)?
+        assert typed_rows(mut db, "SELECT g, AVG(x), COUNT(x) FROM w GROUP BY g")? == ["a|-9000000000000000000.5|2"]
+        assert (try db.exec("SELECT SUM(x) FROM w", 1000)) is .Err(.Value(.Overflow { .. }))
+        let _ = db.exec("INSERT INTO w VALUES (3, 'a', 9000000000000000000)", 1000)?
+        assert typed_rows(mut db, "SELECT SUM(x) FROM w")? == ["-9000000000000000001"]
+    }
+}
+
+test "partial aggregate replies round trip" {
+    let cols = [value.Column { name: "k", ty: .Text }, value.Column { name: "v", ty: value.SqlType.INT64 }]
+    let plan = AggPlan.for_cols("t", cols, AggQuery { items: ["k", "COUNT(DISTINCT v)", "SUM(v)"], group_by: ["k"] })?
+    let a = plan.new_groups()?
+    plan.add_row(mut a, value.Row { values: [.Text("x"), .Int(1)] })?
+    let b = plan.new_groups()?
+    plan.add_row(mut b, value.Row { values: [.Text("x"), .Int(1)] })?
+    plan.add_row(mut b, value.Row { values: [.Text("x"), .Int(2)] })?
+    let raw = encode_partial_agg_reply(.Ok(b))
+    let .Groups(got) = decode_partial_agg_reply(raw.view_of())? else { assert false }
+    merge_groups(mut a, got)?
+    let (_, rows) = plan.finish(a)?.render()
+    assert rows.len() == 1 && rows[0].values == ["x", "2", "4"]
+    let failed = encode_partial_agg_reply(.Err(.Value(.DivByZero)))
+    assert (decode_partial_agg_reply(failed.view_of())?) is .Failed(m) && m.contains("division by zero")
+    let skipped = encode_partial_agg_reply(.Err(.TableNotFound { name: "t" }))
+    assert (decode_partial_agg_reply(skipped.view_of())?) is .Skipped
+    assert (try decode_partial_agg_reply([9u8])).is_err()
+}
+
+test "updating a missing key affects no rows" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Disabled } {
+        let db = BloodSql.single_node("upd_missing", "127.0.0.1:7997", 1000)?
+        let _ = db.exec("CREATE TABLE u (id BIGINT PRIMARY KEY, v BIGINT)", 1000)?
+        assert (db.exec("UPDATE u SET v = 1 WHERE id = 7", 1000)?) is .ColUpdated { count: 0, .. }
+        let _ = db.exec("BEGIN", 1000)?
+        assert (db.exec("UPDATE u SET v = 1 WHERE id = 7", 1000)?) is .ColUpdated { count: 0, .. }
+        let _ = db.exec("COMMIT", 1000)?
+        assert typed_rows(mut db, "SELECT COUNT(*) FROM u")? == ["0"]
+    }
+}

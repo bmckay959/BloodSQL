@@ -811,8 +811,12 @@ pub fn explain_sql_plan_with_tiers(
                 lines.push("  -> LimitOffset: LIMIT $ls OFFSET $offset")
             }
         }
-        .SelectAgg { table, aggs, filters, group_by, having, order_by, limit, include_soft_deletes } => {
+        .SelectAgg { table, filters, query, include_soft_deletes } => {
             let .Some(sc) = find_schema_ci(schemas, table) else { fail .TableNotFound { name: table } }
+            let aggs = AggPlan.for_table(sc, query)?.calls
+            let having = query.having
+            let order_by = query.order_by
+            let limit = query.limit
             let eng = if sc.engine is .Columnar { "COLUMNAR" } else { "ROW" }
             lines.push("Table: ${sc.name} (ENGINE=$eng)")
             if include_soft_deletes {
@@ -833,7 +837,7 @@ pub fn explain_sql_plan_with_tiers(
                 if filter.exact { lines.push("  -> Filter: ${filter.filters.len()} predicate(s)") }
                 else { lines.push("  -> Filter: $filters") }
             }
-            if group_by is .Some(gb) { lines.push("  -> GroupBy: $gb") }
+            if !query.group_by.is_empty() { lines.push("  -> GroupBy: ${std.text.join(query.group_by, ", ")}") }
             if having is .Some(hf) { lines.push("  -> Having: $hf") }
             if order_by.len() > 0 { lines.push("  -> Sort: ${format_order_by_list(order_by)}") }
             if limit is .Some(l) { lines.push("  -> Limit: $l") }

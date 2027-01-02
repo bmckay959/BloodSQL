@@ -1,0 +1,105 @@
+namespace bloodsql
+
+test "Window functions: ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG/LEAD, FIRST/LAST_VALUE, running/sliding aggregates, expressions & CTE top-N" {
+    provide { std.sys.MemFs, ObjectStore.Disabled, WalSink.Direct } {
+        let db = BloodSql.single_node("win_test", "127.0.0.1:7991", 1000)?
+        let _ = db.exec(
+            "CREATE TABLE sales (id BIGINT, tenant TEXT, ts BIGINT, amt BIGINT) ENGINE = COLUMNAR SHARD BY tenant WITH (part_rows = 4)",
+            1000,
+        )?
+        // acme: ts 10(100), 20(200), 20(200) [tie on ts=20!], 30(400)
+        // beta: ts 10(50), 20(150), 30(250)
+        let _ = db.exec(
+            "INSERT INTO sales VALUES (1, 'acme', 10, 100), (2, 'acme', 20, 200), (3, 'acme', 20, 200), (4, 'acme', 30, 400), (5, 'beta', 10, 50), (6, 'beta', 20, 150), (7, 'beta', 30, 250)",
+            1001,
+        )?
+
+        // 1. Ranking (ROW_NUMBER, RANK with tie 1,2,2,4, DENSE_RANK 1,2,2,3, NTILE(2))
+        let r1 = db.exec(
+            "SELECT id, ROW_NUMBER() OVER (PARTITION BY tenant ORDER BY ts ASC, id ASC) AS rn, RANK() OVER (PARTITION BY tenant ORDER BY ts ASC) AS rnk, DENSE_RANK() OVER (PARTITION BY tenant ORDER BY ts ASC) AS drnk, NTILE(2) OVER (PARTITION BY tenant ORDER BY ts ASC, id ASC) AS tile FROM sales WHERE tenant = 'acme' ORDER BY id ASC",
+            1002,
+        )?
+        let QueryResult.Rows { rows: rows1, .. } = r1 else { assert false }
+        assert rows1.len() == 4
+        assert rows1[0].values == ["1", "1", "1", "1", "1"]
+        assert rows1[1].values == ["2", "2", "2", "2", "1"]
+        assert rows1[2].values == ["3", "3", "2", "2", "2"]
+        assert rows1[3].values == ["4", "4", "4", "3", "2"]
+
+        // 2. LAG, LEAD, compound expression (amt - LAG), FIRST_VALUE, LAST_VALUE
+        let r2 = db.exec(
+            "SELECT id, LAG(amt, 1, 0) OVER (PARTITION BY tenant ORDER BY ts ASC) AS prev_a, amt - LAG(amt, 1, 0) OVER (PARTITION BY tenant ORDER BY ts ASC) AS delta, LEAD(amt, 1, -1) OVER (PARTITION BY tenant ORDER BY ts ASC) AS next_a, FIRST_VALUE(amt) OVER (PARTITION BY tenant ORDER BY ts ASC) AS fv, LAST_VALUE(amt) OVER (PARTITION BY tenant ORDER BY ts ASC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS lv FROM sales WHERE tenant = 'beta' ORDER BY ts ASC",
+            1003,
+        )?
+        let QueryResult.Rows { rows: rows2, .. } = r2 else { assert false }
+        assert rows2.len() == 3
+        assert rows2[0].values == ["5", "0", "50", "150", "50", "250"]
+        assert rows2[1].values == ["6", "50", "100", "250", "50", "250"]
+        assert rows2[2].values == ["7", "150", "100", "-1", "50", "250"]
+
+        // 3. Whole-partition SUM/COUNT, running cumulative SUM, and sliding ROWS BETWEEN 1 PRECEDING AND CURRENT ROW AVG
+        let r3 = db.exec(
+            "SELECT id, SUM(amt) OVER (PARTITION BY tenant) AS part_tot, SUM(amt) OVER (PARTITION BY tenant ORDER BY ts ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run_tot, AVG(amt) OVER (PARTITION BY tenant ORDER BY ts ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS ma2 FROM sales WHERE tenant = 'beta' ORDER BY ts ASC",
+            1004,
+        )?
+        let QueryResult.Rows { rows: rows3, .. } = r3 else { assert false }
+        assert rows3.len() == 3
+        assert rows3[0].values == ["5", "450", "50", "50"]
+        assert rows3[1].values == ["6", "450", "200", "100"]
+        assert rows3[2].values == ["7", "450", "450", "200"]
+
+        // 4. WITH CTE Top-N per group (`WHERE rn <= 2`)
+        let r4 = db.exec(
+            "WITH ranked AS (SELECT tenant, id, amt, ROW_NUMBER() OVER (PARTITION BY tenant ORDER BY amt DESC, id ASC) AS rn FROM sales) SELECT tenant, id, amt, rn FROM ranked WHERE rn <= 2 ORDER BY tenant ASC, rn ASC",
+            1005,
+        )?
+        let QueryResult.Rows { rows: rows4, .. } = r4 else { assert false }
+        assert rows4.len() == 4
+        assert rows4[0].values == ["acme", "4", "400", "1"]
+        assert rows4[1].values == ["acme", "2", "200", "2"]
+        assert rows4[2].values == ["beta", "7", "250", "1"]
+        assert rows4[3].values == ["beta", "6", "150", "2"]
+
+        // 5. Post-aggregation CTE + Window RANK()
+        let r5 = db.exec(
+            "WITH totals AS (SELECT tenant, SUM(amt) AS rev FROM sales GROUP BY tenant) SELECT tenant, rev, RANK() OVER (ORDER BY rev DESC) AS rnk FROM totals ORDER BY rnk ASC",
+            1006,
+        )?
+        let QueryResult.Rows { rows: rows5, .. } = r5 else { assert false }
+        assert rows5.len() == 2
+        assert rows5[0].values == ["acme", "900", "1"]
+        assert rows5[1].values == ["beta", "450", "2"]
+    }
+}
+
+test "typed windows on row and columnar tables" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Disabled } {
+        let db = BloodSql.single_node("win_sql", "127.0.0.1:7997", 1000)?
+        for engine in ["", " ENGINE = COLUMNAR"] {
+            let t = if engine.is_empty() { "r" } else { "c" }
+            agg_seed(mut db, t, engine)?
+            agg_check(mut db, t, [
+                ("select sum(n) over (), avg(x) over (), max(g) over (), min(d) over () from T limit 1", "8.00|16.25|b|2026-01-01"),
+                ("select count(x) over (partition by g), sum(f) over (partition by g) from T order by id", "2|2 2|2 1|2 1|2 1|4"),
+                ("select lag(g, 1, 'none') over (order by id) from T order by id", "none a a b b"),
+                ("select lead(x, 1, 0.5) over (order by id) from T where id > 3 order by id", "5 0.5"),
+                ("select lag(x, -1) over (order by id) from T where id < 3 order by id", "20 NULL"),
+                ("select first_value(d) over (order by d desc nulls last) from T limit 1", "2026-01-05"),
+                ("select sum(x) over (order by id range between 1 preceding and current row) from T order by id", "10 30 50 30 5"),
+                ("select count(*) over (order by d range between 1 preceding and 1 following) from T where d is not null order by id", "2 3 1 2"),
+                ("select sum(x) over (order by id rows 1 preceding) s from T order by s nulls last limit 2", "5 10"),
+                ("select row_number() over (order by id) rn from T order by row_number() over (order by id desc) limit 2", "5 4"),
+                ("select ntile(2) over (order by id), sum(null) over () from T where id < 3 order by id", "1|NULL 2|NULL"),
+                ("select distinct count(*) over (partition by g) from T order by 1", "1 2"),
+            ])?
+            let res = db.exec("SELECT RANK() OVER (ORDER BY id) FROM $t", 1000)?
+            assert res is .Rows { columns, .. } && columns == ["RANK() OVER (ORDER BY id)"]
+            assert agg_fails(mut db, "SELECT COUNT(DISTINCT x) OVER () FROM $t").contains("not supported")
+            assert agg_fails(mut db, "SELECT NTILE(0) OVER () FROM $t").contains("greater than zero")
+            assert agg_fails(mut db, "SELECT NOPE() OVER () FROM $t").contains("does not exist")
+            assert agg_fails(mut db, "SELECT SUM(x) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND 1 PRECEDING) FROM $t").contains("frame")
+            assert agg_fails(mut db, "SELECT LAG(x, id) OVER () FROM $t").contains("constant")
+            assert agg_fails(mut db, "SELECT SUM(SUM(x) OVER ()) OVER () FROM $t").contains("nested")
+        }
+    }
+}

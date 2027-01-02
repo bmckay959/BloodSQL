@@ -334,13 +334,16 @@ priv fn fetch_one_remote_partial_agg(
     nid: NodeId,
     paddr: std.sys.SocketAddr,
     sql_clean: str
-) -> Option<(NodeId, PartialAggResult)>
+) -> Option<(NodeId, PartialAggReply)>
     needs { std.sys.Net, PeerAuth, PeerPool }
 {
     let remote_res = try rpc_col_partial_agg(paddr, sql_clean)
-    match remote_res {
-        .Ok(rp) => .Some((nid, rp))
-        .Err(_) => .None
+    match move remote_res {
+        .Ok(.Skipped) => .None,
+        .Ok(rp) => .Some((nid, rp)),
+        .Err(.Agg(e)) => .Some((nid, PartialAggReply.Failed("$e"))),
+        // An unreachable peer is left out, as in a plain scan.
+        .Err(_) => .None,
     }
 }
 
@@ -350,7 +353,7 @@ priv fn fanout_col_wave4(
     n2: NodeId, a2: std.sys.SocketAddr,
     n3: NodeId, a3: std.sys.SocketAddr,
     sql_clean: str
-) -> (Option<(NodeId, PartialAggResult)>, Option<(NodeId, PartialAggResult)>, Option<(NodeId, PartialAggResult)>, Option<(NodeId, PartialAggResult)>)
+) -> (Option<(NodeId, PartialAggReply)>, Option<(NodeId, PartialAggReply)>, Option<(NodeId, PartialAggReply)>, Option<(NodeId, PartialAggReply)>)
     needs { std.sys.Net, std.tasks.Tasks, PeerAuth, PeerPool }
 {
     scope {
@@ -367,7 +370,7 @@ priv fn fanout_col_wave3(
     n1: NodeId, a1: std.sys.SocketAddr,
     n2: NodeId, a2: std.sys.SocketAddr,
     sql_clean: str
-) -> (Option<(NodeId, PartialAggResult)>, Option<(NodeId, PartialAggResult)>, Option<(NodeId, PartialAggResult)>)
+) -> (Option<(NodeId, PartialAggReply)>, Option<(NodeId, PartialAggReply)>, Option<(NodeId, PartialAggReply)>)
     needs { std.sys.Net, std.tasks.Tasks, PeerAuth, PeerPool }
 {
     scope {
@@ -382,7 +385,7 @@ priv fn fanout_col_wave2(
     n0: NodeId, a0: std.sys.SocketAddr,
     n1: NodeId, a1: std.sys.SocketAddr,
     sql_clean: str
-) -> (Option<(NodeId, PartialAggResult)>, Option<(NodeId, PartialAggResult)>)
+) -> (Option<(NodeId, PartialAggReply)>, Option<(NodeId, PartialAggReply)>)
     needs { std.sys.Net, std.tasks.Tasks, PeerAuth, PeerPool }
 {
     scope {
@@ -397,10 +400,10 @@ priv fn fanout_col_wave2(
 priv fn fanout_col_partial_aggs(
     peers: Vec<(NodeId, std.sys.SocketAddr)>,
     sql_clean: str
-) -> Vec<(NodeId, PartialAggResult)>
+) -> Vec<(NodeId, PartialAggReply)>
     needs { std.sys.Net, std.tasks.Tasks, PeerAuth, PeerPool }
 {
-    let out: Vec<(NodeId, PartialAggResult)> = []
+    let out: Vec<(NodeId, PartialAggReply)> = []
     if peers.len() == 0 { return out }
     if peers.len() == 1 {
         let (nid, addr) = peers[0]
@@ -1588,33 +1591,35 @@ pub fn exec_sql_live_cached(
             }
             QueryResult.Unpinned { table: table, unpinned_parts: unpinned }
         }
-        .SelectAgg { table, aggs, filters, group_by, having, order_by, limit, include_soft_deletes } => {
+        .SelectAgg { table, filters, query, include_soft_deletes } => {
             let (self_id, self_role, cat, schema_opt) = meta_lock.with { m =>
                 (m.node_id, m.role, m.catalog.clone(), find_live_schema(m.schemas, table))
             }
             let .Some(schema) = schema_opt else { fail .TableNotFound { name: table } }
             let filter = RowFilter.bind(filters, schema.cols)?
-            let .Some(filters) = col_agg_filters(schema, aggs, group_by, filter) else {
+            let plan = AggPlan.for_table(schema, query)?
+            if !(schema.engine is .Columnar) {
                 let sd_mod = if include_soft_deletes { " WITH SOFT_DELETES" } else { "" }
                 let src_rows = match exec_sql_live_cached(meta_lock, fast, mut cache, c0, c1, c2, c3, rmeta, ratm, rstripes, mut tx, "SELECT * FROM ${schema.name}$sd_mod${where_suffix(filters)}", local_only)? {
                     .Rows { rows, .. } => read_rows(rows, schema.cols)?
                     _ => []
                 }
-                let (fcols, frows) = exec_rows_aggregate(schema, src_rows, aggs, group_by, having, order_by, limit)?
+                let (fcols, frows) = plan.run(src_rows)?.render()
                 return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
             }
+            let scan = filter.col_scan(schema)
+            let filters = scan.filters.clone()
             // Fast path: local-only RPC OR Read-Only Replica (parallel 4-core intra-node part scan!)
             if local_only || (self_role is .ReadOnly) {
-                let (cols, rows) = col_stripes_exec_agg_parallel_opts(c0, c1, c2, c3, table, aggs, filters, group_by, include_soft_deletes)?
-                let (fcols, frows) = apply_agg_post(schema, aggs, group_by, cols, rows, having, order_by, limit)?
+                let groups = col_stripes_partial_groups(c0, c1, c2, c3, plan, scan, include_soft_deletes)?
+                let (fcols, frows) = plan.finish(groups)?.render()
                 return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
             }
             // Distributed Partial Aggregation (P0.4) + 4-core intra-node + parallel cross-node peer fan-out!
             let qtimer = std.time.Timer.start()
             let obj0 = ObjectStore.stats()
-            let partials: Vec<PartialAggResult> = []
             let served_by: Vec<NodeId> = [self_id]
-            partials.push(col_stripes_exec_partial_agg_parallel_opts(c0, c1, c2, c3, table, aggs, filters, group_by, include_soft_deletes)?)
+            let groups = col_stripes_partial_groups(c0, c1, c2, c3, plan, scan, include_soft_deletes)?
             let remote_peers: Vec<(NodeId, std.sys.SocketAddr)> = []
             for ni in 0..cat.nodes.len() {
                 let n = cat.nodes[ni]
@@ -1624,14 +1629,17 @@ pub fn exec_sql_live_cached(
                     remote_peers.push((n.id, paddr))
                 }
             }
-            let rresults = fanout_col_partial_aggs(remote_peers, sql_clean)
-            for ri in 0..rresults.len() {
-                let (nid, rp) = rresults[ri]
-                partials.push(rp.clone())
-                served_by.push(nid)
+            for (nid, reply) in fanout_col_partial_aggs(remote_peers, sql_clean) {
+                match reply {
+                    .Groups(g) => {
+                        merge_groups(mut groups, g)?
+                        served_by.push(nid)
+                    },
+                    .Failed(message) => fail .Agg(.Remote { message: message.clone() }),
+                    .Skipped => (),
+                }
             }
-            let (cols, rows) = merge_partial_aggregates(partials, aggs)?
-            let (fcols, frows) = apply_agg_post(schema, aggs, group_by, cols, rows, having, order_by, limit)?
+            let (fcols, frows) = plan.finish(groups)?.render()
             if !is_system_table_name(schema.name) {
                 let dur_ms = qtimer.elapsed_ms()
                 let obj1 = ObjectStore.stats()
@@ -1739,7 +1747,7 @@ pub fn exec_sql_live_cached(
                         }
                     }
                     let .Some(existing) = existing_opt else {
-                        fail .MalformedSql { msg: "row not found for UPDATE" }
+                        return QueryResult.ColUpdated { count: 0 }
                     }
                     let .Some(updated) = upd.apply(existing)? else { return QueryResult.ColUpdated { count: 0 } }
                     tx.stage_write(TxWrite { table: schema.name, key: key, val: encode_stored_row(updated), is_delete: false })
@@ -1750,7 +1758,7 @@ pub fn exec_sql_live_cached(
                     return QueryResult.Updated { shard: sid0, primary: self_id, lsn: lsn }
                 }
                 let .Some(raw) = row_get_at_meta(rstripes, sm, key.view_of(), .None) else {
-                    fail .MalformedSql { msg: "row not found for UPDATE" }
+                    return QueryResult.ColUpdated { count: 0 }
                 }
                 let existing = decode_stored_row(schema, raw.view_of())?
                 let .Some(updated) = upd.apply(existing)? else { return QueryResult.ColUpdated { count: 0 } }
@@ -1794,11 +1802,11 @@ pub fn exec_sql_live_cached(
                             .None => .None
                         }
                     } else {
-                        .None
+                        fail .NodeNotFound { node_id: route.primary.raw }
                     }
                 }
                 let .Some(existing) = existing_opt else {
-                    fail .MalformedSql { msg: "row not found for UPDATE" }
+                    return QueryResult.ColUpdated { count: 0 }
                 }
                 let .Some(updated) = upd.apply(existing)? else { return QueryResult.ColUpdated { count: 0 } }
                 tx.stage_write(TxWrite { table: schema.name, key: key, val: encode_stored_row(updated), is_delete: false })
@@ -1811,7 +1819,7 @@ pub fn exec_sql_live_cached(
                     return QueryResult.Updated { shard: route.id, primary: self_id, lsn: lsn }
                 }
                 let .Some(raw) = row_get_at_meta(rstripes, sm, key.view_of(), .None) else {
-                    fail .MalformedSql { msg: "row not found for UPDATE" }
+                    return QueryResult.ColUpdated { count: 0 }
                 }
                 let existing = decode_stored_row(schema, raw.view_of())?
                 let .Some(updated) = upd.apply(existing)? else { return QueryResult.ColUpdated { count: 0 } }

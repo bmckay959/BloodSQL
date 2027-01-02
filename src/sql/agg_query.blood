@@ -1,0 +1,44 @@
+namespace bloodsql
+
+/// The clauses of a grouped `SELECT` that follow `WHERE`, as expression text.
+pub struct AggQuery {
+    /// Select list items. Empty means `*`.
+    pub items: Vec<str> = [],
+    pub distinct: bool = false,
+    pub group_by: Vec<str> = [],
+    pub having: Option<str> = .None,
+    pub order_by: Vec<expr.OrderTerm> = [],
+    pub limit: Option<u64> = .None,
+    pub offset: u64 = 0,
+}
+
+/// Whether a `SELECT` with these clauses groups its rows.
+priv fn is_grouped_select(proj: str, group_by: [str], having: Option<str>, order_by: [expr.OrderTerm]) -> bool {
+    if !group_by.is_empty() || having.is_some() || expr.has_aggregate(proj) { return true }
+    for t in order_by {
+        if expr.has_aggregate(t.expr) { return true }
+    }
+    false
+}
+
+priv fn parse_group_by(text: str) -> Vec<str> fails { DbError } {
+    let keys = lift_expr(try expr.split_list(text))?
+    if keys.is_empty() { fail .MalformedSql { msg: "expected an expression after GROUP BY" } }
+    keys
+}
+
+priv fn parse_agg_items(proj: str) -> Vec<str> fails { DbError } {
+    if proj == "*" { return [] }
+    let items = lift_expr(try expr.split_list(proj))?
+    if items.is_empty() { fail .MalformedSql { msg: "expected an expression after SELECT" } }
+    items
+}
+
+/// Windows run only when the select list holds one.
+priv fn check_order_windows(proj: str, order_by: [expr.OrderTerm]) fails { DbError } {
+    for t in order_by {
+        if expr.has_window(t.expr) && !expr.has_window(proj) {
+            fail .Dialect(.Unsupported { message: "a window function in ORDER BY needs one in the select list" })
+        }
+    }
+}

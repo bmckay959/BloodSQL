@@ -1,0 +1,186 @@
+namespace bloodsql.expr
+
+// Parsing window calls: `<func>(<args>) OVER ([PARTITION BY ...] [ORDER BY ...] [<frame>])`.
+
+/// One bound of a window frame. Offsets keep their expression text.
+@derive(Eq, Show)
+pub enum FrameEdge { UnboundedPreceding, Preceding(str), CurrentRow, Following(str), UnboundedFollowing }
+
+@derive(Eq, Show)
+pub struct FrameSpec {
+    /// `true` for `RANGE`, `false` for `ROWS`.
+    pub range: bool,
+    pub start: FrameEdge,
+    pub end: FrameEdge = .CurrentRow,
+}
+
+/// A parsed window call with its operands as expression text.
+@derive(Eq, Show)
+pub struct WindowCall {
+    /// Lowercase function name.
+    pub name: str,
+    pub args: Vec<str> = [],
+    pub star: bool = false,
+    pub distinct: bool = false,
+    pub partition_by: Vec<str> = [],
+    pub order_by: Vec<OrderTerm> = [],
+    pub frame: Option<FrameSpec> = .None,
+}
+
+/// An expression whose window calls were replaced by column names.
+@derive(Eq, Show)
+pub struct WindowSplit {
+    pub text: str,
+    pub calls: Vec<WindowCall> = [],
+    priv spans: Vec<(u64, u64)> = [],
+}
+
+/// Whether `text` contains a window call.
+pub fn has_window(text: str) -> bool {
+    if !text.contains("(") || !text.contains(")") { return false }
+    let maybe = for i in 0..text.len() {
+        if (text.byte(i) | 32) == 'o' && i + 3 < text.len() && (text.byte(i + 1) | 32) == 'v' { break true }
+    } else { false }
+    if !maybe { return false }
+    let toks: Option<Vec<Token>> = try tokenize(text)
+    let .Some(ts) = toks else { return false }
+    for i in 1..ts.len() - 1 {
+        if is_over(ts, i) { return true }
+    }
+    false
+}
+
+priv fn is_over(ts: [Token], i: u64) -> bool {
+    i > 0 && i + 1 < ts.len() && is_word(ts[i], "over") && ts[i - 1].kind is .RParen && ts[i + 1].kind is .LParen
+}
+
+/// Replaces the n-th window call in `text` with the column `<prefix><n>`, counting from `first`.
+pub fn split_windows(text: str, prefix: str, first: u64 = 0) -> WindowSplit fails { Error } {
+    let p = Parser { toks: tokenize(text)? }
+    let out = WindowSplit { text: "" }
+    let copied: u64 = 0
+    // Token indices of the parentheses still open.
+    let open: Vec<u64> = []
+    let last_open: u64 = 0
+    while !(p_kind(p) is .End) {
+        if p_kind(p) is .LParen {
+            open.push(p.pos)
+        } else if p_kind(p) is .RParen {
+            last_open = open.pop() catch { _ => fail p_unexpected(p) }
+        } else if is_over(p.toks, p.pos) {
+            if last_open == 0 || !(p.toks[last_open - 1].kind is .Word) { fail syntax("expected a window function before OVER", p_at(p)) }
+            let from = p.toks[last_open - 1].start
+            if from < copied { fail syntax("window function calls cannot be nested", from) }
+            let call = p_window_args(p.toks, last_open - 1, p.pos - 1, text)?
+            p_next(mut p)
+            p_next(mut p)
+            p_over(mut p, text, mut call)?
+            out.text.push(text[copied..from])
+            out.text.push("\"$prefix${first + out.calls.len()}\"")
+            out.calls.push(call)
+            copied = p.toks[p.pos - 1].end
+            out.spans.push((from, copied))
+            continue
+        }
+        p_next(mut p)
+    }
+    out.text.push(text[copied..])
+    out
+}
+
+priv fn sub_parser(ts: [Token], from: u64, to: u64) -> Parser {
+    let toks = ts[from..to].to_vec()
+    toks.push(Token { kind: .End, start: ts[to].start, end: ts[to].start })
+    Parser { toks }
+}
+
+priv fn p_span(mut p: Parser, text: str) -> str fails { Error } {
+    let from = p.pos
+    let _ = p_expr(mut p)?
+    span(text, p.toks, from, p.pos)
+}
+
+priv fn p_spans(mut p: Parser, text: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = [p_span(mut p, text)?]
+    while p_eat(mut p, .Comma) { out.push(p_span(mut p, text)?) }
+    out
+}
+
+priv fn p_window_args(ts: [Token], name_at: u64, close_at: u64, text: str) -> WindowCall fails { Error } {
+    let call = WindowCall { name: ts[name_at].text.clone() }
+    let p = sub_parser(ts, name_at + 2, close_at)
+    if p_kind(p) is .End { return call }
+    if p_eat(mut p, .Star) {
+        call.star = true
+    } else {
+        call.distinct = p_eat_word(mut p, "distinct")
+        if !call.distinct { let _ = p_eat_word(mut p, "all") }
+        call.args = p_spans(mut p, text)?
+    }
+    p_end(p)?
+    call
+}
+
+priv fn p_over(mut p: Parser, text: str, mut call: WindowCall) fails { Error } {
+    if p_eat_word(mut p, "partition") {
+        p_expect_word(mut p, "by")?
+        call.partition_by = p_spans(mut p, text)?
+    }
+    if p_eat_word(mut p, "order") {
+        p_expect_word(mut p, "by")?
+        call.order_by.push(p_order_term(mut p, text)?)
+        while p_eat(mut p, .Comma) { call.order_by.push(p_order_term(mut p, text)?) }
+    }
+    if p_is(p, "groups") { fail invalid("OVER", "GROUPS frames are not supported") }
+    if p_is(p, "rows") || p_is(p, "range") {
+        let range = p_is(p, "range")
+        p_next(mut p)
+        if p_eat_word(mut p, "between") {
+            let start = p_frame_edge(mut p, text)?
+            p_expect_word(mut p, "and")?
+            call.frame = .Some(FrameSpec { range, start, end: p_frame_edge(mut p, text)? })
+        } else {
+            call.frame = .Some(FrameSpec { range, start: p_frame_edge(mut p, text)? })
+        }
+        if p_is(p, "exclude") { fail invalid("OVER", "EXCLUDE is not supported in window frames") }
+    }
+    p_expect(mut p, .RParen)?
+}
+
+priv fn p_frame_edge(mut p: Parser, text: str) -> FrameEdge fails { Error } {
+    if p_eat_word(mut p, "unbounded") {
+        if p_eat_word(mut p, "preceding") { return .UnboundedPreceding }
+        p_expect_word(mut p, "following")?
+        return .UnboundedFollowing
+    }
+    if p_is(p, "current") && p_is_at(p, 1, "row") {
+        p.pos += 2
+        return .CurrentRow
+    }
+    let from = p.pos
+    let _ = p_additive(mut p)?
+    let offset = span(text, p.toks, from, p.pos)
+    if p_eat_word(mut p, "preceding") { return .Preceding(offset) }
+    p_expect_word(mut p, "following")?
+    .Following(offset)
+}
+
+/// Whether `text` is an untyped literal, such as `'abc'` or NULL, that takes its type from context.
+pub fn is_untyped_literal(text: str) -> bool {
+    let ast: Option<Ast> = try parse_ast(text)
+    ast is .Some(.Str(_)) || ast is .Some(.Null)
+}
+
+/// `text` with each window call replaced by a name of the same length, so offsets still hold.
+priv fn mask_windows(text: str) -> str fails { Error } {
+    let split = split_windows(text, "w")?
+    let out = std.text.with_capacity(text.len())
+    let copied: u64 = 0
+    for (from, to) in split.spans {
+        out.push(text[copied..from])
+        for _i in from..to { out.push("w") }
+        copied = to
+    }
+    out.push(text[copied..])
+    out
+}

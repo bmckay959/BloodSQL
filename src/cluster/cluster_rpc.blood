@@ -1040,9 +1040,9 @@ pub fn rpc_sync_pipes(target_addr: std.sys.SocketAddr, specs: Vec<PipeSpec>)
     if r is .Err(e) { let _ = e }
 }
 
-/// Client RPC: runs a columnar partial aggregate (`COUNT`/`SUM`/`MIN`/`MAX`/`AVG`/`GROUP BY`)
-/// on a remote shard Primary and returns raw mergeable `PartialAggResult`.
-pub fn rpc_col_partial_agg(target_addr: std.sys.SocketAddr, sql_clean: str) -> PartialAggResult
+/// Client RPC: runs a grouped columnar query on a remote shard Primary and returns its
+/// mergeable partial state.
+pub fn rpc_col_partial_agg(target_addr: std.sys.SocketAddr, sql_clean: str) -> PartialAggReply
     needs { std.sys.Net, PeerAuth, PeerPool }
     fails { DbError }
 {
@@ -1051,7 +1051,7 @@ pub fn rpc_col_partial_agg(target_addr: std.sys.SocketAddr, sql_clean: str) -> P
     b.push_u32_be(sql_clean.len().to_u32())
     b.push_str(sql_clean)
     let resp = cluster_rpc_call(target_addr, b.view_of())?
-    decode_partial_agg_result(resp.view_of())?
+    decode_partial_agg_reply(resp.view_of())?
 }
 
 pub struct ColSyncReply {

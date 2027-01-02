@@ -1010,16 +1010,16 @@ pub fn row_rmw_update_meta(
     let rec_tail = fast.has_peers.load(std.sync.Ordering.Acquire)
     let res: Result<Option<(Lsn, Vec<u8>)>, DbError> = rstripes[st].with { mut stripe =>
         try {
-            let .Some(slot_i) = stripe_find_slot(stripe, sm.id.raw) else {
-                fail DbError.MalformedSql { msg: "row not found for UPDATE" }
-            }
-            let .Some(raw) = stripe_get_at_in_data(stripe.slots[slot_i].data, key.view_of(), .None) else {
-                fail DbError.MalformedSql { msg: "row not found for UPDATE" }
-            }
-            let existing = decode_stored_row(schema, raw.view_of())?
-            match upd.apply(existing)? {
-                .Some(updated) => .Some(stripe_apply_single_write(mut stripe, ratm, sm.id, rec_tail, key.clone(), encode_stored_row(updated), false, .None)),
+            let raw_opt: Option<Vec<u8>> = match stripe_find_slot(stripe, sm.id.raw) {
+                .Some(slot_i) => stripe_get_at_in_data(stripe.slots[slot_i].data, key.view_of(), .None),
                 .None => .None,
+            }
+            match raw_opt {
+                .None => .None,
+                .Some(raw) => match upd.apply(decode_stored_row(schema, raw.view_of())?)? {
+                    .Some(updated) => .Some(stripe_apply_single_write(mut stripe, ratm, sm.id, rec_tail, key.clone(), encode_stored_row(updated), false, .None)),
+                    .None => .None,
+                },
             }
         }
     }

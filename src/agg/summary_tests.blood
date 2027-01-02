@@ -47,3 +47,16 @@ test "COUNT(*) from a summary includes NULLs" {
     assert (try all.add_summary(Summary { count: 1, nulls: std.u64.MAX })).err() == overflow_of(.Int)
     assert all.count() == 9
 }
+
+test "wide integer sums feed sums and averages" {
+    let a = Accumulator.new(.Avg, I64, STRICT)?
+    a.add_wide_sum(2, 1, -2)?
+    assert a.finish()? == dec("9223372036854775807")?
+    a.add_wide_sum(2, -1, 2)?
+    assert "${a.finish()?}" == "0"
+    let s = Accumulator.new(.Sum, I64, STRICT)?
+    s.add_wide_sum(2, 1, 0)?
+    assert (try s.finish()).err() == overflow_of(.Int)
+    let m = Accumulator.new(.Max, I64, STRICT)?
+    assert (try m.add_wide_sum(1, 0, 1)) is .Err(.InvalidSummary(_))
+}

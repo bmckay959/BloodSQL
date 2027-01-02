@@ -1,0 +1,34 @@
+namespace bloodsql
+
+// Maps aggregate calls in SQL to the functions of `agg`.
+
+pub fn bind_options() -> expr.Options {
+    expr.Options { parse_type: .Some(hook_parse_type), parse_input: .Some(hook_parse_input) }
+}
+
+priv fn is_agg_name(name: str) -> bool {
+    match name {
+        "count" | "sum" | "min" | "max" | "avg" => true,
+        _ => false,
+    }
+}
+
+/// The function a call `name([DISTINCT] arg)` computes over inputs of type `input`.
+priv fn agg_func(name: str, star: bool, distinct: bool, input: value.SqlType) -> agg.Func fails { DbError } {
+    let f: agg.Func = match name {
+        "count" => if star { .CountAll } else if distinct { .CountDistinct } else { .Count },
+        "sum" => .Sum,
+        "min" => .Min,
+        "max" => .Max,
+        "avg" => .Avg,
+        _ => fail .Expr(.UnknownFunction { name: own_text(name) }),
+    }
+    if distinct && (f is .Sum | .Avg) {
+        fail .Dialect(.Unsupported { message: "$name(DISTINCT ...) is not supported" })
+    }
+    if (f is .Min | .Max) && !sql_dialect().has_min_max(input) {
+        fail .Agg(.UnsupportedInput { func: f, input })
+    }
+    let _ = lift_agg(try agg.result_type(f, input))?
+    f
+}

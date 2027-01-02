@@ -792,29 +792,26 @@ priv fn exec_sql_parallel(
             let purged = col_stripes_purge_soft_deletes(c0, c1, c2, c3, table, filters)?
             QueryResult.PurgedSoftDeletes { table: table, rows_purged: purged }
         }
-        .SelectAgg { table, aggs, filters, group_by, having, order_by, limit, include_soft_deletes } => {
+        .SelectAgg { table, filters, query, include_soft_deletes } => {
             let .Some(schema) = lookup_schema_cached(mut schema_cache, tables, table) else { fail .TableNotFound { name: table } }
             let filter = RowFilter.bind(filters, schema.cols)?
-            if col_agg_filters(schema, aggs, group_by, filter) is .Some(filters) {
-                let (cols, rows) = col_stripes_exec_agg_opts(c0, c1, c2, c3, table, aggs, filters, group_by, include_soft_deletes)?
-                let (fcols, frows) = apply_agg_post(schema, aggs, group_by, cols, rows, having, order_by, limit)?
-                return QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
-            }
-            let src_rows: Vec<value.Row> = if schema.engine is .Columnar {
-                let cs = filter.col_scan(schema)
-                read_rows(col_stripes_select_rows_opts(c0, c1, c2, c3, schema.name, cs.filters, .None, include_soft_deletes, cs.recheck)?, schema.cols)?
+            let plan = AggPlan.for_table(schema, query)?
+            let groups: agg.Groups = if schema.engine is .Columnar {
+                col_stripes_partial_groups(c0, c1, c2, c3, plan, filter.col_scan(schema), include_soft_deletes)?
             } else {
                 let tp = encode_table_prefix(schema.name)
-                let out: Vec<value.Row> = []
+                let g = plan.new_groups()?
                 for slot in 0..num_shards {
                     let kvs = slot_scan(s0, s1, s2, s3, s4, s5, s6, s7, slot, tp.view_of())?
+                    let out: Vec<value.Row> = []
                     for i in 0..kvs.len() {
                         collect_stored_row(schema, filter, kvs[i].val.view_of(), mut out)?
                     }
+                    plan.add_rows(mut g, out)?
                 }
-                out
+                g
             }
-            let (fcols, frows) = exec_rows_aggregate(schema, src_rows, aggs, group_by, having, order_by, limit)?
+            let (fcols, frows) = plan.finish(groups)?.render()
             QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
         }
         .SelectJoin { left_table, right_table, on, is_left, proj_cols, filters, order_by, limit, offset } => {
@@ -886,7 +883,7 @@ priv fn exec_sql_parallel(
                     .None => slot_get_at(s0, s1, s2, s3, s4, s5, s6, s7, slot, key.view_of(), tx.snapshot_lsns.lookup(ShardId { raw: slot }))?
                 }
                 let .Some(raw) = raw_opt else {
-                    fail .MalformedSql { msg: "row not found for UPDATE" }
+                    return QueryResult.ColUpdated { count: 0 }
                 }
                 let existing = decode_stored_row(schema, raw.view_of())?
                 let .Some(updated) = upd.apply(existing)? else { return QueryResult.ColUpdated { count: 0 } }
@@ -894,7 +891,7 @@ priv fn exec_sql_parallel(
                 return QueryResult.Updated { shard: ShardId { raw: slot }, primary: NodeId { raw: 1 }, lsn: Lsn { raw: 0 } }
             }
             let .Some(raw) = slot_get(s0, s1, s2, s3, s4, s5, s6, s7, slot, key.view_of())? else {
-                fail .MalformedSql { msg: "row not found for UPDATE" }
+                return QueryResult.ColUpdated { count: 0 }
             }
             let existing = decode_stored_row(schema, raw.view_of())?
             let .Some(updated) = upd.apply(existing)? else { return QueryResult.ColUpdated { count: 0 } }

@@ -487,25 +487,15 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
             }
             fail .TableNotFound { name: table }
         }
-        .SelectAgg { table, aggs, filters, group_by, having, order_by, limit, include_soft_deletes } => {
+        .SelectAgg { table, filters, query, include_soft_deletes } => {
             let .Some(schema) = db.find_table(table) else { fail .TableNotFound { name: table } }
             let want = std.text.ascii_lower_str(schema.name)
             let filter = RowFilter.bind(filters, schema.cols)?
-            if col_agg_filters(schema, aggs, group_by, filter) is .Some(pushed) {
+            let plan = AggPlan.for_table(schema, query)?
+            let groups: agg.Groups = if schema.engine is .Columnar {
                 for i in 0..db.col_tables.len() {
                     if std.text.ascii_lower_str(db.col_tables[i].name) == want {
-                        let (cols, rows) = db.col_tables[i].exec_aggregate_opts(aggs, pushed, group_by, include_soft_deletes)?
-                        let (fcols, frows) = apply_agg_post(schema, aggs, group_by, cols, rows, having, order_by, limit)?
-                        return QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
-                    }
-                }
-                fail .TableNotFound { name: table }
-            }
-            let src_rows: Vec<value.Row> = if schema.engine is .Columnar {
-                for i in 0..db.col_tables.len() {
-                    if std.text.ascii_lower_str(db.col_tables[i].name) == want {
-                        let cs = filter.col_scan(schema)
-                        break read_rows(db.col_tables[i].select_rows_opts(cs.filters, .None, include_soft_deletes, cs.recheck)?, schema.cols)?
+                        break db.col_tables[i].col_partial_groups(plan, filter.col_scan(schema), include_soft_deletes)?
                     }
                 } else { fail .TableNotFound { name: table } }
             } else {
@@ -514,9 +504,11 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                 for k in 0..scan.rows.len() {
                     collect_stored_row(schema, filter, scan.rows[k].val.view_of(), mut out)?
                 }
-                out
+                let g = plan.new_groups()?
+                plan.add_rows(mut g, out)?
+                g
             }
-            let (fcols, frows) = exec_rows_aggregate(schema, src_rows, aggs, group_by, having, order_by, limit)?
+            let (fcols, frows) = plan.finish(groups)?.render()
             QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
         }
         .SelectJoin { left_table, right_table, on, is_left, proj_cols, filters, order_by, limit, offset } => {
@@ -593,7 +585,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                     .None => db.cluster.get_at_snapshot(key.view_of(), db.tx.snapshot_lsns)?.value
                 }
                 let .Some(raw) = cur_raw_opt else {
-                    fail .MalformedSql { msg: "row not found for UPDATE" }
+                    return QueryResult.ColUpdated { count: 0 }
                 }
                 let existing = decode_stored_row(schema, raw.view_of())?
                 let .Some(updated) = upd.apply(existing)? else { return QueryResult.ColUpdated { count: 0 } }
@@ -614,7 +606,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
             }
             let cur = db.cluster.get(key.view_of(), ReadMode.Strong, now_ms)?
             let .Some(raw) = cur.value else {
-                fail .MalformedSql { msg: "row not found for UPDATE" }
+                return QueryResult.ColUpdated { count: 0 }
             }
             let existing = decode_stored_row(schema, raw.view_of())?
             let .Some(updated) = upd.apply(existing)? else { return QueryResult.ColUpdated { count: 0 } }

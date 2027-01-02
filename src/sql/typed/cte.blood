@@ -7,6 +7,8 @@ priv struct CteTable {
     key: str,
     schema: TableSchema,
     rows: Vec<value.Row>,
+    /// Whether this is a stored table, whose key is unique.
+    stored: bool,
 }
 
 pub struct CteScope {
@@ -52,8 +54,8 @@ pub fn CteScope.missing(s: CteScope, stmt: SqlStmt) -> Vec<str> {
     out
 }
 
-priv fn cte_store(mut s: CteScope, name: str, move schema: TableSchema, move rows: Vec<value.Row>) {
-    let entry = CteTable { key: std.text.ascii_lower_str(name), schema, rows }
+priv fn cte_store(mut s: CteScope, name: str, move schema: TableSchema, move rows: Vec<value.Row>, stored: bool = false) {
+    let entry = CteTable { key: std.text.ascii_lower_str(name), schema, rows, stored }
     match cte_find(s, name) {
         .Some(i) => s.tables[i] = entry,
         .None => s.tables.push(entry),
@@ -71,14 +73,14 @@ pub fn CteScope.add_base(mut s: CteScope, name: str, move schema: TableSchema, r
         .Rows { rows, .. } => read_rows(rows, schema.cols)?,
         _ => [],
     }
-    cte_store(mut s, name, move schema, move rows)
+    cte_store(mut s, name, move schema, move rows, true)
 }
 
 /// The columns `stmt` returns over `bases`, which follow the order of `stmt_tables`.
 priv fn output_cols(stmt: SqlStmt, bases: [TableSchema]) -> Vec<value.Column> fails { DbError } {
     match stmt {
         .Select { proj_cols, .. } if bases.len() == 1 => select_relation(bases[0].cols, [], proj_cols, false, [], 0, .None)?.cols,
-        .SelectAgg { aggs, group_by, .. } if bases.len() == 1 => agg_output_cols(bases[0].cols, aggs, group_by)?,
+        .SelectAgg { query, .. } if bases.len() == 1 => AggPlan.for_table(bases[0], query)?.output_cols(),
         .SelectJoin { is_left, proj_cols, .. } if bases.len() == 2 => {
             let cols = expr.join_columns(bases[0].name, bases[0].cols, bases[1].name, bases[1].cols, join_kind(is_left))
             select_relation(cols, [], proj_cols, false, [], 0, .None)?.cols
@@ -91,12 +93,7 @@ priv fn output_cols(stmt: SqlStmt, bases: [TableSchema]) -> Vec<value.Column> fa
 pub fn CteScope.add_result(mut s: CteScope, name: str, stmt: SqlStmt, bases: [TableSchema], res: QueryResult) fails { DbError } {
     let cols = output_cols(stmt, bases)?
     let .Rows { rows, .. } = res else { fail .MalformedSql { msg: "CTE body must be a SELECT statement" } }
-    let typed: Vec<value.Row> = Vec.with_capacity(rows.len())
-    let first_agg = match stmt {
-        .SelectAgg { aggs, .. } => cols.len() - aggs.len(),
-        _ => cols.len(),
-    }
-    for r in rows { typed.push(read_agg_row(r.values, cols, first_agg)?) }
+    let typed = read_rows(rows, cols)?
     cte_define(mut s, name, Relation { cols, rows: typed })
 }
 
@@ -108,10 +105,11 @@ priv fn cte_run(s: CteScope, stmt: SqlStmt) -> Relation fails { DbError } {
             let kept = filter.apply(t.rows.clone(), scan_row_limit(proj_cols, distinct, order_by, offset, limit))?
             select_relation(t.schema.cols, move kept, proj_cols, distinct, order_by, offset, limit)?
         },
-        .SelectAgg { table, aggs, filters, group_by, having, order_by, limit, .. } => {
+        .SelectAgg { table, filters, query, .. } => {
             let t = s.tables[cte_require(s, table)?]
+            let plan = if t.stored { AggPlan.for_table(t.schema, query)? } else { AggPlan.for_cols(t.schema.name, t.schema.cols, query)? }
             let kept = RowFilter.bind(filters, t.schema.cols)?.apply(t.rows.clone())?
-            aggregate_relation(t.schema.cols, kept, aggs, group_by, having, order_by, limit)?
+            plan.run(kept)?
         },
         .SelectJoin { left_table, right_table, on, is_left, proj_cols, filters, order_by, limit, offset } => {
             let l = s.tables[cte_require(s, left_table)?]

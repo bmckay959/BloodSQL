@@ -684,7 +684,7 @@ test "Composite auto-dedup, Bloom suspect pruning, soft-delete audit retention, 
         // 3. Transparent Merge-on-Read BEFORE running DEDUPLICATE TABLE:
         //    Live rows: (acme,1,300,150), (acme,2,100,20), (beta,1,100,30), (beta,2,100,40) -> COUNT=4, SUM=240, AVG=60.00!
         let q_live = db.exec("SELECT COUNT(*), SUM(amt), AVG(amt) FROM orders", 1000)?
-        assert q_live is .Rows { rows, .. } && rows[0].values == ["4", "240", "60.00"]
+        assert q_live is .Rows { rows, .. } && rows[0].values == ["4", "240", "60"]
         let q_sel = db.exec("SELECT id, ts, amt FROM orders WHERE tenant = 'acme' ORDER BY id ASC", 1000)?
         assert q_sel is .Rows { rows, .. } && rows.len() == 2
             && rows[0].values == ["1", "300", "150"]
@@ -712,7 +712,7 @@ test "Composite auto-dedup, Bloom suspect pruning, soft-delete audit retention, 
         //    COUNT(*), SUM(amt), AVG(amt) must answer with ZERO ObjectStore Range GETs!
         let rg_before = ObjectStore.stats().range_get_count
         let q_zm = db.exec("SELECT COUNT(*), SUM(amt), AVG(amt) FROM orders", 1000)?
-        assert q_zm is .Rows { rows, .. } && rows[0].values == ["4", "240", "60.00"]
+        assert q_zm is .Rows { rows, .. } && rows[0].values == ["4", "240", "60"]
         assert ObjectStore.stats().range_get_count == rg_before
 
         // 7. COMPACT TABLE MUST NEVER purge soft-deleted rows when dedup_retention = 'soft'!

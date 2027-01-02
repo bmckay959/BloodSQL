@@ -54,6 +54,7 @@ pub enum DbError {
     Dialect(dialect.Error),
     Expr(expr.Error),
     Codec(codec.Error),
+    Agg(agg.Error),
 }
 
 /// Typed-value failures print their client message. The other variants keep the derived layout
@@ -83,6 +84,7 @@ impl std.Show for DbError {
             .Dialect(d) => s.push(d.message()),
             .Expr(x) => s.push(x.message()),
             .Codec(c) => s.push("$c"),
+            .Agg(a) => s.push("$a"),
         }
     }
 }

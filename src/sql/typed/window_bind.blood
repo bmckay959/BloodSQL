@@ -1,0 +1,224 @@
+namespace bloodsql
+
+// Binds parsed window calls. Operands that vary per row are bound by the caller, so the same
+// code serves windows over table rows and over grouped rows.
+
+priv const MAX_WINDOW_ROWS: u64 = 2_000_000
+
+/// Windows evaluated together over one set of rows.
+priv struct WindowStage {
+    /// The rows' own columns followed by one per computed operand.
+    cols: Vec<value.Column> = [],
+    extra: Vec<expr.Expr> = [],
+    windows: Vec<agg.Window> = [],
+    names: Vec<str> = [],
+}
+
+priv fn window_error(move message: str) -> DbError { .Agg(.InvalidWindow { message }) }
+
+priv fn window_arity(call: expr.WindowCall, lo: u64, hi: u64) fails { DbError } {
+    let n = call.args.len()
+    if call.star || n < lo || n > hi { fail .Expr(.WrongArity { name: call.name.clone(), got: n }) }
+}
+
+/// Validates the shape of `call` and lists its per-row operands: partition keys, ordering keys,
+/// the argument, and the fallback of `LAG` or `LEAD`.
+priv fn window_operands(call: expr.WindowCall) -> Vec<str> fails { DbError } {
+    let out = call.partition_by.clone()
+    for t in call.order_by { out.push(t.expr.clone()) }
+    match call.name {
+        "row_number" | "rank" | "dense_rank" => window_arity(call, 0, 0)?,
+        "ntile" => window_arity(call, 1, 1)?,
+        "lag" | "lead" => {
+            window_arity(call, 1, 3)?
+            out.push(call.args[0].clone())
+            if call.args.len() == 3 { out.push(call.args[2].clone()) }
+        },
+        "first_value" | "last_value" => {
+            window_arity(call, 1, 1)?
+            out.push(call.args[0].clone())
+        },
+        _ if is_agg_name(call.name) => {
+            if call.star {
+                if call.name != "count" { fail .Expr(.WrongArity { name: call.name.clone(), got: 0 }) }
+            } else {
+                window_arity(call, 1, 1)?
+                out.push(call.args[0].clone())
+            }
+        },
+        _ => fail .Expr(.UnknownFunction { name: call.name.clone() }),
+    }
+    if call.distinct && !is_agg_name(call.name) {
+        fail window_error("DISTINCT is not allowed in window function ${call.name}")
+    }
+    out
+}
+
+/// How to bind operand `i`, given the operands bound before it.
+priv fn window_operand_target(call: expr.WindowCall, operands: [str], bound: [expr.Expr]) -> expr.Target {
+    let i = bound.len()
+    let first = call.partition_by.len() + call.order_by.len()
+    if i == first { return expr.aggregate_arg_target(call.name, operands[i]) }
+    if i == first + 1 && expr.is_untyped_literal(operands[i]) { return .Assign(bound[first].result_type()) }
+    .Any
+}
+
+priv fn window_const(text: str, what: str, target: expr.Target = .Any) -> value.Value fails { DbError } {
+    let e = match try bind_sql(text, [], target) {
+        .Ok(e) => e,
+        .Err(.Expr(.UnknownColumn { .. })) => fail window_error("$what must be a constant"),
+        .Err(err) => fail err,
+    }
+    eval_bound(e, [])?
+}
+
+priv fn window_int(text: str, what: str) -> i64 fails { DbError } {
+    match window_const(text, what, .Assign(value.SqlType.INT64))? {
+        .Int(n) => n,
+        _ => fail window_error("$what must not be null"),
+    }
+}
+
+priv fn row_offset(text: str) -> u64 fails { DbError } {
+    let direct: Option<u64> = try std.num.parse_u64(text)
+    if direct is .Some(n) { return n }
+    let n = window_int(text, "frame offset")?
+    if n < 0 { fail window_error("invalid preceding or following size in window function") }
+    n.to_u64()
+}
+
+priv fn row_bound(edge: expr.FrameEdge) -> agg.RowBound fails { DbError } {
+    match edge {
+        .UnboundedPreceding => .UnboundedPreceding,
+        .Preceding(t) => .Preceding(row_offset(t)?),
+        .CurrentRow => .CurrentRow,
+        .Following(t) => .Following(row_offset(t)?),
+        .UnboundedFollowing => .UnboundedFollowing,
+    }
+}
+
+priv fn range_offset(text: str, ty: value.SqlType) -> value.Value fails { DbError } {
+    if !expr.is_untyped_literal(text) { return window_const(text, "frame offset")? }
+    let target: expr.Target = if ty.is_numeric() { .Assign(ty) } else if ty is .Date { .Assign(value.SqlType.INT64) } else { .Any }
+    window_const(text, "frame offset", target)?
+}
+
+priv fn range_bound(edge: expr.FrameEdge, ty: value.SqlType) -> agg.RangeBound fails { DbError } {
+    match edge {
+        .UnboundedPreceding => .UnboundedPreceding,
+        .Preceding(t) => .Preceding(range_offset(t, ty)?),
+        .CurrentRow => .CurrentRow,
+        .Following(t) => .Following(range_offset(t, ty)?),
+        .UnboundedFollowing => .UnboundedFollowing,
+    }
+}
+
+priv fn window_input(mut st: WindowStage, e: expr.Expr) -> u64 {
+    if e.column_index() is .Some(i) { return i }
+    st.cols.push(value.Column { name: "", ty: e.result_type() })
+    st.extra.push(e.clone())
+    st.cols.len() - 1
+}
+
+priv fn window_fallback(mut st: WindowStage, input: value.SqlType, e: expr.Expr) -> agg.Fallback fails { DbError } {
+    if !e.referenced_columns().is_empty() { return .Column(window_input(mut st, e)) }
+    let v = eval_bound(e, [])?
+    if v.is_null() { return .Null }
+    let other = e.result_type()
+    // A wider numeric default widens the result, as in `LAG(int_col, 1, 0.5)`.
+    if other.kind() != input.kind() && other.is_numeric() && input.is_numeric() {
+        return .Column(window_input(mut st, e))
+    }
+    .Constant(v)
+}
+
+priv fn window_func(mut st: WindowStage, call: expr.WindowCall, bound: [expr.Expr], at: u64) -> agg.WindowFunc fails { DbError } {
+    match call.name {
+        "row_number" => .RowNumber,
+        "rank" => .Rank,
+        "dense_rank" => .DenseRank,
+        "ntile" => {
+            let n = window_int(call.args[0], "argument of ntile")?
+            if n <= 0 { fail window_error("argument of ntile must be greater than zero") }
+            .Ntile(n.to_u64())
+        },
+        "lag" | "lead" => {
+            let input = window_input(mut st, bound[at])
+            let offset = if call.args.len() > 1 { window_int(call.args[1], "offset of ${call.name}")? } else { 1 }
+            let fallback: agg.Fallback = if call.args.len() > 2 {
+                window_fallback(mut st, bound[at].result_type(), bound[at + 1])?
+            } else { .Null }
+            if call.name == "lag" { .Lag { input, offset, fallback } } else { .Lead { input, offset, fallback } }
+        },
+        "first_value" => .FirstValue(window_input(mut st, bound[at])),
+        "last_value" => .LastValue(window_input(mut st, bound[at])),
+        _ => {
+            if call.star { return .Aggregate(agg.Call { func: .CountAll }) }
+            let func = agg_func(call.name, false, call.distinct, bound[at].result_type())?
+            .Aggregate(agg.Call { func, input: window_input(mut st, bound[at]) })
+        },
+    }
+}
+
+/// Adds `call`, whose result is read as column `name`.
+priv fn add_window(mut st: WindowStage, call: expr.WindowCall, bound: [expr.Expr], name: str) fails { DbError } {
+    let w = agg.Window { func: .RowNumber }
+    let at: u64 = 0
+    for _p in call.partition_by {
+        w.partition_by.push(window_input(mut st, bound[at]))
+        at += 1
+    }
+    for t in call.order_by {
+        w.order_by.push(agg.OrderKey { column: window_input(mut st, bound[at]), order: t.order })
+        at += 1
+    }
+    w.func = window_func(mut st, call, bound, at)?
+    if call.frame is .Some(f) {
+        if f.range {
+            let ty = if w.order_by.is_empty() { value.SqlType.INT64 } else { st.cols[w.order_by[0].column].ty }
+            w.frame = .Some(.Range { start: range_bound(f.start, ty)?, end: range_bound(f.end, ty)? })
+        } else {
+            w.frame = .Some(.Rows { start: row_bound(f.start)?, end: row_bound(f.end)? })
+        }
+    }
+    let _ = lift_agg(try w.result_type(st.cols))?
+    st.windows.push(w)
+    st.names.push(own_text(name))
+}
+
+/// The columns of the rows `run_windows` produces.
+priv fn window_scope(st: WindowStage) -> Vec<value.Column> fails { DbError } {
+    let out = st.cols.clone()
+    for i in 0..st.windows.len() {
+        out.push(value.Column { name: st.names[i].clone(), ty: lift_agg(try st.windows[i].result_type(st.cols))? })
+    }
+    out
+}
+
+priv fn run_windows(st: WindowStage, mut rows: Vec<value.Row>) fails { DbError } {
+    if st.windows.is_empty() { return }
+    let n = rows.len()
+    if n > MAX_WINDOW_ROWS {
+        fail .MalformedSql { msg: "window function input ($n rows) exceeds 2,000,000-row safety limit; filter with WHERE or pre-aggregate in a CTE" }
+    }
+    if !st.extra.is_empty() { lift_expr(try expr.extend_rows(mut rows, st.extra, []))? }
+    let cols = st.cols.clone()
+    lift_agg(try agg.append_windows(st.windows, st.names, mut rows, mut cols, sql_semantics()))?
+}
+
+priv const WINDOW_PREFIX: str = "__window "
+
+priv fn window_name(i: u64) -> str { "$WINDOW_PREFIX$i" }
+
+/// Splits the alias off a select item that holds window calls.
+priv fn split_window_item(raw: str, first: u64) -> (expr.Item, expr.WindowSplit) fails { DbError } {
+    let split = lift_expr(try expr.split_windows(raw, WINDOW_PREFIX, first))?
+    let item = lift_expr(try expr.parse_item(split.text))?
+    (item, split)
+}
+
+/// The text of `item`'s expression as written in `raw`.
+priv fn written_expr(raw: str, item: expr.Item, split: expr.WindowSplit) -> str {
+    let tail = split.text.len() - item.expr.len()
+    own_text(raw.trim()[..raw.trim().len() - tail]).trim().clone()
+}

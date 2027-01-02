@@ -118,6 +118,7 @@ priv fn bind_node(mut b: Binder, ast: Ast) -> Operand fails { Error } {
         },
         .Bool(x) => const_node(.Bool, .Bool(x)),
         .Num(digits) => number_node(digits)?,
+        .Slot(i) => column_node(b, i),
         .Col(parts) => column_node(b, resolve_column(b.columns, parts, b.opts.table)?),
         .Neg(inner) => bind_sign(mut b, inner, true)?,
         .Plus(inner) => bind_sign(mut b, inner, false)?,
