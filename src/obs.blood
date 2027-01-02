@@ -490,7 +490,8 @@ pub fn config_status_rows(
     filter_table: Option<str>,
     obj_configured: bool,
     sys_node_cfg: ColumnarConfig,
-    sys_table_cfg: ColumnarConfig
+    sys_table_cfg: ColumnarConfig,
+    sys_query_cfg: ColumnarConfig
 ) -> Vec<SqlRow> {
     let want_opt: Option<str> = match filter_table {
         .Some(t) => .Some(std.text.ascii_lower_str(t.trim()))
@@ -528,6 +529,10 @@ pub fn config_status_rows(
         } else if w == "sys_table_metrics" {
             let sc = builtin_sys_table_metrics_schema()
             sc.col_config = sys_table_cfg.clone()
+            all_schemas.push(sc)
+        } else if w == "sys_query_metrics" {
+            let sc = builtin_sys_query_metrics_schema()
+            sc.col_config = sys_query_cfg.clone()
             all_schemas.push(sc)
         }
     }

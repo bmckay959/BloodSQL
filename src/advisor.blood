@@ -1,0 +1,832 @@
+namespace bloodsql
+
+// Engine-native Tuning Advisor (`SHOW ADVISOR [FOR <table>]`):
+//   - Correlates live columnar table stats (`SHOW TABLES`), table configs (`ColumnarConfig`),
+//     recent cluster CPU/disk (`sys_node_metrics`), and query pruning telemetry (`sys_query_metrics`).
+//   - Produces ranked, actionable findings (`CRITICAL` / `WARN` / `INFO`) with per-table health scores
+//     and exact copy-paste / 1-click SQL fixes.
+//   - Pure core (`evaluate_advisor`) is 100% unit-testable and directly reusable by CLI, Admin UI, and MCP!
+
+pub struct AdvisorQuerySummary {
+    pub query_count: u64,
+    pub filtered_queries: u64,
+    pub avg_rows_scanned: u64,
+    pub avg_rows_returned: u64,
+    pub total_remote_gets: u64,
+    pub top_filter_col: str,
+    pub top_filter_count: u64,
+    pub top_filter_parts_total: u64,
+    pub top_filter_prune_pct: u64,
+}
+
+pub fn AdvisorQuerySummary.empty() -> AdvisorQuerySummary {
+    AdvisorQuerySummary {
+        query_count: 0,
+        filtered_queries: 0,
+        avg_rows_scanned: 0,
+        avg_rows_returned: 0,
+        total_remote_gets: 0,
+        top_filter_col: "",
+        top_filter_count: 0,
+        top_filter_parts_total: 0,
+        top_filter_prune_pct: 100,
+    }
+}
+
+pub struct AdvisorTableInput {
+    pub schema: TableSchema,
+    pub live_rows: u64,
+    pub dead_rows: u64,
+    pub segments: u64,
+    pub overlapping_parts: u64,
+    pub dirty_dedup_parts: u64,
+    pub optimizing_parts: u64,
+    pub local_parts: u64,
+    pub remote_parts: u64,
+    pub raw_bytes: u64,
+    pub disk_bytes: u64,
+    pub backpressure: bool,
+    pub qsum: AdvisorQuerySummary,
+}
+
+pub struct AdvisorClusterInput {
+    pub bg_max_cpus: u64,
+    pub bg_cpu_idle_max_pct: u64,
+    pub max_local_disk_pct: u64,
+    pub avg_cpu_pct: u64,
+    pub max_disk_pct: u64,
+    pub total_auto_unpinned: u64,
+    pub tables: Vec<AdvisorTableInput>,
+}
+
+priv struct AdvisorFinding {
+    severity_rank: u64, // 0 = CRITICAL, 1 = WARN, 2 = INFO, 3 = HEALTHY
+    severity: str,
+    target: str,
+    category: str,
+    health_score: u64,
+    finding: str,
+    recommendation: str,
+    action_sql: str,
+}
+
+priv fn find_time_like_col(schema: TableSchema) -> Option<str> {
+    for i in 0..schema.columns.len() {
+        if !(schema.col_types[i] is .Int64) { continue }
+        let low = std.text.ascii_lower_str(schema.columns[i].trim())
+        if low == "ts" || low == "timestamp" || low == "created_at" || low == "event_ts" || low == "time" || low.ends_with("_ts") {
+            return .Some(schema.columns[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn leading_sort_col(sort_by: str) -> str {
+    let trimmed = sort_by.trim()
+    if trimmed.is_empty() { return "" }
+    let parts = trimmed.split(",")
+    std.text.ascii_lower_str(parts[0].trim())
+}
+
+/// Pure deterministic advisor evaluator: inspects table health, query pruning, segment sizing,
+/// background CPU budget, compaction/dedup bloat, tiering, and TTL retention.
+pub fn evaluate_advisor(inp: AdvisorClusterInput, filter_table: Option<str>) -> Vec<SqlRow> {
+    let want_opt: Option<str> = match filter_table {
+        .Some(t) => .Some(std.text.ascii_lower_str(t.trim()))
+        .None => .None
+    }
+    let findings: Vec<AdvisorFinding> = []
+    let tot_ov: u64 = 0
+    let any_bp = false
+    let any_opt = false
+    let any_dead_hi = false
+
+    for ti in 0..inp.tables.len() {
+        let tb = inp.tables[ti]
+        let sc = tb.schema
+        if !(sc.engine is .Columnar) { continue }
+        tot_ov += tb.overlapping_parts
+        if tb.backpressure { any_bp = true }
+        if tb.optimizing_parts > 0 { any_opt = true }
+        let tot_rows = tb.live_rows + tb.dead_rows
+        let dead_pct: u64 = if tot_rows > 0 { (tb.dead_rows * 100) / tot_rows } else { 0 }
+        if dead_pct >= 15 && tb.dead_rows >= 100 { any_dead_hi = true }
+
+        if want_opt is .Some(w) && std.text.ascii_lower_str(sc.name) != w {
+            continue
+        }
+
+        let cfg = sc.col_config
+        let tname = sc.name.clone()
+        let tbl_findings: Vec<AdvisorFinding> = []
+        let penalty: u64 = 0
+
+        // 1. Clustering & Overlapping Segments
+        if tb.segments >= 4 && tb.overlapping_parts > 0 {
+            let ov_pct = (tb.overlapping_parts * 100) / tb.segments
+            if tb.backpressure {
+                penalty += 25
+                tbl_findings.push(AdvisorFinding {
+                    severity_rank: 0,
+                    severity: "CRITICAL",
+                    target: tname.clone(),
+                    category: "CLUSTERING",
+                    health_score: 0,
+                    finding: "Pipe backpressure active: ${tb.overlapping_parts}/${tb.segments} segments (${ov_pct}%) overlap (limit ${cfg.max_unoptimized_segments})",
+                    recommendation: "Run OPTIMIZE TABLE FAST to clear overlapping segments and resume full Pipe ingest speed",
+                    action_sql: "OPTIMIZE TABLE $tname FAST",
+                })
+            } else if ov_pct >= 40 || tb.overlapping_parts >= 8 {
+                penalty += 15
+                tbl_findings.push(AdvisorFinding {
+                    severity_rank: 1,
+                    severity: "WARN",
+                    target: tname.clone(),
+                    category: "CLUSTERING",
+                    health_score: 0,
+                    finding: "${tb.overlapping_parts}/${tb.segments} segments (${ov_pct}%) have overlapping sort-key Zone Maps",
+                    recommendation: "Re-cluster segments into disjoint sort-key ranges so WHERE and GROUP BY queries prune far more parts",
+                    action_sql: "OPTIMIZE TABLE $tname FAST",
+                })
+            } else if !cfg.auto_optimize {
+                penalty += 10
+                tbl_findings.push(AdvisorFinding {
+                    severity_rank: 1,
+                    severity: "WARN",
+                    target: tname.clone(),
+                    category: "CLUSTERING",
+                    health_score: 0,
+                    finding: "auto_optimize is OFF while ${tb.overlapping_parts} segments overlap",
+                    recommendation: "Enable background auto_optimize so idle CPUs automatically maintain tight Zone Maps",
+                    action_sql: "ALTER TABLE $tname SET (auto_optimize = true)",
+                })
+            }
+        }
+
+        // 2. Segment Size Tuning (too small / fragmented vs too large / coarse pruning)
+        if tb.segments > 0 {
+            let avg_rows = tot_rows / tb.segments
+            let avg_kb = tb.disk_bytes / (tb.segments * 1024)
+            let too_small = tb.segments >= 8
+                && ((cfg.part_rows >= 4 && avg_rows < cfg.part_rows / 4)
+                    || (avg_rows < 50000 && avg_kb < 512 && tb.live_rows >= 10000))
+            if too_small {
+                penalty += 12
+                if cfg.part_rows < 65536 {
+                    tbl_findings.push(AdvisorFinding {
+                        severity_rank: 1,
+                        severity: "WARN",
+                        target: tname.clone(),
+                        category: "SEGMENT_SIZE",
+                        health_score: 0,
+                        finding: "Segments are too small: ${tb.segments} parts averaging $avg_rows rows ($avg_kb KB) with part_rows=${cfg.part_rows}",
+                        recommendation: "Raise part_rows to 250000 (then OPTIMIZE) to cut segment count, improve Zstd compression, and reduce object-store GET overhead",
+                        action_sql: "ALTER TABLE $tname SET (part_rows = 250000)",
+                    })
+                } else {
+                    let fill_pct = (avg_rows * 100) / cfg.part_rows
+                    tbl_findings.push(AdvisorFinding {
+                        severity_rank: 1,
+                        severity: "WARN",
+                        target: tname.clone(),
+                        category: "SEGMENT_SIZE",
+                        health_score: 0,
+                        finding: "Small-segment fragmentation: avg $avg_rows rows/seg (${fill_pct}% of part_rows=${cfg.part_rows}) across ${tb.segments} parts",
+                        recommendation: "Pack under-filled segments with OPTIMIZE TABLE FAST to reduce metadata and per-part scan overhead",
+                        action_sql: "OPTIMIZE TABLE $tname FAST",
+                    })
+                }
+            } else if tb.qsum.filtered_queries >= 2
+                && avg_rows > 100000
+                && cfg.part_rows > 100000
+                && tb.qsum.avg_rows_scanned > 50 * (if tb.qsum.avg_rows_returned > 0 { tb.qsum.avg_rows_returned } else { 1 })
+            {
+                let denom = if tb.qsum.avg_rows_returned > 0 { tb.qsum.avg_rows_returned } else { 1 }
+                let ratio = tb.qsum.avg_rows_scanned / denom
+                let target_pr = if cfg.part_rows >= 500000 { cfg.part_rows / 2 } else { 100000 }
+                penalty += 12
+                tbl_findings.push(AdvisorFinding {
+                    severity_rank: 1,
+                    severity: "WARN",
+                    target: tname.clone(),
+                    category: "SEGMENT_SIZE",
+                    health_score: 0,
+                    finding: "Segments are coarse for selective filters: queries scan ~${ratio}x more rows than returned (avg $avg_rows rows/seg, part_rows=${cfg.part_rows})",
+                    recommendation: "Lower part_rows to $target_pr for finer Zone Map bounds on narrow WHERE filters",
+                    action_sql: "ALTER TABLE $tname SET (part_rows = $target_pr)",
+                })
+            }
+        }
+
+        // 3. Sort Key vs Observed Query Filters (`sys_query_metrics`)
+        let lead_sort = leading_sort_col(cfg.sort_by)
+        if cfg.sort_by.trim().is_empty() && tb.segments >= 4 {
+            let base_col = if !tb.qsum.top_filter_col.is_empty() {
+                tb.qsum.top_filter_col.clone()
+            } else if sc.shard_idx < sc.columns.len() {
+                sc.columns[sc.shard_idx].clone()
+            } else {
+                sc.columns[0].clone()
+            }
+            let sug_sort = match find_time_like_col(sc) {
+                .Some(tc) => if std.text.ascii_lower_str(tc) != std.text.ascii_lower_str(base_col) { "$base_col, $tc" } else { base_col }
+                .None => base_col
+            }
+            penalty += 12
+            tbl_findings.push(AdvisorFinding {
+                severity_rank: 1,
+                severity: "WARN",
+                target: tname.clone(),
+                category: "SORT_KEY",
+                health_score: 0,
+                finding: "No sort_by key configured across ${tb.segments} columnar segments",
+                recommendation: "Set sort_by = '$sug_sort' so Zone Maps can skip non-matching segments in O(1)",
+                action_sql: "ALTER TABLE $tname SET (sort_by = '$sug_sort')",
+            })
+        } else if tb.qsum.filtered_queries >= 2
+            && !tb.qsum.top_filter_col.is_empty()
+            && tb.qsum.top_filter_parts_total >= 4
+            && tb.qsum.top_filter_prune_pct < 25
+            && tb.qsum.top_filter_col != lead_sort
+        {
+            let sug_sort = if lead_sort.is_empty() {
+                tb.qsum.top_filter_col.clone()
+            } else {
+                "${tb.qsum.top_filter_col}, $lead_sort"
+            }
+            penalty += 14
+            tbl_findings.push(AdvisorFinding {
+                severity_rank: 1,
+                severity: "WARN",
+                target: tname.clone(),
+                category: "SORT_KEY",
+                health_score: 0,
+                finding: "Queries frequently filter by '${tb.qsum.top_filter_col}' (${tb.qsum.top_filter_count}x) but only ${tb.qsum.top_filter_prune_pct}% of segments were pruned (sort_by='${cfg.sort_by}')",
+                recommendation: "Put '${tb.qsum.top_filter_col}' first in sort_by and run OPTIMIZE TABLE FAST to unlock Zone Map pruning",
+                action_sql: "ALTER TABLE $tname SET (sort_by = '$sug_sort')",
+            })
+        }
+
+        // 4. Dead-Row Bloat & Dirty Dedup
+        if dead_pct >= 20 && tb.dead_rows >= 100 {
+            if cfg.dedup_retention is .Soft {
+                penalty += 5
+                tbl_findings.push(AdvisorFinding {
+                    severity_rank: 2,
+                    severity: "INFO",
+                    target: tname.clone(),
+                    category: "BLOAT",
+                    health_score: 0,
+                    finding: "${tb.dead_rows} soft-deleted audit rows (${dead_pct}% of table)",
+                    recommendation: "Purge aged soft-deleted history when audit retention is no longer required",
+                    action_sql: "PURGE SOFT DELETES FROM $tname",
+                })
+            } else {
+                penalty += 15
+                tbl_findings.push(AdvisorFinding {
+                    severity_rank: 1,
+                    severity: "WARN",
+                    target: tname.clone(),
+                    category: "BLOAT",
+                    health_score: 0,
+                    finding: "${tb.dead_rows} dead rows (${dead_pct}% bloat; auto_compact @ ${cfg.auto_compact_dead_pct}%)",
+                    recommendation: "Compact table to rewrite delete tombstones, reclaim disk space, and speed up scans",
+                    action_sql: "COMPACT TABLE $tname",
+                })
+            }
+        }
+        if tb.dirty_dedup_parts >= 2 {
+            penalty += 12
+            tbl_findings.push(AdvisorFinding {
+                severity_rank: 1,
+                severity: "WARN",
+                target: tname.clone(),
+                category: "BLOAT",
+                health_score: 0,
+                finding: "${tb.dirty_dedup_parts} dirty dedup segments forcing read-time Merge-on-Read",
+                recommendation: "Run DEDUPLICATE TABLE to materialize tombstones and restore full vectorized SELECT speed",
+                action_sql: "DEDUPLICATE TABLE $tname",
+            })
+        }
+
+        // 5. Storage Tiering, Compression & Hot Cache
+        if (cfg.compression is .None) && tb.raw_bytes >= 1048576 {
+            let raw_mb = tb.raw_bytes / 1048576
+            penalty += 12
+            tbl_findings.push(AdvisorFinding {
+                severity_rank: 1,
+                severity: "WARN",
+                target: tname.clone(),
+                category: "TIERING",
+                health_score: 0,
+                finding: "Compression is disabled (${raw_mb} MB uncompressed)",
+                recommendation: "Enable Zstd compression (typically 4x–10x smaller footprint and faster cold-tier I/O)",
+                action_sql: "ALTER TABLE $tname SET (compression = 'zstd')",
+            })
+        }
+        if !(cfg.cold_tier is .None) && (cfg.tier_eviction is .Fifo) && tb.remote_parts > 0 {
+            penalty += 4
+            tbl_findings.push(AdvisorFinding {
+                severity_rank: 2,
+                severity: "INFO",
+                target: tname.clone(),
+                category: "TIERING",
+                health_score: 0,
+                finding: "Hybrid table uses FIFO eviction while ${tb.remote_parts} segments reside in remote storage",
+                recommendation: "Switch to LRU eviction with promote_on_read so hot queried segments stay cached locally",
+                action_sql: "ALTER TABLE $tname SET (tier_eviction = 'lru', promote_on_read = true)",
+            })
+        } else if !(cfg.cold_tier is .None) && !cfg.promote_on_read && tb.qsum.total_remote_gets >= 10 {
+            penalty += 10
+            tbl_findings.push(AdvisorFinding {
+                severity_rank: 1,
+                severity: "WARN",
+                target: tname.clone(),
+                category: "TIERING",
+                health_score: 0,
+                finding: "Queries issued ${tb.qsum.total_remote_gets} remote Range GETs while promote_on_read is OFF",
+                recommendation: "Enable promote_on_read with LRU eviction to automatically warm hot segments to local disk",
+                action_sql: "ALTER TABLE $tname SET (tier_eviction = 'lru', promote_on_read = true)",
+            })
+        }
+
+        // 6. Unbounded Time-Series Retention (O(1) TTL)
+        if cfg.ttl_seconds == 0 && tb.live_rows >= 10000 {
+            if find_time_like_col(sc) is .Some(tcol) {
+                penalty += 4
+                tbl_findings.push(AdvisorFinding {
+                    severity_rank: 2,
+                    severity: "INFO",
+                    target: tname.clone(),
+                    category: "RETENTION",
+                    health_score: 0,
+                    finding: "Timestamp column '$tcol' detected with infinite retention (no O(1) TTL policy)",
+                    recommendation: "Set ttl_col + ttl_days so expired .bcol segments drop in O(1) without rewriting",
+                    action_sql: "ALTER TABLE $tname SET (ttl_col = '$tcol', ttl_days = 30)",
+                })
+            }
+        }
+
+        let score: u64 = if penalty >= 100 { 0 } else { 100 - penalty }
+        if tbl_findings.len() == 0 {
+            findings.push(AdvisorFinding {
+                severity_rank: 3,
+                severity: "INFO",
+                target: tname,
+                category: "HEALTHY",
+                health_score: 100,
+                finding: "No tuning issues detected — clustering, segment sizing, and retention look healthy",
+                recommendation: "Continue monitoring via sys_table_metrics and sys_query_metrics",
+                action_sql: "",
+            })
+        } else {
+            for fi in 0..tbl_findings.len() {
+                let f = tbl_findings[fi]
+                findings.push(AdvisorFinding {
+                    severity_rank: f.severity_rank,
+                    severity: f.severity.clone(),
+                    target: f.target.clone(),
+                    category: f.category.clone(),
+                    health_score: score,
+                    finding: f.finding.clone(),
+                    recommendation: f.recommendation.clone(),
+                    action_sql: f.action_sql.clone(),
+                })
+            }
+        }
+    }
+
+    // 7. Cluster-wide Background CPU Budget & Local Disk Pressure (only when unfiltered)
+    if want_opt.is_none() {
+        let cluster_penalty: u64 = 0
+        let cl_findings: Vec<AdvisorFinding> = []
+        if inp.bg_max_cpus == 0 && (tot_ov >= 4 || any_dead_hi) {
+            cluster_penalty += 25
+            cl_findings.push(AdvisorFinding {
+                severity_rank: 0,
+                severity: "CRITICAL",
+                target: "cluster",
+                category: "BG_BUDGET",
+                health_score: 0,
+                finding: "Background maintenance is disabled (bg_max_cpus = 0) while $tot_ov overlapping segments need optimization",
+                recommendation: "Allocate 2 background CPUs (automatically yields whenever user query CPU spikes)",
+                action_sql: "SET bg_max_cpus = 2",
+            })
+        } else if (any_bp || tot_ov >= 16) && inp.avg_cpu_pct < 45 && inp.bg_max_cpus < 4 {
+            let next_c = inp.bg_max_cpus + 1
+            cluster_penalty += 12
+            cl_findings.push(AdvisorFinding {
+                severity_rank: 1,
+                severity: "WARN",
+                target: "cluster",
+                category: "BG_BUDGET",
+                health_score: 0,
+                finding: "Optimize backlog ($tot_ov overlapping segs) while cluster CPU averages ${inp.avg_cpu_pct}% (bg_max_cpus=${inp.bg_max_cpus})",
+                recommendation: "Increase bg_max_cpus to $next_c so background OPTIMIZE drains overlapping segments faster",
+                action_sql: "SET bg_max_cpus = $next_c",
+            })
+        } else if any_opt && inp.avg_cpu_pct >= 80 && inp.bg_cpu_idle_max_pct > 45 {
+            cluster_penalty += 10
+            cl_findings.push(AdvisorFinding {
+                severity_rank: 1,
+                severity: "WARN",
+                target: "cluster",
+                category: "BG_BUDGET",
+                health_score: 0,
+                finding: "Cluster CPU is high (${inp.avg_cpu_pct}%) while background maintenance is running (idle cap ${inp.bg_cpu_idle_max_pct}%)",
+                recommendation: "Lower bg_cpu_idle_max_pct to 45% so background work yields sooner to foreground user queries",
+                action_sql: "SET bg_cpu_idle_max_pct = 45",
+            })
+        }
+        if inp.max_local_disk_pct > 0 && (inp.max_disk_pct >= inp.max_local_disk_pct || inp.total_auto_unpinned > 0) {
+            let sug_pct = if inp.max_disk_pct + 5 <= 90 { inp.max_disk_pct + 5 } else { 85 }
+            cluster_penalty += 12
+            cl_findings.push(AdvisorFinding {
+                severity_rank: 1,
+                severity: "WARN",
+                target: "cluster",
+                category: "TIERING",
+                health_score: 0,
+                finding: "Local disk pressure: volume at ${inp.max_disk_pct}% (limit ${inp.max_local_disk_pct}%, ${inp.total_auto_unpinned} parts auto-unpinned)",
+                recommendation: "Free local disk space, lower table hot_local_bytes, or raise max_local_disk_pct if volume headroom allows",
+                action_sql: "SET max_local_disk_pct = $sug_pct",
+            })
+        }
+        let cl_score: u64 = if cluster_penalty >= 100 { 0 } else { 100 - cluster_penalty }
+        for ci in 0..cl_findings.len() {
+            let f = cl_findings[ci]
+            findings.push(AdvisorFinding {
+                severity_rank: f.severity_rank,
+                severity: f.severity.clone(),
+                target: f.target.clone(),
+                category: f.category.clone(),
+                health_score: cl_score,
+                finding: f.finding.clone(),
+                recommendation: f.recommendation.clone(),
+                action_sql: f.action_sql.clone(),
+            })
+        }
+    }
+
+    // Sort findings by severity_rank ascending (CRITICAL -> WARN -> INFO -> HEALTHY)
+    for i in 1..findings.len() {
+        let j = i
+        while j > 0 && findings[j].severity_rank < findings[j - 1].severity_rank {
+            let tmp = findings[j - 1].clone()
+            findings[j - 1] = findings[j].clone()
+            findings[j] = tmp
+            j -= 1
+        }
+    }
+
+    let out: Vec<SqlRow> = []
+    for i in 0..findings.len() {
+        let f = findings[i]
+        out.push(SqlRow {
+            values: [
+                f.severity.clone(),
+                f.target.clone(),
+                f.category.clone(),
+                "${f.health_score}",
+                f.finding.clone(),
+                f.recommendation.clone(),
+                f.action_sql.clone(),
+            ],
+        })
+    }
+    out
+}
+
+priv fn adv_parse_u64(s: str) -> u64 {
+    let p: Option<u64> = try std.num.parse_u64(s.trim())
+    p ?? 0
+}
+
+priv fn adv_parse_pct_u64(s: str) -> u64 {
+    let cleaned = s.trim().replace("%", "")
+    let whole = match try cleaned.find(".") {
+        .Ok(dot) => cleaned[0..dot].trim()
+        .Err(_) => cleaned
+    }
+    adv_parse_u64(whole)
+}
+
+priv struct FilterColAgg {
+    col: str,
+    count: u64,
+    parts_total: u64,
+    parts_pruned: u64,
+}
+
+/// Builds per-table query pruning & selectivity summaries from local `sys_query_metrics` (last 1h).
+priv fn summarize_local_query_metrics(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    now_s: i64
+) -> Map<str, AdvisorQuerySummary>
+    needs { std.sys.Fs, ObjectStore }
+{
+    let out: Map<str, AdvisorQuerySummary> = Map.new()
+    let cutoff = now_s - 3600
+    let rows_res = try col_stripes_select_rows_opts(
+        c0, c1, c2, c3,
+        "sys_query_metrics",
+        [PredFilter { col: "ts", op: CmpOp.Ge, val: "$cutoff" }],
+        .Some(2000),
+        false,
+    )
+    let .Ok(rows) = rows_res else { return out }
+    // Group rows by table_name
+    let tbl_names: Vec<str> = []
+    let tbl_rows: Vec<Vec<SqlRow>> = []
+    let idx_map: Map<str, u64> = Map.new()
+    for ri in 0..rows.len() {
+        let r = rows[ri]
+        if r.values.len() < 14 { continue }
+        let tk = std.text.ascii_lower_str(r.values[1].trim())
+        match idx_map.lookup(tk) {
+            .None => {
+                idx_map.insert(tk.clone(), tbl_names.len())
+                tbl_names.push(tk)
+                tbl_rows.push([r.clone()])
+            }
+            .Some(slot) => {
+                tbl_rows[slot].push(r.clone())
+            }
+        }
+    }
+    for ti in 0..tbl_names.len() {
+        let tr = tbl_rows[ti]
+        let q_cnt = tr.len()
+        let f_cnt: u64 = 0
+        let sum_rscan: u64 = 0
+        let sum_rret: u64 = 0
+        let tot_rg: u64 = 0
+        let col_aggs: Vec<FilterColAgg> = []
+        let cmap: Map<str, u64> = Map.new()
+        for ri in 0..q_cnt {
+            let v = tr[ri].values
+            let fcols = v[5].trim()
+            let ptot = adv_parse_u64(v[7])
+            let ppruned = adv_parse_u64(v[9])
+            let rscan = adv_parse_u64(v[10])
+            let rret = adv_parse_u64(v[11])
+            let rg = adv_parse_u64(v[12])
+            tot_rg += rg
+            if !fcols.is_empty() && fcols != "*" {
+                f_cnt += 1
+                sum_rscan += rscan
+                sum_rret += rret
+                let parts = fcols.split(",")
+                for pi in 0..parts.len() {
+                    let cn = std.text.ascii_lower_str(parts[pi].trim())
+                    if cn.is_empty() { continue }
+                    match cmap.lookup(cn) {
+                        .None => {
+                            cmap.insert(cn.clone(), col_aggs.len())
+                            col_aggs.push(FilterColAgg {
+                                col: cn,
+                                count: 1,
+                                parts_total: ptot,
+                                parts_pruned: ppruned,
+                            })
+                        }
+                        .Some(cs) => {
+                            col_aggs[cs].count += 1
+                            col_aggs[cs].parts_total += ptot
+                            col_aggs[cs].parts_pruned += ppruned
+                        }
+                    }
+                }
+            }
+        }
+        let best_col = ""
+        let best_cnt: u64 = 0
+        let best_ptot: u64 = 0
+        let best_prune_pct: u64 = 100
+        for ci in 0..col_aggs.len() {
+            let ca = col_aggs[ci]
+            if ca.count > best_cnt {
+                best_cnt = ca.count
+                best_col = ca.col.clone()
+                best_ptot = ca.parts_total
+                best_prune_pct = if ca.parts_total > 0 { (ca.parts_pruned * 100) / ca.parts_total } else { 100 }
+            }
+        }
+        let avg_rscan = if f_cnt > 0 { sum_rscan / f_cnt } else { 0 }
+        let avg_rret = if f_cnt > 0 { sum_rret / f_cnt } else { 0 }
+        out.insert(tbl_names[ti].clone(), AdvisorQuerySummary {
+            query_count: q_cnt,
+            filtered_queries: f_cnt,
+            avg_rows_scanned: avg_rscan,
+            avg_rows_returned: avg_rret,
+            total_remote_gets: tot_rg,
+            top_filter_col: best_col,
+            top_filter_count: best_cnt,
+            top_filter_parts_total: best_ptot,
+            top_filter_prune_pct: best_prune_pct,
+        })
+    }
+    out
+}
+
+/// Gathers cluster-wide inputs and executes `SHOW ADVISOR [FOR <table>]` live!
+pub fn gather_live_advisor_rows(
+    meta_lock: std.sync.Mutex<LiveMeta>,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    filter_table: Option<str>,
+    local_only: bool
+) -> Vec<SqlRow>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, ObjectStore, PeerAuth }
+{
+    let (schemas, bg_cpus, bg_idle, max_disk_lim) = meta_lock.with { m =>
+        (m.schemas.clone(), m.bg_max_cpus, m.bg_cpu_idle_max_pct, m.max_local_disk_pct)
+    }
+    let tbl_rows = gather_live_tables_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, local_only)
+    let node_rows = gather_live_nodes_rows(meta_lock, c0, c1, c2, c3, local_only)
+    let now_s = std.time.wall_ns() / 1000000000
+    let qmap = summarize_local_query_metrics(c0, c1, c2, c3, now_s)
+
+    let cpu_sum: u64 = 0
+    let max_dsk: u64 = 0
+    let tot_unp: u64 = 0
+    for ni in 0..node_rows.len() {
+        let nr = node_rows[ni].values
+        if nr.len() >= 22 {
+            cpu_sum += adv_parse_pct_u64(nr[5])
+            let dp = adv_parse_pct_u64(nr[8])
+            if dp > max_dsk { max_dsk = dp }
+            tot_unp += adv_parse_u64(nr[21])
+        }
+    }
+    let avg_cpu = if node_rows.len() > 0 { cpu_sum / node_rows.len() } else { 0 }
+
+    let stat_by_tbl: Map<str, SqlRow> = Map.new()
+    for ri in 0..tbl_rows.len() {
+        if tbl_rows[ri].values.len() >= 14 {
+            stat_by_tbl.insert(std.text.ascii_lower_str(tbl_rows[ri].values[0]), tbl_rows[ri].clone())
+        }
+    }
+
+    let tbl_inputs: Vec<AdvisorTableInput> = []
+    for si in 0..schemas.len() {
+        let sc = schemas[si]
+        if !(sc.engine is .Columnar) { continue }
+        let tk = std.text.ascii_lower_str(sc.name)
+        let qsum = qmap.lookup(tk) ?? AdvisorQuerySummary.empty()
+        match stat_by_tbl.lookup(tk) {
+            .Some(sr) => {
+                let v = sr.values
+                let has_ext = v.len() >= 22
+                tbl_inputs.push(AdvisorTableInput {
+                    schema: sc.clone(),
+                    live_rows: adv_parse_u64(v[4]),
+                    dead_rows: adv_parse_u64(v[5]),
+                    segments: adv_parse_u64(v[6]),
+                    overlapping_parts: if has_ext { adv_parse_u64(v[14]) } else { 0 },
+                    dirty_dedup_parts: if has_ext { adv_parse_u64(v[15]) } else { 0 },
+                    optimizing_parts: if has_ext { adv_parse_u64(v[16]) } else { 0 },
+                    local_parts: if has_ext { adv_parse_u64(v[20]) } else { adv_parse_u64(v[6]) },
+                    remote_parts: if has_ext { adv_parse_u64(v[21]) } else { 0 },
+                    raw_bytes: adv_parse_u64(v[10]),
+                    disk_bytes: adv_parse_u64(v[9]),
+                    backpressure: has_ext && v[19] == "true",
+                    qsum: qsum,
+                })
+            }
+            .None => {
+                tbl_inputs.push(AdvisorTableInput {
+                    schema: sc.clone(),
+                    live_rows: 0,
+                    dead_rows: 0,
+                    segments: 0,
+                    overlapping_parts: 0,
+                    dirty_dedup_parts: 0,
+                    optimizing_parts: 0,
+                    local_parts: 0,
+                    remote_parts: 0,
+                    raw_bytes: 0,
+                    disk_bytes: 0,
+                    backpressure: false,
+                    qsum: qsum,
+                })
+            }
+        }
+    }
+
+    evaluate_advisor(AdvisorClusterInput {
+        bg_max_cpus: bg_cpus,
+        bg_cpu_idle_max_pct: bg_idle,
+        max_local_disk_pct: max_disk_lim,
+        avg_cpu_pct: avg_cpu,
+        max_disk_pct: max_dsk,
+        total_auto_unpinned: tot_unp,
+        tables: tbl_inputs,
+    }, filter_table)
+}
+
+test "Tuning Advisor detects overlap, wrong sort_by, fragmentation, bloat, missing TTL, and healthy score" {
+    let sc_bad = TableSchema {
+        name: "events",
+        columns: ["id", "tenant", "ts", "amt"],
+        col_types: [ColType.Int64, ColType.Text, ColType.Int64, ColType.Int64],
+        pk_idx: 0,
+        shard_idx: 1,
+        shard_hashed: true,
+        engine: TableEngine.Columnar,
+        col_config: ColumnarConfig.default(),
+        indexes: [],
+    }
+    sc_bad.col_config.part_rows = 10000
+    sc_bad.col_config.sort_by = "ts"
+    sc_bad.col_config.ttl_seconds = 0
+
+    let sc_ok = TableSchema {
+        name: "clean_tbl",
+        columns: ["id", "tenant", "ts"],
+        col_types: [ColType.Int64, ColType.Text, ColType.Int64],
+        pk_idx: 0,
+        shard_idx: 1,
+        shard_hashed: true,
+        engine: TableEngine.Columnar,
+        col_config: ColumnarConfig.default(),
+        indexes: [],
+    }
+    sc_ok.col_config.part_rows = 250000
+    sc_ok.col_config.sort_by = "tenant, ts"
+    sc_ok.col_config.ttl_col = "ts"
+    sc_ok.col_config.ttl_seconds = 2592000
+
+    let inp = AdvisorClusterInput {
+        bg_max_cpus: 1,
+        bg_cpu_idle_max_pct: 60,
+        max_local_disk_pct: 70,
+        avg_cpu_pct: 22,
+        max_disk_pct: 40,
+        total_auto_unpinned: 0,
+        tables: [
+            AdvisorTableInput {
+                schema: sc_bad,
+                live_rows: 16000,
+                dead_rows: 5000,
+                segments: 16,
+                overlapping_parts: 14,
+                dirty_dedup_parts: 0,
+                optimizing_parts: 0,
+                local_parts: 16,
+                remote_parts: 0,
+                raw_bytes: 5000000,
+                disk_bytes: 1200000,
+                backpressure: true,
+                qsum: AdvisorQuerySummary {
+                    query_count: 10,
+                    filtered_queries: 10,
+                    avg_rows_scanned: 14000,
+                    avg_rows_returned: 100,
+                    total_remote_gets: 0,
+                    top_filter_col: "tenant",
+                    top_filter_count: 10,
+                    top_filter_parts_total: 160,
+                    top_filter_prune_pct: 6,
+                },
+            },
+            AdvisorTableInput {
+                schema: sc_ok,
+                live_rows: 1000000,
+                dead_rows: 0,
+                segments: 4,
+                overlapping_parts: 0,
+                dirty_dedup_parts: 0,
+                optimizing_parts: 0,
+                local_parts: 4,
+                remote_parts: 0,
+                raw_bytes: 40000000,
+                disk_bytes: 8000000,
+                backpressure: false,
+                qsum: AdvisorQuerySummary.empty(),
+            },
+        ],
+    }
+
+    let rows = evaluate_advisor(inp, .None)
+    assert rows.len() >= 6
+    // First row must be CRITICAL backpressure clustering finding on events
+    assert rows[0].values[0] == "CRITICAL" && rows[0].values[1] == "events" && rows[0].values[2] == "CLUSTERING"
+    assert rows[0].values[6] == "OPTIMIZE TABLE events FAST"
+    let has_seg = for i in 0..rows.len() { if rows[i].values[2] == "SEGMENT_SIZE" { break true } } else { false }
+    let has_sort = for i in 0..rows.len() { if rows[i].values[2] == "SORT_KEY" && rows[i].values[6].contains("tenant, ts") { break true } } else { false }
+    let has_bloat = for i in 0..rows.len() { if rows[i].values[2] == "BLOAT" && rows[i].values[6] == "COMPACT TABLE events" { break true } } else { false }
+    let has_ttl = for i in 0..rows.len() { if rows[i].values[2] == "RETENTION" && rows[i].values[6].contains("ttl_col = 'ts'") { break true } } else { false }
+    let has_bg = for i in 0..rows.len() { if rows[i].values[1] == "cluster" && rows[i].values[2] == "BG_BUDGET" && rows[i].values[6] == "SET bg_max_cpus = 2" { break true } } else { false }
+    let has_clean = for i in 0..rows.len() { if rows[i].values[1] == "clean_tbl" && rows[i].values[2] == "HEALTHY" && rows[i].values[3] == "100" { break true } } else { false }
+    assert has_seg && has_sort && has_bloat && has_ttl && has_bg && has_clean
+}

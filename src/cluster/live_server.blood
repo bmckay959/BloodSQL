@@ -1100,11 +1100,21 @@ priv fn handle_live_peer_req(
                 let ft = parse_show_target_table(sql_clean, 11)
                 let snc = col_stripes_get_config(c0, c1, c2, c3, "sys_node_metrics") ?? default_sys_node_metrics_config()
                 let stc = col_stripes_get_config(c0, c1, c2, c3, "sys_table_metrics") ?? default_sys_table_metrics_config()
-                let rows = meta_lock.with { m => config_status_rows(m, ft, ObjectStore.is_configured(), snc, stc) }
+                let sqc = col_stripes_get_config(c0, c1, c2, c3, "sys_query_metrics") ?? default_sys_query_metrics_config()
+                let rows = meta_lock.with { m => config_status_rows(m, ft, ObjectStore.is_configured(), snc, stc, sqc) }
                 return (encode_sql_reply(RemoteSqlReply {
                     ok: true,
                     message: "SELECT ${rows.len()}",
                     columns: ["scope", "key", "value"],
+                    rows: rows,
+                }), false)
+            } else if lshow == "show advisor" || lshow.starts_with("show advisor ") {
+                let ft = parse_show_target_table(sql_clean, 12)
+                let rows = gather_live_advisor_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, ft, local_only)
+                return (encode_sql_reply(RemoteSqlReply {
+                    ok: true,
+                    message: "SELECT ${rows.len()}",
+                    columns: ["severity", "target", "category", "health_score", "finding", "recommendation", "action_sql"],
                     rows: rows,
                 }), false)
             } else if lshow == "show tables" {
@@ -1480,8 +1490,14 @@ priv fn live_pg_conn(
                 let ft = parse_show_target_table(sql_clean, 11)
                 let snc = col_stripes_get_config(c0, c1, c2, c3, "sys_node_metrics") ?? default_sys_node_metrics_config()
                 let stc = col_stripes_get_config(c0, c1, c2, c3, "sys_table_metrics") ?? default_sys_table_metrics_config()
-                let rows = meta_lock.with { m => config_status_rows(m, ft, ObjectStore.is_configured(), snc, stc) }
+                let sqc = col_stripes_get_config(c0, c1, c2, c3, "sys_query_metrics") ?? default_sys_query_metrics_config()
+                let rows = meta_lock.with { m => config_status_rows(m, ft, ObjectStore.is_configured(), snc, stc, sqc) }
                 send_rows_and_ready(fd, ["scope", "key", "value"], rows)?
+                continue
+            } else if lower_show == "show advisor" || lower_show.starts_with("show advisor ") {
+                let ft = parse_show_target_table(sql_clean, 12)
+                let rows = gather_live_advisor_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, ft, false)
+                send_rows_and_ready(fd, ["severity", "target", "category", "health_score", "finding", "recommendation", "action_sql"], rows)?
                 continue
             } else if lower_show == "show tables" {
                 let rows = gather_live_tables_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, false)

@@ -950,7 +950,7 @@ def test_pipes_separate_intake_bucket_and_preshard(tmp: str):
         _, user_tbls, _, ut_err = pg_query(c1, "SHOW TABLES")
         assert ut_err is None and not any(r[0].startswith("sys_") for r in user_tbls), user_tbls
         _, sys_tbls, _, st_err = pg_query(c1, "SHOW SYSTEM TABLES")
-        assert st_err is None and {r[0] for r in sys_tbls} == {"sys_node_metrics", "sys_table_metrics"}, (sys_tbls, st_err)
+        assert st_err is None and {r[0] for r in sys_tbls} == {"sys_node_metrics", "sys_table_metrics", "sys_query_metrics"}, (sys_tbls, st_err)
         # Wait up to 3s for both Primaries' initial boot sample to land in `sys_node_metrics`
         sys_nodes_seen = set()
         for _ in range(15):
@@ -961,6 +961,13 @@ def test_pipes_separate_intake_bucket_and_preshard(tmp: str):
                 break
             time.sleep(0.2)
         assert sys_nodes_seen == {"node1", "node2"}, f"expected both primaries in sys_node_metrics, got {sys_nodes_seen}"
+        # Verify sys_query_metrics recorded our earlier SELECTs on opt_ev and SHOW ADVISOR returns structured findings!
+        _, qm_rows, _, qm_err = pg_query(c1, "SELECT table_name, query_kind, filter_cols, parts_total, parts_pruned FROM sys_query_metrics WHERE table_name = 'opt_ev'")
+        assert qm_err is None and len(qm_rows) >= 2, (qm_rows, qm_err)
+        _, adv_rows, _, adv_err = pg_query(c1, "SHOW ADVISOR FOR opt_ev")
+        assert adv_err is None and len(adv_rows) >= 1 and len(adv_rows[0]) == 7, (adv_rows, adv_err)
+        _, adv_all, _, adv_all_err = pg_query(c1, "SHOW ADVISOR")
+        assert adv_all_err is None and len(adv_all) >= 1, (adv_all, adv_all_err)
         assert pg_query(c1, "ALTER TABLE sys_node_metrics SET (ttl_days = 14)")[3] is None
         cfg_sys = {(r[0], r[1]): r[2] for r in pg_query(c1, "SHOW CONFIG")[1]}
         assert cfg_sys.get(("node", "sys_metrics_ttl_days")) == "14", cfg_sys

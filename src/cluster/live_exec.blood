@@ -467,7 +467,7 @@ pub fn exec_sql_live(
     sql_clean: str,
     local_only: bool
 ) -> QueryResult
-    needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
     fails { DbError }
 {
     let stmt = parse_sql(sql_clean)?
@@ -662,13 +662,16 @@ pub fn exec_sql_live(
                 let next_cfg = apply_columnar_options(cur_cfg, opts)?
                 col_stripes_set_config(c0, c1, c2, c3, sys_sc.name, next_cfg)?
                 let (self_id, data_dir, cat) = meta_lock.with { m => (m.node_id, m.data_dir.clone(), m.catalog.clone()) }
-                let (mut_nttl, mut_tttl) = load_sys_metrics_ttl_cfg(data_dir)
-                if std.text.ascii_lower_str(sys_sc.name) == "sys_node_metrics" {
+                let (mut_nttl, mut_tttl, mut_qttl) = load_sys_metrics_ttl_cfg(data_dir)
+                let sl = std.text.ascii_lower_str(sys_sc.name)
+                if sl == "sys_node_metrics" {
                     mut_nttl = next_cfg.ttl_seconds
-                } else {
+                } else if sl == "sys_table_metrics" {
                     mut_tttl = next_cfg.ttl_seconds
+                } else {
+                    mut_qttl = next_cfg.ttl_seconds
                 }
-                save_sys_metrics_ttl_cfg(data_dir, mut_nttl, mut_tttl)
+                save_sys_metrics_ttl_cfg(data_dir, mut_nttl, mut_tttl, mut_qttl)
                 if !local_only {
                     for ni in 0..cat.nodes.len() {
                         let nd = cat.nodes[ni]
@@ -1246,6 +1249,8 @@ pub fn exec_sql_live(
                 return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
             }
             // Distributed Partial Aggregation (P0.4) + 4-core intra-node + parallel cross-node peer fan-out!
+            let qtimer = std.time.Timer.start()
+            let obj0 = ObjectStore.stats()
             let partials: Vec<PartialAggResult> = []
             let served_by: Vec<NodeId> = [self_id]
             partials.push(col_stripes_exec_partial_agg_parallel_opts(c0, c1, c2, c3, table, aggs, filters, group_by, include_soft_deletes)?)
@@ -1266,6 +1271,18 @@ pub fn exec_sql_live(
             }
             let (cols, rows) = merge_partial_aggregates(partials, aggs)
             let (fcols, frows) = apply_agg_post(cols, rows, having, order_by, limit)?
+            if !is_system_table_name(schema.name) {
+                let dur_ms = qtimer.elapsed_ms()
+                let obj1 = ObjectStore.stats()
+                let rg_d = if obj1.range_get_count >= obj0.range_get_count { obj1.range_get_count - obj0.range_get_count } else { 0 }
+                let ch_d = if obj1.cache_hits >= obj0.cache_hits { obj1.cache_hits - obj0.cache_hits } else { 0 }
+                let (ptot, pscan, rscan) = col_stripes_estimate_part_pruning(c0, c1, c2, c3, schema.name, filters)
+                record_query_metric(
+                    c0, c1, c2, c3, self_id, schema.name, "AGG", filters,
+                    dur_ms, ptot, pscan, rscan, frows.len(), rg_d, ch_d,
+                    std.time.wall_ns() / 1000000000,
+                )
+            }
             QueryResult.Rows { columns: fcols, rows: frows, served_by: served_by }
         }
         .SelectJoin { left_table, right_table, left_col, right_col, is_left, proj_cols, filters, order_by, limit, offset } => {
@@ -1497,6 +1514,8 @@ pub fn exec_sql_live(
             let needs_full_post = distinct || order_by.len() > 0 || offset > 0 || has_any_window_proj(proj_cols)
             let scan_limit: Option<u64> = if needs_full_post { .None } else { limit }
             if schema.engine is .Columnar {
+                let qtimer = std.time.Timer.start()
+                let obj0 = ObjectStore.stats()
                 let local_rows = if or_branches.len() > 0 {
                     let all_r = col_stripes_select_rows_opts(c0, c1, c2, c3, schema.name, [], .None, include_soft_deletes)?
                     let matched: Vec<SqlRow> = []
@@ -1563,6 +1582,18 @@ pub fn exec_sql_live(
                     }
                 }
                 let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, all_rows, proj_cols, distinct, order_by, offset, limit)?
+                if !is_system_table_name(schema.name) {
+                    let dur_ms = qtimer.elapsed_ms()
+                    let obj1 = ObjectStore.stats()
+                    let rg_d = if obj1.range_get_count >= obj0.range_get_count { obj1.range_get_count - obj0.range_get_count } else { 0 }
+                    let ch_d = if obj1.cache_hits >= obj0.cache_hits { obj1.cache_hits - obj0.cache_hits } else { 0 }
+                    let (ptot, pscan, rscan) = col_stripes_estimate_part_pruning(c0, c1, c2, c3, schema.name, filters)
+                    record_query_metric(
+                        c0, c1, c2, c3, self_id, schema.name, "SELECT", filters,
+                        dur_ms, ptot, pscan, rscan, frows.len(), rg_d, ch_d,
+                        std.time.wall_ns() / 1000000000,
+                    )
+                }
                 return QueryResult.Rows { columns: fcols, rows: frows, served_by: served }
             }
             let sv_opt: Option<str> = if or_branches.len() == 0 { find_eq_pred_val(filters, schema.columns[schema.shard_idx]) } else { .None }

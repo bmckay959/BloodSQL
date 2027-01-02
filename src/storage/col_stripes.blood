@@ -1191,6 +1191,60 @@ pub fn col_stripes_get_config(
     else { stripe_get_config(c3, want) }
 }
 
+priv fn stripe_estimate_pruning(
+    bucket: std.sync.Mutex<Vec<ColumnTable>>,
+    want: str,
+    filters: Vec<PredFilter>
+) -> (u64, u64, u64) {
+    bucket.with { cts =>
+        for i in 0..cts.len() {
+            if std.text.ascii_lower_str(cts[i].name) == want {
+                let tbl = cts[i]
+                let total = tbl.parts.len()
+                let scanned: u64 = 0
+                let rows_s: u64 = tbl.buf_rows
+                for pi in 0..total {
+                    let p = tbl.parts[pi]
+                    if p.live_count == 0 { continue }
+                    let may = if filters.len() == 0 {
+                        true
+                    } else {
+                        match try part_may_match_filters(tbl, p, filters) {
+                            .Ok(b) => b
+                            .Err(_) => true
+                        }
+                    }
+                    if may {
+                        scanned += 1
+                        rows_s += p.live_count
+                    }
+                }
+                break (total, scanned, rows_s)
+            }
+        } else {
+            (0, 0, 0)
+        }
+    }
+}
+
+/// Fast µs in-memory Zone Map pruning estimate for `sys_query_metrics`:
+/// returns `(parts_total, parts_scanned, rows_in_scanned_parts)` with zero disk or R2 I/O!
+pub fn col_stripes_estimate_part_pruning(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    filters: Vec<PredFilter>
+) -> (u64, u64, u64) {
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    if slot == 0 { stripe_estimate_pruning(c0, want, filters) }
+    else if slot == 1 { stripe_estimate_pruning(c1, want, filters) }
+    else if slot == 2 { stripe_estimate_pruning(c2, want, filters) }
+    else { stripe_estimate_pruning(c3, want, filters) }
+}
+
 priv fn stripe_drop_table(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str)
     needs { std.sys.Fs, ObjectStore }
 {
