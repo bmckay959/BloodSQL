@@ -135,3 +135,12 @@ test "replacing every row swaps the contents durably" {
         assert dml_rows(mut again)? == want
     }
 }
+
+test "replacement parts never share a manifest bucket with live parts" {
+    let tbl = dml_table("buckets", ColumnarConfig.default())
+    for id in [0u64, 1, 2, 1023, 1024, 1025, 4096] {
+        tbl.next_part_id = id
+        let first = replacement_table(tbl).next_part_id
+        assert part_manifest_bucket(first) == part_manifest_bucket(id) + 1
+    }
+}

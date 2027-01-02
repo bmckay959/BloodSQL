@@ -7,7 +7,7 @@ namespace bloodsql
 priv fn replacement_table(tbl: ColumnTable) -> ColumnTable {
     let next = scratch_table(tbl)
     next.rev = tbl.rev + 1
-    next.next_part_id = (part_manifest_bucket(tbl.next_part_id) + 1) * manifest_bucket_size()
+    next.next_part_id = first_part_in_bucket(part_manifest_bucket(tbl.next_part_id) + 1)
     next
 }
 

@@ -6,6 +6,9 @@ priv fn bdel_magic() -> [u8; 4] { [66, 68, 69, 76] } // "BDEL"
 priv fn bcmn_magic() -> [u8; 4] { [66, 67, 77, 78] } // "BCMN" (bucket manifest)
 priv fn bcml_magic() -> [u8; 4] { [66, 67, 77, 76] } // "BCML" (v2 two-level manifest list)
 
+/// The lowest part id stored in manifest bucket `bucket`. Bucket 0 starts at 1.
+priv fn first_part_in_bucket(bucket: u64) -> u64 { bucket * manifest_bucket_size() + 1 }
+
 priv fn manifest_bucket_size() -> u64 { 1024 }
 
 priv fn part_manifest_bucket(part_id: u64) -> u64 {
