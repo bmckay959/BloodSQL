@@ -21,6 +21,7 @@ pub struct TxSession {
     pub snapshot_lsns: Map<ShardId, Lsn>,
     pub writes: Vec<TxWrite>,
     pub col_sqls: Vec<str>,
+    pub remote_reads: Map<Vec<u8>, Vec<u8>>,
 }
 
 pub fn TxSession.idle() -> TxSession {
@@ -30,6 +31,7 @@ pub fn TxSession.idle() -> TxSession {
         snapshot_lsns: Map.new(),
         writes: [],
         col_sqls: [],
+        remote_reads: Map.new(),
     }
 }
 
@@ -42,6 +44,7 @@ pub fn TxSession.begin(mut tx: TxSession, tx_id: u64, snapshots: Map<ShardId, Ls
     tx.snapshot_lsns = snapshots.clone()
     tx.writes.clear()
     tx.col_sqls.clear()
+    tx.remote_reads = Map.new()
 }
 
 pub fn TxSession.reset(mut tx: TxSession) {
@@ -50,6 +53,7 @@ pub fn TxSession.reset(mut tx: TxSession) {
     tx.snapshot_lsns = Map.new()
     tx.writes.clear()
     tx.col_sqls.clear()
+    tx.remote_reads = Map.new()
 }
 
 /// Buffers a Put or Delete into the transaction's private write-set (overwriting any prior op on same key).

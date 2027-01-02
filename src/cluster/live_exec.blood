@@ -479,7 +479,7 @@ pub fn exec_sql_live(
                 let id = (m.node_id.raw << 40) | seq
                 (m.node_id, id, m.catalog.clone())
             }
-            let snaps = live_snapshot_lsns(cat, b0, b1, b2, b3)
+            let snaps = live_snapshot_lsns(self_id, cat, b0, b1, b2, b3)
             for ni in 0..cat.nodes.len() {
                 let n = cat.nodes[ni]
                 if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
@@ -517,6 +517,31 @@ pub fn exec_sql_live(
             for wi in 0..writes.len() {
                 routes.push(cat.locate(writes[wi].key.view_of())?)
                 order.push(wi)
+            }
+            // Fast path: all writes target a SINGLE local primary shard -> 1 bucket mutex + 1 batched WAL append!
+            if writes.len() > 0 && !(self_role is .ReadOnly) {
+                let first_r = routes[0]
+                let all_same_local = first_r.primary == self_id
+                if all_same_local {
+                    for wi in 1..routes.len() {
+                        if routes[wi].id != first_r.id || routes[wi].primary != self_id {
+                            all_same_local = false
+                            break
+                        }
+                    }
+                }
+                if all_same_local {
+                    let snap_opt = tx.snapshot_lsns.lookup(first_r.id)
+                    let batch_res = try live_shard_commit_batch_atomic(b0, b1, b2, b3, first_r.id, snap_opt, tid, writes)
+                    tx.reset()
+                    if batch_res is .Err(e) {
+                        fail e
+                    }
+                    for ci in 0..col_sqls.len() {
+                        let _ = exec_sql_live(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, mut tx, col_sqls[ci], local_only)?
+                    }
+                    return QueryResult.TxCommitted { writes: writes.len() + col_sqls.len() }
+                }
             }
             for i in 1..order.len() {
                 let cur = order[i]
@@ -1476,7 +1501,9 @@ pub fn exec_sql_live(
                 let existing_opt: Option<Vec<str>> = match tx.lookup_staged(key.view_of()) {
                     .Some(.Some(v)) => .Some(decode_row_values(v.view_of())?)
                     .Some(.None) => .None
-                    .None => if live_has_shard(b0, b1, b2, b3, route.id) {
+                    .None => if tx.remote_reads.lookup(key.clone()) is .Some(cached_raw) {
+                        .Some(decode_row_values(cached_raw.view_of())?)
+                    } else if live_has_shard(b0, b1, b2, b3, route.id) && route.primary == self_id {
                         match live_shard_get_at(b0, b1, b2, b3, route.id, key.view_of(), tx.snapshot_lsns.lookup(route.id))? {
                             .Some(raw) => .Some(decode_row_values(raw.view_of())?)
                             .None => .None
@@ -1731,6 +1758,22 @@ pub fn exec_sql_live(
                     fail .NodeNotFound { node_id: route.primary.raw }
                 }
                 let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+                if tx.active {
+                    // Fetch full row once and cache in `tx.remote_reads` so a following `UPDATE` avoids a 2nd RPC!
+                    let full_sql = "SELECT * FROM ${schema.name} WHERE ${schema.columns[schema.shard_idx]} = '$sv' AND ${schema.columns[schema.pk_idx]} = '$pkv'"
+                    let rep = peer_exec_sql(paddr, full_sql)?
+                    if !rep.ok { fail .MalformedSql { msg: rep.message } }
+                    let rows: Vec<SqlRow> = []
+                    if rep.rows.len() > 0 {
+                        let vals = rep.rows[0].values.clone()
+                        tx.remote_reads.insert(key, encode_row_values(vals.clone()))
+                        if row_matches_where(schema, vals, filters, or_branches) {
+                            rows.push(SqlRow { values: vals })
+                        }
+                    }
+                    let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, rows, proj_cols, distinct, order_by, offset, limit)?
+                    return QueryResult.Rows { columns: fcols, rows: frows, served_by: [route.primary] }
+                }
                 let rep = peer_exec_sql(paddr, sql_clean)?
                 if !rep.ok { fail .MalformedSql { msg: rep.message } }
                 return QueryResult.Rows { columns: rep.columns, rows: rep.rows, served_by: [route.primary] }
@@ -1741,13 +1784,27 @@ pub fn exec_sql_live(
                 if find_best_index_plan(schema, filters) is .Some(iplan) {
                     let r0 = cat.shards[0]
                     if (r0.primary == self_id || (self_role is .ReadOnly)) && live_has_shard(b0, b1, b2, b3, r0.id) {
-                        let ikvs = live_shard_scan(b0, b1, b2, b3, r0.id, iplan.prefix.view_of())?
+                        let idx_pred_count = iplan.matched_cols.len() + (if iplan.is_range { 1u64 } else { 0u64 })
+                        let push_lim: u64 = match scan_limit {
+                            .Some(lim) => if filters.len() <= idx_pred_count { lim } else { 0u64 }
+                            .None => 0u64
+                        }
+                        let raw_rows = live_shard_index_scan_latest(
+                            b0, b1, b2, b3,
+                            r0.id,
+                            iplan.prefix.view_of(),
+                            iplan.range_lo,
+                            iplan.lo_inclusive,
+                            iplan.range_hi,
+                            iplan.hi_inclusive,
+                            push_lim,
+                        )?
                         let rows: Vec<SqlRow> = []
-                        for k in 0..ikvs.len() {
-                            if !idx_key_in_plan_range(ikvs[k].key.view_of(), iplan) { continue }
-                            if live_shard_get(b0, b1, b2, b3, r0.id, ikvs[k].val.view_of())? is .Some(raw) {
-                                let vals = decode_row_values(raw.view_of())?
-                                if row_matches_preds(schema, vals, filters) { rows.push(SqlRow { values: vals }) }
+                        for k in 0..raw_rows.len() {
+                            let vals = decode_row_values(raw_rows[k].view_of())?
+                            if filters.len() <= idx_pred_count || row_matches_preds(schema, vals, filters) {
+                                rows.push(SqlRow { values: vals })
+                                if scan_limit is .Some(lim) && rows.len() >= lim { break }
                             }
                         }
                         let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, rows, proj_cols, distinct, order_by, offset, limit)?

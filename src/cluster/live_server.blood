@@ -2322,6 +2322,9 @@ priv fn live_wal_tailer(
             }
         }
         let _ = cat
+        if wal_hot {
+            continue
+        }
         let sleep_res = try std.tasks.sleep(std.time.millis(100))
         if sleep_res is .Err(_) {
             return
@@ -2740,7 +2743,7 @@ pub fn serve_live_node(
         }
     }
 
-    let peer_ch = std.sync.Channel.new<std.os.Fd>(64)
+    let peer_ch = std.sync.Channel.new<std.os.Fd>(256)
     defer {
         std.sync.Channel.close_drain(move peer_ch) { move fd =>
             std.sys.Net.close_quiet(move fd)
@@ -2809,7 +2812,7 @@ pub fn serve_live_node(
                 std.tasks.Task.cancel(move pg_accept_task)
             }
 
-            let num_peer_workers = if num_workers <= 2 { 2u64 } else { 8u64 }
+            let num_peer_workers = if num_workers <= 2 { 4u64 } else { 32u64 }
             run_peer_pool_and_wait(
                 num_peer_workers,
                 stop_flag,

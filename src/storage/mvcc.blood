@@ -460,6 +460,24 @@ pub fn ShardEngine.latest_lsn_for_key(eng: ShardEngine, key: [u8]) -> Option<Lsn
     }
 }
 
+/// Pure FCW check without mutating `prepared` (used inside atomic single-shard batch commits).
+pub fn ShardEngine.can_prepare_key(eng: ShardEngine, key: [u8], snap_lsn: Option<Lsn>, tx_id: u64) -> bool {
+    let kvec = key.to_vec()
+    if eng.prepared.lookup(kvec) is .Some(owner) {
+        if owner != tx_id {
+            return false
+        }
+    }
+    if snap_lsn is .Some(sl) {
+        if eng.latest_lsn_for_key(key) is .Some(cur) {
+            if cur.raw > sl.raw {
+                return false
+            }
+        }
+    }
+    true
+}
+
 /// Atomic 2PC Phase-1 First-Committer-Wins check + key write-lock acquisition.
 /// Must be called while holding the shard's bucket mutex so concurrent commits cannot interleave!
 pub fn ShardEngine.try_prepare_key(mut eng: ShardEngine, key: [u8], snap_lsn: Option<Lsn>, tx_id: u64) -> bool {
@@ -560,20 +578,36 @@ pub fn ShardEngine.get_at(eng: ShardEngine, key: [u8], at_lsn: Lsn) -> Option<Ve
         return .None
     }
 
-    // Fast path: latest committed snapshot uses O(1) hash lookup with zero disk/SSTable scan
-    if at_lsn.raw >= eng.applied_lsn.raw {
-        return match eng.latest.get_view(key.to_vec()) {
-            .Some(e) => if e.deleted { .None } else { .Some(e.val.clone()) }
-            .None => .None
+    // Fast path: check O(1) `latest` index first!
+    // Even if other keys advanced `eng.applied_lsn` after `at_lsn`, as long as THIS key's
+    // latest version has `e.lsn <= at_lsn` (or the key doesn't exist at all), it IS the exact
+    // version visible at `at_lsn` — zero memtable clone/sort or SSTable scan needed!
+    match eng.latest.get_view(key.to_vec()) {
+        .None => return .None
+        .Some(e) => {
+            if e.lsn.raw <= at_lsn.raw || at_lsn.raw >= eng.applied_lsn.raw {
+                return if e.deleted { .None } else { .Some(e.val.clone()) }
+            }
         }
     }
 
-    // Historical MVCC snapshot path: O(log N) binary search over Memtable + cached SSTables
-    let mem_sorted = eng.entries.clone()
-    if eng.memtable_dirty {
-        mem_sorted.sort_by { a, b => cmp_mvcc(a, b) }
+    // Historical MVCC snapshot path (only when THIS specific key was overwritten after `at_lsn`):
+    // Scan memtable directly without cloning/sorting the entire 20k+ entry memtable!
+    let best: Option<MvccEntry> = .None
+    if !eng.memtable_dirty {
+        best = lookup_in_sorted(eng.entries, key, at_lsn)
+    } else {
+        for i in 0..eng.entries.len() {
+            let e = eng.entries[i]
+            if e.lsn.raw <= at_lsn.raw && std.bytes.eq(e.key.view_of(), key) {
+                let take = match best {
+                    .Some(b) => e.lsn.raw > b.lsn.raw
+                    .None => true
+                }
+                if take { best = .Some(e.clone()) }
+            }
+        }
     }
-    let best: Option<MvccEntry> = lookup_in_sorted(mem_sorted, key, at_lsn)
 
     for i in 0..eng.sstables.len() {
         let meta = eng.sstables[i]
@@ -742,6 +776,175 @@ pub fn ShardEngine.scan_prefix_at(eng: ShardEngine, prefix: [u8], at_lsn: Lsn) -
         prev_key = e.key.clone()
         if !e.deleted {
             out.push(KvPair { key: e.key.clone(), val: e.val.clone() })
+        }
+    }
+    out
+}
+
+priv fn idx_key_passes_bounds(
+    key: [u8],
+    prefix_len: u64,
+    lo_opt: Option<Vec<u8>>,
+    lo_inc: bool,
+    hi_opt: Option<Vec<u8>>,
+    hi_inc: bool
+) -> (bool, bool) {
+    // Returns `(matches, past_upper_bound)`
+    if key.len() <= prefix_len { return (false, false) }
+    let end = prefix_len
+    while end < key.len() && key[end] != 31 {
+        end += 1
+    }
+    let seg = key[prefix_len..end]
+    if hi_opt is .Some(hi) {
+        let ord_hi = std.bytes.cmp(seg, hi.view_of())
+        if ord_hi is .Greater { return (false, true) }
+        if !hi_inc && (ord_hi is .Equal) { return (false, true) }
+    }
+    if lo_opt is .Some(lo) {
+        let ord_lo = std.bytes.cmp(seg, lo.view_of())
+        if ord_lo is .Less { return (false, false) }
+        if !lo_inc && (ord_lo is .Equal) { return (false, false) }
+    }
+    (true, false)
+}
+
+priv fn collect_index_rows_from_sorted(
+    entries: Vec<MvccEntry>,
+    latest: Map<Vec<u8>, MvccEntry>,
+    start_key: [u8],
+    end_key: [u8],
+    prefix: [u8],
+    seek_key: [u8],
+    lo_opt: Option<Vec<u8>>,
+    lo_inc: bool,
+    hi_opt: Option<Vec<u8>>,
+    hi_inc: bool,
+    max_rows: u64,
+    mut seen_keys: Map<Vec<u8>, bool>,
+    mut out: Vec<Vec<u8>>
+) {
+    let idx = if seek_key.len() > 0 { lower_bound_key(entries, seek_key) } else { 0u64 }
+    let i = idx
+    while i < entries.len() {
+        if max_rows > 0 && out.len() >= max_rows { break }
+        let e = entries[i]
+        i += 1
+        if prefix.len() > 0 && !std.bytes.starts_with(e.key.view_of(), prefix) {
+            break
+        }
+        if !key_in_bounds(e.key.view_of(), start_key, end_key) { continue }
+        if lo_opt.is_some() || hi_opt.is_some() {
+            let (ok, past_hi) = idx_key_passes_bounds(e.key.view_of(), prefix.len(), lo_opt, lo_inc, hi_opt, hi_inc)
+            if past_hi { break }
+            if !ok { continue }
+        }
+        // O(1) current-version check in `latest` skips deleted/superseded index entries immediately
+        let cur_opt = latest.get_view(e.key)
+        let .Some(cur) = cur_opt else { continue }
+        if cur.deleted || cur.lsn.raw != e.lsn.raw { continue }
+        if seen_keys.lookup(e.key.clone()).is_some() { continue }
+        seen_keys.insert(e.key.clone(), true)
+        // O(1) direct primary-row fetch without releasing/reacquiring the shard mutex!
+        if latest.get_view(cur.val) is .Some(row_e) {
+            if !row_e.deleted {
+                out.push(row_e.val.clone())
+            }
+        }
+    }
+}
+
+/// Fast latest-version secondary/composite index range scan with direct O(log N) seek,
+/// O(1) primary-row resolution, and early-stop `max_rows` pushdown (`0` = unlimited).
+pub fn ShardEngine.scan_index_rows_latest(
+    mut eng: ShardEngine,
+    prefix: [u8],
+    lo_opt: Option<Vec<u8>>,
+    lo_inc: bool,
+    hi_opt: Option<Vec<u8>>,
+    hi_inc: bool,
+    max_rows: u64
+) -> Vec<Vec<u8>>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    if eng.memtable_dirty && eng.entries.len() > 1 {
+        eng.entries.sort_by { a, b => cmp_mvcc(a, b) }
+        eng.memtable_dirty = false
+    }
+    let seek_b = std.bytes.Bytes.with_capacity(prefix.len() + 32)
+    seek_b.push_bytes(prefix)
+    if lo_opt is .Some(lo) {
+        seek_b.push_bytes(lo.view_of())
+    }
+    let seek_key = std.bytes.Bytes.into_vec(move seek_b)
+
+    let seen_keys: Map<Vec<u8>, bool> = Map.new()
+    let out: Vec<Vec<u8>> = []
+
+    if eng.entries.len() > 0 {
+        collect_index_rows_from_sorted(
+            eng.entries,
+            eng.latest,
+            eng.start_key.view_of(),
+            eng.end_key.view_of(),
+            prefix,
+            seek_key.view_of(),
+            lo_opt,
+            lo_inc,
+            hi_opt,
+            hi_inc,
+            max_rows,
+            mut seen_keys,
+            mut out,
+        )
+    }
+
+    for i in 0..eng.sstables.len() {
+        if max_rows > 0 && out.len() >= max_rows { break }
+        let meta = eng.sstables[i]
+        if meta.entry_count == 0 { continue }
+        if prefix.len() > 0 {
+            if std.bytes.cmp(meta.max_key.view_of(), seek_key.view_of()) is .Less { continue }
+            if !std.bytes.starts_with(meta.min_key.view_of(), prefix)
+                && std.bytes.cmp(meta.min_key.view_of(), prefix) is .Greater
+            {
+                continue
+            }
+        }
+        if i < eng.sst_cache.len() {
+            collect_index_rows_from_sorted(
+                eng.sst_cache[i],
+                eng.latest,
+                eng.start_key.view_of(),
+                eng.end_key.view_of(),
+                prefix,
+                seek_key.view_of(),
+                lo_opt,
+                lo_inc,
+                hi_opt,
+                hi_inc,
+                max_rows,
+                mut seen_keys,
+                mut out,
+            )
+        } else {
+            let loaded = read_sstable(meta.path)?
+            collect_index_rows_from_sorted(
+                loaded,
+                eng.latest,
+                eng.start_key.view_of(),
+                eng.end_key.view_of(),
+                prefix,
+                seek_key.view_of(),
+                lo_opt,
+                lo_inc,
+                hi_opt,
+                hi_inc,
+                max_rows,
+                mut seen_keys,
+                mut out,
+            )
         }
     }
     out
