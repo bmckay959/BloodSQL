@@ -1,0 +1,39 @@
+namespace bloodsql
+
+// Checks run inside the three-node cluster test.
+
+priv fn live_first_cells(addr: std.sys.SocketAddr, sql: str) -> str
+    needs { std.sys.Net, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let rep = peer_exec_sql(addr, sql)?
+    if !rep.ok { fail .MalformedSql { msg: "$sql: ${rep.message}" } }
+    std.text.join([r.values[0].clone() for r in rep.rows], ",")
+}
+
+/// `users` holds ids 1 (local) and 2, 3 (remote).
+priv fn check_live_row_top_n(local: std.sys.SocketAddr, remote: std.sys.SocketAddr)
+    needs { std.sys.Net, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    assert live_first_cells(local, "SELECT id FROM users ORDER BY id DESC LIMIT 1")? == "3"
+    assert live_first_cells(local, "SELECT id FROM users ORDER BY id DESC LIMIT 2 OFFSET 1")? == "2,1"
+    assert live_first_cells(local, "SELECT id FROM users WHERE tenant = 'zeta' ORDER BY lower(name) DESC LIMIT 1")? == "3"
+    assert live_first_cells(local, "SELECT id FROM users WHERE name != 'Zara' ORDER BY id DESC LIMIT 1")? == "3"
+    assert live_first_cells(remote, "LOCAL SELECT * FROM users ORDER BY 1 DESC LIMIT 1")? == "3"
+}
+
+/// `events` holds ids 1-3 locally and 4-5 remotely.
+priv fn check_live_col_top_n(local: std.sys.SocketAddr, remote: std.sys.SocketAddr)
+    needs { std.sys.Net, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    assert live_first_cells(local, "SELECT id FROM events ORDER BY amount DESC LIMIT 3")? == "5,4,2"
+    assert live_first_cells(local, "SELECT id FROM events ORDER BY amount DESC LIMIT 2 OFFSET 1")? == "4,2"
+    assert live_first_cells(local, "SELECT id, 0 - latency_ms AS neg FROM events WHERE kind = 'buy' ORDER BY neg LIMIT 2")? == "5,4"
+    assert live_first_cells(local, "SELECT id FROM events LIMIT 2 OFFSET 3")? == "4,5"
+    assert live_first_cells(remote, "LOCAL SELECT * FROM events ORDER BY 5 DESC LIMIT 1")? == "5"
+    assert peer_exec_sql(local, "UPDATE events SET amount = amount + 1 WHERE id = 4")?.ok
+    assert live_first_cells(local, "SELECT amount FROM events WHERE id = 4")? == "301"
+    assert peer_exec_sql(local, "UPDATE events SET amount = amount - 1 WHERE id = 4")?.ok
+}

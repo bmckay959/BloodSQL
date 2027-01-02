@@ -1,0 +1,95 @@
+namespace bloodsql
+
+// Typed storage, updates, statistics, TTL, deduplication, and clustering in the columnar engine.
+
+priv fn col_typed_table(dir: str, cfg: ColumnarConfig) -> ColumnTable fails { DbError } {
+    ColumnTable.typed("t", dir, [typed_col("id", "bigint")?, typed_col("f", "double precision")?, typed_col("ts", "timestamptz")?], 0, cfg)
+}
+
+priv fn col_stat_row(ty: str, lo: str, hi: str) -> SqlRow {
+    SqlRow { values: ["t", "c", ty.clone(), "x", "1", "8", "8", "1.0x", "0.0%", "2", lo.clone(), hi.clone()] }
+}
+
+test "columnar UPDATE evaluates expressions over the old row" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Disabled } {
+        let db = BloodSql.single_node("col_upd", "127.0.0.1:7996", 1000)?
+        let _ = db.exec("CREATE TABLE c (id BIGINT, a BIGINT, b BIGINT, s TEXT NOT NULL) ENGINE = COLUMNAR", 1000)?
+        let _ = db.exec("INSERT INTO c VALUES (1, 10, 20, 'x'), (2, 30, 40, 'y')", 1000)?
+        let _ = db.exec("FLUSH TABLE c", 1000)?
+        let _ = db.exec("INSERT INTO c VALUES (3, 50, 60, 'z')", 1000)?
+        assert (db.exec("UPDATE c SET a = b, b = a + 1, s = upper(s) WHERE id != 2", 1000)?) is .ColUpdated { count: 2, .. }
+        let want = ["1|20|11|X", "2|30|40|y", "3|60|51|Z"]
+        assert typed_rows(mut db, "SELECT * FROM c ORDER BY id")? == want
+        // An error on any row leaves every row unchanged.
+        assert (try db.exec("UPDATE c SET a = 100 / (id - 2)", 1000)).is_err()
+        assert (try db.exec("UPDATE c SET s = CASE WHEN id = 2 THEN NULL ELSE s END", 1000)).is_err()
+        assert typed_rows(mut db, "SELECT * FROM c ORDER BY id")? == want
+        assert (try db.exec("ALTER TABLE c ADD COLUMN must INT NOT NULL", 1000)).is_err()
+    }
+}
+
+test "SHOW COLUMNS bounds compare in the column's type" {
+    provide { std.sys.MemFs, ObjectStore.Disabled } {
+        let tbl = col_typed_table("col_bounds", ColumnarConfig { part_rows: 2, ..ColumnarConfig.default() })?
+        let _ = tbl.insert_batch([["1", "9.5", "2026-01-01 00:00:00+00"], ["2", "10.5", sql_null_sentinel()], ["3", "-2", "2025-06-01 00:00:00+00"], ["4", "100", "2026-03-01 00:00:00+00"]])?
+        let cols = columnar_column_rows(tbl)
+        assert cols[1].values[10] == "-2" && cols[1].values[11] == "100"
+        assert cols[2].values[10] == "2025-06-01 00:00:00+00" && cols[2].values[11] == "2026-03-01 00:00:00+00"
+    }
+    let (lo, hi) = value_range_cells([.Float(9.5), .Null, .Float(10.5)], value.SqlType.FLOAT64)
+    assert lo == "9.5" && hi == "10.5"
+    for (ty, a, b) in [("FLOAT64", "9.5", "10.5"), ("BIGINT", "-3", "12"), ("INTEGER", "9", "10"), ("NUMERIC(10,2)", "9.00", "10.00"), ("DATE", "2025-12-31", "2026-01-01"), ("TEXT", "abc", "b")] {
+        for pair in [[col_stat_row(ty, a, a), col_stat_row(ty, b, b)], [col_stat_row(ty, b, b), col_stat_row(ty, a, a)]] {
+            let m = merge_column_stat_rows([pair[0].clone(), pair[1].clone()])
+            assert m[0].values[10] == a && m[0].values[11] == b
+        }
+    }
+}
+
+test "typed columnar parts and buffered rows survive reopening" {
+    provide { std.sys.MemFs, ObjectStore.Disabled } {
+        let cfg = ColumnarConfig { part_rows: 3, auto_compact_dead_pct: 0, ..ColumnarConfig.default() }
+        let tbl = col_typed_table("col_reopen", cfg)?
+        let _ = tbl.insert_batch([["1", "1.5", "2026-01-01 00:00:00+00"], ["2", "2.5", sql_null_sentinel()], ["3", "3.5", "2026-01-03 00:00:00+00"], ["4", "-0.25", "2026-01-04 00:00:00+00"]])?
+        assert tbl.delete_rows([PredFilter { col: "f", op: .Gt, val: "3" }])? == 1
+        let again = ColumnTable.open_typed("t", "col_reopen", tbl.cols, 0, cfg)?
+        assert again.parts[0].live_zones[0].int_sum() == (3, 0)
+        let rows = [std.text.join(r.values, "|") for r in again.select_rows([], .None)?]
+        assert rows == ["1|1.5|2026-01-01 00:00:00+00", "2|2.5|${sql_null_sentinel()}", "4|-0.25|2026-01-04 00:00:00+00"]
+        let raw = std.sys.Fs.read(again.parts[0].path)?
+        let other = ColumnTable.new("o", "col_other", ["id", "f", "ts"], [ColType.Int64, ColType.Text, ColType.Text], 0, cfg)
+        assert (try other.attach_raw_bcol(raw.view_of())).is_err()
+    }
+}
+
+test "TTL expires parts by timestamp and date columns" {
+    provide { std.sys.MemFs, ObjectStore.Disabled } {
+        let cfg = ColumnarConfig { part_rows: 2, ttl_col: "ts", ttl_seconds: 86400, ..ColumnarConfig.default() }
+        let tbl = col_typed_table("col_ttl", cfg)?
+        let _ = tbl.insert_batch([["1", "1", "2026-01-01 00:00:00+00"], ["2", "1", sql_null_sentinel()], ["3", "1", "2026-01-09 00:00:00+00"], ["4", "1", "2026-01-09 12:00:00+00"]])?
+        // 2026-01-10 00:00:00 UTC
+        let now: i64 = 1768003200
+        let (dropped, _, _) = tbl.expire_ttl_parts(now)
+        assert dropped == 1 && tbl.parts.len() == 1
+        let days = ColumnTable.typed("d", "col_ttl_d", [typed_col("ts", "date")?], 0, cfg)
+        let _ = days.insert_batch([["2026-01-01"], ["2026-01-02"], ["2026-01-10"], ["2026-01-10"]])?
+        let (gone, _, _) = days.expire_ttl_parts(now)
+        assert gone == 1 && days.parts.len() == 1
+    }
+}
+
+test "deduplication and OPTIMIZE work on typed keys and versions" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Disabled } {
+        let db = BloodSql.single_node("col_typed_dd", "127.0.0.1:7996", 1000)?
+        let _ = db.exec("CREATE TABLE d (k NUMERIC, ts TIMESTAMPTZ, v DOUBLE PRECISION) ENGINE = COLUMNAR SHARD BY k WITH (part_rows = 2, dedup_key = 'k', dedup_version = 'ts')", 1000)?
+        let _ = db.exec("INSERT INTO d VALUES (1.5, '2026-01-02 00:00:00+00', 2.5), (2, '2026-01-01 00:00:00+00', 1.5), (1.50, '2026-01-01 00:00:00+00', 9.5), (2.0, '2026-01-03 00:00:00+00', 3.5)", 1000)?
+        assert typed_rows(mut db, "SELECT v FROM d ORDER BY k")? == ["2.5", "3.5"]
+        let _ = db.exec("DEDUPLICATE TABLE d", 1000)?
+        assert typed_rows(mut db, "SELECT v FROM d ORDER BY k")? == ["2.5", "3.5"]
+
+        let _ = db.exec("CREATE TABLE o (id BIGINT, f DOUBLE PRECISION) ENGINE = COLUMNAR WITH (part_rows = 2, sort_by = 'f desc')", 1000)?
+        let _ = db.exec("INSERT INTO o VALUES (1, 9.5), (2, -1.5), (3, 10.5), (4, 2.5)", 1000)?
+        let _ = db.exec("OPTIMIZE TABLE o", 1000)?
+        assert typed_rows(mut db, "SELECT f FROM o")? == ["10.5", "9.5", "2.5", "-1.5"]
+    }
+}
