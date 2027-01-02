@@ -1,0 +1,83 @@
+namespace bloodsql.columnar
+
+priv fn zone_of(ty: bloodsql.value.SqlType, cells: [str]) -> Zone fails { Error } { one_col(ty, cells)?.chunk(0).zone() }
+
+test "zones hold bounds, null counts, and sums" {
+    let z = int_col([.None, .Some(5), .Some(-3), .Some(9), .None])?.zones()[0]
+    assert z.rows == 5 && z.null_count == 2 && z.count() == 3
+    assert z.min == .Int(-3) && z.max == .Int(9) && z.sum == dec("11")?
+    let f = zone_of(bloodsql.value.SqlType.FLOAT64, ["1.5", "NULL", "-0.25"])?
+    assert f.min == .Float(-0.25) && f.max == .Float(1.5) && f.sum == .Float(1.25)
+    let d = zone_of(dec_type(10, 2)?, ["10.10", "0.20"])?
+    assert d.sum.to_text() == .Some("10.30")
+    let u = zone_of(.Decimal(bloodsql.value.DecimalSpec.UNCONSTRAINED), ["1", "0.125"])?
+    assert u.sum == dec("1.125")?
+    let t = zone_of(.Text, ["b", "a", "c"])?
+    assert t.min == txt("a") && t.max == txt("c") && t.sum.is_null()
+}
+
+test "empty and all-NULL zones have NULL bounds" {
+    for z in [zone_of(bloodsql.value.SqlType.INT64, [])?, zone_of(bloodsql.value.SqlType.INT64, ["NULL", "NULL"])?] {
+        assert z.count() == 0 && z.min.is_null() && z.max.is_null() && z.sum.is_null()
+        assert !z.is_constant()
+    }
+}
+
+test "sums never overflow silently" {
+    let z = int_col([.Some(std.i64.MAX), .Some(std.i64.MAX), .Some(1)])?.chunk(0).zone()
+    assert z.sum == dec("18446744073709551615")?
+    let n = int_col([.Some(std.i64.MIN), .Some(std.i64.MIN)])?.chunk(0).zone()
+    assert n.sum == dec("-18446744073709551616")?
+    let big: Vec<str> = ["9999999999999999999999999999" for _i in 0..9u64]
+    let d = zone_of(dec_type(28, 0)?, big)?
+    assert d.sum.is_null() && d.max == dec(big[0])?
+    let mixed = big.clone()
+    for _i in 0..9u64 { mixed.push("-9999999999999999999999999999") }
+    mixed.push("4")
+    let back = zone_of(dec_type(28, 0)?, mixed)?
+    assert back.sum == dec("4")?
+    let f = Chunk.from_data(bloodsql.value.SqlType.FLOAT64, .Float([1.7e308, 1.7e308]))?
+    assert f.zone().sum.is_null()
+    let nan = Chunk.from_data(bloodsql.value.SqlType.FLOAT64, .Float([1.0, std.f64.NAN, 2.0]))?.zone()
+    assert nan.max == .Float(std.f64.NAN) && nan.sum == .Float(std.f64.NAN)
+}
+
+test "zone bounds agree with the core order for every kind" {
+    let b = read_all(write_part(every_kind(60)?)?)?
+    for i in 0..b.columns.len() {
+        let z = b.chunk(i).zone()
+        let vals = cells_of(b, i)
+        vals.retain { v => !v.is_null() }
+        let nulls = 60 - vals.len()
+        vals.sort()
+        assert z.null_count == nulls && z.min == vals[0] && z.max == vals[vals.len() - 1]
+    }
+}
+
+test "dictionary zones ignore filtered-out entries" {
+    let b = read_all(write_part(one_col(.Text, ["a", "b", "c", "a", "b", "c"])?)?)?
+    let z = b.take([1, 2])?.chunk(0).zone()
+    assert z.min == txt("b") && z.max == txt("c")
+    assert read_zones(write_part(b)?)?[0].distinct_count == .Some(3)
+}
+
+test "constant and overlapping zones" {
+    let a = zone_of(bloodsql.value.SqlType.INT64, ["1", "5"])?
+    assert a.overlaps(zone_of(bloodsql.value.SqlType.INT64, ["5", "8"])?)
+    assert !a.overlaps(zone_of(bloodsql.value.SqlType.INT64, ["6"])?)
+    assert !a.overlaps(zone_of(bloodsql.value.SqlType.INT64, ["NULL"])?)
+    assert zone_of(.Text, ["x", "x"])?.is_constant() && !a.is_constant()
+}
+
+test "expiry covers epoch integers and temporal kinds" {
+    let cutoff = 1_700_000_000
+    assert zone_of(bloodsql.value.SqlType.INT64, ["1600000000"])?.expired(cutoff)
+    assert !zone_of(bloodsql.value.SqlType.INT64, ["1800000000"])?.expired(cutoff)
+    assert zone_of(bloodsql.value.SqlType.INT64, ["1600000000000"])?.expired(cutoff)
+    assert !zone_of(bloodsql.value.SqlType.INT64, ["1800000000000"])?.expired(cutoff)
+    assert !zone_of(bloodsql.value.SqlType.INT64, ["1", "NULL"])?.expired(cutoff)
+    assert zone_of(.Date, ["2020-01-01"])?.expired(cutoff)
+    assert zone_of(.Timestamp, ["2020-01-01"])?.expired(cutoff)
+    assert !zone_of(.Instant, ["2030-01-01"])?.expired(cutoff)
+    assert !zone_of(.Text, ["x"])?.expired(cutoff)
+}

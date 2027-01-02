@@ -1,0 +1,34 @@
+namespace bloodsql.columnar
+
+test "zones prune impossible comparisons" {
+    let z = zone_of(bloodsql.value.SqlType.INT64, ["10", "20"])?
+    assert !z.may_match(flt(0, .Eq, .Int(9))) && z.may_match(flt(0, .Eq, .Int(15)))
+    assert !z.may_match(flt(0, .Lt, .Int(10))) && z.may_match(flt(0, .Le, .Int(10)))
+    assert !z.may_match(flt(0, .Gt, .Int(20))) && z.may_match(flt(0, .Ge, .Int(20)))
+    assert !z.may_match(flt(0, .Gt, .Float(20.5))) && !z.may_match(flt(0, .Lt, dec("9.5")?))
+    assert !z.may_match(flt(0, .Eq, .Null))
+    assert z.all_match(flt(0, .Ge, .Int(10))) && !z.all_match(flt(0, .Gt, .Int(10)))
+    assert z.all_match(flt(0, .Ne, .Int(30))) && !z.all_match(flt(0, .Ne, .Int(15)))
+    let one = zone_of(.Text, ["k", "k"])?
+    assert one.all_match(flt(0, .Eq, txt("k"))) && !one.may_match(flt(0, .Ne, txt("k")))
+}
+
+test "NULLs and unknown comparisons prune conservatively" {
+    let z = zone_of(bloodsql.value.SqlType.INT64, ["10", "NULL"])?
+    assert z.may_match(flt(0, .Eq, .Int(10))) && !z.all_match(flt(0, .Eq, .Int(10)))
+    assert !zone_of(bloodsql.value.SqlType.INT64, ["NULL"])?.may_match(flt(0, .Ne, .Int(1)))
+    // An incompatible operand must reach evaluation so the error surfaces.
+    assert z.may_match(flt(0, .Eq, .Bool(true)))
+    let t = zone_of(.Text, ["A", "B"])?
+    assert !t.may_match(flt(0, .Eq, txt("a")))
+    assert t.may_match(flt(0, .Eq, txt("a")), bloodsql.value.Semantics { text_match: .IgnoreAsciiCase })
+    assert !z.may_match(flt(0, .Eq, txt("11")), bloodsql.value.Semantics { coercion: .Loose })
+}
+
+test "part metadata prunes conjunctions" {
+    let m = read_meta(write_part(int_col([.Some(1), .Some(2)])?)?)?
+    assert m.may_match([]) && m.all_match([])
+    assert !m.may_match([flt(0, .Gt, .Int(0)), flt(0, .Gt, .Int(5))])
+    assert m.all_match([flt(0, .Gt, .Int(0)), flt(0, .Lt, .Int(5))])
+    assert m.may_match([flt(4, .Gt, .Int(0))]) && !m.all_match([flt(4, .Gt, .Int(0))])
+}

@@ -1,0 +1,89 @@
+namespace bloodsql.columnar
+
+@derive(Eq, Show)
+pub struct ScanOptions {
+    /// Columns to return. `.None` returns every column.
+    pub projection: Option<Vec<u64>> = .None,
+    /// Condition on the part's own column indices.
+    pub predicate: Predicate = Predicate.And([]),
+    /// One flag per row of the part; rows flagged true are skipped. Empty skips none.
+    pub deleted: Vec<bool> = [],
+    pub limit: Option<u64> = .None,
+    pub semantics: bloodsql.value.Semantics = bloodsql.value.Semantics {},
+}
+
+/// Rows of a part that satisfy every filter, with only the projected columns.
+/// Filter columns index the part, whether or not they are projected.
+pub fn scan_part(raw: [u8], projection: [u64], filters: [Filter], sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) -> Batch fails { Error } {
+    let ps: Vec<Predicate> = [Predicate.Compare(f.clone()) for f in filters]
+    scan(raw, ScanOptions { projection: .Some(projection.to_vec()), predicate: .And(ps), semantics: sem })?
+}
+
+/// Reads the rows of a part that pass `options`. Skips the payloads when the zones rule the part
+/// out, and decodes projected columns only after some row has matched.
+pub fn scan(raw: [u8], options: ScanOptions) -> Batch fails { Error } {
+    let meta = read_whole_meta(raw)?
+    let projection = match options.projection {
+        .Some(p) => p.clone(),
+        .None => all_columns(meta.columns.len()),
+    }
+    for i in projection { check_column(i, meta.columns.len())? }
+    check_predicate(options.predicate, meta.columns, options.semantics)?
+    if !options.deleted.is_empty() && options.deleted.len() != meta.rows {
+        fail mismatch("${options.deleted.len()} deleted flags for ${meta.rows} rows")
+    }
+    let limit = options.limit ?? std.u64.MAX
+    let out = Batch {}
+    for i in projection { out.columns.push(meta.columns[i].clone()) }
+
+    let bounds = bounds_of(meta.zones, options.predicate, options.semantics)
+    if limit == 0 || meta.rows == 0 || !bounds.may_true {
+        for i in projection { out.chunks.push(empty_chunk(meta.columns[i].ty, 0)) }
+        return out
+    }
+
+    let loaded: Vec<Chunk> = Vec.with_capacity(meta.columns.len())
+    let have: Vec<bool> = Vec.filled(meta.columns.len(), false)
+    let evaluate_rows = bounds.may_false || bounds.may_unknown
+    if evaluate_rows { mark_columns(options.predicate, mut have) }
+    for i in 0..meta.columns.len() {
+        loaded.push(if have[i] { read_chunk(meta, raw, i)? } else { empty_chunk(meta.columns[i].ty, 0) })
+    }
+    let rows = if evaluate_rows {
+        select_where_chunks(loaded, meta.rows, options.predicate, options.semantics)?
+    } else if options.deleted.is_empty() {
+        all_columns(std.num.min(limit, meta.rows))
+    } else {
+        all_columns(meta.rows)
+    }
+    if !options.deleted.is_empty() { rows.retain { r => !options.deleted[r] } }
+    if rows.len() > limit { rows.truncate(limit) }
+
+    out.rows = rows.len()
+    for k in 0..projection.len() {
+        let i = projection[k]
+        if rows.is_empty() {
+            out.chunks.push(empty_chunk(meta.columns[i].ty, 0))
+            continue
+        }
+        if !have[i] {
+            loaded[i] = read_chunk(meta, raw, i)?
+            have[i] = true
+        }
+        if rows.len() < meta.rows {
+            out.chunks.push(take_chunk(loaded[i], rows))
+        } else if used_later(projection, k) {
+            out.chunks.push(loaded[i].clone())
+        } else {
+            out.chunks.push(std.mem.replace(mut loaded[i], empty_chunk(meta.columns[i].ty, 0)))
+        }
+    }
+    out
+}
+
+priv fn used_later(projection: [u64], k: u64) -> bool {
+    for j in k + 1..projection.len() {
+        if projection[j] == projection[k] { return true }
+    }
+    false
+}

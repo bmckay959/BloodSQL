@@ -1,0 +1,103 @@
+namespace bloodsql.columnar
+
+/// What the zones prove about a predicate over every row of a part.
+@derive(Copy, Eq)
+priv struct Bounds {
+    /// Some row may be true.
+    may_true: bool = true,
+    /// Some row may be false.
+    may_false: bool = true,
+    /// Some row may be unknown.
+    may_unknown: bool = true,
+}
+
+priv fn leaf_bounds(z: Zone, proof: Proof, unknown: bool) -> Bounds {
+    let some = z.count() > 0
+    Bounds {
+        may_true: some && !unknown && !(proof is .Never),
+        may_false: some && !unknown && !(proof is .Always),
+        may_unknown: z.null_count > 0 || (some && unknown),
+    }
+}
+
+priv fn compare_bounds(z: Zone, op: bloodsql.value.CompareOp, x: bloodsql.value.Value, sem: bloodsql.value.Semantics) -> Bounds {
+    leaf_bounds(z, prove(z, op, x, sem), x.is_null())
+}
+
+priv fn and_bounds(a: Bounds, b: Bounds) -> Bounds {
+    Bounds {
+        may_true: a.may_true && b.may_true,
+        may_false: a.may_false || b.may_false,
+        may_unknown: (a.may_unknown && (b.may_true || b.may_unknown)) || (b.may_unknown && a.may_true),
+    }
+}
+
+priv fn or_bounds(a: Bounds, b: Bounds) -> Bounds {
+    Bounds {
+        may_true: a.may_true || b.may_true,
+        may_false: a.may_false && b.may_false,
+        may_unknown: (a.may_unknown && (b.may_false || b.may_unknown)) || (b.may_unknown && a.may_false),
+    }
+}
+
+priv fn bounds_of(zones: [Zone], p: Predicate, sem: bloodsql.value.Semantics) -> Bounds {
+    match p {
+        .Compare(f) => {
+            if f.column >= zones.len() { return Bounds {} }
+            compare_bounds(zones[f.column], f.op, f.operand, sem)
+        }
+        .IsNull(c) | .IsNotNull(c) => {
+            if c >= zones.len() { return Bounds {} }
+            let nulls = zones[c].null_count > 0
+            let vals = zones[c].count() > 0
+            let want = p is .IsNull(_)
+            Bounds { may_true: if want { nulls } else { vals }, may_false: if want { vals } else { nulls }, may_unknown: false }
+        }
+        .Between { column, lo, hi } => {
+            if column >= zones.len() { return Bounds {} }
+            and_bounds(compare_bounds(zones[column], .Ge, lo, sem), compare_bounds(zones[column], .Le, hi, sem))
+        }
+        .In { column, list } => {
+            if column >= zones.len() { return Bounds {} }
+            let out = Bounds { may_true: false, may_false: true, may_unknown: false }
+            for v in list { out = or_bounds(out, compare_bounds(zones[column], .Eq, v, sem)) }
+            out
+        }
+        .Like { column, pattern } => {
+            if column >= zones.len() { return Bounds {} }
+            let z = zones[column]
+            let prefix = like_prefix(pattern)
+            let proof: Proof = .Maybe
+            if z.count() > 0 && !prefix.is_empty() && sem.text_match is .Exact && z.max is .Text(hi) && z.min is .Text(lo) {
+                if std.text.cmp(hi, prefix) is .Less { proof = .Never }
+                if std.text.cmp(lo, prefix) is .Greater && !lo.starts_with(prefix) { proof = .Never }
+            }
+            leaf_bounds(z, proof, false)
+        }
+        .And(ps) => {
+            let out = Bounds { may_true: true, may_false: false, may_unknown: false }
+            for q in ps { out = and_bounds(out, bounds_of(zones, q, sem)) }
+            out
+        }
+        .Or(ps) => {
+            let out = Bounds { may_true: false, may_false: true, may_unknown: false }
+            for q in ps { out = or_bounds(out, bounds_of(zones, q, sem)) }
+            out
+        }
+        .Not(q) => {
+            let b = bounds_of(zones, q.view(), sem)
+            Bounds { may_true: b.may_false, may_false: b.may_true, may_unknown: b.may_unknown }
+        }
+    }
+}
+
+/// False only when no row of the part can satisfy `p`.
+pub fn PartMeta.may_match_where(m: PartMeta, p: Predicate, sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) -> bool {
+    bounds_of(m.zones, p, sem).may_true
+}
+
+/// True only when every row of the part satisfies `p`.
+pub fn PartMeta.all_match_where(m: PartMeta, p: Predicate, sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) -> bool {
+    let b = bounds_of(m.zones, p, sem)
+    b.may_true && !b.may_false && !b.may_unknown
+}

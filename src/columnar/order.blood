@@ -1,0 +1,74 @@
+namespace bloodsql.columnar
+
+/// Orders two non-NULL rows of one chunk by the core's total order, without building values.
+priv fn cmp_rows(d: Data, a: u64, b: u64) -> Ordering {
+    match d {
+        .Bool(v) => v[a].cmp(v[b]),
+        .Int(v) => v[a].cmp(v[b]),
+        .Float(v) => bloodsql.value.cmp_float(v[a], v[b]),
+        .Decimal(v) => v[a].cmp(v[b]),
+        .Text(v) => std.text.cmp(v[a], v[b]),
+        .DictText(v) => if v.ids[a] == v.ids[b] { .Equal } else { std.text.cmp(v.at(a), v.at(b)) },
+        .Bytes(v) => std.bytes.cmp(v.at(a), v.at(b)),
+        .Date(v) => v[a].cmp(v[b]),
+        .Timestamp(v) => v[a].cmp(v[b]),
+        .Instant(v) => v[a].cmp(v[b]),
+        .Uuid(v) => v[a].cmp(v[b]),
+        .Json(v) => std.text.cmp(v[a].as_str(), v[b].as_str()),
+    }
+}
+
+/// Orders two rows of one chunk by the core's total order: NULL last and equal to NULL.
+pub fn Chunk.compare(c: Chunk, a: u64, b: u64) -> Ordering {
+    let an = c.nulls.is_null(a)
+    let bn = c.nulls.is_null(b)
+    if an || bn { return an.cmp(bn) }
+    cmp_rows(c.data, a, b)
+}
+
+/// One column to sort a batch by.
+@derive(Copy, Eq, Show)
+pub struct SortKey {
+    pub column: u64,
+    pub order: bloodsql.value.SortOrder = bloodsql.value.SortOrder {},
+}
+
+priv fn sort_rows_cmp(c: Chunk, a: u64, b: u64, order: bloodsql.value.SortOrder, sem: bloodsql.value.Semantics) -> Ordering {
+    let desc = order.direction is .Desc
+    let an = c.nulls.is_null(a)
+    let bn = c.nulls.is_null(b)
+    if an || bn {
+        if an && bn { return .Equal }
+        let first = match order.nulls {
+            .Some(n) => n is .First,
+            .None => (sem.null_order is .First) != desc,
+        }
+        return if an == first { .Less } else { .Greater }
+    }
+    let o = cmp_rows(c.data, a, b)
+    if desc { o.reverse() } else { o }
+}
+
+priv fn cmp_keys(b: Batch, keys: [SortKey], x: u64, y: u64, sem: bloodsql.value.Semantics) -> Ordering {
+    for k in keys {
+        let o = sort_rows_cmp(b.chunks[k.column], x, y, k.order, sem)
+        if !(o is .Equal) { return o }
+    }
+    .Equal
+}
+
+/// Row indices in sorted order. Ties keep their original order.
+pub fn Batch.sort_order(b: Batch, keys: [SortKey], sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) -> Vec<u64> fails { Error } {
+    for k in keys { check_column(k.column, b.chunks.len())? }
+    let rows: Vec<u64> = Vec.with_capacity(b.rows)
+    for i in 0..b.rows { rows.push(i) }
+    rows.sort_by { x, y => cmp_keys(b, keys, x, y, sem).then(x.cmp(y)) }
+    rows
+}
+
+/// A stably sorted copy of the batch.
+pub fn Batch.sorted(b: Batch, keys: [SortKey], sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) -> Batch fails { Error } {
+    check_shape(b)?
+    let rows = b.sort_order(keys, sem)?
+    take_batch(b, rows)
+}

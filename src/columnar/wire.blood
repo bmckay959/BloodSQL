@@ -1,0 +1,92 @@
+namespace bloodsql.columnar
+
+// Byte-level primitives shared by every encoding. Fixed-width integers are little-endian.
+
+priv fn push_varint(mut out: std.bytes.Bytes, value: u64) {
+    let v = value
+    while v >= 128 {
+        out.push_byte(((v & 127) | 128).to_u8())
+        v >>= 7
+    }
+    out.push_byte(v.to_u8())
+}
+
+priv fn varint_len(v: u64) -> u64 {
+    let bits = 64 - (v | 1).leading_zeros()
+    (bits + 6) / 7
+}
+
+priv fn zigzag(v: i64) -> u64 { (v << 1).to_u64() ^ (v >> 63).to_u64() }
+
+priv fn unzigzag(z: u64) -> i64 { (z >> 1).to_i64() ^ (z & 1).to_i64().wrapping_neg() }
+
+priv fn push_blob(mut out: std.bytes.Bytes, b: [u8]) {
+    push_varint(mut out, b.len())
+    out.push_bytes(b)
+}
+
+priv fn truncated() -> Error { corrupt("unexpected end of data") }
+
+priv fn read_u8(mut r: std.bytes.Reader) -> u8 fails { Error } {
+    let .Some(v) = r.u8() else { fail truncated() }
+    v
+}
+
+priv fn read_u32(mut r: std.bytes.Reader) -> u32 fails { Error } {
+    let .Some(v) = r.u32_le() else { fail truncated() }
+    v
+}
+
+priv fn read_u64(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let .Some(v) = r.u64_le() else { fail truncated() }
+    v
+}
+
+priv fn read_bool(mut r: std.bytes.Reader) -> bool fails { Error } {
+    match read_u8(mut r)? {
+        0 => false,
+        1 => true,
+        _ => fail corrupt("invalid boolean byte"),
+    }
+}
+
+priv fn read_varint(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let first = read_u8(mut r)?
+    if first < 128 { return first.to_u64() }
+    let result = (first & 127).to_u64()
+    let shift: u64 = 7
+    while true {
+        let b = read_u8(mut r)?
+        if shift == 63 && b > 1 { fail corrupt("varint overflows 64 bits") }
+        result |= (b & 127).to_u64() << shift
+        if b < 128 { return result }
+        shift += 7
+    }
+    result
+}
+
+/// A varint that must not exceed `limit`.
+priv fn read_bounded(mut r: std.bytes.Reader, limit: u64, what: str) -> u64 fails { Error } {
+    let v = read_varint(mut r)?
+    if v > limit { fail corrupt("$what $v exceeds $limit") }
+    v
+}
+
+priv fn read_bytes(mut r: std.bytes.Reader, n: u64) -> [u8] fails { Error } {
+    let .Some(b) = r.take(n) else { fail truncated() }
+    b
+}
+
+priv fn read_blob(mut r: std.bytes.Reader) -> [u8] fails { Error } {
+    let n = read_varint(mut r)?
+    read_bytes(mut r, n)?
+}
+
+priv fn read_text(mut r: std.bytes.Reader) -> str fails { Error } {
+    let b = read_blob(mut r)?
+    std.bytes.to_str(b) catch { std.Malformed { .. } => fail corrupt("invalid UTF-8 text") }
+}
+
+priv fn expect_end(r: std.bytes.Reader) fails { Error } {
+    if r.remaining() != 0 { fail corrupt("${r.remaining()} trailing bytes") }
+}

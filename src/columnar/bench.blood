@@ -1,0 +1,92 @@
+namespace bloodsql.columnar
+
+priv const BENCH_ROWS: u64 = 20_000
+
+/// An event-like batch: a rising id, a scattered amount, a low-cardinality label, and a float.
+priv fn bench_batch() -> Batch {
+    let ids: Vec<i64> = Vec.with_capacity(BENCH_ROWS)
+    let amounts: Vec<i64> = Vec.with_capacity(BENCH_ROWS)
+    let labels: Vec<str> = Vec.with_capacity(BENCH_ROWS)
+    let scores: Vec<f64> = Vec.with_capacity(BENCH_ROWS)
+    let nulls: Vec<bool> = Vec.with_capacity(BENCH_ROWS)
+    for i in 0..BENCH_ROWS {
+        let h = std.hash.mix64(i)
+        ids.push(1_700_000_000 + i.to_i64())
+        amounts.push((h % 10_000).to_i64())
+        labels.push("region-${h % 16}")
+        scores.push((h % 100_000).to_f64() / 100.0)
+        nulls.push(i % 10 == 0)
+    }
+    let cols: Vec<bloodsql.value.Column> = [
+        bloodsql.value.Column { name: "id", ty: bloodsql.value.SqlType.INT64 }, bloodsql.value.Column { name: "amount", ty: bloodsql.value.SqlType.INT64 },
+        bloodsql.value.Column { name: "label", ty: .Text }, bloodsql.value.Column { name: "score", ty: bloodsql.value.SqlType.FLOAT64 },
+    ]
+    let chunks: Vec<Chunk> = [
+        Chunk.from_data(bloodsql.value.SqlType.INT64, .Int(ids)) ?? empty_chunk(bloodsql.value.SqlType.INT64, 0),
+        Chunk.from_data(bloodsql.value.SqlType.INT64, .Int(amounts), nulls) ?? empty_chunk(bloodsql.value.SqlType.INT64, 0),
+        Chunk.from_data(.Text, .Text(labels)) ?? empty_chunk(.Text, 0),
+        Chunk.from_data(bloodsql.value.SqlType.FLOAT64, .Float(scores)) ?? empty_chunk(bloodsql.value.SqlType.FLOAT64, 0),
+    ]
+    Batch.from_chunks(cols, chunks) ?? Batch {}
+}
+
+pub fn bench_write_part(mut b: std.perf.Bencher) -> u64 {
+    let batch = bench_batch()
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add((write_part(batch) ?? []).len()) }
+    acc
+}
+
+pub fn bench_read_part(mut b: std.perf.Bencher) -> u64 {
+    let raw = write_part(bench_batch()) ?? []
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add((read_all(raw) ?? Batch {}).len()) }
+    acc
+}
+
+pub fn bench_scan_int_filter(mut b: std.perf.Bencher) -> u64 {
+    let raw = write_part(bench_batch()) ?? []
+    let filters = [Filter { column: 1, op: .Lt, operand: .Int(500) }]
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add((scan_part(raw, [0, 3], filters) ?? Batch {}).len()) }
+    acc
+}
+
+pub fn bench_scan_pruned(mut b: std.perf.Bencher) -> u64 {
+    let raw = write_part(bench_batch()) ?? []
+    let filters = [Filter { column: 1, op: .Gt, operand: .Int(50_000) }]
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add((scan_part(raw, [0, 3], filters) ?? Batch {}).columns.len()) }
+    acc
+}
+
+pub fn bench_filter_dict_text(mut b: std.perf.Bencher) -> u64 {
+    let batch = read_all(write_part(bench_batch()) ?? []) ?? Batch {}
+    let filters = [Filter { column: 2, op: .Eq, operand: .Text("region-3") }]
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add((batch.select(filters) ?? []).len()) }
+    acc
+}
+
+pub fn bench_filter_int(mut b: std.perf.Bencher) -> u64 {
+    let batch = bench_batch()
+    let filters = [Filter { column: 0, op: .Lt, operand: .Int(1_700_010_000) }]
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add((batch.select(filters) ?? []).len()) }
+    acc
+}
+
+pub fn bench_from_rows(mut b: std.perf.Bencher) -> u64 {
+    let batch = bench_batch().slice(0, 2000)
+    let rows = batch.to_rows()
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add((Batch.from_rows(batch.columns, rows) ?? Batch {}).len()) }
+    acc
+}
+
+pub fn bench_zone(mut b: std.perf.Bencher) -> u64 {
+    let batch = bench_batch()
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(batch.chunk(1).zone().count()) }
+    acc
+}

@@ -1,0 +1,106 @@
+namespace bloodsql.columnar
+
+priv fn read_whole_meta(raw: [u8]) -> PartMeta fails { Error } {
+    let meta = read_meta(raw)?
+    if raw.len() < meta.file_len { fail truncated() }
+    if raw.len() > meta.file_len { fail corrupt("${raw.len() - meta.file_len} trailing bytes") }
+    meta
+}
+
+/// Decodes the projected columns, in projection order. An empty projection yields a batch with
+/// no columns that still carries the row count; `read_all` reads every column.
+pub fn read_part(raw: [u8], projection: [u64]) -> Batch fails { Error } {
+    let meta = read_whole_meta(raw)?
+    read_projected(meta, raw, projection)?
+}
+
+pub fn read_all(raw: [u8]) -> Batch fails { Error } {
+    let meta = read_whole_meta(raw)?
+    read_projected(meta, raw, all_columns(meta.columns.len()))?
+}
+
+pub fn read_zones(raw: [u8]) -> Vec<Zone> fails { Error } {
+    let meta = read_meta(raw)?
+    meta.zones
+}
+
+priv fn all_columns(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(i) }
+    out
+}
+
+priv fn read_projected(meta: PartMeta, raw: [u8], projection: [u64]) -> Batch fails { Error } {
+    let b = Batch { rows: meta.rows }
+    for i in projection {
+        check_column(i, meta.columns.len())?
+        b.columns.push(meta.columns[i].clone())
+        b.chunks.push(read_chunk(meta, raw, i)?)
+    }
+    b
+}
+
+priv fn payload_of(meta: PartMeta, raw: [u8], i: u64) -> [u8] {
+    let c = meta.chunks[i]
+    raw[c.offset..c.offset + c.stored_len]
+}
+
+priv fn read_chunk(meta: PartMeta, raw: [u8], i: u64) -> Chunk fails { Error } {
+    meta.decode_chunk(i, payload_of(meta, raw, i))?
+}
+
+/// Decodes one column from just its payload, the `stored_len` bytes at `offset` in `chunks[i]`.
+pub fn PartMeta.decode_chunk(m: PartMeta, i: u64, payload: [u8]) -> Chunk fails { Error } {
+    check_column(i, m.chunks.len())?
+    check_column(i, m.zones.len())?
+    check_column(i, m.columns.len())?
+    if m.zones[i].rows > MAX_ROWS || m.zones[i].null_count > m.zones[i].rows { fail corrupt("invalid zone row counts") }
+    let info = m.chunks[i]
+    let zone = m.zones[i]
+    if payload.len() != info.stored_len { fail corrupt("payload of ${payload.len()} bytes, expected ${info.stored_len}") }
+    if std.hash.crc32c(payload) != info.crc { fail corrupt("checksum mismatch in column '${m.columns[i].name}'") }
+    match info.compression {
+        .Uncompressed => decode_chunk(zone.ty, info.encoding, zone.rows, zone.null_count, payload)?,
+        .Zstd => {
+            let plain = std.compress.zstd.decompress(payload, info.decoded_len) catch {
+                _ => fail corrupt("cannot decompress column '${m.columns[i].name}'")
+            }
+            if plain.len() != info.decoded_len { fail corrupt("decompressed length mismatch") }
+            decode_chunk(zone.ty, info.encoding, zone.rows, zone.null_count, plain)?
+        }
+    }
+}
+
+/// Fully checks a part from an untrusted source: decodes every column, requires canonical JSON,
+/// and confirms that each zone matches its rows.
+pub fn verify_part(raw: [u8]) -> PartMeta fails { Error } {
+    let meta = read_whole_meta(raw)?
+    for i in 0..meta.columns.len() {
+        let c = read_chunk(meta, raw, i)?
+        let actual = c.zone()
+        let stored = meta.zones[i]
+        if actual.min != stored.min || actual.max != stored.max { fail corrupt("zone bounds of '${meta.columns[i].name}' do not match its rows") }
+        if actual.sum != stored.sum { fail corrupt("zone sum of '${meta.columns[i].name}' does not match its rows") }
+        if stored.distinct_count is .Some(d) {
+            if d != count_distinct(c) { fail corrupt("distinct count of '${meta.columns[i].name}' does not match its rows") }
+        }
+        if c.data is .Json(docs) {
+            for k in 0..docs.len() {
+                if c.nulls.is_null(k) { continue }
+                let parsed = bloodsql.value.Json.parse(docs[k].as_str()) catch { _ => fail corrupt("invalid JSON in '${meta.columns[i].name}'") }
+                if parsed != docs[k] { fail corrupt("non-canonical JSON in '${meta.columns[i].name}'") }
+            }
+        }
+    }
+    meta
+}
+
+priv fn count_distinct(c: Chunk) -> u64 {
+    let buf = std.bytes.Bytes.new()
+    if encode_chunk(c, mut buf).distinct is .Some(d) { return d }
+    let seen: Set<bloodsql.value.Value> = Set.new()
+    for i in 0..c.rows {
+        if !c.nulls.is_null(i) { let _ = seen.insert(c.value(i)) }
+    }
+    seen.len()
+}

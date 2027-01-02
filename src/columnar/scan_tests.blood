@@ -1,0 +1,46 @@
+namespace bloodsql.columnar
+
+test "scans filter on columns outside the projection" {
+    let raw = write_part(sample()?)?
+    let got = scan_part(raw, [1], [flt(0, .Ge, .Int(6)), flt(0, .Lt, .Int(8))])?
+    assert got.columns.len() == 1 && got.columns[0].name == "s"
+    assert cells_of(got, 0) == [txt("cherry"), txt("cherry")]
+    assert scan_part(raw, [], [flt(0, .Gt, .Int(5))])?.len() == 3
+    assert scan(raw, ScanOptions {})?.to_rows() == sample()?.to_rows()
+    let twice = scan_part(raw, [0, 0], [])?
+    assert cells_of(twice, 0) == cells_of(twice, 1)
+}
+
+test "scans skip deleted rows and honor limits" {
+    let raw = write_part(int_col([.Some(1), .Some(2), .Some(3), .Some(4)])?)?
+    let deleted: Vec<bool> = [false, true, false, false]
+    assert ints_of(scan(raw, ScanOptions { deleted: deleted.clone() })?, 0) == [1i64, 3, 4]
+    assert ints_of(scan(raw, ScanOptions { deleted: deleted.clone(), limit: .Some(2) })?, 0) == [1i64, 3]
+    assert ints_of(scan(raw, ScanOptions { limit: .Some(2) })?, 0) == [1i64, 2]
+    let p = cmp_p(0, .Gt, .Int(1))
+    assert ints_of(scan(raw, ScanOptions { predicate: p, deleted, limit: .Some(1) })?, 0) == [3i64]
+    assert scan(raw, ScanOptions { limit: .Some(0) })?.is_empty()
+    assert (try scan(raw, ScanOptions { deleted: [true] })) is .Err(.SchemaMismatch { .. })
+}
+
+test "scans leave unneeded payloads unread" {
+    let part = build_part(int_col([.Some(1), .Some(2)])?)?
+    let raw = part.bytes.clone()
+    raw[part.meta.chunks[0].offset] ^= 0xff
+    let none = scan_part(raw, [0], [flt(0, .Gt, .Int(10))])?
+    assert none.is_empty() && none.columns.len() == 1
+    assert scan_part(raw, [], [flt(0, .Gt, .Int(0))])?.len() == 2
+    assert (try scan_part(raw, [0], [flt(0, .Gt, .Int(1))])) is .Err(.Corrupt { .. })
+
+    let two = build_part(sample()?)?
+    let raw2 = two.bytes.clone()
+    raw2[two.meta.chunks[1].offset] ^= 0xff
+    assert scan_part(raw2, [1], [flt(0, .Eq, .Int(3))])?.is_empty()
+}
+
+test "scans report invalid filters even on empty parts" {
+    let raw = write_part(int_col([])?)?
+    assert (try scan_part(raw, [0], [flt(0, .Eq, txt("x"))])) is .Err(.Value(.Incompatible { .. }))
+    assert (try scan_part(raw, [3], [])) is .Err(.ColumnOutOfRange { .. })
+    assert scan_part(raw, [0], [])?.columns.len() == 1
+}

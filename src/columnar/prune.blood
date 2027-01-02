@@ -1,0 +1,61 @@
+namespace bloodsql.columnar
+
+/// What a zone proves about a predicate over its non-NULL rows.
+@derive(Copy, Eq)
+priv enum Proof { Never, Maybe, Always }
+
+/// False only when no row in the zone can satisfy `f`. `f.column` is ignored.
+pub fn Zone.may_match(z: Zone, f: Filter, sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) -> bool {
+    !(prove(z, f.op, f.operand, sem) is .Never)
+}
+
+/// True only when every row in the zone satisfies `f`. `f.column` is ignored.
+pub fn Zone.all_match(z: Zone, f: Filter, sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) -> bool {
+    z.rows > 0 && z.null_count == 0 && prove(z, f.op, f.operand, sem) is .Always
+}
+
+/// False only when no row of the part can satisfy every filter.
+pub fn PartMeta.may_match(m: PartMeta, filters: [Filter], sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) -> bool {
+    for f in filters {
+        if f.column < m.zones.len() && !m.zones[f.column].may_match(f, sem) { return false }
+    }
+    true
+}
+
+/// True only when every row of the part satisfies every filter.
+pub fn PartMeta.all_match(m: PartMeta, filters: [Filter], sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) -> bool {
+    for f in filters {
+        if f.column >= m.zones.len() || !m.zones[f.column].all_match(f, sem) { return false }
+    }
+    true
+}
+
+priv fn order_of(a: bloodsql.value.Value, b: bloodsql.value.Value, sem: bloodsql.value.Semantics) -> Option<Ordering> {
+    bloodsql.value.compare_order(a, b, sem) ?? .None
+}
+
+priv fn prove(z: Zone, op: bloodsql.value.CompareOp, operand: bloodsql.value.Value, sem: bloodsql.value.Semantics) -> Proof {
+    if z.count() == 0 { return .Never }
+    let .Some(k) = operand.kind() else { return .Never }
+    let ck = z.ty.kind()
+    if !same_family(ck, k) {
+        // A text operand converts to one fixed value; stored text does not keep its order.
+        if sem.coercion is .Loose && k is .Text {
+            let x: Option<bloodsql.value.Value> = (try coerce_operand(z.ty, operand, sem)).ok()
+            if x is .Some(v) { return prove(z, op, v, sem) }
+        }
+        return .Maybe
+    }
+    // Case-insensitive order differs from the byte order of the bounds.
+    if ck is .Text && !(sem.text_match is .Exact) { return .Maybe }
+    let .Some(lo) = order_of(z.min, operand, sem) else { return .Maybe }
+    let .Some(hi) = order_of(z.max, operand, sem) else { return .Maybe }
+    let outside = lo is .Greater || hi is .Less
+    let single = lo is .Equal && hi is .Equal
+    match op {
+        .Eq => if outside { .Never } else if single { .Always } else { .Maybe },
+        .Ne => if outside { .Always } else if single { .Never } else { .Maybe },
+        .Lt | .Le => if op.holds(hi) { .Always } else if op.holds(lo) { .Maybe } else { .Never },
+        .Gt | .Ge => if op.holds(lo) { .Always } else if op.holds(hi) { .Maybe } else { .Never },
+    }
+}

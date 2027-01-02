@@ -1,0 +1,70 @@
+namespace bloodsql.columnar
+
+test "batches round-trip rows" {
+    let cols = [col("id", bloodsql.value.SqlType.INT32), col("name", .Text)]
+    let rows = [row([.Int(1), txt("a")]), row([.Int(2), .Null])]
+    let b = Batch.from_rows(cols, rows)?
+    assert b.len() == 2 && !b.is_empty()
+    assert b.columns == cols
+    assert b.to_rows() == rows
+    assert b.row(1) == rows[1]
+    assert b.chunk(1).is_null(1) && b.chunk(1).null_count() == 1
+    assert b.chunks().len() == 2
+    assert b.column_index("name") == .Some(1)
+    assert b.column_index("nope").is_none()
+}
+
+test "batches enforce column rules" {
+    let cols = [bloodsql.value.Column { name: "id", ty: .Int(.I8), nullable: false }]
+    assert (try Batch.from_rows(cols, [row([.Null])])) is .Err(.Value(.NotNull { .. }))
+    assert (try Batch.from_rows(cols, [row([.Int(300)])])) is .Err(.Value(.Overflow { .. }))
+    assert (try Batch.from_rows(cols, [row([])])) is .Err(.ColumnCount { expected: 1, got: 0 })
+    assert (try Batch.from_rows(cols, [row([txt("x")])])).is_err()
+}
+
+test "a failed push leaves the batch unchanged" {
+    let b = Batch.new([col("a", .Text), col("b", bloodsql.value.SqlType.INT16)])
+    assert (try b.push_row(row([txt("x"), .Int(100_000)]))).is_err()
+    assert b.len() == 0 && b.chunk(0).len() == 0
+}
+
+test "batches slice, take, project, extend, and clear" {
+    let b = every_kind(30)?
+    let all = b.to_rows()
+    assert b.slice(5, 10).to_rows() == [all[i].clone() for i in 5..10u64]
+    assert b.slice(25, 100).len() == 5
+    assert b.slice(9, 3).is_empty()
+    assert (b.take([7, 2, 7])?).to_rows() == [all[7].clone(), all[2].clone(), all[7].clone()]
+    assert (try b.take([30])) is .Err(.RowOutOfRange { .. })
+    let p = b.project([10, 0])?
+    assert p.columns[0].name == "t" && p.value(3, 0) == all[3].values[10]
+    assert (try b.project([99])) is .Err(.ColumnOutOfRange { .. })
+    let c = b.slice(0, 12)
+    c.extend(b.slice(12, 30))?
+    assert c.to_rows() == all
+    assert (try c.extend(p)) is .Err(.ColumnCount { .. })
+    c.clear()
+    assert c.is_empty() && c.columns.len() == 18 && c.chunk(3).len() == 0
+}
+
+test "batches assemble from chunks" {
+    let cols = [col("a", bloodsql.value.SqlType.INT64)]
+    let b = Batch.from_chunks(cols, [Chunk.from_data(bloodsql.value.SqlType.INT64, .Int([1, 2, 3]))?])?
+    b.push_column(col("n", .Text), Chunk.null_filled(.Text, 3))?
+    assert cells_of(b, 1) == [bloodsql.value.Value.Null, .Null, .Null]
+    assert (try b.push_column(col("m", .Text), Chunk.null_filled(.Text, 2))) is .Err(.SchemaMismatch { .. })
+    assert (try Batch.from_chunks(cols, [Chunk.null_filled(.Text, 1)])) is .Err(.SchemaMismatch { .. })
+    assert (try Batch.from_chunks(cols, [])) is .Err(.ColumnCount { .. })
+    let strict = [bloodsql.value.Column { name: "a", ty: bloodsql.value.SqlType.INT64, nullable: false }]
+    assert (try Batch.from_chunks(strict, [Chunk.null_filled(bloodsql.value.SqlType.INT64, 1)])) is .Err(.Value(.NotNull { .. }))
+}
+
+test "editing public columns is caught" {
+    let b = int_col([.Some(1)])?
+    b.columns[0].ty = .Text
+    assert (try write_part(b)) is .Err(.SchemaMismatch { .. })
+    assert b.slice(0, 1).columns[0].ty == bloodsql.value.SqlType.INT64
+    b.columns.clear()
+    assert (try b.push_row(row([.Int(1)]))) is .Err(.ColumnCount { .. })
+    assert b.slice(0, 1).columns.len() == 1
+}

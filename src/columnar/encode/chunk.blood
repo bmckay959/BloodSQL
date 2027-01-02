@@ -1,0 +1,306 @@
+namespace bloodsql.columnar
+
+/// How a column's non-NULL values are laid out. A chunk's payload is its null bitmap, present
+/// only when some row is NULL, followed by the non-NULL values in this encoding.
+@derive(Copy, Eq, Show)
+pub enum Encoding {
+    /// One bit per boolean.
+    Bitmap,
+    /// Fixed-width integers, or 16-byte UUIDs.
+    Fixed,
+    /// Zigzag varint deltas between consecutive integers.
+    Delta,
+    /// Bit-packed offsets from the smallest integer.
+    Packed,
+    /// IEEE 754 bits grouped by byte position.
+    BytePlanes,
+    /// Variable-length decimal mantissas.
+    Mantissa,
+    /// Length-prefixed byte strings.
+    Plain,
+    /// A dictionary of byte strings and run-length encoded indices.
+    Dictionary,
+}
+
+priv fn encoding_id(e: Encoding) -> u8 {
+    match e {
+        .Bitmap => 1,
+        .Fixed => 2,
+        .Delta => 3,
+        .Packed => 4,
+        .BytePlanes => 5,
+        .Mantissa => 6,
+        .Plain => 7,
+        .Dictionary => 8,
+    }
+}
+
+priv fn encoding_from_id(id: u8) -> Encoding fails { Error } {
+    match id {
+        1 => .Bitmap,
+        2 => .Fixed,
+        3 => .Delta,
+        4 => .Packed,
+        5 => .BytePlanes,
+        6 => .Mantissa,
+        7 => .Plain,
+        8 => .Dictionary,
+        _ => fail corrupt("unknown encoding $id"),
+    }
+}
+
+priv fn encoding_fits(e: Encoding, ty: bloodsql.value.SqlType) -> bool {
+    let int_like = e is .Fixed | .Delta | .Packed
+    match ty {
+        .Bool => e is .Bitmap,
+        .Int(_) | .Date | .Timestamp | .Instant => int_like,
+        .Float(_) => e is .BytePlanes,
+        .Decimal(spec) => (e is .Mantissa) || (int_like && !spec.is_unconstrained()),
+        .Text | .Bytes | .Json => e is .Plain | .Dictionary,
+        .Uuid => e is .Fixed,
+    }
+}
+
+priv fn bad_encoding(e: Encoding) -> Error { corrupt("encoding $e does not fit this column") }
+
+priv fn int_width(ty: bloodsql.value.SqlType) -> u64 {
+    match ty {
+        .Int(w) => (w.bits() / 8).to_u64(),
+        .Date => 4,
+        _ => 8,
+    }
+}
+
+priv fn null_json() -> bloodsql.value.Json { bloodsql.value.Json.from_canonical("null") }
+
+@derive(Copy)
+priv struct Encoded {
+    encoding: Encoding,
+    /// Uncompressed size of the values in their natural widths.
+    raw_len: u64,
+    distinct: Option<u64> = .None,
+}
+
+priv fn present<T: std.Clone>(v: [T], nulls: Nulls) -> Vec<T> {
+    if nulls.count() == 0 { return v.to_vec() }
+    let out: Vec<T> = Vec.with_capacity(v.len() - nulls.count())
+    for i in 0..v.len() {
+        if !nulls.is_null(i) { out.push(v[i].clone()) }
+    }
+    out
+}
+
+priv fn spread<T: std.Clone>(move v: Vec<T>, nulls: Nulls, rows: u64, fill: T) -> Vec<T> {
+    if nulls.count() == 0 { return v }
+    let out: Vec<T> = Vec.with_capacity(rows)
+    let k: u64 = 0
+    for i in 0..rows {
+        if nulls.is_null(i) {
+            out.push(fill.clone())
+        } else {
+            out.push(v[k].clone())
+            k += 1
+        }
+    }
+    out
+}
+
+priv fn encode_int_like(vals: [i64], ty: bloodsql.value.SqlType, mut out: std.bytes.Bytes) -> Encoded {
+    let w = int_width(ty)
+    Encoded { encoding: encode_ints(vals, w, mut out), raw_len: vals.len() * w }
+}
+
+priv fn encode_varlen_chunk(vals: ByteArray, mut out: std.bytes.Bytes) -> Encoded {
+    let e = encode_varlen(vals, mut out)
+    Encoded { encoding: e.encoding, raw_len: e.raw_len, distinct: .Some(e.distinct) }
+}
+
+priv fn encode_chunk(c: Chunk, mut out: std.bytes.Bytes) -> Encoded {
+    if c.nulls.count() > 0 { encode_nulls(c.nulls, c.rows, mut out) }
+    match c.data {
+        .Bool(v) => {
+            let vals = present(v, c.nulls)
+            encode_bools(vals, mut out)
+            Encoded { encoding: .Bitmap, raw_len: vals.len() }
+        }
+        .Int(v) => {
+            if c.nulls.count() == 0 { return encode_int_like(v, c.ty, mut out) }
+            encode_int_like(present(v, c.nulls), c.ty, mut out)
+        }
+        .Date(v) => {
+            let vals: Vec<i64> = [v[i].days().to_i64() for i in 0..v.len() if !c.nulls.is_null(i)]
+            encode_int_like(vals, c.ty, mut out)
+        }
+        .Timestamp(v) => {
+            let vals: Vec<i64> = [v[i].micros() for i in 0..v.len() if !c.nulls.is_null(i)]
+            encode_int_like(vals, c.ty, mut out)
+        }
+        .Instant(v) => {
+            let vals: Vec<i64> = [v[i].micros() for i in 0..v.len() if !c.nulls.is_null(i)]
+            encode_int_like(vals, c.ty, mut out)
+        }
+        .Float(v) => {
+            let vals = present(v, c.nulls)
+            let w = float_width(c.ty)
+            encode_floats(vals, w, mut out)
+            Encoded { encoding: .BytePlanes, raw_len: vals.len() * (w.bits() / 8).to_u64() }
+        }
+        .Decimal(v) => {
+            let vals = present(v, c.nulls)
+            Encoded { encoding: encode_decimals(vals, decimal_spec(c.ty), mut out), raw_len: vals.len() * 16 }
+        }
+        .Uuid(v) => {
+            let vals = present(v, c.nulls)
+            encode_uuids(vals, mut out)
+            Encoded { encoding: .Fixed, raw_len: vals.len() * 16 }
+        }
+        .Bytes(v) => {
+            if c.nulls.count() == 0 { return encode_varlen_chunk(v, mut out) }
+            let vals = ByteArray.with_capacity(c.rows)
+            for i in 0..c.rows {
+                if !c.nulls.is_null(i) { vals.push(v.at(i)) }
+            }
+            encode_varlen_chunk(vals, mut out)
+        }
+        .Text(v) => {
+            let vals = ByteArray.with_capacity(c.rows)
+            for i in 0..c.rows {
+                if !c.nulls.is_null(i) { vals.push(v[i]) }
+            }
+            encode_varlen_chunk(vals, mut out)
+        }
+        .DictText(v) => {
+            let vals = ByteArray.with_capacity(c.rows)
+            for i in 0..c.rows {
+                if !c.nulls.is_null(i) { vals.push(v.at(i)) }
+            }
+            encode_varlen_chunk(vals, mut out)
+        }
+        .Json(v) => {
+            let vals = ByteArray.with_capacity(c.rows)
+            for i in 0..c.rows {
+                if !c.nulls.is_null(i) { vals.push(v[i].as_str()) }
+            }
+            encode_varlen_chunk(vals, mut out)
+        }
+    }
+}
+
+priv fn float_width(ty: bloodsql.value.SqlType) -> bloodsql.value.FloatWidth { if ty is .Float(w) { w } else { .F64 } }
+
+priv fn decimal_spec(ty: bloodsql.value.SqlType) -> bloodsql.value.DecimalSpec {
+    if ty is .Decimal(s) { s } else { bloodsql.value.DecimalSpec.UNCONSTRAINED }
+}
+
+priv fn decode_chunk(ty: bloodsql.value.SqlType, enc: Encoding, rows: u64, null_count: u64, payload: [u8]) -> Chunk fails { Error } {
+    let r = std.bytes.Reader.new(payload)
+    let nulls = if null_count > 0 { decode_nulls(read_bytes(mut r, bitmap_len(rows))?, rows)? } else { Nulls {} }
+    if nulls.count() != null_count { fail corrupt("null bitmap disagrees with the zone map") }
+    let n = rows - null_count
+    let data: Data = match ty {
+        .Bool => .Bool(spread(decode_bools(mut r, n)?, nulls, rows, false)),
+        .Int(w) => {
+            let vals = decode_ints(enc, mut r, n, int_width(ty))?
+            if !(w is .I64) {
+                for v in vals {
+                    if v < w.min() || v > w.max() { fail corrupt("integer $v out of range for $ty") }
+                }
+            }
+            .Int(spread(vals, nulls, rows, 0))
+        }
+        .Date => {
+            let vals = decode_ints(enc, mut r, n, int_width(ty))?
+            let out: Vec<bloodsql.value.Date> = Vec.with_capacity(rows)
+            let k: u64 = 0
+            for i in 0..rows {
+                if nulls.is_null(i) { out.push(bloodsql.value.Date.EPOCH) } else { out.push(stored_date(vals[k])?); k += 1 }
+            }
+            .Date(out)
+        }
+        .Timestamp => {
+            let vals = decode_ints(enc, mut r, n, int_width(ty))?
+            let out: Vec<bloodsql.value.Timestamp> = Vec.with_capacity(rows)
+            let k: u64 = 0
+            for i in 0..rows {
+                if nulls.is_null(i) { out.push(bloodsql.value.Date.EPOCH.to_timestamp()) } else { out.push(stored_timestamp(vals[k])?); k += 1 }
+            }
+            .Timestamp(out)
+        }
+        .Instant => {
+            let vals = decode_ints(enc, mut r, n, int_width(ty))?
+            let out: Vec<bloodsql.value.Instant> = Vec.with_capacity(rows)
+            let k: u64 = 0
+            for i in 0..rows {
+                if nulls.is_null(i) { out.push(bloodsql.value.Date.EPOCH.to_timestamp().to_instant()) } else { out.push(stored_timestamp(vals[k])?.to_instant()); k += 1 }
+            }
+            .Instant(out)
+        }
+        .Float(w) => .Float(spread(decode_floats(mut r, n, w)?, nulls, rows, 0.0)),
+        .Decimal(spec) => .Decimal(spread(decode_decimals(enc, mut r, n, spec)?, nulls, rows, zero_decimal(spec))),
+        .Uuid => .Uuid(spread(decode_uuids(mut r, n)?, nulls, rows, std.Uuid.nil())),
+        .Bytes => {
+            let vals = decode_varlen(enc, mut r, n)?
+            if null_count == 0 {
+                .Bytes(vals)
+            } else {
+                let out = ByteArray.with_capacity(rows)
+                let k: u64 = 0
+                for i in 0..rows {
+                    if nulls.is_null(i) { out.push([]) } else { out.push(vals.at(k)); k += 1 }
+                }
+                .Bytes(out)
+            }
+        }
+        .Text => decode_text(enc, mut r, rows, nulls)?,
+        .Json => {
+            let vals = decode_varlen(enc, mut r, n)?
+            let out: Vec<bloodsql.value.Json> = Vec.with_capacity(rows)
+            let k: u64 = 0
+            for i in 0..rows {
+                if nulls.is_null(i) {
+                    out.push(null_json())
+                } else {
+                    out.push(bloodsql.value.Json.from_canonical(stored_text(vals.at(k))?))
+                    k += 1
+                }
+            }
+            .Json(out)
+        }
+    }
+    expect_end(r)?
+    Chunk { ty, rows, nulls, data }
+}
+
+priv fn decode_text(enc: Encoding, mut r: std.bytes.Reader, rows: u64, nulls: Nulls) -> Data fails { Error } {
+    let n = rows - nulls.count()
+    if enc is .Dictionary {
+        let count = read_entry_count(mut r, n)?
+        let entries: Vec<str> = Vec.with_capacity(count)
+        for _i in 0..count { entries.push(read_text(mut r)?) }
+        let ids = read_runs(mut r, n, count)?
+        let total: u64 = 0
+        for id in ids {
+            total += entries[id.to_u64()].len()
+            if total > MAX_CHUNK_BYTES { fail corrupt("dictionary expands past $MAX_CHUNK_BYTES bytes") }
+        }
+        return .DictText(Dictionary { entries, ids: spread(ids, nulls, rows, 0) })
+    }
+    if n > r.remaining() { fail truncated() }
+    let out: Vec<str> = Vec.with_capacity(rows)
+    for i in 0..rows {
+        out.push(if nulls.is_null(i) { "" } else { read_text(mut r)? })
+    }
+    .Text(out)
+}
+
+priv fn stored_text(b: [u8]) -> str fails { Error } {
+    std.bytes.to_str(b) catch { std.Malformed { .. } => fail corrupt("invalid UTF-8 text") }
+}
+
+priv fn stored_date(days: i64) -> bloodsql.value.Date fails { Error } {
+    bloodsql.value.Date.from_days(days) catch { _ => fail corrupt("date out of range") }
+}
+
+priv fn stored_timestamp(micros: i64) -> bloodsql.value.Timestamp fails { Error } {
+    bloodsql.value.Timestamp.from_micros(micros) catch { _ => fail corrupt("timestamp out of range") }
+}
