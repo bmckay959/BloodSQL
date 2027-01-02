@@ -1255,7 +1255,7 @@ test "Composite multi-column indexes (prefix + signed Int64 range scan), multi-c
         assert ci is .IndexCreated { name, col, .. } && name == "idx_tkt" && col == "tenant, kind, ts"
 
         // Leftmost 2-col prefix + trailing signed Int64 range scan (`BETWEEN -10 AND 50`)!
-        let plan_r = explain_sql_plan("SELECT id, ts FROM metrics WHERE tenant = 'acme' AND kind = 'cpu' AND ts BETWEEN -10 AND 50", db.tables, db.cluster.catalog)?
+        let plan_r = explain_sql_plan_with_tiers("SELECT id, ts FROM metrics WHERE tenant = 'acme' AND kind = 'cpu' AND ts BETWEEN -10 AND 50", db.tables, db.cluster.catalog, [])?
         assert (try plan_r[1].values[0].find("CompositeIndexRangeScan idx_tkt")).is_ok()
         let q_range = db.exec("SELECT id, ts FROM metrics WHERE tenant = 'acme' AND kind = 'cpu' AND ts BETWEEN -10 AND 50", 1000)?
         assert q_range is .Rows { rows, .. } && rows.len() == 1 && rows[0].values == ["2", "5"]

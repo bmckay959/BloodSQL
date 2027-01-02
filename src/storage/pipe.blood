@@ -1294,10 +1294,11 @@ test "Pipe: SQL parser, S3 ListObjectsV2 XML parser, codec roundtrip, Direct .bc
         let dst_tbl = ColumnTable.new("dst_ev", "tf_dst", ["id", "tenant", "amt"], [ColType.Int64, ColType.Text, ColType.Int64], 0, ColumnarConfig.default())
         let attached_rows = dst_tbl.attach_raw_bcol(raw_bcol.view_of())?
         assert attached_rows == 3
-        let (_, agg_rows) = dst_tbl.exec_aggregate(
+        let (_, agg_rows) = dst_tbl.exec_aggregate_opts(
             [AggExpr { kind: AggKind.CountAll, col: "", label: "c" }, AggExpr { kind: AggKind.Sum, col: "amt", label: "s" }],
             [],
             .None,
+            false,
         )?
         assert agg_rows.len() == 1 && agg_rows[0].values == ["3", "750"]
 

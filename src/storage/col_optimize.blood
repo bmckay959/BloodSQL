@@ -1268,17 +1268,6 @@ pub fn col_stripes_check_backpressure(
     else { stripe_check_bp(c3, want) }
 }
 
-priv fn stripe_any_bp(bucket: std.sync.Mutex<Vec<ColumnTable>>) -> bool {
-    bucket.with { mut cts =>
-        for i in 0..cts.len() {
-            let (bp, _, _) = cts[i].refresh_backpressure()
-            if bp { break true }
-        } else {
-            false
-        }
-    }
-}
-
 priv fn stripe_opt_pressure(bucket: std.sync.Mutex<Vec<ColumnTable>>) -> u8 {
     bucket.with { mut cts =>
         let lvl: u8 = 0
@@ -1318,16 +1307,6 @@ pub fn col_stripes_optimize_pressure(
     let p3 = stripe_opt_pressure(c3)
     if p3 == 2 { return 2 }
     if p0 == 1 || p1 == 1 || p2 == 1 || p3 == 1 { 1 } else { 0 }
-}
-
-/// Returns `true` when ANY columnar table on this node is currently under Pipe backpressure.
-pub fn col_stripes_has_backpressure(
-    c0: std.sync.Mutex<Vec<ColumnTable>>,
-    c1: std.sync.Mutex<Vec<ColumnTable>>,
-    c2: std.sync.Mutex<Vec<ColumnTable>>,
-    c3: std.sync.Mutex<Vec<ColumnTable>>
-) -> bool {
-    stripe_any_bp(c0) || stripe_any_bp(c1) || stripe_any_bp(c2) || stripe_any_bp(c3)
 }
 
 /// Executes ONE lock-free CAS pass of `OPTIMIZE` on a single columnar table inside `bucket`.
@@ -1695,19 +1674,6 @@ pub fn col_stripes_bg_optimize_tick_mode(
         }
     }
     total
-}
-
-/// Convenience wrapper for normal idle background `OPTIMIZE` tick.
-pub fn col_stripes_bg_optimize_tick(
-    c0: std.sync.Mutex<Vec<ColumnTable>>,
-    c1: std.sync.Mutex<Vec<ColumnTable>>,
-    c2: std.sync.Mutex<Vec<ColumnTable>>,
-    c3: std.sync.Mutex<Vec<ColumnTable>>,
-    max_workers: u64
-) -> OptimizeStats
-    needs { std.sys.Fs, ObjectStore, std.tasks.Tasks }
-{
-    col_stripes_bg_optimize_tick_mode(c0, c1, c2, c3, max_workers, false)
 }
 
 // --- Lock-Free CPU-Budgeted Background COMPACT Engine ---

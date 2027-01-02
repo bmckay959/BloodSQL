@@ -1540,6 +1540,22 @@ pub fn serve_pg_parallel(
     }
 }
 
+/// Reads exactly `need` bytes from a blocking TCP socket into a `Vec<u8>`.
+priv fn tcp_read_exact(fd: std.os.Fd, need: u64) -> Vec<u8>
+    needs { std.sys.Net }
+    fails { DbError }
+{
+    let buf = std.bytes.Bytes.with_capacity(need)
+    while buf.len() < need {
+        let rem = need - buf.len()
+        let got = std.sys.Net.recv_upto(fd, mut buf, rem) catch { e => fail io_err(e) }
+        if got == 0 {
+            fail .Io { msg: "unexpected EOF on TCP socket" }
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
 priv fn pg_client_send_query(fd: std.os.Fd, sql: str) needs { std.sys.Net } fails { DbError } {
     let b = std.bytes.Bytes.new()
     b.push_str(sql)
