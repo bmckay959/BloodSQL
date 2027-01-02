@@ -1,0 +1,102 @@
+namespace bloodsql.columnar
+
+priv fn key(column: u64) -> SortKey { SortKey { column } }
+priv fn desc_key(column: u64) -> SortKey { SortKey { column, order: bloodsql.value.SortOrder { direction: .Desc } } }
+
+priv fn event_cols() -> Vec<bloodsql.value.Column> {
+    [col("id", bloodsql.value.SqlType.INT64), col("ts", bloodsql.value.SqlType.INT64), col("tag", .Text), col("grp", bloodsql.value.SqlType.INT64)]
+}
+
+/// `n` events starting at `start`, with rising `ts`, a few groups, and some NULLs when asked.
+priv fn events(start: u64, n: u64, nulls: bool) -> Batch fails { Error } {
+    let b = Batch.new(event_cols())
+    let s = start + 17
+    for i in start..start + n {
+        let h = next_rand(mut s)
+        let ts: bloodsql.value.Value = if nulls && h % 7 == 0 { .Null } else { .Int((i / 3).to_i64()) }
+        let tag: bloodsql.value.Value = if nulls && h % 11 == 0 { .Null } else { txt("t${(h >> 8) % 5}") }
+        b.push_row(row([.Int(i.to_i64()), ts, tag, .Int(((h >> 16) % 6).to_i64())]))?
+    }
+    b
+}
+
+priv fn expected_top(b: Batch, keys: [SortKey], limit: u64, offset: u64, sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) -> Vec<bloodsql.value.Row> fails { Error } {
+    b.sorted(keys, sem)?.slice(offset, offset.saturating_add(limit)).to_rows()
+}
+
+priv fn key_sets() -> Vec<Vec<SortKey>> {
+    [
+        [], [key(1)], [desc_key(1)], [key(3)], [desc_key(3), key(2)], [key(2), desc_key(1)],
+        [SortKey { column: 1, order: bloodsql.value.SortOrder { nulls: .Some(.First) } }],
+        [SortKey { column: 2, order: bloodsql.value.SortOrder { direction: .Desc, nulls: .Some(.Last) } }, key(3)],
+    ]
+}
+
+test "top-N matches a full stable sort" {
+    let b = events(0, 300, true)?
+    for keys in key_sets() {
+        for (limit, offset) in [(0u64, 0u64), (1, 0), (10, 0), (25, 40), (500, 0), (10, 400), (std.u64.MAX, 5)] {
+            let t = TopN.new(b.columns, keys, limit, offset)?
+            let at: u64 = 0
+            while at < 300 {
+                t.push(b.slice(at, at + 70))?
+                at += 70
+            }
+            assert t.finish().to_rows() == expected_top(b, keys, limit, offset)?
+        }
+    }
+}
+
+test "top-N handles every kind across plain and dictionary chunks" {
+    let plain = every_kind(40)?
+    let stored = read_all(write_part(plain)?)?
+    let both = plain.clone()
+    both.extend(stored)?
+    for c in 0..plain.columns.len() {
+        for keys in [[key(c)], [desc_key(c)]] {
+            let t = TopN.new(plain.columns, keys, 30)?
+            t.push(plain)?
+            t.push(stored)?
+            assert t.finish().to_rows() == expected_top(both, keys, 30, 0)?
+        }
+    }
+}
+
+test "top-N ties follow the source, whatever the arrival order" {
+    let b = events(0, 200, false)?
+    let keys = [key(3)]
+    let t = TopN.new(b.columns, keys, 50)?
+    t.push_from(b.slice(100, 200), 1)?
+    t.push_from(b.slice(0, 100), 0)?
+    assert t.finish().to_rows() == expected_top(b, keys, 50, 0)?
+    let w = t.winners()
+    let got = t.finish()
+    for i in 0..w.len() { assert b.row(w[i].source * 100 + w[i].row) == got.row(i) }
+}
+
+test "top-N accepts selected rows and stays bounded" {
+    let b = events(0, 6000, false)?
+    let keys = [desc_key(1)]
+    let t = TopN.new(b.columns, keys, 20)?
+    assert t.threshold().is_none() && !t.is_full()
+    t.push(b)?
+    assert t.is_full() && t.len() == 20
+    assert t.refs.len() < 1200
+    assert t.threshold() == .Some(.Int(1993))
+    assert t.finish().to_rows() == expected_top(b, keys, 20, 0)?
+
+    let u = TopN.new(b.columns, [key(1)], 5)?
+    u.push_rows(b, [30, 9, 12], 0)?
+    assert ints_of(u.finish(), 0) == [9i64, 12, 30]
+    assert (try u.push_rows(b, [6000], 1)) is .Err(.RowOutOfRange { .. })
+}
+
+test "top-N rejects mismatched input" {
+    assert (try TopN.new(event_cols(), [key(4)], 5)) is .Err(.ColumnOutOfRange { .. })
+    let t = TopN.new(event_cols(), [key(1)], 5)?
+    assert (try t.push(int_col([.Some(1)])?)) is .Err(.ColumnCount { .. })
+    assert top_n_fetch(10, 5) == 15 && top_n_fetch(10, std.u64.MAX) == std.u64.MAX
+    let none = TopN.new([], [], 2)?
+    none.push(int_col([.Some(1), .Some(2), .Some(3)])?.project([])?)?
+    assert none.finish().len() == 2
+}

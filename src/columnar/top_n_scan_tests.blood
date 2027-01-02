@@ -1,0 +1,86 @@
+namespace bloodsql.columnar
+
+priv fn split_parts(b: Batch, size: u64) -> Vec<Vec<u8>> fails { Error } {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < b.len() {
+        out.push(write_part(b.slice(at, at + size))?)
+        at += size
+    }
+    out
+}
+
+priv fn metas_of(parts: [Vec<u8>]) -> Vec<PartMeta> fails { Error } {
+    let out: Vec<PartMeta> = []
+    for p in parts { out.push(read_meta(p)?) }
+    out
+}
+
+test "top-N scans match filtering and sorting everything" {
+    for nulls in [false, true] {
+        let b = events(0, 600, nulls)?
+        // Store the parts out of time order.
+        let shuffled = b.slice(300, 600)
+        shuffled.extend(b.slice(0, 300))?
+        let parts = split_parts(shuffled, 75)?
+        for keys in key_sets() {
+            for p in [Predicate.And([]), cmp_p(3, .Ge, .Int(2)), like_p(2, "t1"), cmp_p(1, .Gt, .Int(100000))] {
+                let o = TopNOptions { keys: keys.clone(), limit: 15, offset: 4, predicate: p.clone() }
+                let got = top_n_parts(b.columns, parts, o)?
+                assert got.to_rows() == expected_top(shuffled.filter_where(p)?, keys, 15, 4)?
+            }
+        }
+    }
+}
+
+test "top-N scans read few parts" {
+    let b = events(0, 1000, false)?
+    let parts = split_parts(b, 100)?
+    let s = TopNScan.new(b.columns, metas_of(parts)?, TopNOptions { keys: [desc_key(1)], limit: 10 })?
+    while s.next_part() is .Some(i) {
+        assert i == 9
+        s.add_part(i, parts[i])?
+    }
+    assert s.parts_read() == 1
+    assert s.finish().to_rows() == expected_top(b, [desc_key(1)], 10, 0)?
+}
+
+test "top-N scans project, skip deleted rows, and include extra batches" {
+    let b = events(0, 200, false)?
+    let parts = split_parts(b.slice(0, 150), 50)?
+    let o = TopNOptions { keys: [key(0)], limit: 6, projection: .Some([2, 0, 2]) }
+    let s = TopNScan.new(b.columns, metas_of(parts)?, o)?
+    let deleted: Vec<bool> = [i < 48 for i in 0..50u64]
+    s.add_batch(b.slice(150, 200))?
+    while s.next_part() is .Some(i) {
+        if i == 0 { s.add_part(i, parts[i], deleted)? } else { s.add_decoded(i, read_all(parts[i])?)? }
+    }
+    let got = s.finish()
+    assert got.columns.len() == 3 && got.columns[0].name == "tag"
+    assert ints_of(got, 1) == [48i64, 49, 50, 51, 52, 53]
+    assert (try s.add_part(0, parts[0], [true])) is .Err(.SchemaMismatch { .. })
+    assert (try s.add_part(7, parts[0])) is .Err(.SchemaMismatch { .. })
+    assert (try s.add_decoded(0, b)) is .Err(.SchemaMismatch { .. })
+
+    let hidden = top_n_parts(b.columns, parts, TopNOptions { keys: [desc_key(0)], limit: 2, projection: .Some([2]) })?
+    assert hidden.to_rows() == b.project([2])?.take([149, 148])?.to_rows()
+    let count = top_n_parts(b.columns, parts, TopNOptions { keys: [key(0)], limit: 2, projection: .Some([]) })?
+    assert count.len() == 2 && count.columns.is_empty()
+}
+
+test "top-N scans validate their inputs" {
+    let b = events(0, 10, false)?
+    let parts = split_parts(b, 10)?
+    assert top_n_parts(b.columns, [], TopNOptions { keys: [key(0)], limit: 3 })?.columns.len() == 4
+    assert top_n_parts(b.columns, parts, TopNOptions { keys: [key(0)], limit: 0 })?.is_empty()
+    assert (try top_n_parts(b.columns, parts, TopNOptions { keys: [key(9)], limit: 3 })).is_err()
+    assert (try top_n_parts(b.columns, parts, TopNOptions { limit: 3, projection: .Some([9]) })).is_err()
+    assert (try top_n_parts(b.columns, parts, TopNOptions { limit: 3, predicate: cmp_p(0, .Eq, txt("x")) })).is_err()
+    assert (try top_n_parts([col("x", .Text)], parts, TopNOptions { limit: 3 })).is_err()
+}
+
+test "the top-N benchmark parts are populated" {
+    let (cols, parts) = bench_parts()
+    assert parts.len() == 8
+    assert top_n_parts(cols, parts, TopNOptions { keys: [key(1)], limit: 100 })?.len() == 100
+}
