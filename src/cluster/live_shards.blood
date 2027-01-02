@@ -1,7 +1,7 @@
 namespace bloodsql
 
 // Unified multi-process BloodSQL Live Cluster Node:
-//   - Seed / Primary (`--pg-port 5432 --peer-port 7401`): starts with 1 shard [-inf, +inf)
+//   - Seed / Primary (`--pg-port 12080 --peer-port 7401`): starts with 1 shard [-inf, +inf)
 //   - Read-Only Replica (`--follow host:port`): joins cluster, pulls snapshots, tails WALs in background,
 //     serves local SELECTs across 16 concurrent worker threads, and forwards writes to Primary
 //   - Sharded Peer (`--join host:port`): joins as PrimaryCapable, receives live-split shards over TCP

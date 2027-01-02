@@ -162,7 +162,7 @@ priv fn run_server(args: Vec<str>)
         .Some(v) => .Some(v)
         .None => env_opt("BLOODSQL_ADVERTISE_ADDR")
     }
-    let pg_port_str = flag_value(args, "--pg-port") ?? "5432"
+    let pg_port_str = flag_value(args, "--pg-port") ?? "12080"
     let peer_port_str = flag_value(args, "--peer-port") ?? "7401"
     let shards_str = flag_value(args, "--shards") ?? "1"
     let metrics_port_str = flag_value(args, "--metrics-port") ?? "0"
@@ -390,7 +390,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("BloodSQL — First-Principles Sharded Primary/Read-Only SQL Database")?
     write_line("Usage:")?
     write_line("  bloodsql demo                                        Run in-memory 1-node -> RO replica -> 2-shard demo")?
-    write_line("  bloodsql start [--data DIR] [--bind 127.0.0.1] [--advertise-addr HOST[:PORT]] [--pg-port 5432] [--peer-port 7401] [--metrics-port 9100]")?
+    write_line("  bloodsql start [--data DIR] [--bind 127.0.0.1] [--advertise-addr HOST[:PORT]] [--pg-port 12080] [--peer-port 7401] [--metrics-port 9100]")?
     write_line("                 [--auto-split-mb N] [--max-local-disk-pct 70] [--shards 1..8] [--join HOST:PORT | --follow HOST:PORT]")?
     write_line("                 [--auth-user USER] [--auth-password PASS] [--cluster-secret SECRET] [--tls-cert FILE --tls-key FILE]")?
     write_line("                 [--r2-account-id ID | --s3-endpoint URL] [--s3-bucket NAME] [--s3-region auto] [--s3-access-key K] [--s3-secret-key S]")?

@@ -960,12 +960,12 @@ test "tcp peer transport: real socket SQL writes + WAL replication to read-only 
 test "bind 0.0.0.0, advertise-addr, and DNS hostname resolution (Docker/K8s networking)" {
     provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Pooled, ObjectStore.Disabled, PeerAuth.Open, PeerPool.Pooled } {
         // 1. Bind address parsing: loopback, wildcard IPv4/IPv6, explicit IP
-        assert parse_bind_socket_addr("127.0.0.1", 5432)?.text() == "127.0.0.1:5432"
-        assert parse_bind_socket_addr("localhost", 5432)?.text() == "127.0.0.1:5432"
-        assert parse_bind_socket_addr("0.0.0.0", 5432)?.text() == "0.0.0.0:5432"
-        assert parse_bind_socket_addr("*", 5432)?.text() == "0.0.0.0:5432"
-        assert parse_bind_socket_addr("::", 5432)?.text() == "[::]:5432"
-        assert parse_bind_socket_addr("::1", 5432)?.text() == "[::1]:5432"
+        assert parse_bind_socket_addr("127.0.0.1", 12080)?.text() == "127.0.0.1:12080"
+        assert parse_bind_socket_addr("localhost", 12080)?.text() == "127.0.0.1:12080"
+        assert parse_bind_socket_addr("0.0.0.0", 12080)?.text() == "0.0.0.0:12080"
+        assert parse_bind_socket_addr("*", 12080)?.text() == "0.0.0.0:12080"
+        assert parse_bind_socket_addr("::", 12080)?.text() == "[::]:12080"
+        assert parse_bind_socket_addr("::1", 12080)?.text() == "[::1]:12080"
         assert is_wildcard_bind("0.0.0.0") && is_wildcard_bind("::") && !is_wildcard_bind("127.0.0.1")
         assert is_loopback_bind("127.0.0.1") && is_loopback_bind("localhost") && !is_loopback_bind("0.0.0.0")
 
