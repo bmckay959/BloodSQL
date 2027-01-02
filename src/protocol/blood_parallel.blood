@@ -802,7 +802,7 @@ priv fn exec_sql_parallel(
             }
             let src_rows: Vec<value.Row> = if schema.engine is .Columnar {
                 let cs = filter.col_scan(schema)
-                cs.finish(schema, filter, col_stripes_select_rows_opts(c0, c1, c2, c3, schema.name, cs.filters, .None, include_soft_deletes)?)?
+                read_rows(col_stripes_select_rows_opts(c0, c1, c2, c3, schema.name, cs.filters, .None, include_soft_deletes, cs.recheck)?, schema.cols)?
             } else {
                 let tp = encode_table_prefix(schema.name)
                 let out: Vec<value.Row> = []
@@ -960,8 +960,8 @@ priv fn exec_sql_parallel(
             let scan_limit = scan_row_limit(proj_cols, distinct, order_by, offset, limit)
             if schema.engine is .Columnar {
                 let cs = filter.col_scan(schema)
-                let scanned = col_stripes_select_rows_opts(c0, c1, c2, c3, schema.name, cs.filters, cs.limit(scan_limit), include_soft_deletes)?
-                let raw_rows = cs.finish(schema, filter, scanned, scan_limit)?
+                let scanned = col_stripes_select_rows_opts(c0, c1, c2, c3, schema.name, cs.filters, scan_limit, include_soft_deletes, cs.recheck)?
+                let raw_rows = read_rows(scanned, schema.cols)?
                 let (fcols, frows) = apply_select_post(schema.cols, move raw_rows, proj_cols, distinct, order_by, offset, limit)?
                 return QueryResult.Rows { columns: fcols, rows: frows, served_by: [NodeId { raw: 1 }] }
             }

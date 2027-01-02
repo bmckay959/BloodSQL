@@ -117,7 +117,7 @@ priv fn push_local_explain_tier_row(
     let bound: Option<RowFilter> = try RowFilter.bind(clause, sc.cols)
     let .Some(filter) = bound else { return }
     let cs = filter.col_scan(sc)
-    let st = col_stripes_explain_tier(c0, c1, c2, c3, sc.name, cs.filters, [], check_zm_agg && cs.exact, include_soft_deletes)
+    let st = col_stripes_explain_tier(c0, c1, c2, c3, sc.name, cs.filters, [], check_zm_agg && cs.recheck.is_none(), include_soft_deletes)
     let prom_s = if st.promote_on_read { "1" } else { "0" }
     out.push(SqlRow {
         values: [

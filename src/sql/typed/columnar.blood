@@ -2,10 +2,16 @@ namespace bloodsql
 
 // Adapts typed predicates and writes to the columnar engine, which stores integers and text.
 
-/// Filters for a columnar scan. When `exact` is false the caller still applies the full filter.
+/// The rows a columnar scan, `UPDATE`, or `DELETE` selects.
 pub struct ColScan {
     pub filters: Vec<PredFilter> = [],
-    pub exact: bool = true,
+    /// The whole clause, checked inside the engine, when `filters` cannot express all of it.
+    pub recheck: Option<ColRecheck> = .None,
+}
+
+pub struct ColRecheck {
+    pub filter: RowFilter,
+    pub cols: Vec<value.Column>,
 }
 
 priv fn legacy_op(op: value.CompareOp) -> CmpOp {
@@ -72,37 +78,22 @@ priv fn col_filter(f: expr.ScanFilter, col: value.Column) -> Option<PredFilter> 
 
 pub fn RowFilter.col_scan(f: RowFilter, sc: TableSchema) -> ColScan {
     let scan = scan_filters_of(f)
-    let out = ColScan { exact: scan.exact }
+    let out = ColScan {}
+    let exact = scan.exact
     for sf in scan.filters {
         match col_filter(sf, sc.cols[sf.column]) {
             .Some(p) => out.filters.push(p),
-            .None => out.exact = false,
+            .None => exact = false,
         }
     }
-    out
-}
-
-/// The limit a scan may stop at.
-pub fn ColScan.limit(c: ColScan, limit: Option<u64>) -> Option<u64> {
-    if c.exact { limit } else { .None }
-}
-
-/// Typed rows from a scan that applied `c`.
-pub fn ColScan.finish(c: ColScan, sc: TableSchema, filter: RowFilter, rows: [SqlRow], limit: Option<u64> = .None) -> Vec<value.Row> fails { DbError } {
-    if c.exact { return read_rows(rows, sc.cols)? }
-    let out: Vec<value.Row> = []
-    for r in rows {
-        if limit is .Some(n) && out.len() >= n { break }
-        let row = cells_row(r.values, sc.cols)?
-        if filter.matches(row.values)? { out.push(row) }
-    }
+    if !exact { out.recheck = .Some(ColRecheck { filter: f.clone(), cols: sc.cols.clone() }) }
     out
 }
 
 /// Filters for a columnar command that cannot recheck rows.
 pub fn col_command_filters(sc: TableSchema, clause: str) -> Vec<PredFilter> fails { DbError } {
     let scan = RowFilter.bind(clause, sc.cols)?.col_scan(sc)
-    if !scan.exact {
+    if scan.recheck.is_some() {
         fail .MalformedSql { msg: "unsupported WHERE condition for this columnar command: $clause" }
     }
     scan.filters
@@ -136,21 +127,6 @@ pub fn col_command_sets(sc: TableSchema, sets: [WhereFilter]) -> Vec<WhereFilter
     out
 }
 
-/// The rows a columnar `UPDATE` or `DELETE` changes.
-pub struct ColDml {
-    pub filters: Vec<PredFilter> = [],
-    /// The whole clause when `filters` cannot express all of it.
-    pub recheck: Option<ColRecheck> = .None,
-}
-
-pub struct ColRecheck {
-    pub filter: RowFilter,
-    pub cols: Vec<value.Column>,
-}
-
-pub fn col_dml_filters(sc: TableSchema, clause: str) -> ColDml fails { DbError } {
-    let filter = RowFilter.bind(clause, sc.cols)?
-    let scan = filter.col_scan(sc)
-    if scan.exact { return ColDml { filters: scan.filters } }
-    ColDml { filters: scan.filters, recheck: .Some(ColRecheck { filter, cols: sc.cols.clone() }) }
+pub fn col_dml_filters(sc: TableSchema, clause: str) -> ColScan fails { DbError } {
+    RowFilter.bind(clause, sc.cols)?.col_scan(sc)
 }

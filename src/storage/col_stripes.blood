@@ -632,7 +632,8 @@ pub fn col_stripes_select_rows_opts(
     table: str,
     filters: Vec<PredFilter>,
     limit: Option<u64>,
-    include_soft_deletes: bool
+    include_soft_deletes: bool,
+    recheck: Option<ColRecheck> = .None
 ) -> Vec<SqlRow>
     needs { std.sys.Fs, ObjectStore }
     fails { DbError }
@@ -652,7 +653,7 @@ pub fn col_stripes_select_rows_opts(
         fail .TableNotFound { name: table.clone() }
     }
     defer { col_stripes_release_reader(c0, c1, c2, c3, want, slot, rgen) }
-    let res = snap.select_rows_opts(filters, limit, include_soft_deletes)?
+    let res = snap.select_rows_opts(filters, limit, include_soft_deletes, recheck)?
     col_stripes_sync_read_touches(c0, c1, c2, c3, want, slot, snap)
     res
 }

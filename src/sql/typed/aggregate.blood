@@ -24,7 +24,7 @@ pub fn agg_needs_row_eval(aggs: Vec<AggExpr>, group_by: Option<str>) -> bool {
 pub fn col_agg_filters(sc: TableSchema, aggs: Vec<AggExpr>, group_by: Option<str>, filter: RowFilter) -> Option<Vec<PredFilter>> {
     if !(sc.engine is .Columnar) || agg_needs_row_eval(aggs, group_by) { return .None }
     let scan = filter.col_scan(sc)
-    if scan.exact { .Some(scan.filters) } else { .None }
+    if scan.recheck.is_none() { .Some(scan.filters) } else { .None }
 }
 
 priv struct AggPlan {
