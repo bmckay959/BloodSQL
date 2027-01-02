@@ -1,0 +1,54 @@
+namespace bloodsql.codec
+
+priv fn encoded_value(v: bloodsql.value.Value) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    encode_value_into(v, mut out)
+    out.into_vec()
+}
+
+priv fn decoded_value(raw: [u8]) -> bloodsql.value.Value fails { Error } {
+    let r = std.bytes.Reader.new(raw)
+    decode_value(mut r)?
+}
+
+test "every value round trips" {
+    for v in sample_values() {
+        let raw = encoded_value(v)
+        assert decoded_value(raw)? == v
+        assert encoded_value(decoded_value(raw)?) == raw
+    }
+}
+
+test "value encoding is stable" {
+    assert encoded_value(.Null) == [0xc1, 1, 0]
+    assert encoded_value(.Bool(true)) == [0xc1, 1, 1, 1]
+    assert encoded_value(.Int(-1)) == [0xc1, 1, 2, 1]
+    assert encoded_value(.Text("hi")) == [0xc1, 1, 5, 2, 'h', 'i']
+}
+
+test "floats keep their bits" {
+    let raw = encoded_value(.Float(std.f64.from_bits(0x8000_0000_0000_0000)))
+    let x = decoded_value(raw)?.as_float() ?? 1.0
+    assert x.to_bits() == 0x8000_0000_0000_0000
+}
+
+test "truncated values fail" {
+    for v in sample_values() {
+        let raw = encoded_value(v)
+        for n in 0..raw.len() {
+            assert (try decoded_value(raw.view_of()[0..n])).is_err()
+        }
+    }
+}
+
+test "unknown tags and out-of-range times fail" {
+    assert (try decoded_value([0xc1, 1, 12])).err() is .Some(.Corrupt { .. })
+    let kinds: Vec<bloodsql.value.Kind> = [.Date, .Timestamp, .Instant]
+    for k in kinds {
+        let out = std.bytes.Bytes.new()
+        write_header(.Value, mut out)
+        out.push_byte(k.id())
+        write_signed(std.i64.MAX, mut out)
+        assert (try decoded_value(out)).err() is .Some(.Corrupt { .. })
+    }
+}

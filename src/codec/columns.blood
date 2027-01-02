@@ -1,0 +1,36 @@
+namespace bloodsql.codec
+
+// A column list is a count followed by each column's name, type, and nullability.
+
+/// Appends a versioned column list, for embedding in a larger schema or RPC payload.
+pub fn encode_columns_into(columns: [bloodsql.value.Column], mut out: std.bytes.Bytes) {
+    write_header(.Columns, mut out)
+    write_columns(columns, mut out)
+}
+
+/// Reads a column list written by `encode_columns_into`.
+pub fn decode_columns(mut r: std.bytes.Reader) -> Vec<bloodsql.value.Column> fails { Error } {
+    read_header(.Columns, mut r)?
+    read_columns(mut r)?
+}
+
+priv fn write_columns(columns: [bloodsql.value.Column], mut out: std.bytes.Bytes) {
+    write_varint(columns.len(), mut out)
+    for c in columns {
+        write_blob(c.name, mut out)
+        write_type(c.ty, mut out)
+        write_bool(c.nullable, mut out)
+    }
+}
+
+priv fn read_columns(mut r: std.bytes.Reader) -> Vec<bloodsql.value.Column> fails { Error } {
+    let n = read_count(3, mut r)?
+    let columns: Vec<bloodsql.value.Column> = Vec.with_capacity(n)
+    for _i in 0..n {
+        let name = read_text(mut r)?
+        let ty = read_type(mut r)?
+        let nullable = read_bool(mut r)?
+        columns.push(bloodsql.value.Column { name, ty, nullable })
+    }
+    columns
+}

@@ -1,0 +1,52 @@
+namespace bloodsql.codec
+
+priv fn varint_error(raw: [u8]) -> Option<Error> {
+    let r = std.bytes.Reader.new(raw)
+    (try read_varint(mut r)).err()
+}
+
+test "varints round trip" {
+    let unsigned: Vec<u64> = [0, 1, 127, 128, 300, 16384, 0xffff_ffff, std.u64.MAX]
+    for x in unsigned {
+        let out = std.bytes.Bytes.new()
+        write_varint(x, mut out)
+        let r = std.bytes.Reader.new(out)
+        assert read_varint(mut r)? == x
+        assert r.is_empty()
+    }
+    let signed: Vec<i64> = [0, 1, -1, 63, -64, 64, 1000000, std.i64.MIN, std.i64.MAX]
+    for x in signed {
+        let out = std.bytes.Bytes.new()
+        write_signed(x, mut out)
+        let r = std.bytes.Reader.new(out)
+        assert read_signed(mut r)? == x
+    }
+}
+
+test "malformed varints fail" {
+    assert varint_error([0x80]) == .Some(Error.Truncated { at: 1 })
+    assert varint_error([0x80, 0x00]) is .Some(.Corrupt { .. })
+    let big: Vec<u8> = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02]
+    assert varint_error(big) is .Some(.Corrupt { .. })
+    let endless: Vec<u8> = Vec.filled(12, 0xff)
+    assert varint_error(endless) is .Some(.Corrupt { .. })
+}
+
+test "counts and blobs cannot exceed the input" {
+    let out = std.bytes.Bytes.new()
+    write_varint(std.u64.MAX, mut out)
+    let r1 = std.bytes.Reader.new(out)
+    assert (try read_count(1, mut r1)).err() is .Some(.Truncated { .. })
+    let r2 = std.bytes.Reader.new(out)
+    assert (try read_blob(mut r2)).err() is .Some(.Truncated { .. })
+    let r3 = std.bytes.Reader.new(out)
+    assert (try read_text(mut r3)).err() is .Some(.Truncated { .. })
+}
+
+test "invalid booleans and UTF-8 fail" {
+    let raw: Vec<u8> = [2, 0xc3, 0x28]
+    let r1 = std.bytes.Reader.new(raw)
+    assert (try read_bool(mut r1)).err() is .Some(.Corrupt { .. })
+    let r2 = std.bytes.Reader.new(raw)
+    assert (try read_text(mut r2)).err() is .Some(.Corrupt { .. })
+}

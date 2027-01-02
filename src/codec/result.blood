@@ -1,0 +1,46 @@
+namespace bloodsql.codec
+
+/// Typed query output: one value per column in every row.
+@derive(Eq, Show)
+pub struct ResultSet {
+    pub columns: Vec<bloodsql.value.Column>,
+    pub rows: Vec<bloodsql.value.Row>,
+}
+
+pub fn encode_result(rs: ResultSet) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64 + rs.rows.len() * (rs.columns.len() * 10 + 1))
+    encode_result_into(rs, mut out)
+    out.into_vec()
+}
+
+/// Decodes a complete result set. Trailing bytes are an error.
+pub fn decode_result(raw: [u8]) -> ResultSet fails { Error } {
+    let r = std.bytes.Reader.new(raw)
+    let rs = decode_result_from(mut r)?
+    expect_end(r)?
+    rs
+}
+
+/// Appends a versioned result set to a larger payload, such as a peer reply.
+pub fn encode_result_into(rs: ResultSet, mut out: std.bytes.Bytes) {
+    write_header(.Result, mut out)
+    write_columns(rs.columns, mut out)
+    write_rows(rs.rows, mut out)
+}
+
+/// Fails when a row's length differs from the number of columns.
+pub fn decode_result_from(mut r: std.bytes.Reader) -> ResultSet fails { Error } {
+    read_header(.Result, mut r)?
+    let columns = read_columns(mut r)?
+    let n = read_count(1, mut r)?
+    let rows: Vec<bloodsql.value.Row> = Vec.with_capacity(n)
+    for _i in 0..n {
+        let at = r.pos()
+        let row = read_row(mut r)?
+        if row.values.len() != columns.len() {
+            fail corrupt(at, "row has ${row.values.len()} values for ${columns.len()} columns")
+        }
+        rows.push(row)
+    }
+    ResultSet { columns, rows }
+}

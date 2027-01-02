@@ -1,0 +1,37 @@
+namespace bloodsql.codec
+
+priv fn bench_sample_row() -> bloodsql.value.Row {
+    bloodsql.value.Row { values: [.Int(1234567), .Text("tenant_0042"), .Text("enterprise"), .Int(99000), .Int(1767225600000000)] }
+}
+
+pub fn bench_encode_row(mut b: std.perf.Bencher) -> u64 {
+    let row = bench_sample_row()
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(encode_row(row).len()) }
+    acc
+}
+
+pub fn bench_decode_row(mut b: std.perf.Bencher) -> u64 {
+    let raw = encode_row(bench_sample_row())
+    let acc: u64 = 0
+    while b.step() {
+        let row = decode_row(raw) ?? bloodsql.value.Row {}
+        acc = acc.wrapping_add(row.values.len())
+    }
+    acc
+}
+
+pub fn bench_row_key(mut b: std.perf.Bencher) -> u64 {
+    let shard = bloodsql.value.Value.Text("tenant_0042")
+    let pk = bloodsql.value.Value.Int(1234567)
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(row_key("accounts", shard, pk, false).len()) }
+    acc
+}
+
+pub fn bench_hashed_row_key(mut b: std.perf.Bencher) -> u64 {
+    let pk = bloodsql.value.Value.Int(1234567)
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(row_key("accounts", pk, pk, true).len()) }
+    acc
+}

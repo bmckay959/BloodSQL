@@ -1,0 +1,36 @@
+namespace bloodsql.codec
+
+priv fn sample_result() -> ResultSet {
+    ResultSet {
+        columns: [col("id", .Int(.I64)), col("name", .Text)],
+        rows: [row_of([.Int(1), .Text("ann")]), row_of([.Int(2), .Null])],
+    }
+}
+
+test "result sets round trip" {
+    let rs = sample_result()
+    assert decode_result(encode_result(rs))? == rs
+    let empty = ResultSet { columns: [], rows: [] }
+    assert decode_result(encode_result(empty))? == empty
+    let out = std.bytes.Bytes.new()
+    encode_result_into(rs, mut out)
+    let r = std.bytes.Reader.new(out)
+    assert decode_result_from(mut r)? == rs
+}
+
+test "damaged result sets fail" {
+    let raw = encode_result(sample_result())
+    for n in 0..raw.len() {
+        assert (try decode_result(raw.view_of()[0..n])).is_err()
+    }
+    let longer = raw.clone()
+    longer.push(0)
+    assert (try decode_result(longer)).err() is .Some(.TrailingBytes { .. })
+    assert (try decode_result(encode_row(row_of([])))).err() is .Some(.WrongPayload { .. })
+    assert (try decode_result([1, 0, 0, 0, 0])).err() is .Some(.LegacyFormat { .. })
+}
+
+test "result rows must match the column count" {
+    let rs = ResultSet { columns: [col("id", .Int(.I64))], rows: [row_of([.Int(1), .Int(2)])] }
+    assert (try decode_result(encode_result(rs))).err() is .Some(.Corrupt { .. })
+}

@@ -1,0 +1,33 @@
+namespace bloodsql.codec
+
+priv fn escaped(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    push_escaped(b, mut out)
+    key_string(move out)
+}
+
+test "escaping round trips every byte in order" {
+    let prev = ""
+    for i in 0..256u64 {
+        let b: Vec<u8> = [i.to_u8()]
+        let e = escaped(b)
+        assert unescape(e)? == b
+        let eb: [u8] = e
+        for c in eb { assert c > '/' && c <= '~' }
+        assert before(prev, e)
+        prev = e
+    }
+}
+
+test "escaping keeps most text readable" {
+    assert escaped("tenant_42") == "tenant_42"
+    assert escaped("a/0~") == "a02f030~7e"
+}
+
+test "bad escapes fail" {
+    let cases: Vec<str> = ["0", "02", "0zz", "02F", "041", "~41", "~2f", "07e", "a/b", "a b", "é"]
+    for c in cases { assert bad_key(try unescape(c)) }
+    assert bad_key(try unescape_text("~ff"))
+    assert bad_key(try parse_hex(""))
+    assert bad_key(try parse_hex("00000000000000000"))
+}

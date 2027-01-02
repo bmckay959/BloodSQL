@@ -1,0 +1,73 @@
+namespace bloodsql.codec
+
+// Split points as written in SQL: `SPLIT TABLE t AT 'm'` and `PRESPLIT TABLE t AT ('f', 'm')`.
+
+/// Reads the single literal after `SPLIT TABLE ... AT`.
+pub fn parse_split_literal(
+    raw: str,
+    ty: bloodsql.value.SqlType,
+    hashed: bool,
+    sem: bloodsql.value.Semantics = bloodsql.value.Semantics {},
+) -> SplitPoint fails { Error } {
+    let text = unquote_split_literal(raw)?
+    parse_split_point(text, ty, hashed, sem)?
+}
+
+/// Reads the comma-separated body of `PRESPLIT TABLE ... AT (...)`, without the parentheses.
+pub fn parse_split_list(
+    body: str,
+    ty: bloodsql.value.SqlType,
+    hashed: bool,
+    sem: bloodsql.value.Semantics = bloodsql.value.Semantics {},
+) -> Vec<SplitPoint> fails { Error } {
+    let b: [u8] = body
+    let texts: Vec<str> = []
+    let start: u64 = 0
+    let quote: u8 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == 39 || c == 34 {
+            quote = c
+        } else if c == ',' {
+            texts.push(unquote_split_literal(body[start..i])?)
+            start = i + 1
+        }
+    }
+    texts.push(unquote_split_literal(body[start..])?)
+    parse_split_points(texts, ty, hashed, sem)?
+}
+
+/// Strips one pair of quotes and undoubles inner quotes. Bare `NULL` is refused.
+priv fn unquote_split_literal(raw: str) -> str fails { Error } {
+    let s = raw.trim()
+    if s.is_empty() { fail invalid_split("missing split point") }
+    let b: [u8] = s
+    let q = b[0]
+    if q != 39 && q != 34 {
+        if std.text.eq_ignore_ascii_case(s, "null") { fail invalid_split("split point cannot be NULL") }
+        for c in b {
+            if c == 39 || c == 34 || c == ',' { fail invalid_split("malformed split point ${excerpt(s)}") }
+        }
+        let bare = std.bytes.Bytes.with_capacity(b.len())
+        bare.push_bytes(b)
+        return bare.into_str_lossy()
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 1
+    while i < b.len() {
+        if b[i] != q {
+            out.push_byte(b[i])
+            i += 1
+        } else if i + 1 < b.len() && b[i + 1] == q {
+            out.push_byte(q)
+            i += 2
+        } else if i + 1 == b.len() {
+            return out.into_str_lossy()
+        } else {
+            fail invalid_split("unexpected text after quoted split point ${excerpt(s)}")
+        }
+    }
+    fail invalid_split("unterminated quote in split point ${excerpt(s)}")
+}

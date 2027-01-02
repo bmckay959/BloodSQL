@@ -1,0 +1,35 @@
+namespace bloodsql.codec
+
+test "range split points parse as the shard type" {
+    assert parse_split_point("042", .Int(.I64), false)? == .At(bloodsql.value.Value.Int(42))
+    assert parse_split_point("m", .Text, false)? == .At(bloodsql.value.Value.Text("m"))
+    assert parse_split_point("1970-01-02", .Date, false)? == .At(date_value(1))
+    assert (try parse_split_point("m", .Int(.I64), false)).err() is .Some(.Value(_))
+    assert (try parse_split_point("300", .Int(.I8), false)).err() is .Some(.Value(_))
+    let sem = bloodsql.value.Semantics { timestamp_offset: .Reject }
+    assert (try parse_split_point("2026-01-01 00:00:00+02", .Timestamp, false, sem)).is_err()
+}
+
+test "hashed split points are buckets" {
+    assert parse_split_point("8000", .Int(.I64), true)? == .Bucket(0x8000)
+    assert parse_split_point("C0FF", .Text, true)? == .Bucket(0xc0ff)
+    let cases: Vec<str> = ["", "m", "800", "80000", "zzzz"]
+    for c in cases { assert (try parse_split_point(c, .Text, true)).err() is .Some(.InvalidSplit { .. }) }
+}
+
+test "split keys fall on shard boundaries" {
+    let p = parse_split_point("100", .Int(.I64), false)?
+    assert p.key("t") == shard_prefix("t", .Int(100), false)
+    assert before(row_key("t", .Int(99), .Null, false), p.key("t"))
+    let b = SplitPoint.Bucket(shard_bucket(.Int(5)))
+    assert before(b.key("t"), row_key("t", .Int(5), .Int(5), true))
+    assert text_of(SplitPoint.Bucket(0x0a00).key("t")) == "t/t/0a00/"
+}
+
+test "split point lists sort and reject duplicates" {
+    let points = parse_split_points(["100", "-5", "20"], .Int(.I64), false)?
+    let tokens: Vec<str> = [p.token() for p in points]
+    assert tokens == [key_component(.Int(-5)), key_component(.Int(20)), key_component(.Int(100))]
+    assert parse_split_points([], .Text, false)?.is_empty()
+    assert (try parse_split_points(["1", "01"], .Int(.I64), false)).err() is .Some(.InvalidSplit { .. })
+}

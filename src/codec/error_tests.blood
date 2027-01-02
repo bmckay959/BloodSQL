@@ -1,0 +1,21 @@
+namespace bloodsql.codec
+
+test "codec errors explain themselves" {
+    let legacy = "${Error.LegacyFormat { what: "row" }}"
+    assert legacy.contains("old, unversioned format")
+    assert "${Error.UnsupportedVersion { what: "row", version: 9 }}" == "unsupported row format version 9 (expected 1)"
+    assert "${Error.Truncated { at: 4 }}" == "truncated data at byte 4"
+    assert "${corrupt(2, "bad")}" == "corrupt data at byte 2: bad"
+    assert "${Error.TrailingBytes { at: 7 }}".contains("7")
+    assert "${Error.WrongPayload { what: "row", found: 200 }}".contains("200")
+    assert "${invalid_key("x")}" == "invalid key: x"
+    assert "${invalid_split("y")}" == "invalid split: y"
+    assert "${Error.Value(bloodsql.value.Error.DivByZero)}".contains("DivByZero")
+}
+
+test "excerpts cut long text on a character boundary" {
+    assert excerpt("short") == "short"
+    let long = "a"
+    for _i in 0..40u64 { long.push("é") }
+    assert excerpt(long).len() == 66
+}

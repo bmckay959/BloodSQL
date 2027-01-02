@@ -1,0 +1,36 @@
+namespace bloodsql.codec
+
+test "key components round trip in value order" {
+    let values = sample_values()
+    for i in 0..values.len() {
+        let v = values[i]
+        let k = key_component(v)
+        let ty = v.inferred_type() ?? bloodsql.value.SqlType.Text
+        assert decode_key_component(k, ty)? == v
+        if i > 0 {
+            assert values[i - 1] < v
+            assert before(key_component(values[i - 1]), k)
+        }
+    }
+}
+
+test "key components respect the column type" {
+    assert (try decode_key_component(key_component(.Int(1)), .Text)).err()
+        == .Some(Error.Value(bloodsql.value.Error.TypeMismatch { expected: .Text, got: .Int }))
+    assert (try decode_key_component(key_component(.Int(200)), .Int(.I8))).err() is .Some(.Value(_))
+    assert bad_key(try decode_key_component(key_component(.Float(0.1)), .Float(.F32)))
+    assert decode_key_component(key_component(.Float(0.5)), .Float(.F32))? == .Float(0.5)
+    assert decode_key_component(key_component(.Float(std.f64.NAN)), .Float(.F32))? == .Float(std.f64.NAN)
+    let d = decode_key_component(key_component(dec_value("1.5")), dec_type(10, 2))?
+    assert "$d" == "1.50"
+    assert bad_key(try decode_key_component(key_component(dec_value("1.555")), dec_type(10, 2)))
+    assert (try decode_key_component(key_component(dec_value("1000")), dec_type(3, 0))).err() is .Some(.Value(_))
+    assert decode_key_component("z", .Int(.I8))? == .Null
+}
+
+test "malformed key components fail" {
+    let cases: Vec<str> = ["", "z1", "1", "@", "L", "~", "A", "A2", "A11", "J00", "E~ff"]
+    for c in cases { assert bad_key(try parse_key_component(c)) }
+    let far: Vec<str> = ["Gh10000000", "Hs1000000000000000000", "Is1000000000000000000"]
+    for c in far { assert (try parse_key_component(c)).err() is .Some(.Value(_)) }
+}

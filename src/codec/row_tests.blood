@@ -1,0 +1,36 @@
+namespace bloodsql.codec
+
+test "rows round trip" {
+    let row = row_of(sample_values())
+    assert decode_row(encode_row(row))? == row
+    let empty = row_of([])
+    assert decode_row(encode_row(empty))? == empty
+}
+
+test "old string rows are refused" {
+    assert (try decode_row(legacy_row(["1", "alice"]))).err() == .Some(Error.LegacyFormat { what: "row" })
+    assert (try decode_row(legacy_row([]))).err() is .Some(.LegacyFormat { .. })
+}
+
+test "damaged rows fail" {
+    let raw = encode_row(row_of([.Int(7), .Text("seven"), .Null]))
+    for n in 0..raw.len() {
+        assert (try decode_row(raw.view_of()[0..n])).is_err()
+    }
+    let longer = raw.clone()
+    longer.push(0)
+    assert (try decode_row(longer)).err() == .Some(Error.TrailingBytes { at: raw.len() })
+}
+
+test "rows embed in larger payloads" {
+    let a = row_of([.Int(1)])
+    let b = row_of([.Text("b")])
+    let batch: Vec<bloodsql.value.Row> = [a.clone(), b.clone()]
+    let out = std.bytes.Bytes.new()
+    encode_row_into(a, mut out)
+    encode_rows_into(batch, mut out)
+    let r = std.bytes.Reader.new(out)
+    assert decode_row_from(mut r)? == a
+    assert decode_rows_from(mut r)? == batch
+    assert r.is_empty()
+}
