@@ -44,6 +44,20 @@ pub fn BloodSql.write_rows(mut db: BloodSql, writes: [TxWrite], now_ms: u64)
     for r in db.cluster.write_batch(writes, now_ms)? { db.session_lsn.insert(r.shard, r.lsn) }
 }
 
+/// Applies the writes of one row change and returns the receipt of the shard holding the row.
+pub fn BloodSql.apply_row_change(mut db: BloodSql, writes: [TxWrite], now_ms: u64) -> WriteReceipt
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    let route = db.cluster.catalog.locate(writes[0].key.view_of())?
+    let receipt = WriteReceipt { shard: route.id, lsn: Lsn { raw: 0 }, primary: route.primary }
+    for r in db.cluster.write_batch(writes, now_ms)? {
+        db.session_lsn.insert(r.shard, r.lsn)
+        if r.shard == route.id { receipt = r }
+    }
+    receipt
+}
+
 pub fn BloodSql.insert_rows(mut db: BloodSql, sc: TableSchema, rows: [value.Row], now_ms: u64) -> u64
     needs { std.sys.Fs, WalSink }
     fails { DbError }

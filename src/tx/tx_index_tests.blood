@@ -74,6 +74,16 @@ pub fn tx_index_script() -> Vec<(str, str)> {
 /// Statements run after the script, with the rows each must return.
 pub fn tx_index_cleanup_script() -> Vec<(str, str)> {
     [
+        // An autocommit INSERT over an existing key replaces that row's index entries.
+        ("INSERT INTO acct VALUES (1, 'a', 550, 'c')", ""),
+        ("INSERT INTO acct VALUES (5, 'z', 650, NULL)", ""),
+        ("INSERT INTO acct VALUES (7, 'z', 800, 'c')", ""),
+        ("SELECT id FROM acct WHERE bal = 500", ""),
+        ("SELECT id FROM acct WHERE bal = 600", ""),
+        ("SELECT id FROM acct WHERE tag = 'a'", ""),
+        ("SELECT id FROM acct WHERE tag = 'new'", "6"),
+        ("SELECT id FROM acct WHERE tag = 'c' ORDER BY id", "1 7"),
+        ("SELECT id FROM acct WHERE bal = 650", "5"),
         ("DELETE FROM acct WHERE tenant = 'z' AND id = 5", ""),
         ("DELETE FROM acct WHERE tenant = 'a' AND id = 1", ""),
         ("SELECT id FROM acct WHERE bal >= 400 ORDER BY id", "4 6 7"),

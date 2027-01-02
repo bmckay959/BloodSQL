@@ -3,7 +3,7 @@ namespace bloodsql
 // Autocommit writes that touch several keys: each shard applies its share in one atomic batch.
 
 /// Applies `writes` with one batch per shard. Shards holding only index entries go first, so a
-/// failure part way leaves the row in place and a retry of the statement finishes the job.
+/// failure part way leaves the old row in place and a retry of the statement finishes the job.
 /// Returns the LSN of the shard that owns `writes[0]`.
 pub fn live_apply_writes(
     cache: ConnMetaCache,

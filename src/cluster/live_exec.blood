@@ -1165,36 +1165,22 @@ pub fn exec_sql_live_cached(
             }
             if cache.single_is_primary && cache.single_local_sid is .Some(sid0) {
                 let .Some(sm) = cache.get_shard_meta(sid0) else { fail .ShardNotFound { shard_id: sid0.raw } }
-                let val = encode_stored_row(values)
-                if schema.indexes.len() == 0 {
-                    let lsn = row_put_meta(ratm, rstripes, sm, fast, key, val)?
-                    return QueryResult.Inserted { shard: sid0, primary: self_id, lsn: lsn }
+                let lsn = if schema.indexes.is_empty() {
+                    row_put_meta(ratm, rstripes, sm, fast, key, encode_stored_row(values))?
+                } else {
+                    let before = replaced_row(schema, row_get_at_meta(rstripes, sm, key.view_of(), .None))?
+                    row_commit_batch_atomic_meta(ratm, rstripes, sm, fast, .None, 0, row_put_changes(schema, key, before, values))?
                 }
-                let batch: Vec<TxWrite> = [TxWrite { table: schema.name.clone(), key: key.clone(), val: val, is_delete: false }]
-                for ii in 0..schema.indexes.len() {
-                    if encode_idx_key_opt(schema, schema.indexes[ii], values) is .Some(ik) {
-                        batch.push(TxWrite { table: schema.name.clone(), key: ik, val: key.clone(), is_delete: false })
-                    }
-                }
-                let lsn = row_commit_batch_atomic_meta(ratm, rstripes, sm, fast, .None, 0, batch)?
                 return QueryResult.Inserted { shard: sid0, primary: self_id, lsn: lsn }
             }
             let cat = cache.catalog
             let route = cat.locate(key.view_of())?
             if route.primary == self_id && !(self_role is .ReadOnly) {
-                let val = encode_stored_row(values)
-                let lsn = live_shard_put(rmeta, ratm, rstripes, fast, route.id, key.clone(), val)?
-                for ii in 0..schema.indexes.len() {
-                    if encode_idx_key_opt(schema, schema.indexes[ii], values) is .Some(ik) {
-                        let iroute = cat.locate(ik.view_of())?
-                        if iroute.primary == self_id && row_has_shard(rmeta, iroute.id) {
-                            let _ = live_shard_put(rmeta, ratm, rstripes, fast, iroute.id, ik, key)?
-                        } else if cat.find_node(iroute.primary) is .Some(ipinfo) {
-                            if (try resolve_peer_addr(ipinfo.addr)) is .Ok(ipaddr) {
-                                rpc_apply_kv(ipaddr, ApplyKvReq { shard_id: iroute.id, key: ik, val: key.clone(), is_delete: false })?
-                            }
-                        }
-                    }
+                let lsn = if schema.indexes.is_empty() {
+                    live_shard_put(rmeta, ratm, rstripes, fast, route.id, key, encode_stored_row(values))?
+                } else {
+                    let before = replaced_row(schema, live_shard_get(rmeta, rstripes, route.id, key.view_of())?)?
+                    live_apply_writes(cache, fast, rmeta, ratm, rstripes, row_put_changes(schema, key, before, values))?
                 }
                 return QueryResult.Inserted { shard: route.id, primary: self_id, lsn: lsn }
             }

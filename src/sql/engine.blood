@@ -319,13 +319,13 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                 db.tx.stage_row(schema, key, before, values)
                 return QueryResult.Inserted { shard: route.id, primary: route.primary, lsn: Lsn { raw: 0 } }
             }
-            let receipt = db.cluster.put(key, encode_stored_row(values), now_ms)?
-            db.session_lsn.insert(receipt.shard, receipt.lsn)
-            for ii in 0..schema.indexes.len() {
-                if encode_idx_key_opt(schema, schema.indexes[ii], values) is .Some(ik) {
-                    let ir = db.cluster.put(ik, key, now_ms)?
-                    db.session_lsn.insert(ir.shard, ir.lsn)
-                }
+            let receipt = if schema.indexes.is_empty() {
+                let r = db.cluster.put(key, encode_stored_row(values), now_ms)?
+                db.session_lsn.insert(r.shard, r.lsn)
+                r
+            } else {
+                let before = replaced_row(schema, db.cluster.get(key.view_of(), ReadMode.Strong, now_ms)?.value)?
+                db.apply_row_change(row_put_changes(schema, key, before, values), now_ms)?
             }
             QueryResult.Inserted {
                 shard: receipt.shard,
@@ -647,12 +647,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                     before = .Some(existing)
                 }
             }
-            let route = db.cluster.catalog.locate(key.view_of())?
-            let receipt = WriteReceipt { shard: route.id, lsn: Lsn { raw: 0 }, primary: route.primary }
-            for r in db.cluster.write_batch(row_delete_changes(schema, key, before), now_ms)? {
-                db.session_lsn.insert(r.shard, r.lsn)
-                if r.shard == route.id { receipt = r }
-            }
+            let receipt = db.apply_row_change(row_delete_changes(schema, key, before), now_ms)?
             QueryResult.Deleted {
                 shard: receipt.shard,
                 primary: receipt.primary,

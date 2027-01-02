@@ -696,12 +696,11 @@ priv fn exec_sql_parallel(
                 tx.stage_row(schema, key, before, values)
                 return QueryResult.Inserted { shard: ShardId { raw: slot }, primary: NodeId { raw: 1 }, lsn: Lsn { raw: 0 } }
             }
-            let val = encode_stored_row(values)
-            let lsn = slot_put(s0, s1, s2, s3, s4, s5, s6, s7, slot, key, val)?
-            for ii in 0..schema.indexes.len() {
-                if encode_idx_key_opt(schema, schema.indexes[ii], values) is .Some(ik) {
-                    let _ = slot_put(s0, s1, s2, s3, s4, s5, s6, s7, slot, ik, key)?
-                }
+            let lsn = if schema.indexes.is_empty() {
+                slot_put(s0, s1, s2, s3, s4, s5, s6, s7, slot, key, encode_stored_row(values))?
+            } else {
+                let before = replaced_row(schema, slot_get(s0, s1, s2, s3, s4, s5, s6, s7, slot, key.view_of())?)?
+                slot_write_batch(s0, s1, s2, s3, s4, s5, s6, s7, slot, row_put_changes(schema, key, before, values))?
             }
             QueryResult.Inserted { shard: ShardId { raw: slot }, primary: NodeId { raw: 1 }, lsn: lsn }
         }
