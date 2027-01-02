@@ -1,0 +1,109 @@
+namespace bloodsql
+
+// Autocommit writes that touch several keys: each shard applies its share in one atomic batch.
+
+/// Applies `writes` with one batch per shard. Shards holding only index entries go first, so a
+/// failure part way leaves the row in place and a retry of the statement finishes the job.
+/// Returns the LSN of the shard that owns `writes[0]`.
+pub fn live_apply_writes(
+    cache: ConnMetaCache,
+    fast: FastMeta,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    writes: Vec<TxWrite>
+) -> Lsn
+    needs { std.sys.Fs, std.sys.Net, WalSink, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    if writes.is_empty() { return Lsn { raw: 0 } }
+    if cache.single_is_primary && cache.single_local_sid is .Some(sid) && cache.get_shard_meta(sid) is .Some(sm) {
+        return row_commit_batch_atomic_meta(ratm, rstripes, sm, fast, .None, 0, writes)?
+    }
+    let home = cache.catalog.locate(writes[0].key.view_of())?
+    let groups = group_writes_by_shard(cache.catalog, writes)?
+    for g in groups {
+        if g.route.id != home.id { let _ = live_apply_shard(cache, fast, rmeta, ratm, rstripes, g, 0)? }
+    }
+    for g in groups {
+        if g.route.id == home.id { return live_apply_shard(cache, fast, rmeta, ratm, rstripes, g, 0)? }
+    }
+    Lsn { raw: 0 }
+}
+
+/// Stores one chunk of inserted or copied rows with their index entries. Inside a transaction
+/// the chunk is staged. Returns the number of rows.
+pub fn live_insert_rows(
+    cache: ConnMetaCache,
+    fast: FastMeta,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    mut tx: TxSession,
+    sc: TableSchema,
+    rows: [value.Row]
+) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, WalSink, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    if !tx.active && sc.indexes.is_empty() && cache.single_is_primary && cache.single_local_sid is .Some(sid)
+        && cache.get_shard_meta(sid) is .Some(sm)
+    {
+        let pairs: Vec<(Vec<u8>, Vec<u8>)> = [(sc.row_key(r), encode_stored_row(r)) for r in rows]
+        return row_put_batch_meta(ratm, rstripes, sm, fast, pairs)?
+    }
+    let writes = live_insert_changes(cache, rstripes, tx, sc, rows)?
+    if tx.active {
+        tx.stage_all(writes)
+        return rows.len()
+    }
+    for g in group_writes_by_shard(cache.catalog, writes)? {
+        let has_delete = for w in g.writes { if w.is_delete { break true } } else { false }
+        if has_delete {
+            let _ = live_apply_shard(cache, fast, rmeta, ratm, rstripes, g, 0)?
+            continue
+        }
+        let pairs: Vec<(Vec<u8>, Vec<u8>)> = [(w.key.clone(), w.val.clone()) for w in g.writes]
+        if live_local_writer(cache, rmeta, g.route)? is .Some(sm) {
+            let _ = row_put_batch_meta(ratm, rstripes, sm, fast, pairs)?
+        } else {
+            let addr = live_peer_addr(cache.catalog, g.route.primary)?
+            rpc_apply_kv_batch(addr, g.route.id, pairs)?
+            if cache.role is .ReadOnly {
+                let _ = sync_one_replica_shard(addr, fast, rmeta, ratm, rstripes, g.route.id)
+            }
+        }
+    }
+    rows.len()
+}
+
+/// Removes every row and index entry of `table` on every shard.
+pub fn live_clear_table(
+    cache: ConnMetaCache,
+    fast: FastMeta,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    table: str,
+    local_only: bool
+)
+    needs { std.sys.Fs, std.sys.Net, WalSink, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let prefixes = [encode_table_prefix(table), encode_idx_table_prefix(table)]
+    for route in cache.catalog.shards {
+        let local = route.primary == cache.node_id && !(cache.role is .ReadOnly)
+        if !local && (local_only || cache.role is .ReadOnly) { continue }
+        if local && !row_has_shard(rmeta, route.id) { continue }
+        let group = ShardWrites { route: route.clone(), writes: [] }
+        for prefix in prefixes {
+            let covered = for r in cache.catalog.shards_for_prefix(prefix) { if r.id == route.id { break true } } else { false }
+            if !covered { continue }
+            let req = ScanKvAtReq { shard_id: route.id, snap_lsn: .None, prefix: prefix.clone() }
+            for kv in live_scan_shard(cache, rmeta, ratm, rstripes, route, req)? {
+                group.writes.push(TxWrite.delete(table, kv.key.clone()))
+            }
+        }
+        let _ = live_apply_shard(cache, fast, rmeta, ratm, rstripes, group, 0)?
+    }
+}

@@ -1,0 +1,83 @@
+namespace bloodsql
+
+// Atomic groups of WAL frames. A group is one outer frame `[crc32c][body_len][body]` whose body
+// is `[lsn][epoch][batch tag][inner frames...]`, so recovery applies all of its frames or none.
+
+priv fn tag_batch() -> u8 { 4 }
+
+/// Collects frames for one atomic WAL append.
+pub struct WalBatch {
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv count: u64 = 0,
+}
+
+pub fn WalBatch.new(expected: u64) -> WalBatch {
+    WalBatch { buf: std.bytes.Bytes.with_capacity(25 + expected * 96) }
+}
+
+pub fn WalBatch.push(mut b: WalBatch, frame: WalFrame, encoded: [u8]) {
+    if b.count == 0 {
+        b.buf.push_u64_be(0)
+        b.buf.push_u64_be(frame.lsn.raw)
+        b.buf.push_u64_be(frame.epoch)
+        b.buf.push_byte(tag_batch())
+    }
+    b.buf.push_bytes(encoded)
+    b.count += 1
+}
+
+/// The bytes to append. A single frame needs no envelope.
+pub fn WalBatch.finish(move b: WalBatch) -> Vec<u8> {
+    let WalBatch { buf, count } = move b
+    if count == 0 { return [] }
+    let out = buf.into_vec()
+    if count == 1 { return out.slice(25, out.len()) }
+    seal_wal_batch(move out)
+}
+
+/// Wraps already encoded frames in one envelope.
+pub fn seal_wal_frames(frames: [u8], count: u64) -> Vec<u8> {
+    if count <= 1 || frames.len() < 24 { return frames.to_vec() }
+    let out = std.bytes.Bytes.with_capacity(25 + frames.len())
+    out.push_u64_be(0)
+    out.push_bytes(frames[8..24])
+    out.push_byte(tag_batch())
+    out.push_bytes(frames)
+    seal_wal_batch(out.into_vec())
+}
+
+priv fn seal_wal_batch(move out: Vec<u8>) -> Vec<u8> {
+    let crc = std.hash.crc32c(out.view_of()[8..out.len()])
+    let len = (out.len() - 8).to_u32()
+    let head = std.bytes.Bytes.with_capacity(8)
+    head.push_u32_be(crc)
+    head.push_u32_be(len)
+    for i in 0..8u64 { out[i] = head.view_of()[i] }
+    out
+}
+
+/// Appends the frames held by one checked body, or returns false when it is malformed.
+priv fn push_wal_body(body: [u8], offset: u64, mut frames: Vec<WalFrame>) -> bool {
+    if body.len() >= 17 && body[16] == tag_batch() {
+        let inner = decode_wal_stream(body[17..body.len()])
+        if inner.had_torn_tail { return false }
+        for f in move inner.frames { frames.push(f) }
+        return true
+    }
+    let .Ok(f) = try decode_body(body, offset) else { return false }
+    frames.push(f)
+    true
+}
+
+test "a torn WAL batch is dropped whole" {
+    let b = WalBatch.new(2)
+    for i in 1..3u64 {
+        let f = WalFrame { lsn: Lsn { raw: i }, epoch: 1, kind: WalKind.Delete { key: std.bytes.of_str("k$i") } }
+        b.push(f, encode_wal_frame(f))
+    }
+    let raw = b.finish()
+    let whole = decode_wal_stream(raw)
+    assert whole.frames.len() == 2 && whole.frames[1].lsn.raw == 2 && !whole.had_torn_tail
+    let torn = decode_wal_stream(raw.view_of()[0..raw.len() - 1])
+    assert torn.frames.is_empty() && torn.had_torn_tail && torn.valid_bytes == 0
+}

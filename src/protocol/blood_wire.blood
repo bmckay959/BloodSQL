@@ -612,12 +612,7 @@ priv fn handle_blood_connection(
                                             }
                                         } else { fail .TableNotFound { name: schema.name.clone() } }
                                     } else {
-                                        for ri in 0..batch.len() {
-                                            let vs = batch[ri]
-                                            let k = schema.row_key(vs)
-                                            let _ = db.cluster.put(k, encode_stored_row(vs), 1000)?
-                                        }
-                                        batch.len()
+                                        db.insert_rows(schema, batch, 1000)?
                                     }
                                 }
                             }
@@ -643,12 +638,7 @@ priv fn handle_blood_connection(
                                             }
                                         } else { fail .TableNotFound { name: schema.name.clone() } }
                                     } else {
-                                        for ri in 0..batch.len() {
-                                            let vs = batch[ri]
-                                            let k = schema.row_key(vs)
-                                            let _ = db.cluster.put(k, encode_stored_row(vs), 1000)?
-                                        }
-                                        batch.len()
+                                        db.insert_rows(schema, batch, 1000)?
                                     }
                                 }
                             }

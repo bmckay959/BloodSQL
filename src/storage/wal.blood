@@ -161,9 +161,7 @@ pub fn decode_wal_stream(data: [u8]) -> DecodedWal {
             torn = true
             break
         }
-        let decoded = try decode_body(body, pos)
-        if decoded is .Ok(frame) {
-            frames.push(move frame)
+        if push_wal_body(body, pos, mut frames) {
             pos += frame_len
         } else {
             torn = true
