@@ -867,3 +867,76 @@ test "CPU-budgeted lock-free background COMPACT & OPTIMIZE ticks respect soft re
         }
     }
 }
+
+test "Generation-tagged deferred file GC keeps old .bcol alive for in-flight readers and unlinks immediately on release" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ObjectStore.Mem } {
+        provide { std.sys.MemFs } {
+            let c0 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+            let c1 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+            let c2 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+            let c3 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+            defer {
+                let _ = std.sync.Mutex.into_inner(move c0)
+                let _ = std.sync.Mutex.into_inner(move c1)
+                let _ = std.sync.Mutex.into_inner(move c2)
+                let _ = std.sync.Mutex.into_inner(move c3)
+            }
+            let cfg = ColumnarConfig.default()
+            cfg.part_rows = 4
+            cfg.sort_by = "tenant, ts"
+            cfg.cache_columns = false // force real disk reads from .bcol files!
+            let t = ColumnTable.new("gc_ev", "gc_ev_dir", ["id", "tenant", "ts", "amt"], [ColType.Int64, ColType.Text, ColType.Int64, ColType.Int64], 1, cfg)
+            col_stripes_insert_table(c0, c1, c2, c3, move t)
+
+            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "gc_ev", [
+                ["1", "acme", "10", "10"], ["2", "wayne", "20", "20"],
+                ["3", "acme", "30", "30"], ["4", "wayne", "40", "40"],
+            ])?
+            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "gc_ev", [
+                ["5", "acme", "15", "50"], ["6", "wayne", "25", "60"],
+                ["7", "acme", "35", "70"], ["8", "wayne", "45", "80"],
+            ])?
+
+            // 1. Reader R1 takes a lock-free snapshot at gen=1 BEFORE OPTIMIZE!
+            let slot = col_stripe_slot("gc_ev")
+            let r1_opt = if slot == 0 { stripe_take_snapshot_pinned(c0, "gc_ev") }
+                else if slot == 1 { stripe_take_snapshot_pinned(c1, "gc_ev") }
+                else if slot == 2 { stripe_take_snapshot_pinned(c2, "gc_ev") }
+                else { stripe_take_snapshot_pinned(c3, "gc_ev") }
+            let .Some((r1_snap, r1_gen)) = r1_opt else { assert false; return }
+            assert r1_snap.parts.len() == 2
+            let old_p0_path = r1_snap.parts[0].path.clone()
+            let old_p1_path = r1_snap.parts[1].path.clone()
+
+            // 2. OPTIMIZE TABLE runs concurrently while R1 is still open -> swaps old parts for new clustered parts!
+            let opt_st = col_stripes_optimize_table(c0, c1, c2, c3, "gc_ev", true, 2)?
+            assert opt_st.groups_merged == 1 && opt_st.parts_in == 2 && opt_st.parts_out == 2
+
+            // 3. Old .bcol files MUST STILL EXIST on disk because R1 (gen=1) is still in flight!
+            assert (std.sys.Fs.exists(old_p0_path) catch { _ => false })
+            assert (std.sys.Fs.exists(old_p1_path) catch { _ => false })
+
+            // 4. Reader R2 starts at gen=2 (seeing the NEW clustered parts) while R1 is still open!
+            let r2_opt = if slot == 0 { stripe_take_snapshot_pinned(c0, "gc_ev") }
+                else if slot == 1 { stripe_take_snapshot_pinned(c1, "gc_ev") }
+                else if slot == 2 { stripe_take_snapshot_pinned(c2, "gc_ev") }
+                else { stripe_take_snapshot_pinned(c3, "gc_ev") }
+            let .Some((r2_snap, r2_gen)) = r2_opt else { assert false; return }
+            assert r2_gen > r1_gen
+
+            // 5. Reader R1 reads its old uncached .bcol files from disk -> ZERO FileNotFound errors, 100% exact!
+            let r1_rows = r1_snap.select_rows([PredFilter { col: "tenant", op: CmpOp.Eq, val: "acme" }], .None)?
+            assert r1_rows.len() == 4
+
+            // 6. Reader R1 releases gen=1 while Reader R2 (gen=2) is STILL open -> old files unlink IMMEDIATELY!
+            col_stripes_release_reader(c0, c1, c2, c3, "gc_ev", slot, r1_gen)
+            assert !(std.sys.Fs.exists(old_p0_path) catch { _ => true })
+            assert !(std.sys.Fs.exists(old_p1_path) catch { _ => true })
+
+            // 7. Reader R2 reads its new clustered .bcol files cleanly and releases gen=2!
+            let r2_rows = r2_snap.select_rows([PredFilter { col: "tenant", op: CmpOp.Eq, val: "acme" }], .None)?
+            assert r2_rows.len() == 4
+            col_stripes_release_reader(c0, c1, c2, c3, "gc_ev", slot, r2_gen)
+        }
+    }
+}

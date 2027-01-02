@@ -1778,6 +1778,9 @@ priv fn slice_column_table_parts(tbl: ColumnTable, lo: u64, hi: u64, include_buf
         buf_deleted: if include_buf { tbl.buf_deleted.clone() } else { [] },
         buf_deleted_count: if include_buf { tbl.buf_deleted_count } else { 0 },
         buf_rows: if include_buf { tbl.buf_rows } else { 0 },
+        gc_gen: tbl.gc_gen,
+        reader_gens: [],
+        pending_gc: [],
     }
 }
 
@@ -2480,18 +2483,10 @@ pub fn ColumnTable.compact(mut tbl: ColumnTable) -> ColumnStorageStats
     }
     let _ = tbl.flush_part()?
     tbl.rev += 1
-    // Persist the updated manifest atomically BEFORE deleting obsolete local/remote files (crash-safe!)
+    // Persist the updated manifest atomically BEFORE deleting/retiring obsolete local/remote files (crash-safe!)
     save_col_manifest(tbl)?
-    for i in 0..dead_local_files.len() {
-        let p = dead_local_files[i]
-        let exists = std.sys.Fs.exists(p) catch { e => fail io_err(e) }
-        if exists {
-            std.sys.Fs.remove(p) catch { e => fail io_err(e) }
-        }
-    }
-    for i in 0..dead_remote_keys.len() {
-        ObjectStore.delete_object(dead_remote_keys[i])?
-    }
+    let (ready_local, ready_remote) = tbl.retire_obsolete_files(dead_local_files, dead_remote_keys)
+    cleanup_obsolete_part_files(ready_local, ready_remote)
     tbl.stats()
 }
 
@@ -2707,17 +2702,19 @@ pub fn columnar_column_rows(tbl: ColumnTable) -> Vec<SqlRow> {
 pub fn ColumnTable.truncate(mut tbl: ColumnTable)
     needs { std.sys.Fs, ObjectStore }
 {
+    let dead_local: Vec<str> = []
+    let dead_remote: Vec<str> = []
+    let mirror = !(tbl.config.cold_tier is .None)
     for pi in 0..tbl.parts.len() {
         let p = tbl.parts[pi]
-        if p.tier is .Local {
-            let r1 = try std.sys.Fs.remove(p.path)
-            if r1 is .Err(e) { let _ = e }
-        } else if ObjectStore.is_configured() && !p.remote_key.is_empty() {
-            let r1 = try ObjectStore.delete_object(p.remote_key)
-            if r1 is .Err(e) { let _ = e }
+        if p.tier is .Local { dead_local.push(p.path.clone()) }
+        if p.remote_synced || (p.tier is .Remote) { dead_remote.push(p.remote_key.clone()) }
+        dead_local.push(p.del_path.clone())
+        if mirror { dead_remote.push(col_del_remote_key(tbl.name, tbl.remote_scope, p.id)) }
+        if p.dedup_bloom_bits.len() > 0 {
+            dead_local.push(col_bloom_path(tbl.data_dir, tbl.name, p.id))
+            if mirror { dead_remote.push(col_bloom_remote_key(tbl.name, tbl.remote_scope, p.id)) }
         }
-        let r2 = try std.sys.Fs.remove(p.del_path)
-        if r2 is .Err(e) { let _ = e }
     }
     tbl.parts.clear()
     for c in 0..tbl.columns.len() {
@@ -2732,6 +2729,8 @@ pub fn ColumnTable.truncate(mut tbl: ColumnTable)
     if cr is .Err(e) { let _ = e }
     let mr = try save_col_manifest(tbl)
     if mr is .Err(e) { let _ = e }
+    let (ready_local, ready_remote) = tbl.retire_obsolete_files(dead_local, dead_remote)
+    cleanup_obsolete_part_files(ready_local, ready_remote)
 }
 
 /// P3.2: Adds a new column (populated with SQL NULL sentinel for existing buffered rows & compacted parts).

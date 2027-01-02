@@ -433,6 +433,9 @@ pub fn ColumnTable.new(
         buf_deleted: [],
         buf_deleted_count: 0,
         parts: [],
+        gc_gen: 1,
+        reader_gens: [],
+        pending_gc: [],
     }
 }
 
@@ -1171,6 +1174,9 @@ pub fn ColumnTable.published_snapshot(tbl: ColumnTable) -> ColumnTable {
         buf_deleted: [],
         buf_deleted_count: 0,
         parts: tbl.parts.clone(),
+        gc_gen: tbl.gc_gen,
+        reader_gens: [],
+        pending_gc: [],
     }
 }
 

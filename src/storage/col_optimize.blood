@@ -725,7 +725,7 @@ priv fn optimize_merge_group_off_lock(
 }
 
 /// Removes local/remote files of obsolete or aborted `.bcol` parts outside any stripe mutex.
-priv fn cleanup_obsolete_part_files(
+pub fn cleanup_obsolete_part_files(
     local_files: Vec<str>,
     remote_keys: Vec<str>
 )
@@ -747,6 +747,119 @@ priv fn cleanup_obsolete_part_files(
             }
         }
     }
+}
+
+/// Generation-tagged deferred file GC: retires obsolete `.bcol`/`.del`/`.bf` files safely!
+///   - Bumps `tbl.gc_gen` so newer readers see the post-swap manifest and never pin these old files.
+///   - If NO active reader holds an epoch `<= retire_gen`, returns the files immediately for off-lock deletion.
+///   - If ANY in-flight reader holds an epoch `<= retire_gen`, queues them in `tbl.pending_gc` until
+///     all earlier readers finish — guaranteeing zero transient FileNotFound errors under concurrent `SELECT`s!
+pub fn ColumnTable.retire_obsolete_files(
+    mut tbl: ColumnTable,
+    local_files: Vec<str>,
+    remote_keys: Vec<str>
+) -> (Vec<str>, Vec<str>) {
+    if local_files.len() == 0 && remote_keys.len() == 0 {
+        return ([], [])
+    }
+    let retire_gen = tbl.gc_gen
+    tbl.gc_gen += 1
+    let pinned = for i in 0..tbl.reader_gens.len() {
+        if tbl.reader_gens[i] <= retire_gen {
+            break true
+        }
+    } else {
+        false
+    }
+    if !pinned {
+        return (local_files.clone(), remote_keys.clone())
+    }
+    tbl.pending_gc.push(PendingGcEntry {
+        retire_gen: retire_gen,
+        local_files: local_files.clone(),
+        remote_keys: remote_keys.clone(),
+    })
+    ([], [])
+}
+
+/// Drains all queued `pending_gc` entries whose `retire_gen < min(active reader_gens)` (or all entries
+/// when no readers are active), returning `(ready_local, ready_remote)` for off-lock deletion!
+pub fn ColumnTable.drain_reclaimable_gc(mut tbl: ColumnTable) -> (Vec<str>, Vec<str>) {
+    if tbl.pending_gc.len() == 0 {
+        return ([], [])
+    }
+    let has_min = false
+    let min_gen: u64 = 0
+    for i in 0..tbl.reader_gens.len() {
+        let g = tbl.reader_gens[i]
+        if !has_min || g < min_gen {
+            min_gen = g
+            has_min = true
+        }
+    }
+    let ready_l: Vec<str> = []
+    let ready_r: Vec<str> = []
+    let kept: Vec<PendingGcEntry> = []
+    for i in 0..tbl.pending_gc.len() {
+        let ent = tbl.pending_gc[i]
+        if !has_min || ent.retire_gen < min_gen {
+            for li in 0..ent.local_files.len() { ready_l.push(ent.local_files[li].clone()) }
+            for ri in 0..ent.remote_keys.len() { ready_r.push(ent.remote_keys[ri].clone()) }
+        } else {
+            kept.push(ent.clone())
+        }
+    }
+    tbl.pending_gc = kept
+    (ready_l, ready_r)
+}
+
+/// Releases one active reader epoch pin and returns any newly-reclaimable GC files for off-lock deletion.
+pub fn ColumnTable.release_reader_gen(mut tbl: ColumnTable, gen: u64) -> (Vec<str>, Vec<str>) {
+    let kept: Vec<u64> = []
+    let removed = false
+    for i in 0..tbl.reader_gens.len() {
+        if !removed && tbl.reader_gens[i] == gen {
+            removed = true
+        } else {
+            kept.push(tbl.reader_gens[i])
+        }
+    }
+    tbl.reader_gens = kept
+    tbl.drain_reclaimable_gc()
+}
+
+priv fn stripe_drain_gc(bucket: std.sync.Mutex<Vec<ColumnTable>>) -> (Vec<str>, Vec<str>) {
+    bucket.with { mut cts =>
+        let rl: Vec<str> = []
+        let rr: Vec<str> = []
+        for i in 0..cts.len() {
+            let (l, r) = cts[i].drain_reclaimable_gc()
+            for li in 0..l.len() { rl.push(l[li].clone()) }
+            for ri in 0..r.len() { rr.push(r[ri].clone()) }
+        }
+        (rl, rr)
+    }
+}
+
+/// Periodic off-lock drain of any unpinned deferred GC files across all 4 columnar stripes.
+pub fn col_stripes_gc_drain_tick(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>
+) -> u64
+    needs { std.sys.Fs, ObjectStore }
+{
+    let (l0, r0) = stripe_drain_gc(c0)
+    let (l1, r1) = stripe_drain_gc(c1)
+    let (l2, r2) = stripe_drain_gc(c2)
+    let (l3, r3) = stripe_drain_gc(c3)
+    let tot = l0.len() + r0.len() + l1.len() + r1.len() + l2.len() + r2.len() + l3.len() + r3.len()
+    cleanup_obsolete_part_files(l0, r0)
+    cleanup_obsolete_part_files(l1, r1)
+    cleanup_obsolete_part_files(l2, r2)
+    cleanup_obsolete_part_files(l3, r3)
+    tot
 }
 
 /// Cleans up newly written orphan files if a CAS swap aborted due to concurrent mutation.
@@ -1041,8 +1154,10 @@ priv fn stripe_optimize_one_pass(
                             }
                         }
                         save_col_manifest_dirty(cts[i], .Some(dirty_buckets))?
+                        let (ready_dl, ready_dr) = cts[i].retire_obsolete_files(dl, dr)
+                        break (st, ready_dl, ready_dr, ab)
                     }
-                    break (st, dl, dr, ab)
+                    break (st, [], [], ab)
                 }
             } else {
                 for oi in 0..outputs.len() {
@@ -1332,8 +1447,10 @@ priv fn stripe_bg_compact_table(
                     cts[i].rev += 1
                     let mr = try save_col_manifest_dirty(cts[i], .Some(dirty_buckets))
                     if mr is .Err(e) { let _ = e }
+                    let (ready_dl, ready_dr) = cts[i].retire_obsolete_files(dl, dr)
+                    break (cnt, ready_dl, ready_dr, ab)
                 }
-                break (cnt, dl, dr, ab)
+                break (cnt, [], [], ab)
             }
         } else {
             (cnt, dl, dr, ab)
@@ -1501,7 +1618,8 @@ pub fn ColumnTable.optimize(mut tbl: ColumnTable, fast: bool) -> OptimizeStats
                 }
             }
             save_col_manifest_dirty(tbl, .Some(dirty_buckets))?
-            cleanup_obsolete_part_files(dead_local, dead_remote)
+            let (ready_dl, ready_dr) = tbl.retire_obsolete_files(dead_local, dead_remote)
+            cleanup_obsolete_part_files(ready_dl, ready_dr)
         } else {
             break
         }

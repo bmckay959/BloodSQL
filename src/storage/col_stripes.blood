@@ -176,20 +176,62 @@ pub fn col_stripes_column_rows(
     else { stripe_column_rows(c3, want) }
 }
 
-priv fn stripe_take_snapshot(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str) -> Option<ColumnTable> {
-    bucket.with { cts =>
+/// Takes a point-in-time read snapshot under a µs stripe lock and pins `gc_gen` in `reader_gens`
+/// so concurrent `OPTIMIZE`/`COMPACT`/`PURGE` NEVER unlinks `.bcol` files while this reader is in flight!
+pub fn stripe_take_snapshot_pinned(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str) -> Option<(ColumnTable, u64)> {
+    bucket.with { mut cts =>
         for i in 0..cts.len() {
             if std.text.ascii_lower_str(cts[i].name) == want {
-                if cts[i].config.consistency is .Eventual {
+                let rgen = cts[i].gc_gen
+                cts[i].reader_gens.push(rgen)
+                let snap = if cts[i].config.consistency is .Eventual {
                     // P1.1: Zero-copy of hot ingest buffer! Clone ONLY published immutable parts metadata!
-                    break .Some(cts[i].published_snapshot())
+                    cts[i].published_snapshot()
+                } else {
+                    let s = cts[i].clone()
+                    s.reader_gens = []
+                    s.pending_gc = []
+                    s
                 }
-                break .Some(cts[i].clone())
+                break .Some((snap, rgen))
             }
         } else {
             .None
         }
     }
+}
+
+priv fn stripe_release_reader(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, rgen: u64)
+    needs { std.sys.Fs, ObjectStore }
+{
+    let (ready_l, ready_r) = bucket.with { mut cts =>
+        for i in 0..cts.len() {
+            if std.text.ascii_lower_str(cts[i].name) == want {
+                break cts[i].release_reader_gen(rgen)
+            }
+        } else {
+            ([], [])
+        }
+    }
+    cleanup_obsolete_part_files(ready_l, ready_r)
+}
+
+/// Releases a pinned read snapshot epoch and immediately unlinks any obsolete files no longer pinned by older readers.
+pub fn col_stripes_release_reader(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    want: str,
+    slot: u64,
+    rgen: u64
+)
+    needs { std.sys.Fs, ObjectStore }
+{
+    if slot == 0 { stripe_release_reader(c0, want, rgen) }
+    else if slot == 1 { stripe_release_reader(c1, want, rgen) }
+    else if slot == 2 { stripe_release_reader(c2, want, rgen) }
+    else { stripe_release_reader(c3, want, rgen) }
 }
 
 priv fn stripe_publish_due(bucket: std.sync.Mutex<Vec<ColumnTable>>) -> u64
@@ -352,17 +394,18 @@ pub fn col_stripes_exec_partial_agg(
     let want = std.text.ascii_lower_str(table)
     let slot = col_stripe_slot(table)
     let snap_opt = if slot == 0 {
-        stripe_take_snapshot(c0, want)
+        stripe_take_snapshot_pinned(c0, want)
     } else if slot == 1 {
-        stripe_take_snapshot(c1, want)
+        stripe_take_snapshot_pinned(c1, want)
     } else if slot == 2 {
-        stripe_take_snapshot(c2, want)
+        stripe_take_snapshot_pinned(c2, want)
     } else {
-        stripe_take_snapshot(c3, want)
+        stripe_take_snapshot_pinned(c3, want)
     }
-    let .Some(snap) = snap_opt else {
+    let .Some((snap, rgen)) = snap_opt else {
         fail .MalformedSql { msg: "aggregate SELECT requires an ENGINE = COLUMNAR table" }
     }
+    defer { col_stripes_release_reader(c0, c1, c2, c3, want, slot, rgen) }
     let res = snap.exec_partial_aggregate(aggs, filters, group_by)?
     col_stripes_sync_read_touches(c0, c1, c2, c3, want, slot, snap)
     res
@@ -383,17 +426,18 @@ pub fn col_stripes_dump_if_newer(
     let want = std.text.ascii_lower_str(table)
     let slot = col_stripe_slot(table)
     let snap_opt = if slot == 0 {
-        stripe_take_snapshot(c0, want)
+        stripe_take_snapshot_pinned(c0, want)
     } else if slot == 1 {
-        stripe_take_snapshot(c1, want)
+        stripe_take_snapshot_pinned(c1, want)
     } else if slot == 2 {
-        stripe_take_snapshot(c2, want)
+        stripe_take_snapshot_pinned(c2, want)
     } else {
-        stripe_take_snapshot(c3, want)
+        stripe_take_snapshot_pinned(c3, want)
     }
-    let .Some(snap) = snap_opt else {
+    let .Some((snap, rgen)) = snap_opt else {
         return .None
     }
+    defer { col_stripes_release_reader(c0, c1, c2, c3, want, slot, rgen) }
     if snap.rev == known_rev {
         return .None
     }
@@ -472,17 +516,18 @@ pub fn col_stripes_exec_partial_agg_parallel_opts(
     let want = std.text.ascii_lower_str(table)
     let slot = col_stripe_slot(table)
     let snap_opt = if slot == 0 {
-        stripe_take_snapshot(c0, want)
+        stripe_take_snapshot_pinned(c0, want)
     } else if slot == 1 {
-        stripe_take_snapshot(c1, want)
+        stripe_take_snapshot_pinned(c1, want)
     } else if slot == 2 {
-        stripe_take_snapshot(c2, want)
+        stripe_take_snapshot_pinned(c2, want)
     } else {
-        stripe_take_snapshot(c3, want)
+        stripe_take_snapshot_pinned(c3, want)
     }
-    let .Some(snap) = snap_opt else {
+    let .Some((snap, rgen)) = snap_opt else {
         fail .MalformedSql { msg: "aggregate SELECT requires an ENGINE = COLUMNAR table" }
     }
+    defer { col_stripes_release_reader(c0, c1, c2, c3, want, slot, rgen) }
     let res = snap.exec_partial_aggregate_parallel_opts(aggs, filters, group_by, include_soft_deletes)?
     col_stripes_sync_read_touches(c0, c1, c2, c3, want, slot, snap)
     res
@@ -559,17 +604,18 @@ pub fn col_stripes_exec_agg_opts(
     let want = std.text.ascii_lower_str(table)
     let slot = col_stripe_slot(table)
     let snap_opt = if slot == 0 {
-        stripe_take_snapshot(c0, want)
+        stripe_take_snapshot_pinned(c0, want)
     } else if slot == 1 {
-        stripe_take_snapshot(c1, want)
+        stripe_take_snapshot_pinned(c1, want)
     } else if slot == 2 {
-        stripe_take_snapshot(c2, want)
+        stripe_take_snapshot_pinned(c2, want)
     } else {
-        stripe_take_snapshot(c3, want)
+        stripe_take_snapshot_pinned(c3, want)
     }
-    let .Some(snap) = snap_opt else {
+    let .Some((snap, rgen)) = snap_opt else {
         fail .MalformedSql { msg: "aggregate SELECT requires an ENGINE = COLUMNAR table" }
     }
+    defer { col_stripes_release_reader(c0, c1, c2, c3, want, slot, rgen) }
     let res = snap.exec_aggregate_opts(aggs, filters, group_by, include_soft_deletes)?
     col_stripes_sync_read_touches(c0, c1, c2, c3, want, slot, snap)
     res
@@ -610,17 +656,18 @@ pub fn col_stripes_select_rows_opts(
     let want = std.text.ascii_lower_str(table)
     let slot = col_stripe_slot(table)
     let snap_opt = if slot == 0 {
-        stripe_take_snapshot(c0, want)
+        stripe_take_snapshot_pinned(c0, want)
     } else if slot == 1 {
-        stripe_take_snapshot(c1, want)
+        stripe_take_snapshot_pinned(c1, want)
     } else if slot == 2 {
-        stripe_take_snapshot(c2, want)
+        stripe_take_snapshot_pinned(c2, want)
     } else {
-        stripe_take_snapshot(c3, want)
+        stripe_take_snapshot_pinned(c3, want)
     }
-    let .Some(snap) = snap_opt else {
+    let .Some((snap, rgen)) = snap_opt else {
         fail .TableNotFound { name: table.clone() }
     }
+    defer { col_stripes_release_reader(c0, c1, c2, c3, want, slot, rgen) }
     let res = snap.select_rows_opts(filters, limit, include_soft_deletes)?
     col_stripes_sync_read_touches(c0, c1, c2, c3, want, slot, snap)
     res

@@ -897,14 +897,7 @@ pub fn ColumnTable.purge_soft_deletes(mut tbl: ColumnTable, filters: Vec<PredFil
     tbl.rev += 1
     let _ = enforce_tier_policy_collect(mut tbl)?
     save_col_manifest(tbl)?
-    for i in 0..dead_local_files.len() {
-        let ex = std.sys.Fs.exists(dead_local_files[i]) catch { _ => false }
-        if ex { let _ = try std.sys.Fs.remove(dead_local_files[i]) }
-    }
-    if ObjectStore.is_configured() {
-        for i in 0..dead_remote_keys.len() {
-            let _ = try ObjectStore.delete_object(dead_remote_keys[i])
-        }
-    }
+    let (ready_local, ready_remote) = tbl.retire_obsolete_files(dead_local_files, dead_remote_keys)
+    cleanup_obsolete_part_files(ready_local, ready_remote)
     total_purged
 }

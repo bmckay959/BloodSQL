@@ -492,6 +492,13 @@ pub fn ColumnPart.total_rows(p: ColumnPart) -> u64 {
     p.live_count + p.deleted_count
 }
 
+/// Obsolete `.bcol`/`.del`/`.bf` files waiting for all in-flight read snapshots `<= retire_gen` to finish.
+pub struct PendingGcEntry {
+    pub retire_gen: u64,
+    pub local_files: Vec<str>,
+    pub remote_keys: Vec<str>,
+}
+
 /// Mutable write buffer + immutable compressed `.bcol` parts for one `ENGINE = COLUMNAR` table.
 pub struct ColumnTable {
     pub name: str,
@@ -512,4 +519,7 @@ pub struct ColumnTable {
     pub buf_deleted: Vec<bool>,
     pub buf_deleted_count: u64,
     pub parts: Vec<ColumnPart>,
+    pub gc_gen: u64,                  // monotonic file-retirement epoch (prevents unlinking files under live readers!)
+    pub reader_gens: Vec<u64>,        // active lock-free read snapshot epochs currently in flight
+    pub pending_gc: Vec<PendingGcEntry>, // deferred obsolete files awaiting min(reader_gens) > retire_gen
 }

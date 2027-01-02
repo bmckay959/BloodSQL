@@ -1920,6 +1920,8 @@ priv fn live_bg_maintenance_loop(
             continue // every 5 seconds
         }
         ticks = 0
+        // Always drain any unpinned deferred GC files from completed snapshots (negligible overhead)
+        let _ = col_stripes_gc_drain_tick(c0, c1, c2, c3)
         let (role, max_cpus, idle_max_pct) = meta_lock.with { m =>
             (m.role, m.bg_max_cpus, m.bg_cpu_idle_max_pct)
         }
