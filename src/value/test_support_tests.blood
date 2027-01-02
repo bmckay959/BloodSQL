@@ -1,0 +1,10 @@
+namespace bloodsql.value
+
+priv fn val(text: str, ty: SqlType) -> Value fails { Error } { Value.parse(text, ty)? }
+priv fn dec(text: str) -> Value fails { Error } { Value.parse(text, .Decimal(DecimalSpec.UNCONSTRAINED))? }
+priv fn dec_type(p: u64, s: u64) -> SqlType fails { Error } { .Decimal(DecimalSpec.new(p, s)?) }
+priv fn show(v: Value) -> str { "$v" }
+priv fn round_trip(text: str, ty: SqlType) -> str fails { Error } { show(Value.parse(text, ty)?) }
+priv fn parse_error(text: str, ty: SqlType) -> Option<Error> { (try Value.parse(text, ty)).err() }
+priv fn is_invalid(text: str, ty: SqlType) -> bool { parse_error(text, ty) is .Some(.InvalidInput { .. }) }
+priv fn is_overflow(text: str, ty: SqlType) -> bool { parse_error(text, ty) is .Some(.Overflow { .. }) }

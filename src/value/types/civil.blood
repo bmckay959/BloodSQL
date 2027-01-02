@@ -1,0 +1,165 @@
+namespace bloodsql.value
+
+priv const MIN_MICROS: i64 = -62135596800000000
+priv const MAX_MICROS: i64 = 253402300799999999
+
+@derive(Copy)
+priv struct CivilInput {
+    /// Wall-clock microseconds, possibly up to a day outside the supported range.
+    micros: i64,
+    /// Offset east of UTC in microseconds.
+    offset: Option<i64>,
+}
+
+/// Reads exactly `n` digits at `at`.
+priv fn fixed_digits(b: [u8], at: u64, n: u64) -> Option<i64> {
+    if at + n > b.len() { return .None }
+    let v: i64 = 0
+    for i in at..at + n {
+        let c = b[i]
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_i64()
+    }
+    .Some(v)
+}
+
+priv fn byte_is(b: [u8], at: u64, c: u8) -> bool { at < b.len() && b[at] == c }
+
+priv fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 => if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+priv fn is_valid_ymd(year: i64, month: i64, day: i64) -> bool {
+    year >= 1 && year <= 9999 && month >= 1 && month <= 12 && day >= 1 && day <= days_in_month(year, month)
+}
+
+/// Days since 1970-01-01 for a valid proleptic Gregorian date.
+priv fn days_from_ymd(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = (month + 9) % 12
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn scan_date(b: [u8]) -> Option<i64> {
+    let year = fixed_digits(b, 0, 4)?
+    let month = fixed_digits(b, 5, 2)?
+    let day = fixed_digits(b, 8, 2)?
+    if b[4] != '-' || b[7] != '-' || !is_valid_ymd(year, month, day) { return .None }
+    .Some(days_from_ymd(year, month, day))
+}
+
+priv fn scan_civil(b: [u8]) -> Option<CivilInput> {
+    let days = scan_date(b)?
+    let micros = days * MICROS_PER_DAY
+    if b.len() == 10 { return .Some(CivilInput { micros, offset: .None }) }
+    if !(b[10] == ' ' || b[10] == 'T' || b[10] == 't') { return .None }
+
+    let hour = fixed_digits(b, 11, 2)?
+    let minute = fixed_digits(b, 14, 2)?
+    if b[13] != ':' || hour > 23 || minute > 59 { return .None }
+    let at: u64 = 16
+    let second: i64 = 0
+    let frac: i64 = 0
+    if byte_is(b, at, ':') {
+        second = fixed_digits(b, 17, 2)?
+        if second > 59 { return .None }
+        at = 19
+        if byte_is(b, at, '.') {
+            at += 1
+            let start = at
+            let weight: i64 = 100000
+            while at < b.len() && b[at] >= '0' && b[at] <= '9' {
+                let d = (b[at] - '0').to_i64()
+                if weight > 0 {
+                    frac += d * weight
+                    weight /= 10
+                } else if at - start == 6 && d >= 5 {
+                    frac += 1
+                }
+                at += 1
+            }
+            if at == start { return .None }
+        }
+    }
+    micros += ((hour * 60 + minute) * 60 + second) * MICROS_PER_SECOND + frac
+    if at == b.len() { return .Some(CivilInput { micros, offset: .None }) }
+    let offset = scan_offset(b, at)?
+    .Some(CivilInput { micros, offset: .Some(offset) })
+}
+
+/// `Z`, `±HH`, `±HHMM`, or `±HH:MM`, optionally after one space.
+priv fn scan_offset(b: [u8], from: u64) -> Option<i64> {
+    let at = if byte_is(b, from, ' ') { from + 1 } else { from }
+    if at >= b.len() { return .None }
+    let c = b[at]
+    if c == 'Z' || c == 'z' { return if at + 1 == b.len() { .Some(0) } else { .None } }
+    if c != '+' && c != '-' { return .None }
+    let hour = fixed_digits(b, at + 1, 2)?
+    at += 3
+    let minute: i64 = 0
+    if at < b.len() {
+        if b[at] == ':' { at += 1 }
+        minute = fixed_digits(b, at, 2)?
+        at += 2
+    }
+    if at != b.len() || hour > 15 || minute > 59 { return .None }
+    let total = (hour * 60 + minute) * 60 * MICROS_PER_SECOND
+    .Some(if c == '-' { -total } else { total })
+}
+
+priv fn push_digits(mut out: str, v: i64, width: u64) {
+    let div: i64 = 1
+    for _ in 1..width { div *= 10 }
+    while div > 0 {
+        let d = ((v / div) % 10).to_u8()
+        out.push_byte(('0' + d) & 127)
+        div /= 10
+    }
+}
+
+priv fn push_civil_date(mut out: str, days: i64) {
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    push_digits(mut out, year, 4)
+    out.push_byte('-')
+    push_digits(mut out, month, 2)
+    out.push_byte('-')
+    push_digits(mut out, day, 2)
+}
+
+priv fn push_civil(mut out: str, micros: i64) {
+    push_civil_date(mut out, micros.div_floor(MICROS_PER_DAY))
+    let t = micros.rem_floor(MICROS_PER_DAY)
+    let secs = t / MICROS_PER_SECOND
+    out.push_byte(' ')
+    push_digits(mut out, secs / 3600, 2)
+    out.push_byte(':')
+    push_digits(mut out, (secs / 60) % 60, 2)
+    out.push_byte(':')
+    push_digits(mut out, secs % 60, 2)
+    let frac = t % MICROS_PER_SECOND
+    if frac > 0 {
+        let width: u64 = 6
+        while frac % 10 == 0 {
+            frac /= 10
+            width -= 1
+        }
+        out.push_byte('.')
+        push_digits(mut out, frac, width)
+    }
+}

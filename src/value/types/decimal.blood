@@ -1,0 +1,102 @@
+namespace bloodsql.value
+
+/// Precision and scale of a decimal type. Precision is 1..=28 and scale is 0..=precision.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DecimalSpec {
+    priv precision: u8,
+    priv scale: u8,
+}
+
+pub const DecimalSpec.MAX_PRECISION: u8 = 28
+/// `decimal(28, 9)`: holds every `i64` with nine fractional digits. The default for columns declared without precision.
+pub const DecimalSpec.DEFAULT: DecimalSpec = DecimalSpec { precision: 28, scale: 9 }
+/// Keeps each value's own scale. For computed results; columns use a fixed spec.
+pub const DecimalSpec.UNCONSTRAINED: DecimalSpec = DecimalSpec { precision: 0, scale: 0 }
+
+pub fn DecimalSpec.new(precision: u64, scale: u64) -> DecimalSpec fails { Error } {
+    if precision < 1 || precision > 28 { fail .InvalidType { message: "decimal precision $precision must be between 1 and 28" } }
+    if scale > precision { fail .InvalidType { message: "decimal scale $scale must be between 0 and precision $precision" } }
+    DecimalSpec { precision: precision.to_u8(), scale: scale.to_u8() }
+}
+
+pub fn DecimalSpec.is_unconstrained(s: DecimalSpec) -> bool { s.precision == 0 }
+/// 0 when unconstrained.
+pub fn DecimalSpec.precision(s: DecimalSpec) -> u8 { s.precision }
+/// 0 when unconstrained.
+pub fn DecimalSpec.scale(s: DecimalSpec) -> u8 { s.scale }
+
+/// `10^n` for `n` in 0..=28, as `(lo, hi)` mantissa halves.
+priv const POW10_LO: [u64; 29] = [
+1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000, 1000000000000000, 10000000000000000, 100000000000000000, 1000000000000000000, 10000000000000000000, 7766279631452241920, 3875820019684212736, 1864712049423024128, 200376420520689664, 2003764205206896640, 1590897978359414784, 15908979783594147840, 11515845246265065472, 4477988020393345024,
+]
+priv const POW10_HI: [u32; 29] = [
+0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 54, 542, 5421, 54210, 542101, 5421010, 54210108, 542101086,
+]
+
+pub fn parse_decimal(text: str, spec: DecimalSpec, rounding: Rounding = .HalfAwayFromZero) -> decimal.Decimal fails { Error } {
+    let s = text.trim_view()
+    let mode = rounding.to_decimal()
+    // A fixed spec rounds once, straight to its scale, so long inputs avoid double rounding.
+    let x = decimal.Decimal.parse_exact(s) catch {
+        std.Malformed { .. } => fail invalid_input(.Decimal, text),
+        std.Overflow { .. } => fail overflow(.Decimal),
+        decimal.Inexact { .. } => {
+            if spec.is_unconstrained() {
+                decimal.Decimal.parse(s, mode) catch {
+                    std.Malformed { .. } => fail invalid_input(.Decimal, text),
+                    std.Overflow { .. } => fail overflow(.Decimal),
+                }
+            } else {
+                parse_decimal_at_scale(s, spec.scale, rounding)?
+            }
+        },
+    }
+    check_decimal(x, spec, rounding)?
+}
+
+/// Rounds to the spec's scale and fails `Overflow` beyond its precision.
+pub fn check_decimal(x: decimal.Decimal, spec: DecimalSpec, rounding: Rounding = .HalfAwayFromZero) -> decimal.Decimal fails { Error } {
+    if spec.is_unconstrained() { return x }
+    let r = if x.scale() == spec.scale { x } else { rescale_decimal(x, spec.scale, rounding)? }
+    let p = spec.precision.to_u64()
+    let hi = r.mantissa_hi()
+    if hi > POW10_HI[p] || (hi == POW10_HI[p] && r.mantissa_lo() >= POW10_LO[p]) { fail overflow(.Decimal) }
+    r
+}
+
+priv fn rescale_decimal(x: decimal.Decimal, scale: u8, rounding: Rounding) -> decimal.Decimal fails { Error } {
+    x.rescale(scale, rounding.to_decimal()) catch {
+        decimal.InvalidScale { .. } | std.Overflow { .. } => fail overflow(.Decimal),
+    }
+}
+
+priv fn decimal_to_int(x: decimal.Decimal, width: IntWidth, rounding: Rounding) -> i64 fails { Error } {
+    let r = x.round_dp(0, rounding.to_decimal()) catch { std.Overflow { .. } => fail overflow(.Int) }
+    let i = r.to_i64_trunc() catch { std.Overflow { .. } => fail overflow(.Int) }
+    check_int(i, width)?
+}
+
+priv fn float_to_decimal(x: f64, spec: DecimalSpec, rounding: Rounding) -> decimal.Decimal fails { Error } {
+    if !std.f64.is_finite(x) { fail overflow(.Decimal) }
+    let text = ""
+    format_float_into(x, .F64, mut text)
+    parse_decimal(text, spec, rounding)?
+}
+
+priv fn decimal_to_float(x: decimal.Decimal, width: FloatWidth) -> f64 {
+    match width {
+        .F64 => x.to_f64(),
+        .F32 => {
+            let narrow = std.num.parse_f32(x.to_str()) catch { std.Malformed { .. } => x.to_f64().to_f32() }
+            narrow.to_f64()
+        },
+    }
+}
+
+pub fn Rounding.to_decimal(r: Rounding) -> decimal.Rounding {
+    match r {
+        .HalfAwayFromZero => .HalfAwayFromZero,
+        .HalfEven => .HalfEven,
+        .TowardZero => .TowardZero,
+    }
+}

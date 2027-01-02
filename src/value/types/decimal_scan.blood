@@ -1,0 +1,78 @@
+namespace bloodsql.value
+
+/// Rounds a syntactically valid decimal literal straight to `scale` in one step. Used only for
+/// literals too long for `decimal.Decimal` to hold exactly. The caller has already validated `s`.
+priv fn parse_decimal_at_scale(s: str, scale: u8, rounding: Rounding) -> decimal.Decimal fails { Error } {
+    let b: [u8] = s
+    let i: u64 = 0
+    let negative = b[0] == '-'
+    if b[0] == '-' || b[0] == '+' { i = 1 }
+
+    let digits = Vec.with_capacity<u8>(b.len())
+    let point: i64 = 0
+    let seen_point = false
+    while i < b.len() && b[i] != 'e' && b[i] != 'E' {
+        if b[i] == '.' {
+            seen_point = true
+        } else {
+            digits.push(b[i] - '0')
+            if !seen_point { point += 1 }
+        }
+        i += 1
+    }
+    if i < b.len() {
+        i += 1
+        let exp_negative = b[i] == '-'
+        if b[i] == '-' || b[i] == '+' { i += 1 }
+        let exp: i64 = 0
+        while i < b.len() {
+            if exp < 1000000000000 { exp = exp * 10 + (b[i] - '0').to_i64() }
+            i += 1
+        }
+        point = if exp_negative { point - exp } else { point + exp }
+    }
+
+    // Number of leading digits kept at the target scale.
+    let keep = point + scale.to_i64()
+    let n = digits.len().to_i64()
+    let kept = std.bytes.Bytes.with_capacity(32)
+    if negative { kept.push_byte('-') }
+    let significant: u64 = 0
+    let k: i64 = 0
+    while k < keep && k < n {
+        let d = digits[k.to_u64()]
+        if d != 0 || significant > 0 {
+            significant += 1
+            if significant > 29 { fail overflow(.Decimal) }
+            kept.push_byte('0' + d)
+        }
+        k += 1
+    }
+    if significant == 0 { kept.push_byte('0') }
+
+    let guard: u8 = if keep >= 0 && keep < n { digits[keep.to_u64()] } else { 0 }
+    let sticky = false
+    let j = std.num.max(keep + 1, 0)
+    while j < n {
+        if digits[j.to_u64()] != 0 { sticky = true; break }
+        j += 1
+    }
+    let odd = keep > 0 && keep <= n && digits[(keep - 1).to_u64()] % 2 == 1
+    let up = match rounding {
+        .TowardZero => false,
+        .HalfAwayFromZero => guard >= 5,
+        .HalfEven => guard > 5 || (guard == 5 && (sticky || odd)),
+    }
+
+    let mantissa = decimal.Decimal.parse_exact(kept.view_of()) catch {
+        std.Malformed { .. } | std.Overflow { .. } | decimal.Inexact { .. } => fail overflow(.Decimal),
+    }
+    if up {
+        let one = if negative { decimal.Decimal.NEG_ONE } else { decimal.Decimal.ONE }
+        mantissa = mantissa.checked_add(one) catch { std.Overflow { .. } => fail overflow(.Decimal) }
+    }
+    let (lo, hi, neg, _) = mantissa.to_parts()
+    decimal.Decimal.from_parts(lo, hi, neg, scale) catch {
+        decimal.InvalidScale { .. } => fail overflow(.Decimal),
+    }
+}

@@ -1,0 +1,46 @@
+namespace bloodsql.value
+
+/// Three-valued SQL logic.
+@derive(Copy, Eq, Hash, Show)
+pub enum Truth { True, False, Unknown }
+
+pub fn Truth.from_bool(b: bool) -> Truth { if b { .True } else { .False } }
+
+/// Reads a `Bool` or NULL value.
+pub fn Truth.from_value(v: Value) -> Truth fails { Error } {
+    match v {
+        .Null => .Unknown,
+        .Bool(b) => Truth.from_bool(b),
+        _ => match v.kind() {
+            .Some(k) => fail .TypeMismatch { expected: .Bool, got: k },
+            .None => .Unknown,
+        },
+    }
+}
+
+pub fn Truth.to_value(t: Truth) -> Value {
+    match t {
+        .True => .Bool(true),
+        .False => .Bool(false),
+        .Unknown => .Null,
+    }
+}
+
+/// True only for `.True`, as `WHERE` and `HAVING` require.
+pub fn Truth.is_true(t: Truth) -> bool { t is .True }
+
+pub fn Truth.not(t: Truth) -> Truth {
+    match t {
+        .True => .False,
+        .False => .True,
+        .Unknown => .Unknown,
+    }
+}
+
+pub fn Truth.and(a: Truth, b: Truth) -> Truth {
+    if a is .False || b is .False { .False } else if a is .True && b is .True { .True } else { .Unknown }
+}
+
+pub fn Truth.or(a: Truth, b: Truth) -> Truth {
+    if a is .True || b is .True { .True } else if a is .False && b is .False { .False } else { .Unknown }
+}

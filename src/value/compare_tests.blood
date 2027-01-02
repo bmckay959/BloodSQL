@@ -1,0 +1,58 @@
+namespace bloodsql.value
+
+test "truth follows three-valued logic" {
+    let u = Truth.Unknown
+    assert u.not() == u
+    assert u.and(.False) == .False
+    assert u.and(.True) == u
+    assert u.or(.True) == .True
+    assert u.or(.False) == u
+    assert !u.is_true()
+    assert Truth.from_value(Value.Null)? == u
+    assert u.to_value().is_null()
+    assert (try Truth.from_value(Value.Int(1))).is_err()
+}
+
+test "comparisons with NULL are unknown" {
+    for op in [CompareOp.Eq, .Ne, .Lt, .Le, .Gt, .Ge] {
+        assert compare(Value.Int(1), op, Value.Null)? == .Unknown
+    }
+    assert is_not_distinct(Value.Null, Value.Null)?
+    assert !is_not_distinct(Value.Null, Value.Int(1))?
+}
+
+test "numbers compare across kinds" {
+    assert compare(Value.Float(9.5), .Gt, Value.Int(20))? == .False
+    assert compare(Value.Int(5), .Eq, dec("5.00")?)? == .True
+    assert compare(Value.Int(9007199254740993), .Gt, dec("9007199254740992")?)? == .True
+    assert compare(dec("0.5")?, .Lt, Value.Float(0.75))? == .True
+    assert compare(Value.Float(std.f64.NAN), .Eq, Value.Float(std.f64.NAN))? == .True
+}
+
+test "temporal kinds compare with each other" {
+    assert compare(val("2026-01-01", .Date)?, .Lt, val("2026-01-01 00:00:01", .Timestamp)?)? == .True
+    assert compare(val("2026-01-01", .Date)?, .Eq, val("2026-01-01 01:00+01", .Instant)?)? == .True
+}
+
+test "unrelated kinds fail unless coercion is loose" {
+    let r = try compare(Value.Int(1), .Eq, Value.Text("1"))
+    assert r is .Err(.Incompatible { .. })
+    let loose = Semantics { coercion: .Loose }
+    assert compare(Value.Int(10), .Gt, Value.Text("9"), loose)? == .True
+    assert compare(Value.Text("9"), .Lt, Value.Int(10), loose)? == .True
+    let ci = Semantics { text_match: .IgnoreAsciiCase }
+    assert compare(Value.Text("ABC"), .Eq, Value.Text("abc"), ci)? == .True
+    assert compare(Value.Text("ABC"), .Eq, Value.Text("abc"))? == .False
+}
+
+test "IN and BETWEEN propagate unknown" {
+    let list: Vec<Value> = [.Int(1), .Null, .Int(3)]
+    assert in_list(Value.Int(3), list)? == .True
+    assert in_list(Value.Int(2), list)? == .Unknown
+    assert in_list(Value.Null, list)? == .Unknown
+    let empty: Vec<Value> = []
+    assert in_list(Value.Null, empty)? == .False
+    assert between(Value.Int(2), Value.Int(1), Value.Int(2))? == .True
+    assert between(Value.Int(0), Value.Int(1), Value.Null)? == .False
+    assert between(Value.Int(5), Value.Int(1), Value.Null)? == .Unknown
+}

@@ -1,0 +1,84 @@
+namespace bloodsql.value
+
+test "a value fits in 32 bytes" {
+    assert std.mem.size_of<Value>() <= 32
+}
+
+test "equal values hash equally" {
+    let pairs: Vec<(Value, Value)> = [
+        (dec("1.0")?, dec("1.000")?),
+        (Value.Float(0.0), Value.Float(-0.0)),
+        (Value.Float(std.f64.NAN), Value.Float(-std.f64.NAN)),
+        (val(r#"{"a":1,"b":2}"#, .Json)?, val(r#"{"b":2.0,"a":1e0}"#, .Json)?),
+        (Value.Null, Value.Null),
+    ]
+    for p in pairs {
+        assert p.0 == p.1
+        assert p.0.hash() == p.1.hash()
+        assert p.0.key_text() == p.1.key_text()
+    }
+}
+
+test "total order sorts by kind with NULL last" {
+    let xs: Vec<Value> = [.Null, .Text("b"), .Int(10), .Float(9.5), .Int(9), .Float(20.0), .Bool(true)]
+    xs.sort()
+    let want: Vec<Value> = [.Bool(true), .Int(9), .Int(10), .Float(9.5), .Float(20.0), .Text("b"), .Null]
+    assert xs == want
+    let seen = Set.new<Value>()
+    let _ = seen.insert(dec("2.50")?)
+    assert seen.contains(dec("2.5")?)
+}
+
+test "sort order places NULLs" {
+    let one = Value.Int(1)
+    let null = Value.Null
+    assert sort_cmp(null, one, SortOrder {}) is .Greater
+    assert sort_cmp(null, one, SortOrder { direction: .Desc }) is .Less
+    assert sort_cmp(null, one, SortOrder { direction: .Desc, nulls: .Some(.Last) }) is .Greater
+    assert sort_cmp(null, one, SortOrder {}, Semantics { null_order: .First }) is .Less
+    assert sort_cmp(one, Value.Int(2), SortOrder { direction: .Desc }) is .Greater
+}
+
+test "every kind round-trips through canonical text" {
+    let samples: Vec<(str, SqlType)> = [
+        ("false", .Bool), ("-17", SqlType.INT64), ("3.14159", SqlType.FLOAT64), ("1e300", SqlType.FLOAT64),
+        ("inf", SqlType.FLOAT64), ("-12.340", dec_type(8, 3)?), ("  spaced ", .Text), ("", .Text),
+        ("0x00ff", .Bytes), ("1999-12-31", .Date), ("2001-02-03 04:05:06.7", .Timestamp),
+        ("2001-02-03 04:05:06Z", .Instant), ("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", .Uuid), ("[1,{}]", .Json),
+    ]
+    for s in samples {
+        let v = val(s.0, s.1)?
+        assert v.to_text() == .Some(s.0.clone())
+        assert v.kind() == .Some(s.1.kind())
+        assert Kind.from_id(s.1.kind().id()) == .Some(s.1.kind())
+    }
+    assert Value.Null.to_text() == .None
+    let out = "x"
+    assert !Value.Null.format_into(mut out)
+    assert out == "x"
+}
+
+test "types have neutral names and common supertypes" {
+    assert "${SqlType.INT32}" == "int32"
+    assert "${dec_type(10, 2)?}" == "decimal(10,2)"
+    assert common_type(SqlType.INT16, SqlType.INT64) == .Some(SqlType.INT64)
+    assert common_type(SqlType.INT16, dec_type(5, 1)?) == .Some(.Decimal(DecimalSpec.UNCONSTRAINED))
+    assert common_type(SqlType.FLOAT32, SqlType.INT64) == .Some(SqlType.FLOAT64)
+    assert common_type(.Date, .Instant) == .Some(.Instant)
+    assert common_type(.Text, SqlType.INT64) == .None
+}
+
+test "long invalid input is truncated in errors" {
+    let long = std.text.repeat("é", 200)
+    let .Some(.InvalidInput { input, .. }) = parse_error(long, SqlType.INT64) else { assert false; return }
+    assert input.len() < 140
+}
+
+test "borrowed text can be parsed into an owned value" {
+    let v = Value.Text("12")
+    let w = Value.parse(v.as_text() ?? "", .Text)?
+    assert w == v
+    let j = Json.parse("[1]")?
+    let again = Json.parse(j.as_str())?
+    assert again == j
+}

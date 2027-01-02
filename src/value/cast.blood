@@ -1,0 +1,79 @@
+namespace bloodsql.value
+
+/// Explicit conversion, as in `CAST(v AS to)`. NULL stays NULL.
+pub fn Value.cast(v: Value, to: SqlType, sem: Semantics = Semantics {}) -> Value fails { Error } {
+    let .Some(from) = v.kind() else { return .Null }
+    let target = to.kind()
+    if !castable(from, target) { fail .CannotCast { from, to: target } }
+    convert(v, from, to, sem)?
+}
+
+/// Implicit conversion when storing `v` in a column of type `to`. NULL stays NULL.
+pub fn Value.assign(v: Value, to: SqlType, sem: Semantics = Semantics {}) -> Value fails { Error } {
+    let .Some(from) = v.kind() else { return .Null }
+    let target = to.kind()
+    if !assignable(from, target, sem) { fail .CannotCast { from, to: target } }
+    convert(v, from, to, sem)?
+}
+
+/// Whether `Value.cast` supports this pair of types.
+pub fn can_cast(from: SqlType, to: SqlType) -> bool { castable(from.kind(), to.kind()) }
+
+/// Whether `Value.assign` supports this pair of types.
+pub fn can_assign(from: SqlType, to: SqlType, sem: Semantics = Semantics {}) -> bool {
+    assignable(from.kind(), to.kind(), sem)
+}
+
+priv fn same_family(a: Kind, b: Kind) -> bool {
+    a == b || (a.is_numeric() && b.is_numeric()) || (a.is_temporal() && b.is_temporal())
+}
+
+priv fn assignable(from: Kind, to: Kind, sem: Semantics) -> bool {
+    same_family(from, to) || to is .Text || (from is .Text && sem.coercion is .Loose)
+}
+
+priv fn castable(from: Kind, to: Kind) -> bool {
+    if same_family(from, to) || from is .Text || to is .Text { return true }
+    match (from, to) {
+        (.Bool, .Int) | (.Int, .Bool) | (.Bytes, .Uuid) | (.Uuid, .Bytes) => true,
+        _ => false,
+    }
+}
+
+priv fn convert(v: Value, from: Kind, to: SqlType, sem: Semantics) -> Value fails { Error } {
+    if v is .Text(s) && !(to is .Text) { return Value.parse(s, to, sem)? }
+    match (v, to) {
+        (.Int(x), .Int(w)) => .Int(check_int(x, w)?),
+        (.Float(x), .Int(w)) => .Int(float_to_int(x, w, sem.float_rounding)?),
+        (.Decimal(x), .Int(w)) => .Int(decimal_to_int(x, w, sem.decimal_rounding)?),
+        (.Bool(x), .Int(_)) => .Int(if x { 1 } else { 0 }),
+        (.Int(x), .Bool) => .Bool(x != 0),
+
+        (.Int(x), .Float(w)) => .Float(int_to_float(x, w)),
+        (.Float(x), .Float(w)) => .Float(check_float(x, w)?),
+        (.Decimal(x), .Float(w)) => .Float(decimal_to_float(x, w)),
+
+        (.Int(x), .Decimal(spec)) => .Decimal(check_decimal(decimal.Decimal.from_i64(x), spec, sem.decimal_rounding)?),
+        (.Float(x), .Decimal(spec)) => .Decimal(float_to_decimal(x, spec, sem.decimal_rounding)?),
+        (.Decimal(x), .Decimal(spec)) => .Decimal(check_decimal(x, spec, sem.decimal_rounding)?),
+
+        (_, .Text) => {
+            let out = ""
+            push_value(v, mut out)
+            .Text(out)
+        },
+
+        (_, .Date) => .Date(Timestamp { micros: temporal_micros(v) }.date()),
+        (_, .Timestamp) => .Timestamp(Timestamp { micros: temporal_micros(v) }),
+        (_, .Instant) => .Instant(Instant { micros: temporal_micros(v) }),
+
+        (.Uuid(x), .Bytes) => .Bytes(uuid_to_bytes(x)),
+        (.Bytes(x), .Uuid) => {
+            if x.len() != 16 { fail invalid_input(.Uuid, "$v") }
+            .Uuid(uuid_from_bytes(x))
+        },
+
+        _ if from == to.kind() => v.clone(),
+        _ => fail .CannotCast { from, to: to.kind() },
+    }
+}

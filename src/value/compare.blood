@@ -1,0 +1,115 @@
+namespace bloodsql.value
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CompareOp { Eq, Ne, Lt, Le, Gt, Ge }
+
+pub fn CompareOp.holds(op: CompareOp, o: Ordering) -> bool {
+    match op {
+        .Eq => o is .Equal,
+        .Ne => !(o is .Equal),
+        .Lt => o is .Less,
+        .Le => !(o is .Greater),
+        .Gt => o is .Greater,
+        .Ge => !(o is .Less),
+    }
+}
+
+/// SQL comparison. `.Unknown` when either side is NULL. Fails `Incompatible` for unrelated kinds.
+pub fn compare(a: Value, op: CompareOp, b: Value, sem: Semantics = Semantics {}) -> Truth fails { Error } {
+    match compare_order(a, b, sem)? {
+        .Some(o) => Truth.from_bool(op.holds(o)),
+        .None => .Unknown,
+    }
+}
+
+/// The ordering behind `compare`. `.None` when either side is NULL.
+pub fn compare_order(a: Value, b: Value, sem: Semantics = Semantics {}) -> Option<Ordering> fails { Error } {
+    let .Some(ka) = a.kind() else { return .None }
+    let .Some(kb) = b.kind() else { return .None }
+    if ka == kb {
+        if sem.text_match is .IgnoreAsciiCase && a is .Text(x) && b is .Text(y) {
+            return .Some(cmp_ignore_ascii_case(x, y))
+        }
+        return .Some(total_cmp(a, b))
+    }
+    if ka.is_numeric() && kb.is_numeric() { return .Some(cmp_numeric(a, b)) }
+    if ka.is_temporal() && kb.is_temporal() { return .Some(temporal_micros(a).cmp(temporal_micros(b))) }
+    if sem.coercion is .Loose {
+        if a is .Text(x) {
+            let parsed = Value.parse(x, kb.widest(), sem)?
+            return compare_order(parsed, b, sem)?
+        }
+        if b is .Text(y) {
+            let parsed = Value.parse(y, ka.widest(), sem)?
+            return compare_order(a, parsed, sem)?
+        }
+    }
+    fail .Incompatible { left: ka, right: kb }
+}
+
+/// `v IN (list)` with three-valued logic.
+pub fn in_list(v: Value, list: [Value], sem: Semantics = Semantics {}) -> Truth fails { Error } {
+    if list.len() == 0 { return .False }
+    if v.is_null() { return .Unknown }
+    let result: Truth = .False
+    for item in list {
+        match compare(v, .Eq, item, sem)? {
+            .True => return .True,
+            .Unknown => result = .Unknown,
+            .False => (),
+        }
+    }
+    result
+}
+
+/// `v BETWEEN lo AND hi`, inclusive.
+pub fn between(v: Value, lo: Value, hi: Value, sem: Semantics = Semantics {}) -> Truth fails { Error } {
+    let above = compare(v, .Ge, lo, sem)?
+    let below = compare(v, .Le, hi, sem)?
+    above.and(below)
+}
+
+/// `a IS NOT DISTINCT FROM b`: NULL equals NULL.
+pub fn is_not_distinct(a: Value, b: Value, sem: Semantics = Semantics {}) -> bool fails { Error } {
+    if a.is_null() || b.is_null() { return a.is_null() && b.is_null() }
+    compare(a, .Eq, b, sem)?.is_true()
+}
+
+priv fn cmp_numeric(a: Value, b: Value) -> Ordering {
+    match (a, b) {
+        (.Int(x), .Decimal(y)) => decimal.Decimal.from_i64(x).cmp(y),
+        (.Decimal(x), .Int(y)) => x.cmp(decimal.Decimal.from_i64(y)),
+        _ => cmp_float(numeric_f64(a), numeric_f64(b)),
+    }
+}
+
+/// The `f64` nearest a numeric value.
+priv fn numeric_f64(v: Value) -> f64 {
+    match v {
+        .Int(x) => x.to_f64(),
+        .Float(x) => x,
+        .Decimal(x) => x.to_f64(),
+        _ => 0.0,
+    }
+}
+
+priv fn temporal_micros(v: Value) -> i64 {
+    match v {
+        .Date(x) => x.to_timestamp().micros,
+        .Timestamp(x) => x.micros,
+        .Instant(x) => x.micros,
+        _ => 0,
+    }
+}
+
+priv fn cmp_ignore_ascii_case(a: str, b: str) -> Ordering {
+    let x: [u8] = a
+    let y: [u8] = b
+    let n = std.num.min(x.len(), y.len())
+    for i in 0..n {
+        let p = std.text.ascii_lower(x[i])
+        let q = std.text.ascii_lower(y[i])
+        if p != q { return p.cmp(q) }
+    }
+    x.len().cmp(y.len())
+}

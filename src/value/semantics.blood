@@ -1,0 +1,52 @@
+namespace bloodsql.value
+
+/// Where NULLs sort in ascending order. Descending order reverses the placement.
+@derive(Copy, Eq, Show)
+pub enum NullOrder { First, Last }
+
+/// Result of dividing two integers.
+@derive(Copy, Eq, Show)
+pub enum IntDivision {
+    /// Integer result truncated toward zero.
+    Truncate,
+    /// Exact decimal result.
+    Exact,
+}
+
+/// How predicates compare text. The total order used for sorting and hashing is always exact.
+@derive(Copy, Eq, Show)
+pub enum TextMatch { Exact, IgnoreAsciiCase }
+
+@derive(Copy, Eq, Show)
+pub enum Rounding { HalfAwayFromZero, HalfEven, TowardZero }
+
+/// Whether predicates and assignment accept implicit conversions between text and other kinds.
+@derive(Copy, Eq, Show)
+pub enum Coercion {
+    /// Only numeric and temporal families mix implicitly.
+    Strict,
+    /// Text also converts implicitly to the other operand's kind.
+    Loose,
+}
+
+/// What a `Timestamp` does with an explicit UTC offset in its input.
+@derive(Copy, Eq, Show)
+pub enum OffsetPolicy {
+    /// Keep the wall-clock fields and drop the offset.
+    Ignore,
+    /// Convert to UTC.
+    Apply,
+    Reject,
+}
+
+/// Behavior a dialect chooses. The defaults are strict.
+@derive(Copy, Eq, Show)
+pub struct Semantics {
+    pub null_order: NullOrder = .Last,
+    pub int_division: IntDivision = .Truncate,
+    pub text_match: TextMatch = .Exact,
+    pub decimal_rounding: Rounding = .HalfAwayFromZero,
+    pub float_rounding: Rounding = .HalfEven,
+    pub coercion: Coercion = .Strict,
+    pub timestamp_offset: OffsetPolicy = .Ignore,
+}

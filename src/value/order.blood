@@ -1,0 +1,89 @@
+namespace bloodsql.value
+
+impl std.Eq for Value {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.Null, .Null) => true,
+            (.Int(x), .Int(y)) => x == y,
+            (.Text(x), .Text(y)) => x == y,
+            (.Float(x), .Float(y)) => cmp_float(x, y) is .Equal,
+            (.Decimal(x), .Decimal(y)) => x == y,
+            _ => total_cmp(a, b) is .Equal,
+        }
+    }
+}
+
+impl std.Ord for Value {
+    fn cmp(a: Self, b: Self) -> Ordering { total_cmp(a, b) }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+impl std.Hash for Value {
+    fn hash(v: Self) -> u64 {
+        let h: u64 = match v {
+            .Null => 0,
+            .Bool(x) => if x { 1 } else { 0 },
+            .Int(x) => x.to_u64(),
+            .Float(x) => float_hash_bits(x),
+            .Decimal(x) => x.hash(),
+            .Text(x) => x.hash(),
+            .Bytes(x) => std.hash.wyhash(x, 0),
+            .Date(x) => x.days.to_i64().to_u64(),
+            .Timestamp(x) => x.micros.to_u64(),
+            .Instant(x) => x.micros.to_u64(),
+            .Uuid(x) => x.hash(),
+            .Json(x) => x.text.hash(),
+        }
+        std.hash.mix64(h ^ rank(v).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    }
+}
+
+priv fn rank(v: Value) -> u64 {
+    match v.kind() {
+        .Some(k) => k.id().to_u64(),
+        .None => 255,
+    }
+}
+
+priv fn total_cmp(a: Value, b: Value) -> Ordering {
+    match (a, b) {
+        (.Null, .Null) => .Equal,
+        (.Bool(x), .Bool(y)) => x.cmp(y),
+        (.Int(x), .Int(y)) => x.cmp(y),
+        (.Float(x), .Float(y)) => cmp_float(x, y),
+        (.Decimal(x), .Decimal(y)) => x.cmp(y),
+        (.Text(x), .Text(y)) => std.text.cmp(x, y),
+        (.Bytes(x), .Bytes(y)) => std.bytes.cmp(x, y),
+        (.Date(x), .Date(y)) => x.days.cmp(y.days),
+        (.Timestamp(x), .Timestamp(y)) => x.micros.cmp(y.micros),
+        (.Instant(x), .Instant(y)) => x.micros.cmp(y.micros),
+        (.Uuid(x), .Uuid(y)) => x.cmp(y),
+        (.Json(x), .Json(y)) => std.text.cmp(x.text, y.text),
+        _ => rank(a).cmp(rank(b)),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Direction { Asc, Desc }
+
+@derive(Copy, Eq, Show)
+pub struct SortOrder {
+    pub direction: Direction = .Asc,
+    /// Explicit NULL placement. `.None` follows `Semantics.null_order` and `direction`.
+    pub nulls: Option<NullOrder> = .None,
+}
+
+/// Orders two values for `ORDER BY`.
+pub fn sort_cmp(a: Value, b: Value, order: SortOrder, sem: Semantics = Semantics {}) -> Ordering {
+    let desc = order.direction is .Desc
+    if a.is_null() || b.is_null() {
+        if a.is_null() && b.is_null() { return .Equal }
+        let first = match order.nulls {
+            .Some(n) => n is .First,
+            .None => (sem.null_order is .First) != desc,
+        }
+        return if a.is_null() == first { .Less } else { .Greater }
+    }
+    let o = total_cmp(a, b)
+    if desc { o.reverse() } else { o }
+}

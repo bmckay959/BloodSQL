@@ -1,0 +1,41 @@
+namespace bloodsql.value
+
+/// Every failure the value core raises. Dialect layers map these to client error codes.
+@derive(Eq, Show)
+pub enum Error {
+    /// Text that is not valid input for `kind`. `input` is truncated to a bounded length.
+    InvalidInput { kind: Kind, input: str },
+    /// Type parameters outside the supported range, such as `decimal(40, 2)`.
+    InvalidType { message: str },
+    /// An operand of the wrong kind.
+    TypeMismatch { expected: Kind, got: Kind },
+    /// No defined conversion between the two kinds.
+    CannotCast { from: Kind, to: Kind },
+    /// Two kinds that cannot be compared or combined.
+    Incompatible { left: Kind, right: Kind },
+    /// A result or input outside the range of `kind`.
+    Overflow { kind: Kind },
+    DivByZero,
+    /// NULL written to a `NOT NULL` column.
+    NotNull { column: str },
+}
+
+priv const MAX_ERROR_INPUT: u64 = 128
+
+priv fn invalid_input(kind: Kind, input: str) -> Error {
+    if input.len() <= MAX_ERROR_INPUT {
+        return Error.InvalidInput { kind, input: owned_text(input) }
+    }
+    let cut = input.floor_char_boundary(MAX_ERROR_INPUT)
+    Error.InvalidInput { kind, input: "${input[0..cut]}..." }
+}
+
+priv fn overflow(kind: Kind) -> Error { Error.Overflow { kind } }
+
+/// An independent copy. Unlike `.clone()`, the result carries no borrow of `s`, so callers may
+/// pass views such as `Value.as_text()` into parsers.
+priv fn owned_text(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    out.push(s)
+    out
+}

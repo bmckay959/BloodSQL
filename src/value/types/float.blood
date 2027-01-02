@@ -1,0 +1,106 @@
+namespace bloodsql.value
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FloatWidth { F32, F64 }
+
+pub fn FloatWidth.bits(w: FloatWidth) -> u8 {
+    match w { .F32 => 32, .F64 => 64 }
+}
+
+pub fn FloatWidth.from_bits(bits: u8) -> Option<FloatWidth> {
+    match bits { 32 => .Some(.F32), 64 => .Some(.F64), _ => .None }
+}
+
+/// Accepts decimal and exponent forms, `inf`, `infinity`, and `nan`. Finite text out of range fails `Overflow`.
+pub fn parse_float(text: str, width: FloatWidth) -> f64 fails { Error } {
+    let s = text.trim_view()
+    let x = match width {
+        .F64 => std.num.parse_f64(s) catch { std.Malformed { .. } => fail invalid_input(.Float, text) },
+        .F32 => {
+            let narrow = std.num.parse_f32(s) catch { std.Malformed { .. } => fail invalid_input(.Float, text) }
+            narrow.to_f64()
+        },
+    }
+    if std.f64.is_infinite(x) && !names_infinity(s) { fail overflow(.Float) }
+    if x == 0.0 && has_nonzero_digit(s) { fail overflow(.Float) }
+    x
+}
+
+priv fn names_infinity(s: str) -> bool {
+    let b: [u8] = s
+    let at: u64 = if b.len() > 0 && (b[0] == '+' || b[0] == '-') { 1 } else { 0 }
+    at < b.len() && (b[at] == 'i' || b[at] == 'I')
+}
+
+/// Whether the mantissa of a numeric literal has a digit other than zero.
+priv fn has_nonzero_digit(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == 'e' || c == 'E' { return false }
+        if c >= '1' && c <= '9' { return true }
+    }
+    false
+}
+
+/// Rounds `x` to `width`. Fails `Overflow` when a finite value no longer fits.
+pub fn check_float(x: f64, width: FloatWidth) -> f64 fails { Error } {
+    match width {
+        .F64 => x,
+        .F32 => {
+            let narrow = x.to_f32().to_f64()
+            if std.f64.is_finite(x) && (std.f64.is_infinite(narrow) || (narrow == 0.0 && x != 0.0)) {
+                fail overflow(.Float)
+            }
+            narrow
+        },
+    }
+}
+
+/// Shortest round-tripping text for `width`. `-0` prints as `0`.
+pub fn format_float_into(x: f64, width: FloatWidth, mut out: str) {
+    if x == 0.0 { out.push("0"); return }
+    match width {
+        .F64 => std.text.push_f64_shortest_compact(mut out, x),
+        .F32 => {
+            let tmp = ""
+            std.text.push_f32_shortest(mut tmp, x.to_f32())
+            if tmp.ends_with(".0") { out.push(tmp[0..tmp.len() - 2]) } else { out.push(tmp) }
+        },
+    }
+}
+
+/// Total order: `-0.0 == 0.0`, NaN equals NaN and sorts last.
+pub fn cmp_float(a: f64, b: f64) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    if a == b { return .Equal }
+    let a_nan = std.f64.is_nan(a)
+    let b_nan = std.f64.is_nan(b)
+    if a_nan && b_nan { .Equal } else if a_nan { .Greater } else { .Less }
+}
+
+priv fn float_hash_bits(x: f64) -> u64 {
+    if x == 0.0 { 0 } else if std.f64.is_nan(x) { 0x7ff8_0000_0000_0000 } else { x.to_bits() }
+}
+
+priv fn round_float(x: f64, rounding: Rounding) -> f64 {
+    match rounding {
+        .HalfAwayFromZero => std.f64.round(x),
+        .HalfEven => std.f64.round_ties_even(x),
+        .TowardZero => std.f64.trunc(x),
+    }
+}
+
+priv fn float_to_int(x: f64, width: IntWidth, rounding: Rounding) -> i64 fails { Error } {
+    let r = round_float(x, rounding)
+    if !(r >= -9223372036854775808.0 && r < 9223372036854775808.0) { fail overflow(.Int) }
+    check_int(r.to_i64(), width)?
+}
+
+priv fn int_to_float(x: i64, width: FloatWidth) -> f64 {
+    match width {
+        .F64 => x.to_f64(),
+        .F32 => x.to_f32().to_f64(),
+    }
+}

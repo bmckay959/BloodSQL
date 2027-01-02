@@ -1,0 +1,165 @@
+namespace bloodsql.value
+
+/// The kind of a `SqlType` or `Value`, without parameters.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Kind {
+    Bool,
+    Int,
+    Float,
+    Decimal,
+    Text,
+    Bytes,
+    Date,
+    Timestamp,
+    Instant,
+    Uuid,
+    Json,
+}
+
+/// A dialect-neutral logical type. Dialect layers map their type names onto it.
+@derive(Copy, Eq, Ord, Hash)
+pub enum SqlType {
+    Bool,
+    Int(IntWidth),
+    Float(FloatWidth),
+    Decimal(DecimalSpec),
+    Text,
+    Bytes,
+    Date,
+    /// Wall-clock date and time with no time zone.
+    Timestamp,
+    /// A point in time, held in UTC.
+    Instant,
+    Uuid,
+    Json,
+}
+
+pub const SqlType.INT16: SqlType = SqlType.Int(.I16)
+pub const SqlType.INT32: SqlType = SqlType.Int(.I32)
+pub const SqlType.INT64: SqlType = SqlType.Int(.I64)
+pub const SqlType.FLOAT32: SqlType = SqlType.Float(.F32)
+pub const SqlType.FLOAT64: SqlType = SqlType.Float(.F64)
+
+pub fn SqlType.kind(ty: SqlType) -> Kind {
+    match ty {
+        .Bool => .Bool,
+        .Int(_) => .Int,
+        .Float(_) => .Float,
+        .Decimal(_) => .Decimal,
+        .Text => .Text,
+        .Bytes => .Bytes,
+        .Date => .Date,
+        .Timestamp => .Timestamp,
+        .Instant => .Instant,
+        .Uuid => .Uuid,
+        .Json => .Json,
+    }
+}
+
+pub fn SqlType.is_numeric(ty: SqlType) -> bool { ty.kind().is_numeric() }
+
+pub fn Kind.is_numeric(k: Kind) -> bool { k is .Int | .Float | .Decimal }
+
+pub fn Kind.is_temporal(k: Kind) -> bool { k is .Date | .Timestamp | .Instant }
+
+/// The widest type of `kind`: 64-bit numbers and unconstrained decimals.
+pub fn Kind.widest(k: Kind) -> SqlType {
+    match k {
+        .Bool => .Bool,
+        .Int => .Int(.I64),
+        .Float => .Float(.F64),
+        .Decimal => .Decimal(DecimalSpec.UNCONSTRAINED),
+        .Text => .Text,
+        .Bytes => .Bytes,
+        .Date => .Date,
+        .Timestamp => .Timestamp,
+        .Instant => .Instant,
+        .Uuid => .Uuid,
+        .Json => .Json,
+    }
+}
+
+/// Stable identifier for on-disk and RPC encodings. Never renumber.
+pub fn Kind.id(k: Kind) -> u8 {
+    match k {
+        .Bool => 1,
+        .Int => 2,
+        .Float => 3,
+        .Decimal => 4,
+        .Text => 5,
+        .Bytes => 6,
+        .Date => 7,
+        .Timestamp => 8,
+        .Instant => 9,
+        .Uuid => 10,
+        .Json => 11,
+    }
+}
+
+pub fn Kind.from_id(id: u8) -> Option<Kind> {
+    match id {
+        1 => .Some(.Bool),
+        2 => .Some(.Int),
+        3 => .Some(.Float),
+        4 => .Some(.Decimal),
+        5 => .Some(.Text),
+        6 => .Some(.Bytes),
+        7 => .Some(.Date),
+        8 => .Some(.Timestamp),
+        9 => .Some(.Instant),
+        10 => .Some(.Uuid),
+        11 => .Some(.Json),
+        _ => .None,
+    }
+}
+
+/// The type both operands convert to before comparison or union. `.None` when incompatible.
+pub fn common_type(a: SqlType, b: SqlType) -> Option<SqlType> {
+    if a == b { return .Some(a) }
+    match (a, b) {
+        (.Int(x), .Int(y)) => .Some(.Int(std.num.max(x, y))),
+        (.Float(x), .Float(y)) => .Some(.Float(std.num.max(x, y))),
+        (.Float(_), _) if b.is_numeric() => .Some(SqlType.FLOAT64),
+        (_, .Float(_)) if a.is_numeric() => .Some(SqlType.FLOAT64),
+        (.Decimal(_), _) if b.is_numeric() => .Some(.Decimal(DecimalSpec.UNCONSTRAINED)),
+        (_, .Decimal(_)) if a.is_numeric() => .Some(.Decimal(DecimalSpec.UNCONSTRAINED)),
+        (.Instant, _) if b.kind().is_temporal() => .Some(.Instant),
+        (_, .Instant) if a.kind().is_temporal() => .Some(.Instant),
+        (.Date, .Timestamp) | (.Timestamp, .Date) => .Some(.Timestamp),
+        _ => .None,
+    }
+}
+
+/// Neutral lowercase name, such as `int64` or `decimal(10,2)`.
+impl std.Show for SqlType {
+    fn show(ty: Self, mut s: str) {
+        match ty {
+            .Bool => s.push("bool"),
+            .Int(w) => {
+                s.push("int")
+                std.text.push_u64(mut s, w.bits().to_u64())
+            },
+            .Float(w) => {
+                s.push("float")
+                std.text.push_u64(mut s, w.bits().to_u64())
+            },
+            .Decimal(d) => {
+                s.push("decimal")
+                if !d.is_unconstrained() {
+                    s.push("(")
+                    std.text.push_u64(mut s, d.precision().to_u64())
+                    s.push(",")
+                    std.text.push_u64(mut s, d.scale().to_u64())
+                    s.push(")")
+                }
+            },
+            .Text => s.push("text"),
+            .Bytes => s.push("bytes"),
+            .Date => s.push("date"),
+            .Timestamp => s.push("timestamp"),
+            .Instant => s.push("instant"),
+            .Uuid => s.push("uuid"),
+            .Json => s.push("json"),
+        }
+    }
+}
