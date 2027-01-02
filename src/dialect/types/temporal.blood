@@ -79,6 +79,7 @@ priv fn rewrite_civil(s: str) -> Option<str> {
             if !copy_two(s, mut at, mut out) { return .None }
             if byte_at(s, at) == '.' {
                 let end = skip_digits(s, at + 1)
+                // A point with no digits after it, as in `03:04:05.`, is accepted.
                 if end > at + 1 { out.push(s[at..end]) }
                 at = end
             }

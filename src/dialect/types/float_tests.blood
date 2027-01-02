@@ -4,6 +4,8 @@ namespace bloodsql.dialect
 
 test "double precision output matches postgres" {
     let cases = [
+        ("0", "0"),
+        ("-0.0", "-0"),
         ("1.0", "1"),
         ("1.5", "1.5"),
         ("-2.25", "-2.25"),
@@ -42,6 +44,8 @@ test "double precision output matches postgres" {
 
 test "real output matches postgres" {
     let cases = [
+        ("0", "0"),
+        ("-0.0", "-0"),
         ("1.0", "1"),
         ("0.1", "0.1"),
         ("100000.0", "100000"),

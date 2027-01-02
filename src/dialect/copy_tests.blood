@@ -22,6 +22,9 @@ test "copy csv fields unquote" {
     let got = split_copy_line("1,,\"\",\"a,\"\"b\"\"\", x ", CopyOptions.csv())?
     let want: Vec<Option<str>> = [.Some("1"), .None, .Some(""), .Some("a,\"b\""), .Some(" x ")]
     assert got == want
+    let mid = split_copy_line("a\"\"b,a\"b,c\"d", CopyOptions.csv())?
+    let want2: Vec<Option<str>> = [.Some("ab"), .Some("ab,cd")]
+    assert mid == want2
     assert state(try split_copy_line("\"abc", CopyOptions.csv())) == "22P04"
 }
 
@@ -45,6 +48,8 @@ test "whole copy payloads" {
     assert csv.len() == 2
     assert csv[0].values[1] == .Text("two\nlines")
     assert csv[1].values[2].is_null()
+    let joined = decode_copy("1\ta\\\nb\tt\n", cols)?
+    assert joined.len() == 1 && joined[0].values[1] == .Text("a\nb")
     assert decode_copy("", cols)?.is_empty()
     assert is_copy_end("\\.") && !is_copy_end(".")
 }

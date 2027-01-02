@@ -67,6 +67,8 @@ pub fn decode_copy(data: str, columns: [bloodsql.value.Column], options: CopyOpt
     rows
 }
 
+/// End of the record at `from`. As in Postgres, a backslash in text format escapes any next
+/// byte, a raw newline included, and a CSV quote toggles quoting anywhere in a field.
 priv fn record_end(data: str, from: u64, format: CopyFormat) -> u64 {
     let n = data.len()
     let i = from
@@ -174,6 +176,7 @@ priv fn unescape_copy(raw: str) -> str fails { Error } {
     text_from_bytes(move out)?
 }
 
+/// Removes quotes wherever they appear, as Postgres does: `a""b` is `ab`.
 priv fn unquote_csv(raw: str) -> str fails { Error } {
     let i = std.text.find_byte_in(raw, 0, raw.len(), '"')
     if i == raw.len() { return owned(raw) }

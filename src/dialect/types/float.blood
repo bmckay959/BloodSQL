@@ -1,11 +1,11 @@
 namespace bloodsql.dialect
 
 /// Shortest round-tripping digits laid out as Postgres does: plain notation from 1e-4 up to
-/// 1e15 (1e6 for `real`), otherwise `d.ddde+XX`.
+/// 1e15 (1e6 for `real`), otherwise `d.ddde+XX`. Negative zero prints as `-0`.
 priv fn format_float_text(x: f64, width: bloodsql.value.FloatWidth, mut out: str) {
     if std.f64.is_nan(x) { out.push("NaN"); return }
     if std.f64.is_infinite(x) { out.push(if x < 0.0 { "-Infinity" } else { "Infinity" }); return }
-    if x == 0.0 { out.push("0"); return }
+    if x == 0.0 { out.push(if (x.to_bits() >> 63) == 1 { "-0" } else { "0" }); return }
 
     let raw = ""
     match width {

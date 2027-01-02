@@ -6,7 +6,6 @@ test "output uses client text forms" {
     assert trip("inf", "float8")? == "Infinity"
     assert trip("-infinity", "float4")? == "-Infinity"
     assert trip("nan", "float8")? == "NaN"
-    assert trip("-0", "float8")? == "0"
     assert trip("2024-01-02T03:04:05.120Z", "timestamptz")? == "2024-01-02 03:04:05.12+00"
     assert trip("2024-01-02T03:04:05+05", "timestamp")? == "2024-01-02 03:04:05"
     assert trip("1.50", "numeric(4,2)")? == "1.50"
