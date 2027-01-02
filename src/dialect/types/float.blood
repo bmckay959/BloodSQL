@@ -1,0 +1,69 @@
+namespace bloodsql.dialect
+
+/// Shortest round-tripping digits laid out as Postgres does: plain notation from 1e-4 up to
+/// 1e15 (1e6 for `real`), otherwise `d.ddde+XX`. Negative zero prints as `-0`.
+priv fn format_float_text(x: f64, width: bloodsql.value.FloatWidth, mut out: str) {
+    if std.f64.is_nan(x) { out.push("NaN"); return }
+    if std.f64.is_infinite(x) { out.push(if x < 0.0 { "-Infinity" } else { "Infinity" }); return }
+    if x == 0.0 { out.push(if (x.to_bits() >> 63) == 1 { "-0" } else { "0" }); return }
+
+    let raw = ""
+    match width {
+        .F64 => std.text.push_f64_shortest(mut raw, x),
+        .F32 => std.text.push_f32_shortest(mut raw, x.to_f32()),
+    }
+    let start: u64 = 0
+    if raw.byte(0) == '-' {
+        out.push("-")
+        start = 1
+    }
+
+    // Collect significant digits and the decimal exponent of the first one.
+    let digits = ""
+    let exp: i64 = -1
+    let seen_point = false
+    let i = start
+    while i < raw.len() && raw.byte(i) != 'e' {
+        let c = raw.byte(i)
+        if c == '.' {
+            seen_point = true
+        } else if c == '0' && digits.is_empty() {
+            if seen_point { exp -= 1 }
+        } else {
+            digits.push_byte(c & 127)
+            if !seen_point { exp += 1 }
+        }
+        i += 1
+    }
+    if i < raw.len() { exp += std.num.parse_i64(raw[i + 1..]) ?? 0 }
+    let n = digits.len()
+    while n > 1 && digits.byte(n - 1) == '0' { n -= 1 }
+    let sig: view str = digits[..n]
+
+    let limit: i64 = if width is .F64 { 15 } else { 6 }
+    if exp < -4 || exp >= limit {
+        out.push(sig[..1])
+        if n > 1 {
+            out.push(".")
+            out.push(sig[1..])
+        }
+        out.push(if exp < 0 { "e-" } else { "e+" })
+        let mag = exp.abs()
+        if mag < 10 { out.push("0") }
+        std.text.push_i64(mut out, mag)
+    } else if exp < 0 {
+        out.push("0.")
+        for _ in 1..(-exp) { out.push("0") }
+        out.push(sig)
+    } else {
+        let whole = exp.to_u64() + 1
+        if n <= whole {
+            out.push(sig)
+            for _ in n..whole { out.push("0") }
+        } else {
+            out.push(sig[..whole])
+            out.push(".")
+            out.push(sig[whole..])
+        }
+    }
+}

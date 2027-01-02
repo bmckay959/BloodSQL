@@ -1,0 +1,35 @@
+namespace bloodsql.dialect
+
+priv fn parse_text(text: str, ty: bloodsql.value.SqlType) -> bloodsql.value.Value fails { Error } {
+    match ty {
+        .Bool => .Bool(parse_bool_text(text)?),
+        .Int(_) | .Float(_) | .Decimal(_) => parse_number_text(text, ty)?,
+        .Text => {
+            if std.text.find_byte_in(text, 0, text.len(), 0) < text.len() { fail bad_encoding() }
+            .Text(owned(text))
+        },
+        .Bytes => .Bytes(parse_bytea_text(text)?),
+        .Date | .Timestamp | .Instant => parse_temporal_text(text, ty.kind())?,
+        .Uuid => .Uuid(parse_uuid_text(text)?),
+        .Json => .Json(lift(try bloodsql.value.Json.parse(text))?),
+    }
+}
+
+priv fn parse_number_text(text: str, ty: bloodsql.value.SqlType) -> bloodsql.value.Value fails { Error } {
+    if rewrite_number_input(text, ty.kind())? is .Some(plain) {
+        return lift(try bloodsql.value.Value.parse(plain, ty, blood_semantics()))?
+    }
+    lift(try bloodsql.value.Value.parse(trim_space(text), ty, blood_semantics()))?
+}
+
+/// Converts a typed value for storage in a column of type `ty`.
+priv fn assign_value(v: bloodsql.value.Value, ty: bloodsql.value.SqlType) -> bloodsql.value.Value fails { Error } {
+    v.assign(ty, blood_semantics()) catch {
+        bloodsql.value.Error.CannotCast { from, to } => fail mismatch(to, from),
+        e => fail .Value(e),
+    }
+}
+
+priv fn require_present(v: bloodsql.value.Value, c: bloodsql.value.Column) fails { Error } {
+    if v.is_null() && !c.nullable { fail .Value(.NotNull { column: c.name.clone() }) }
+}

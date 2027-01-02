@@ -1,0 +1,83 @@
+namespace bloodsql.dialect
+
+priv fn lit(raw: str, name: str) -> str fails { Error } {
+    let t = ty(name)?
+    show(parse_literal(raw)?.to_value(D, t)?, t)
+}
+
+priv fn lit_state(raw: str, name: str) -> str { state(try lit(raw, name)) }
+
+test "literals keep their quoting" {
+    assert parse_literal(" NULL ")? == .Null
+    assert parse_literal("'NULL'")? == .Quoted("NULL")
+    assert parse_literal("''")? == .Quoted("")
+    assert parse_literal("'it''s'")? == .Quoted("it's")
+    assert parse_literal(r"'a\nb'")? == .Quoted(r"a\nb")
+    assert parse_literal(r"$$a'b$$")? == .Quoted("a'b")
+    assert parse_literal(r"$tag$ $$ $tag$")? == .Quoted(r" $$ ")
+    assert parse_literal("TRUE")? == .Bare("true")
+    assert parse_literal("42")? == .Bare("42")
+    assert parse_literal("'42'")? == .Quoted("42")
+    assert parse_literal("- 4.5e-3")? == .Bare("-4.5e-3")
+    assert parse_literal("+7")? == .Bare("7")
+    assert parse_literal("- -7")? == .Bare("7")
+    assert parse_literal(".5")? == .Bare(".5")
+    assert parse_literal("1_000.25")? == .Bare("1000.25")
+    assert parse_literal("-0x1F")? == .Bare("-31")
+    assert parse_literal("0o17")? == .Bare("15")
+    assert parse_literal("0b1_01")? == .Bare("5")
+}
+
+test "non-literals fail" {
+    for raw in ["", "abc", "\"abc\"", "'abc", "'a' 'b'", "'a'::int", "$1", r"$$abc", "1 + 2", "now()", "f + 1", "-", ".", "1e", "1__0", "_1", "1_", "12abc", "0x", "0b2", "default"] {
+        assert state(try parse_literal(raw)) == "42601"
+    }
+}
+
+test "literal lists split on top-level commas" {
+    let got = parse_literal_list("1, 'a,b', NULL, E'\\',', $$$$x,y$$$$")?
+    let want: Vec<Literal> = [.Bare("1"), .Quoted("a,b"), .Null, .Quoted("',"), .Quoted("x,y")]
+    assert got == want
+    assert state(try parse_literal_list("1,,2")) == "42601"
+}
+
+test "literals convert to the target type" {
+    assert lit("NULL", "int")? == "<null>"
+    assert lit("'null'", "text")? == "null"
+    assert lit("'12'", "int")? == "12"
+    assert lit("-12", "int")? == "-12"
+    assert lit("2.5", "int")? == "3"
+    assert lit("1e2", "int")? == "100"
+    assert lit("1.005", "numeric(5,2)")? == "1.01"
+    assert lit("3", "real")? == "3"
+    assert lit("1e300", "double precision")? == "1e+300"
+    assert lit("true", "bool")? == "t"
+    assert lit("'yes'", "bool")? == "t"
+    assert lit("true", "text")? == "true"
+    assert lit("007", "text")? == "7"
+    assert lit("1.50", "text")? == "1.50"
+    assert lit("'2024-01-02'", "date")? == "2024-01-02"
+    assert lit(r"'\xdead'", "bytea")? == r"\xdead"
+}
+
+test "literals of the wrong type fail" {
+    assert lit_state("true", "int") == "42804"
+    assert lit_state("true", "numeric") == "42804"
+    assert lit_state("1", "bool") == "42804"
+    assert lit_state("1", "date") == "42804"
+    assert lit_state("1", "jsonb") == "42804"
+    assert lit_state("'zz'", "int") == "22P02"
+    assert lit_state("40000", "smallint") == "22003"
+    assert lit_state("99999999999999999999", "bigint") == "22003"
+    let c = bloodsql.value.Column { name: "id", ty: .Int(.I32), nullable: false }
+    assert state(try Literal.Null.to_column_value(D, c)) == "23502"
+    assert parse_literal("5")?.to_column_value(D, c)? == .Int(5)
+}
+
+test "literals infer their own type" {
+    assert parse_literal("5")?.infer_value()? == .Int(5)
+    assert parse_literal("'5'")?.infer_value()? == .Text("5")
+    assert parse_literal("false")?.infer_value()? == .Bool(false)
+    assert parse_literal("1.5")?.infer_value()? is .Decimal(_)
+    assert parse_literal("null")?.infer_value()?.is_null()
+}

@@ -1,0 +1,21 @@
+namespace bloodsql.dialect
+
+test "text input is kept verbatim" {
+    assert trip("  padded  ", "text")? == "  padded  "
+    assert trip("", "text")? == ""
+    assert input_state("a\u{0}b", "text") == "22021"
+}
+
+test "integer, numeric, and json input" {
+    assert trip(" -42 ", "int")? == "-42"
+    assert trip("+7", "bigint")? == "7"
+    assert trip("12.345", "numeric(6,2)")? == "12.35"
+    assert trip("1.5", "numeric")? == "1.500000000"
+    assert trip(r#" {"b": 1, "a": [true]} "#, "jsonb")? == r#"{"a":[true],"b":1}"#
+    assert input_state("zz", "int") == "22P02"
+    assert input_state("1.5", "int") == "22P02"
+    assert input_state("32768", "smallint") == "22003"
+    assert input_state("1000", "numeric(3,1)") == "22003"
+    assert input_state("1e400", "float8") == "22003"
+    assert input_state("{", "jsonb") == "22P02"
+}

@@ -1,0 +1,38 @@
+namespace bloodsql.dialect
+
+/// One `ParameterStatus` entry sent after authentication.
+@derive(Eq, Show)
+pub struct StartupParam {
+    pub name: str,
+    pub setting: str,
+}
+
+pub const DEFAULT_SERVER_VERSION: str = "16.0 (BloodSQL 0.1.0)"
+
+/// The session settings clients need to read this dialect's formats.
+pub fn Dialect.startup_params(d: Dialect, server_version: str = DEFAULT_SERVER_VERSION) -> Vec<StartupParam> {
+    match d {
+        .Blood => [
+            param("server_version", server_version),
+            param("server_encoding", "UTF8"),
+            param("client_encoding", "UTF8"),
+            param("DateStyle", "ISO, MDY"),
+            param("IntervalStyle", "postgres"),
+            param("TimeZone", "UTC"),
+            param("integer_datetimes", "on"),
+            param("standard_conforming_strings", "on"),
+        ],
+    }
+}
+
+/// Looks up a startup parameter by name in any case, for `SHOW`.
+pub fn Dialect.startup_param(d: Dialect, name: str, server_version: str = DEFAULT_SERVER_VERSION) -> Option<str> {
+    for p in move d.startup_params(server_version) {
+        if std.text.eq_ignore_ascii_case(p.name, name) { return .Some(p.setting) }
+    }
+    .None
+}
+
+priv fn param(name: str, setting: str) -> StartupParam {
+    StartupParam { name: name.clone(), setting: setting.clone() }
+}

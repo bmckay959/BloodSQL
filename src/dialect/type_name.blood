@@ -1,0 +1,180 @@
+namespace bloodsql.dialect
+
+@derive(Copy, Eq)
+priv struct TypeDecl {
+    ty: bloodsql.value.SqlType,
+    serial: bool = false,
+}
+
+/// Longest `VARCHAR(n)` Postgres accepts.
+priv const MAX_VARCHAR: u64 = 10485760
+
+priv fn parse_type_name(name: str) -> TypeDecl fails { Error } {
+    let c = Cursor {}
+    let decl = read_type(name, mut c)?
+    if !at_end(name, mut c)? { fail .UnknownType { name: excerpt(name.trim()) } }
+    decl
+}
+
+/// Reads one type name and its modifiers, leaving the cursor after them.
+priv fn read_type(s: str, mut c: Cursor) -> TypeDecl fails { Error } {
+    let first = peek(s, mut c)?
+    let start = c.at
+    if first != '"' && !is_ident_start(first) { fail syntax("expected a type name ${near(s, c.at)}") }
+    let word = read_ident(s, mut c)?
+    let plain = first != '"'
+    if peek(s, mut c)? == '.' {
+        c.at += 1
+        if word != "pg_catalog" {
+            let _ = read_ident(s, mut c)?
+            fail .UnknownType { name: excerpt(s[start..c.at]) }
+        }
+        word = read_ident(s, mut c)?
+        plain = false
+    }
+
+    let decl = match word {
+        "double" if plain => {
+            expect_word(s, mut c, "precision")?
+            TypeDecl { ty: bloodsql.value.SqlType.FLOAT64 }
+        },
+        "character" | "char" if plain => {
+            let _ = eat_word(s, mut c, "varying")?
+            read_text_type(s, mut c)?
+        },
+        "nchar" if plain => {
+            let _ = eat_word(s, mut c, "varying")?
+            read_text_type(s, mut c)?
+        },
+        "national" if plain => {
+            if !eat_word(s, mut c, "character")? { expect_word(s, mut c, "char")? }
+            let _ = eat_word(s, mut c, "varying")?
+            read_text_type(s, mut c)?
+        },
+        "varchar" | "character" | "char" | "bpchar" => read_text_type(s, mut c)?,
+        "numeric" | "decimal" | "dec" => read_numeric_type(s, mut c)?,
+        "float" if plain => read_float_type(s, mut c)?,
+        "timestamp" => read_timestamp_type(s, mut c, plain)?,
+        "timestamptz" => {
+            read_time_precision(s, mut c)?
+            TypeDecl { ty: .Instant }
+        },
+        _ => {
+            let .Some(found) = simple_type(word) else {
+                fail .UnknownType { name: excerpt(word) }
+            }
+            if peek(s, mut c)? == '(' {
+                fail syntax("type modifier is not allowed for type \"$word\"")
+            }
+            found
+        },
+    }
+    if peek(s, mut c)? == '[' || peek_word(s, mut c)? == "array" {
+        fail .Unsupported { message: "array types are not supported" }
+    }
+    decl
+}
+
+priv fn simple_type(word: str) -> Option<TypeDecl> {
+    match word {
+        "bool" | "boolean" => .Some(TypeDecl { ty: .Bool }),
+        "smallint" | "int2" => .Some(TypeDecl { ty: .Int(.I16) }),
+        "int" | "integer" | "int4" => .Some(TypeDecl { ty: .Int(.I32) }),
+        "bigint" | "int8" | "int64" => .Some(TypeDecl { ty: .Int(.I64) }),
+        "smallserial" | "serial2" => .Some(TypeDecl { ty: .Int(.I16), serial: true }),
+        "serial" | "serial4" => .Some(TypeDecl { ty: .Int(.I32), serial: true }),
+        "bigserial" | "serial8" => .Some(TypeDecl { ty: .Int(.I64), serial: true }),
+        "real" | "float4" => .Some(TypeDecl { ty: .Float(.F32) }),
+        "float8" | "float64" => .Some(TypeDecl { ty: .Float(.F64) }),
+        "text" => .Some(TypeDecl { ty: .Text }),
+        "bytea" => .Some(TypeDecl { ty: .Bytes }),
+        "date" => .Some(TypeDecl { ty: .Date }),
+        "uuid" => .Some(TypeDecl { ty: .Uuid }),
+        "json" | "jsonb" => .Some(TypeDecl { ty: .Json }),
+        _ => .None,
+    }
+}
+
+/// Reads `(n)` or `(n, m)`. Empty when no modifier follows.
+priv fn read_modifiers(s: str, mut c: Cursor, limit: u64) -> Vec<u64> fails { Error } {
+    let mods: Vec<u64> = []
+    if !eat(s, mut c, '(')? { return mods }
+    while true {
+        if mods.len() == limit || !is_digit(peek(s, mut c)?) { fail unexpected(s, c.at) }
+        let end = skip_digits(s, c.at)
+        // A modifier too long for u64 saturates and fails the range check that follows.
+        mods.push(std.num.parse_u64(s[c.at..end]) ?? std.u64.MAX)
+        c.at = end
+        if !eat(s, mut c, ',')? { break }
+    }
+    expect(s, mut c, ')')?
+    mods
+}
+
+/// Length limits are validated but not kept: every character type is `Text`.
+priv fn read_text_type(s: str, mut c: Cursor) -> TypeDecl fails { Error } {
+    let mods = read_modifiers(s, mut c, 1)?
+    if mods.len() == 1 {
+        if mods[0] < 1 { fail invalid_type("length for type varchar must be at least 1") }
+        if mods[0] > MAX_VARCHAR { fail invalid_type("length for type varchar cannot exceed $MAX_VARCHAR") }
+    }
+    TypeDecl { ty: .Text }
+}
+
+priv fn read_numeric_type(s: str, mut c: Cursor) -> TypeDecl fails { Error } {
+    let mods = read_modifiers(s, mut c, 2)?
+    if mods.is_empty() { return TypeDecl { ty: .Decimal(bloodsql.value.DecimalSpec.DEFAULT) } }
+    let scale = if mods.len() == 2 { mods[1] } else { 0 }
+    let spec = lift(try bloodsql.value.DecimalSpec.new(mods[0], scale))?
+    TypeDecl { ty: .Decimal(spec) }
+}
+
+priv fn read_float_type(s: str, mut c: Cursor) -> TypeDecl fails { Error } {
+    let mods = read_modifiers(s, mut c, 1)?
+    if mods.is_empty() { return TypeDecl { ty: .Float(.F64) } }
+    if mods[0] < 1 { fail invalid_type("precision for type float must be at least 1 bit") }
+    if mods[0] > 53 { fail invalid_type("precision for type float must be less than 54 bits") }
+    if mods[0] <= 24 { TypeDecl { ty: .Float(.F32) } } else { TypeDecl { ty: .Float(.F64) } }
+}
+
+/// Fractional-second precision is accepted and ignored: times always keep microseconds.
+priv fn read_time_precision(s: str, mut c: Cursor) fails { Error } {
+    let _ = read_modifiers(s, mut c, 1)?
+}
+
+priv fn read_timestamp_type(s: str, mut c: Cursor, plain: bool) -> TypeDecl fails { Error } {
+    read_time_precision(s, mut c)?
+    if !plain { return TypeDecl { ty: .Timestamp } }
+    let zoned = eat_word(s, mut c, "with")?
+    if !zoned && !eat_word(s, mut c, "without")? { return TypeDecl { ty: .Timestamp } }
+    expect_word(s, mut c, "time")?
+    expect_word(s, mut c, "zone")?
+    TypeDecl { ty: if zoned { .Instant } else { .Timestamp } }
+}
+
+priv fn type_display_name(ty: bloodsql.value.SqlType) -> str {
+    match ty {
+        .Bool => "boolean",
+        .Int(w) => match w {
+            .I8 | .I16 => "smallint",
+            .I32 => "integer",
+            .I64 => "bigint",
+        },
+        .Float(w) => match w {
+            .F32 => "real",
+            .F64 => "double precision",
+        },
+        .Decimal(spec) => if spec.is_unconstrained() {
+            "numeric"
+        } else {
+            "numeric(${spec.precision()},${spec.scale()})"
+        },
+        .Text => "text",
+        .Bytes => "bytea",
+        .Date => "date",
+        .Timestamp => "timestamp without time zone",
+        .Instant => "timestamp with time zone",
+        .Uuid => "uuid",
+        .Json => "jsonb",
+    }
+}

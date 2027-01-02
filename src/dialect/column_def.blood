@@ -1,0 +1,174 @@
+namespace bloodsql.dialect
+
+/// One column declared in `CREATE TABLE`.
+@derive(Eq, Show)
+pub struct ColumnSpec {
+    pub column: bloodsql.value.Column,
+    /// Part of the primary key. Every column of a composite key is marked.
+    pub primary_key: bool = false,
+    /// Declared `SERIAL` or `GENERATED ... AS IDENTITY`.
+    pub serial: bool = false,
+}
+
+/// Parses the text between the parentheses of `CREATE TABLE name (...)`.
+///
+/// Accepts `NOT NULL`, `NULL`, `PRIMARY KEY`, identity columns, and a table-level
+/// `PRIMARY KEY (...)`. Other constraints fail as unsupported, because nothing enforces them.
+pub fn parse_column_defs(d: Dialect, body: str) -> Vec<ColumnSpec> fails { Error } {
+    match d {
+        .Blood => read_column_defs(body)?,
+    }
+}
+
+/// Parses a single column definition, such as the one in `ALTER TABLE ... ADD COLUMN`.
+pub fn parse_column_def(d: Dialect, def: str) -> ColumnSpec fails { Error } {
+    match d {
+        .Blood => read_column_def(def)?,
+    }
+}
+
+priv fn read_column_defs(body: str) -> Vec<ColumnSpec> fails { Error } {
+    let whole = Cursor {}
+    if at_end(body, mut whole)? { fail syntax("table must have at least one column") }
+
+    let specs: Vec<ColumnSpec> = []
+    let names: Map<str, u64> = Map.new()
+    let key: Vec<str> = []
+    let has_key = false
+    for (start, end) in split_top_level(body)? {
+        let part: view str = body[start..end]
+        let c = Cursor {}
+        if at_end(part, mut c)? { fail syntax("empty column definition") }
+        let named = eat_word(part, mut c, "constraint")?
+        if named { let _ = read_ident(part, mut c)? }
+        let word = peek_word(part, mut c)?
+        if word == "primary" {
+            if has_key { fail multiple_keys() }
+            has_key = true
+            key = read_table_key(part, mut c)?
+        } else if named || is_table_constraint(word) {
+            fail unsupported_clause(part, c.at)
+        } else {
+            let spec = read_column_def(part)?
+            if names.contains(spec.column.name) {
+                fail .DuplicateColumn { column: spec.column.name.clone() }
+            }
+            if spec.primary_key {
+                if has_key { fail multiple_keys() }
+                has_key = true
+            }
+            names.insert(spec.column.name.clone(), specs.len())
+            specs.push(spec)
+        }
+    }
+    if specs.is_empty() { fail syntax("table must have at least one column") }
+
+    for name in move key {
+        let .Some(i) = names.lookup(name) else { fail .UndefinedColumn { column: name } }
+        if specs[i].primary_key { fail .DuplicateColumn { column: name } }
+        specs[i].primary_key = true
+        specs[i].column.nullable = false
+    }
+    specs
+}
+
+priv fn multiple_keys() -> Error {
+    .InvalidDefinition { message: "multiple primary keys for one table are not allowed" }
+}
+
+priv fn is_table_constraint(word: str) -> bool {
+    word is "unique" | "check" | "foreign" | "exclude" | "like"
+}
+
+priv fn is_unsupported_column_clause(word: str) -> bool {
+    word is "default" | "unique" | "check" | "references" | "collate" | "compression" | "storage"
+}
+
+priv fn unsupported_clause(s: str, at: u64) -> Error {
+    let word = std.text.ascii_upper_str(owned(s[at..ident_end(s, at)]))
+    if word.is_empty() { return unexpected(s, at) }
+    .Unsupported { message: "$word is not supported in column definitions" }
+}
+
+priv fn read_table_key(s: str, mut c: Cursor) -> Vec<str> fails { Error } {
+    expect_word(s, mut c, "primary")?
+    expect_word(s, mut c, "key")?
+    expect(s, mut c, '(')?
+    let key: Vec<str> = [read_ident(s, mut c)?]
+    while eat(s, mut c, ',')? { key.push(read_ident(s, mut c)?) }
+    expect(s, mut c, ')')?
+    if !at_end(s, mut c)? { fail unexpected(s, c.at) }
+    key
+}
+
+priv fn read_column_def(s: str) -> ColumnSpec fails { Error } {
+    let c = Cursor {}
+    let name = read_ident(s, mut c)?
+    let decl = read_type(s, mut c)?
+    let nullable: Option<bool> = if decl.serial { .Some(false) } else { .None }
+    let serial = decl.serial
+    let primary_key = false
+
+    while !at_end(s, mut c)? {
+        if eat_word(s, mut c, "constraint")? { let _ = read_ident(s, mut c)? }
+        let word = peek_word(s, mut c)?
+        match word {
+            "not" => {
+                expect_word(s, mut c, "not")?
+                expect_word(s, mut c, "null")?
+                nullable = .Some(merge_nullable(nullable, false, name)?)
+            },
+            "null" => {
+                expect_word(s, mut c, "null")?
+                nullable = .Some(merge_nullable(nullable, true, name)?)
+            },
+            "primary" => {
+                expect_word(s, mut c, "primary")?
+                expect_word(s, mut c, "key")?
+                if primary_key { fail multiple_keys() }
+                primary_key = true
+            },
+            "generated" => {
+                read_identity(s, mut c)?
+                if serial { fail syntax("multiple identity specifications for column \"$name\"") }
+                if !(decl.ty is .Int(_)) {
+                    fail invalid_type("identity column type must be smallint, integer, or bigint")
+                }
+                serial = true
+                nullable = .Some(merge_nullable(nullable, false, name)?)
+            },
+            _ => {
+                if is_unsupported_column_clause(word) { fail unsupported_clause(s, c.at) }
+                fail unexpected(s, c.at)
+            },
+        }
+    }
+    ColumnSpec {
+        column: bloodsql.value.Column { name, ty: decl.ty, nullable: !primary_key && (nullable ?? true) },
+        primary_key,
+        serial,
+    }
+}
+
+priv fn merge_nullable(seen: Option<bool>, next: bool, name: str) -> bool fails { Error } {
+    if seen is .Some(prev) && prev != next {
+        fail syntax("conflicting NULL/NOT NULL declarations for column \"$name\"")
+    }
+    next
+}
+
+priv fn read_identity(s: str, mut c: Cursor) fails { Error } {
+    expect_word(s, mut c, "generated")?
+    if !eat_word(s, mut c, "always")? {
+        expect_word(s, mut c, "by")?
+        expect_word(s, mut c, "default")?
+    }
+    expect_word(s, mut c, "as")?
+    if peek(s, mut c)? == '(' {
+        fail .Unsupported { message: "generated columns are not supported" }
+    }
+    expect_word(s, mut c, "identity")?
+    if peek(s, mut c)? == '(' {
+        fail .Unsupported { message: "identity sequence options are not supported" }
+    }
+}

@@ -1,0 +1,26 @@
+namespace bloodsql.dialect
+
+/// Accepts any unique prefix of `true`, `false`, `yes`, `no`, `on`, `off`, plus `1` and `0`.
+priv fn parse_bool_text(text: str) -> bool fails { Error } {
+    let s = trim_space(text)
+    match std.text.ascii_lower(byte_at(s, 0)) {
+        't' => if is_prefix_of(s, "true") { return true },
+        'f' => if is_prefix_of(s, "false") { return false },
+        'y' => if is_prefix_of(s, "yes") { return true },
+        'n' => if is_prefix_of(s, "no") { return false },
+        'o' => if s.len() >= 2 {
+            if is_prefix_of(s, "on") { return true }
+            if is_prefix_of(s, "off") { return false }
+        },
+        '1' => if s.len() == 1 { return true },
+        '0' => if s.len() == 1 { return false },
+        _ => (),
+    }
+    fail invalid_input(.Bool, text)
+}
+
+priv fn is_prefix_of(s: str, word: str) -> bool {
+    s.len() <= word.len() && std.text.eq_ignore_ascii_case(s, word[..s.len()])
+}
+
+priv fn format_bool_text(b: bool, mut out: str) { out.push(if b { "t" } else { "f" }) }

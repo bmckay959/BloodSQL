@@ -1,0 +1,13 @@
+namespace bloodsql.dialect
+
+test "bytea hex and escape input" {
+    assert trip(r"\xDEADbeef", "bytea")? == r"\xdeadbeef"
+    assert trip(r"\x de ad ", "bytea")? == r"\xdead"
+    assert trip(r"\x", "bytea")? == r"\x"
+    assert trip("", "bytea")? == r"\x"
+    assert trip(r"a\\b\101\377", "bytea")? == r"\x615c6241ff"
+    assert trip("0x41", "bytea")? == r"\x30783431"
+    for w in [r"\x4", r"\xd e", r"\xzz", r"\X41", r" \x41", r"\8", r"\400", r"\12", "a\\"] {
+        assert input_state(w, "bytea") == "22P02"
+    }
+}

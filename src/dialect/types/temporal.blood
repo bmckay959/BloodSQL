@@ -1,0 +1,114 @@
+namespace bloodsql.dialect
+
+/// Parses date and time input. Forms the core does not read directly are rewritten first.
+priv fn parse_temporal_text(text: str, kind: bloodsql.value.Kind) -> bloodsql.value.Value fails { Error } {
+    let s = trim_space(text)
+    let direct = try parse_civil(s, kind)
+    if !(direct is .Err(.InvalidInput { .. })) { return lift(move direct)? }
+    let .Some(fixed) = rewrite_civil(s) else { fail invalid_input(kind, text) }
+    parse_civil(fixed, kind) catch {
+        bloodsql.value.Error.InvalidInput { .. } => fail invalid_input(kind, text),
+        e => fail .Value(e),
+    }
+}
+
+priv fn parse_civil(s: str, kind: bloodsql.value.Kind) -> bloodsql.value.Value fails { bloodsql.value.Error } {
+    match kind {
+        .Date => {
+            if s.len() == 10 { return .Date(bloodsql.value.Date.parse(s)?) }
+            // A date also accepts a full timestamp and keeps its wall-clock day.
+            .Date(bloodsql.value.Timestamp.parse(s, .Ignore)?.date())
+        },
+        .Timestamp => .Timestamp(bloodsql.value.Timestamp.parse(s, .Ignore)?),
+        _ => .Instant(bloodsql.value.Instant.parse(s)?),
+    }
+}
+
+priv fn format_instant_text(i: bloodsql.value.Instant, mut out: str) {
+    i.to_timestamp().format_into(mut out)
+    out.push("+00")
+}
+
+/// Copies one or two digits as two. False when there are none or more than two.
+priv fn copy_two(s: str, mut at: u64, mut out: str) -> bool {
+    let end = skip_digits(s, at)
+    let n = end - at
+    if n == 0 || n > 2 { return false }
+    if n == 1 { out.push("0") }
+    out.push(s[at..end])
+    at = end
+    true
+}
+
+/// Rewrites looser spellings into the core's form: `20240102`, `2024-1-2 3:04`, extra spaces,
+/// `+5`, a trailing `UTC` or `GMT`, and an offset straight after a date.
+priv fn rewrite_civil(s: str) -> Option<str> {
+    let out = std.text.with_capacity(s.len() + 12)
+    let at = skip_digits(s, 0)
+    if at == 8 {
+        out.push("${s[0..4]}-${s[4..6]}-${s[6..8]}")
+    } else if at == 4 && byte_at(s, 4) == '-' {
+        out.push(s[0..5])
+        at = 5
+        if !copy_two(s, mut at, mut out) || byte_at(s, at) != '-' { return .None }
+        out.push("-")
+        at += 1
+        if !copy_two(s, mut at, mut out) { return .None }
+    } else {
+        return .None
+    }
+    if at == s.len() { return .Some(out) }
+
+    let sep = s.byte(at)
+    let next = at
+    if sep == 'T' || sep == 't' {
+        next += 1
+    } else if is_space(sep) {
+        next = skip_space(s, at)
+    }
+    out.push(" ")
+    if next > at && is_digit(byte_at(s, next)) {
+        at = next
+        if !copy_two(s, mut at, mut out) || byte_at(s, at) != ':' { return .None }
+        out.push(":")
+        at += 1
+        if !copy_two(s, mut at, mut out) { return .None }
+        if byte_at(s, at) == ':' {
+            out.push(":")
+            at += 1
+            if !copy_two(s, mut at, mut out) { return .None }
+            if byte_at(s, at) == '.' {
+                let end = skip_digits(s, at + 1)
+                // A point with no digits after it, as in `03:04:05.`, is accepted.
+                if end > at + 1 { out.push(s[at..end]) }
+                at = end
+            }
+        }
+        if at == s.len() { return .Some(out) }
+    } else {
+        out.push("00:00")
+    }
+
+    let zone = s[skip_space(s, at)..]
+    if std.text.eq_ignore_ascii_case(zone, "z") || std.text.eq_ignore_ascii_case(zone, "utc")
+        || std.text.eq_ignore_ascii_case(zone, "gmt") {
+        out.push("Z")
+        return .Some(out)
+    }
+    let sign = byte_at(zone, 0)
+    if sign != '+' && sign != '-' { return .None }
+    out.push_byte(sign)
+    let z: u64 = 1
+    if skip_digits(zone, 1) == 5 && zone.len() == 5 {
+        out.push(zone[1..])
+        return .Some(out)
+    }
+    if !copy_two(zone, mut z, mut out) { return .None }
+    if byte_at(zone, z) == ':' {
+        out.push(":")
+        z += 1
+        if !copy_two(zone, mut z, mut out) { return .None }
+    }
+    if z != zone.len() { return .None }
+    .Some(out)
+}

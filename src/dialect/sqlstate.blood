@@ -1,0 +1,70 @@
+namespace bloodsql.dialect
+
+priv fn value_sqlstate(e: bloodsql.value.Error) -> str {
+    match e {
+        .InvalidInput { kind, .. } => if kind.is_temporal() { "22007" } else { "22P02" },
+        .InvalidType { .. } => "22023",
+        .TypeMismatch { .. } => "42804",
+        .CannotCast { .. } => "42846",
+        .Incompatible { .. } => "42883",
+        .Overflow { kind } => if kind.is_temporal() { "22008" } else { "22003" },
+        .DivByZero => "22012",
+        .NotNull { .. } => "23502",
+    }
+}
+
+/// The five-character SQLSTATE for this failure.
+pub fn Error.sqlstate(e: Error, d: Dialect = .Blood) -> str {
+    match d {
+        .Blood => match e {
+            .Value(inner) => value_sqlstate(inner),
+            .Syntax { .. } => "42601",
+            .UnknownType { .. } => "42704",
+            .Unsupported { .. } => "0A000",
+            .DuplicateColumn { .. } => "42701",
+            .UndefinedColumn { .. } => "42703",
+            .InvalidDefinition { .. } => "42P16",
+            .InvalidEncoding { .. } => "22021",
+            .InvalidBinary { .. } => "22P03",
+            .BadCopy { .. } => "22P04",
+            .Protocol { .. } => "08P01",
+        },
+    }
+}
+
+/// A client-facing message for this failure.
+pub fn Error.message(e: Error, d: Dialect = .Blood) -> str {
+    match d {
+        .Blood => match e {
+            .Value(inner) => value_message(inner),
+            .UnknownType { name } => "type \"$name\" does not exist",
+            .DuplicateColumn { column } => "column \"$column\" specified more than once",
+            .UndefinedColumn { column } => "column \"$column\" does not exist",
+            .Syntax { message } | .Unsupported { message } | .InvalidDefinition { message }
+                | .InvalidEncoding { message } | .InvalidBinary { message } | .BadCopy { message }
+                | .Protocol { message } => message.clone(),
+        },
+    }
+}
+
+/// A client-facing message for a value core failure.
+pub fn Dialect.error_message(d: Dialect, e: bloodsql.value.Error) -> str {
+    match d {
+        .Blood => value_message(e),
+    }
+}
+
+priv fn kind_name(k: bloodsql.value.Kind) -> str { type_display_name(k.widest()) }
+
+priv fn value_message(e: bloodsql.value.Error) -> str {
+    match e {
+        .InvalidInput { kind, input } => "invalid input syntax for type ${kind_name(kind)}: \"$input\"",
+        .InvalidType { message } => message.clone(),
+        .TypeMismatch { expected, got } => "expected type ${kind_name(expected)} but got type ${kind_name(got)}",
+        .CannotCast { from, to } => "cannot cast type ${kind_name(from)} to ${kind_name(to)}",
+        .Incompatible { left, right } => "operator does not exist: ${kind_name(left)} and ${kind_name(right)}",
+        .Overflow { kind } => "${kind_name(kind)} out of range",
+        .DivByZero => "division by zero",
+        .NotNull { column } => "null value in column \"$column\" violates not-null constraint",
+    }
+}

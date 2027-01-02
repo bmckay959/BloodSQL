@@ -1,0 +1,53 @@
+namespace bloodsql.dialect
+
+priv const D: Dialect = .Blood
+
+priv fn ty(name: str) -> bloodsql.value.SqlType fails { Error } { D.parse_type(name)? }
+
+priv fn input(text: str, name: str) -> bloodsql.value.Value fails { Error } {
+    D.parse_input(text, ty(name)?)?
+}
+
+/// Parses `text` as the named type and formats the result.
+priv fn trip(text: str, name: str) -> str fails { Error } {
+    let t = ty(name)?
+    show(D.parse_input(text, t)?, t)
+}
+
+priv fn show(v: bloodsql.value.Value, t: bloodsql.value.SqlType) -> str {
+    D.format(v, t) ?? "<null>"
+}
+
+priv fn state<T>(move r: Result<T, Error>) -> str {
+    match r {
+        .Ok(_) => "ok",
+        .Err(e) => e.sqlstate(),
+    }
+}
+
+priv fn input_state(text: str, name: str) -> str { state(try input(text, name)) }
+
+priv fn any_numeric() -> bloodsql.value.SqlType { .Decimal(bloodsql.value.DecimalSpec.UNCONSTRAINED) }
+
+priv fn col(name: str, t: bloodsql.value.SqlType) -> bloodsql.value.Column {
+    bloodsql.value.Column { name: name.clone(), ty: t }
+}
+
+test "semantics follow postgres" {
+    let s = D.semantics()
+    assert s.null_order is .Last
+    assert s.int_division is .Truncate
+    assert s.text_match is .Exact
+    assert s.decimal_rounding is .HalfAwayFromZero
+    assert s.float_rounding is .HalfEven
+    assert s.coercion is .Strict
+    assert s.timestamp_offset is .Ignore
+}
+
+test "format returns none for null" {
+    assert D.format(.Null, .Text).is_none()
+    let out = "x"
+    D.format_into(.Null, .Text, mut out)
+    D.format_into(.Bool(true), .Bool, mut out)
+    assert out == "xt"
+}

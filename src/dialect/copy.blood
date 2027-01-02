@@ -1,0 +1,262 @@
+namespace bloodsql.dialect
+
+@derive(Copy, Eq, Show)
+pub enum CopyFormat { Text, Csv }
+
+/// Options for `COPY` data. The defaults are the text format.
+@derive(Eq, Show)
+pub struct CopyOptions {
+    pub format: CopyFormat = .Text,
+    pub delimiter: u8 = '\t',
+    /// The raw field that stands for NULL.
+    pub null: str = "\\N",
+    /// Skip the first record.
+    pub header: bool = false,
+}
+
+pub fn CopyOptions.csv() -> CopyOptions {
+    CopyOptions { format: .Csv, delimiter: ',', null: "" }
+}
+
+priv fn check_copy_options(o: CopyOptions) fails { Error } {
+    let d = o.delimiter
+    let bad = d == '\n' || d == '\r' || d == 0 || d >= 128
+        || (o.format is .Text && (d == '\\' || d == '.' || std.text.is_ascii_lower(d) || is_digit(d)))
+        || (o.format is .Csv && d == '"')
+    if bad { fail invalid_type("invalid COPY delimiter") }
+    if o.null.contains("\n") || o.null.contains("\r") { fail invalid_type("COPY null representation cannot use newline or carriage return") }
+    if std.text.find_byte_in(o.null, 0, o.null.len(), d) < o.null.len() {
+        fail invalid_type("COPY delimiter cannot appear in the NULL specification")
+    }
+}
+
+/// Whether a line is the `\.` marker that ends text-format data.
+pub fn is_copy_end(line: str) -> bool { line == "\\." || line == "\\.\r" }
+
+/// Splits one record into unescaped fields. `.None` is NULL. A trailing `\r` is ignored.
+pub fn split_copy_line(line: str, options: CopyOptions = CopyOptions {}) -> Vec<Option<str>> fails { Error } {
+    check_copy_options(options)?
+    let rec: view str = if line.ends_with("\r") { line[..line.len() - 1] } else { line }
+    split_record(rec, options)?
+}
+
+/// Decodes one record into typed values for `columns`.
+pub fn decode_copy_line(line: str, columns: [bloodsql.value.Column], options: CopyOptions = CopyOptions {}) -> bloodsql.value.Row fails { Error } {
+    check_copy_options(options)?
+    let rec: view str = if line.ends_with("\r") { line[..line.len() - 1] } else { line }
+    decode_record(rec, columns, options)?
+}
+
+/// Decodes a whole `COPY` payload. Handles quoted newlines in CSV and stops at `\.` in text.
+pub fn decode_copy(data: str, columns: [bloodsql.value.Column], options: CopyOptions = CopyOptions {}) -> Vec<bloodsql.value.Row> fails { Error } {
+    check_copy_options(options)?
+    let rows: Vec<bloodsql.value.Row> = []
+    let skip = options.header
+    let at: u64 = 0
+    while at < data.len() {
+        let end = record_end(data, at, options.format)
+        let rec: view str = if end > at && data.byte(end - 1) == '\r' { data[at..end - 1] } else { data[at..end] }
+        at = end + 1
+        if options.format is .Text && rec == "\\." { break }
+        if skip {
+            skip = false
+            continue
+        }
+        rows.push(decode_record(rec, columns, options)?)
+    }
+    rows
+}
+
+/// End of the record at `from`. As in Postgres, a backslash in text format escapes any next
+/// byte, a raw newline included, and a CSV quote toggles quoting anywhere in a field.
+priv fn record_end(data: str, from: u64, format: CopyFormat) -> u64 {
+    let n = data.len()
+    let i = from
+    if format is .Text {
+        while i < n {
+            let b = data.byte(i)
+            if b == '\n' { return i }
+            i += if b == '\\' && i + 1 < n { 2 } else { 1 }
+        }
+        return n
+    }
+    let quoted = false
+    while i < n {
+        let b = data.byte(i)
+        if b == '"' { quoted = !quoted } else if b == '\n' && !quoted { return i }
+        i += 1
+    }
+    n
+}
+
+priv fn split_record(rec: str, o: CopyOptions) -> Vec<Option<str>> fails { Error } {
+    let out: Vec<Option<str>> = []
+    let at: u64 = 0
+    while true {
+        let end = field_end(rec, at, o)
+        out.push(read_field(rec[at..end], o)?)
+        if end >= rec.len() { break }
+        at = end + 1
+    }
+    out
+}
+
+priv fn decode_record(rec: str, columns: [bloodsql.value.Column], o: CopyOptions) -> bloodsql.value.Row fails { Error } {
+    let values = Vec.with_capacity<bloodsql.value.Value>(columns.len())
+    let at: u64 = 0
+    let more = true
+    for c in columns {
+        if !more { fail .BadCopy { message: "missing data for column \"${c.name}\"" } }
+        let end = field_end(rec, at, o)
+        let v: bloodsql.value.Value = match read_field(rec[at..end], o)? {
+            .Some(text) => parse_text(text, c.ty)?,
+            .None => .Null,
+        }
+        require_present(v, c)?
+        values.push(v)
+        more = end < rec.len()
+        at = end + 1
+    }
+    if more { fail .BadCopy { message: "extra data after last expected column" } }
+    bloodsql.value.Row { values }
+}
+
+priv fn field_end(rec: str, from: u64, o: CopyOptions) -> u64 {
+    let n = rec.len()
+    let i = from
+    match o.format {
+        .Text => {
+            while i < n {
+                i = std.bytes.find_byte2(rec, i, n, o.delimiter, '\\')
+                if i >= n || rec.byte(i) != '\\' { return i }
+                i += 2
+            }
+            n
+        },
+        .Csv => {
+            let quoted = false
+            while i < n {
+                let b = rec.byte(i)
+                if b == '"' { quoted = !quoted } else if b == o.delimiter && !quoted { return i }
+                i += 1
+            }
+            n
+        },
+    }
+}
+
+priv fn read_field(raw: str, o: CopyOptions) -> Option<str> fails { Error } {
+    if raw == o.null { return .None }
+    match o.format {
+        .Text => .Some(unescape_copy(raw)?),
+        .Csv => .Some(unquote_csv(raw)?),
+    }
+}
+
+priv fn unescape_copy(raw: str) -> str fails { Error } {
+    let i = std.text.find_byte_in(raw, 0, raw.len(), '\\')
+    if i == raw.len() { return owned(raw) }
+    let b: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    out.push_bytes(b[..i])
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c != '\\' {
+            out.push_byte(c)
+        } else if i < b.len() {
+            if b[i] == 'v' {
+                out.push_byte(11)
+                i += 1
+            } else {
+                push_escape(b, mut i, mut out)
+            }
+        }
+    }
+    text_from_bytes(move out)?
+}
+
+/// Removes quotes wherever they appear, as Postgres does: `a""b` is `ab`.
+priv fn unquote_csv(raw: str) -> str fails { Error } {
+    let i = std.text.find_byte_in(raw, 0, raw.len(), '"')
+    if i == raw.len() { return owned(raw) }
+    let out = std.text.with_capacity(raw.len())
+    out.push(raw[..i])
+    let quoted = false
+    while i < raw.len() {
+        let stop = std.text.find_byte_in(raw, i, raw.len(), '"')
+        out.push(raw[i..stop])
+        if stop == raw.len() { break }
+        if quoted && byte_at(raw, stop + 1) == '"' {
+            out.push("\"")
+            i = stop + 2
+        } else {
+            quoted = !quoted
+            i = stop + 1
+        }
+    }
+    if quoted { fail .BadCopy { message: "unterminated CSV quoted field" } }
+    out
+}
+
+/// Appends one record, newline included, in the text or CSV format.
+pub fn encode_copy_line_into(row: [bloodsql.value.Value], columns: [bloodsql.value.Column], mut out: str, options: CopyOptions = CopyOptions {}) fails { Error } {
+    check_copy_options(options)?
+    if row.len() != columns.len() {
+        fail .BadCopy { message: "row has ${row.len()} values for ${columns.len()} columns" }
+    }
+    let text = ""
+    for i in 0..row.len() {
+        if i > 0 { out.push_byte(options.delimiter & 127) }
+        if row[i].is_null() {
+            out.push(options.null)
+            continue
+        }
+        std.text.clear(mut text)
+        format_text_into(row[i], columns[i].ty, mut text)
+        match options.format {
+            .Text => escape_copy_into(text, options.delimiter, mut out),
+            .Csv => quote_csv_into(text, options, columns.len() == 1, mut out),
+        }
+    }
+    out.push("\n")
+}
+
+priv fn escape_copy_into(text: str, delimiter: u8, mut out: str) {
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let esc = match b {
+            '\\' => "\\\\",
+            8 => "\\b",
+            12 => "\\f",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            11 => "\\v",
+            _ => if b == delimiter { "\\" } else { "" },
+        }
+        if esc.is_empty() { continue }
+        out.push(text[start..i])
+        out.push(esc)
+        start = if esc.len() == 1 { i } else { i + 1 }
+    }
+    out.push(text[start..])
+}
+
+priv fn quote_csv_into(text: str, o: CopyOptions, alone: bool, mut out: str) {
+    let needs = text == o.null || (alone && text == "\\.")
+    let i: u64 = 0
+    while !needs && i < text.len() {
+        let b = text.byte(i)
+        needs = b == o.delimiter || b == '"' || b == '\n' || b == '\r'
+        i += 1
+    }
+    if needs {
+        out.push("\"")
+        out.push(text.replace("\"", "\"\""))
+        out.push("\"")
+    } else {
+        out.push(text)
+    }
+}

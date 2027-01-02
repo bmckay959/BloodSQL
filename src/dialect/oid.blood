@@ -1,0 +1,96 @@
+namespace bloodsql.dialect
+
+/// The OID clients send for a parameter whose type they leave to the server.
+pub const OID_UNSPECIFIED: u32 = 0
+pub const OID_BOOL: u32 = 16
+pub const OID_BYTEA: u32 = 17
+pub const OID_INT8: u32 = 20
+pub const OID_INT2: u32 = 21
+pub const OID_INT4: u32 = 23
+pub const OID_TEXT: u32 = 25
+pub const OID_JSON: u32 = 114
+pub const OID_FLOAT4: u32 = 700
+pub const OID_FLOAT8: u32 = 701
+pub const OID_UNKNOWN: u32 = 705
+pub const OID_BPCHAR: u32 = 1042
+pub const OID_VARCHAR: u32 = 1043
+pub const OID_DATE: u32 = 1082
+pub const OID_TIMESTAMP: u32 = 1114
+pub const OID_TIMESTAMPTZ: u32 = 1184
+pub const OID_NUMERIC: u32 = 1700
+pub const OID_UUID: u32 = 2950
+pub const OID_JSONB: u32 = 3802
+
+/// The type OID advertised for `ty`.
+pub fn oid(ty: bloodsql.value.SqlType) -> u32 {
+    match ty {
+        .Bool => OID_BOOL,
+        .Int(w) => match w {
+            .I8 | .I16 => OID_INT2,
+            .I32 => OID_INT4,
+            .I64 => OID_INT8,
+        },
+        .Float(w) => match w {
+            .F32 => OID_FLOAT4,
+            .F64 => OID_FLOAT8,
+        },
+        .Decimal(_) => OID_NUMERIC,
+        .Text => OID_TEXT,
+        .Bytes => OID_BYTEA,
+        .Date => OID_DATE,
+        .Timestamp => OID_TIMESTAMP,
+        .Instant => OID_TIMESTAMPTZ,
+        .Uuid => OID_UUID,
+        .Json => OID_JSONB,
+    }
+}
+
+/// The type a client means by `oid`. Numerics come back unconstrained. `.None` for
+/// unspecified, unknown, and unsupported OIDs.
+pub fn type_from_oid(oid: u32) -> Option<bloodsql.value.SqlType> {
+    match oid {
+        16 => .Some(.Bool),
+        17 => .Some(.Bytes),
+        20 => .Some(.Int(.I64)),
+        21 => .Some(.Int(.I16)),
+        23 => .Some(.Int(.I32)),
+        25 | 1042 | 1043 => .Some(.Text),
+        114 | 3802 => .Some(.Json),
+        700 => .Some(.Float(.F32)),
+        701 => .Some(.Float(.F64)),
+        1082 => .Some(.Date),
+        1114 => .Some(.Timestamp),
+        1184 => .Some(.Instant),
+        1700 => .Some(.Decimal(bloodsql.value.DecimalSpec.UNCONSTRAINED)),
+        2950 => .Some(.Uuid),
+        _ => .None,
+    }
+}
+
+/// The `typlen` for `RowDescription`: bytes for fixed-size types, -1 otherwise.
+pub fn type_size(ty: bloodsql.value.SqlType) -> i16 {
+    match ty {
+        .Bool => 1,
+        .Int(w) => match w {
+            .I8 | .I16 => 2,
+            .I32 => 4,
+            .I64 => 8,
+        },
+        .Float(w) => match w {
+            .F32 => 4,
+            .F64 => 8,
+        },
+        .Date => 4,
+        .Timestamp | .Instant => 8,
+        .Uuid => 16,
+        .Decimal(_) | .Text | .Bytes | .Json => -1,
+    }
+}
+
+/// The `atttypmod` for `RowDescription`: packed precision and scale for numerics, else -1.
+pub fn type_modifier(ty: bloodsql.value.SqlType) -> i32 {
+    if ty is .Decimal(spec) && !spec.is_unconstrained() {
+        return ((spec.precision().to_i32() << 16) | spec.scale().to_i32()) + 4
+    }
+    -1
+}

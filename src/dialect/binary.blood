@@ -1,0 +1,110 @@
+namespace bloodsql.dialect
+
+/// Days from 1970-01-01 to the wire epoch, 2000-01-01.
+priv const WIRE_EPOCH_DAYS: i64 = 10957
+priv const WIRE_EPOCH_MICROS: i64 = 946684800000000
+priv const JSONB_VERSION: u8 = 1
+
+/// Appends the binary wire form of `v` as `ty`, without a length prefix. Values of another
+/// kind convert as in assignment. NULL fails, because the protocol marks it in the length.
+pub fn encode_binary_into(v: bloodsql.value.Value, ty: bloodsql.value.SqlType, mut out: std.bytes.Bytes) fails { Error } {
+    let .Some(kind) = v.kind() else {
+        fail .InvalidBinary { message: "NULL has no binary representation" }
+    }
+    if kind != ty.kind() {
+        let converted = assign_value(v, ty)?
+        return push_binary(converted, ty, mut out)?
+    }
+    push_binary(v, ty, mut out)?
+}
+
+priv fn push_binary(v: bloodsql.value.Value, ty: bloodsql.value.SqlType, mut out: std.bytes.Bytes) fails { Error } {
+    match (v, ty) {
+        (.Bool(x), .Bool) => out.push_byte(if x { 1 } else { 0 }),
+        (.Int(x), .Int(w)) => {
+            let n = lift(try bloodsql.value.check_int(x, w))?
+            match w {
+                .I8 | .I16 => out.push_u16_be(n.to_u16()),
+                .I32 => out.push_u32_be(n.to_u32()),
+                .I64 => out.push_u64_be(n.to_u64()),
+            }
+        },
+        (.Float(x), .Float(w)) => match w {
+            .F32 => out.push_u32_be(lift(try bloodsql.value.check_float(x, w))?.to_f32().to_bits()),
+            .F64 => out.push_u64_be(x.to_bits()),
+        },
+        (.Decimal(x), .Decimal(spec)) => push_numeric(lift(try bloodsql.value.check_decimal(x, spec))?, mut out),
+        (.Text(x), .Text) => out.push_str(x),
+        (.Bytes(x), .Bytes) => out.push_bytes(x),
+        (.Date(x), .Date) => out.push_u32_be((x.days().to_i64() - WIRE_EPOCH_DAYS).to_u32()),
+        (.Timestamp(x), .Timestamp) => out.push_u64_be((x.micros() - WIRE_EPOCH_MICROS).to_u64()),
+        (.Instant(x), .Instant) => out.push_u64_be((x.micros() - WIRE_EPOCH_MICROS).to_u64()),
+        (.Uuid(x), .Uuid) => {
+            out.push_u64_be(x.hi)
+            out.push_u64_be(x.lo)
+        },
+        (.Json(x), .Json) => {
+            out.push_byte(JSONB_VERSION)
+            out.push_str(x.as_str())
+        },
+        _ => fail .InvalidBinary { message: "value does not match type ${type_display_name(ty)}" },
+    }
+}
+
+/// Decodes one binary wire value of type `ty`. JSON uses the `jsonb` layout.
+pub fn decode_binary(raw: [u8], ty: bloodsql.value.SqlType) -> bloodsql.value.Value fails { Error } {
+    let size = type_size(ty)
+    if size >= 0 && raw.len() != size.to_u64() {
+        fail .InvalidBinary { message: "incorrect binary data format for type ${type_display_name(ty)}" }
+    }
+    match ty {
+        .Bool => .Bool(raw[0] != 0),
+        .Int(w) => {
+            let n = match w {
+                .I8 | .I16 => std.bytes.load_i16_be(raw, 0).to_i64(),
+                .I32 => std.bytes.load_i32_be(raw, 0).to_i64(),
+                .I64 => std.bytes.load_i64_be(raw, 0),
+            }
+            .Int(lift(try bloodsql.value.check_int(n, w))?)
+        },
+        .Float(w) => match w {
+            .F32 => .Float(std.f32.from_bits(std.bytes.load_u32_be(raw, 0)).to_f64()),
+            .F64 => .Float(std.f64.from_bits(std.bytes.load_u64_be(raw, 0))),
+        },
+        .Decimal(spec) => .Decimal(read_numeric(raw, spec)?),
+        .Text => .Text(text_from_slice(raw)?),
+        .Bytes => .Bytes(raw.to_vec()),
+        .Date => .Date(lift(try bloodsql.value.Date.from_days(std.bytes.load_i32_be(raw, 0).to_i64() + WIRE_EPOCH_DAYS))?),
+        .Timestamp => .Timestamp(lift(try bloodsql.value.Timestamp.from_micros(read_micros(raw, .Timestamp)?))?),
+        .Instant => .Instant(lift(try bloodsql.value.Instant.from_micros(read_micros(raw, .Instant)?))?),
+        .Uuid => .Uuid(std.Uuid { hi: std.bytes.load_u64_be(raw, 0), lo: std.bytes.load_u64_be(raw, 8) }),
+        .Json => {
+            if raw.len() == 0 { fail .InvalidBinary { message: "no data left in message" } }
+            if raw[0] != JSONB_VERSION {
+                fail .InvalidBinary { message: "unsupported jsonb version number ${raw[0]}" }
+            }
+            read_json(raw[1..])?
+        },
+    }
+}
+
+/// Decodes a binary parameter in the layout of the OID the client declared. This differs from
+/// `decode_binary` only for `json` (114), which has no version byte.
+pub fn decode_binary_oid(raw: [u8], oid: u32) -> bloodsql.value.Value fails { Error } {
+    if oid == OID_JSON { return read_json(raw)? }
+    let .Some(ty) = type_from_oid(oid) else {
+        fail .Unsupported { message: "binary format for type OID $oid is not supported" }
+    }
+    decode_binary(raw, ty)?
+}
+
+priv fn read_json(raw: [u8]) -> bloodsql.value.Value fails { Error } {
+    let text = text_from_slice(raw)?
+    .Json(lift(try bloodsql.value.Json.parse(text))?)
+}
+
+priv fn read_micros(raw: [u8], kind: bloodsql.value.Kind) -> i64 fails { Error } {
+    std.bytes.load_i64_be(raw, 0).checked_add(WIRE_EPOCH_MICROS) catch {
+        std.Overflow { .. } => fail overflow(kind),
+    }
+}

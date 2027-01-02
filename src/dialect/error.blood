@@ -1,0 +1,63 @@
+namespace bloodsql.dialect
+
+/// Failures raised by the dialect layer. `Error.sqlstate` gives the client error code.
+@derive(Eq, Show)
+pub enum Error {
+    /// A failure from the value core.
+    Value(bloodsql.value.Error),
+    /// Malformed SQL text.
+    Syntax { message: str },
+    /// A type name the dialect does not know.
+    UnknownType { name: str },
+    /// Valid SQL that BloodSQL does not implement.
+    Unsupported { message: str },
+    DuplicateColumn { column: str },
+    UndefinedColumn { column: str },
+    /// A table definition that contradicts itself, such as two primary keys.
+    InvalidDefinition { message: str },
+    /// Bytes that are not valid UTF-8 text, including NUL.
+    InvalidEncoding { message: str },
+    /// A malformed binary wire value.
+    InvalidBinary { message: str },
+    /// Malformed `COPY` data.
+    BadCopy { message: str },
+    /// A malformed wire protocol field.
+    Protocol { message: str },
+}
+
+priv const MAX_ECHO: u64 = 128
+
+/// At most `MAX_ECHO` bytes of `s`, for error messages.
+priv fn excerpt(s: str) -> str {
+    if s.len() <= MAX_ECHO { return owned(s) }
+    "${s[..s.floor_char_boundary(MAX_ECHO)]}..."
+}
+
+/// Unwraps a value core result into this layer's error.
+priv fn lift<T>(move r: Result<T, bloodsql.value.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(v) => v,
+        .Err(e) => fail .Value(e),
+    }
+}
+
+priv fn invalid_input(kind: bloodsql.value.Kind, input: str) -> Error {
+    .Value(.InvalidInput { kind, input: excerpt(input) })
+}
+
+priv fn invalid_type(move message: str) -> Error { .Value(.InvalidType { message }) }
+
+priv fn overflow(kind: bloodsql.value.Kind) -> Error { .Value(.Overflow { kind }) }
+
+priv fn syntax(move message: str) -> Error { .Syntax { message } }
+
+/// An independent copy that carries no borrow of `s`.
+priv fn owned(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    out.push(s)
+    out
+}
+
+priv fn mismatch(expected: bloodsql.value.Kind, got: bloodsql.value.Kind) -> Error {
+    .Value(.TypeMismatch { expected, got })
+}

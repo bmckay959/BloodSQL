@@ -1,0 +1,102 @@
+namespace bloodsql.dialect
+
+/// A SQL constant that remembers whether it was quoted.
+@derive(Eq, Hash, Show)
+pub enum Literal {
+    Null,
+    /// The unescaped contents of a string constant.
+    Quoted(str),
+    /// A number in plain decimal notation with an optional leading `-`, or `true` or `false`.
+    Bare(str),
+}
+
+/// Parses one constant: `NULL`, `TRUE`, `FALSE`, a signed number, or a `'...'`, `E'...'`, or
+/// `$tag$...$tag$` string. Anything else, including expressions and `$n` parameters, fails.
+pub fn parse_literal(raw: str) -> Literal fails { Error } {
+    let s = trim_space(raw)
+    let first = byte_at(s, 0)
+    if first == '\'' {
+        let end = quoted_end(s, 0)?
+        expect_literal_end(s, end)?
+        return .Quoted(unquote_plain(s[1..end - 1]))
+    }
+    if (first == 'e' || first == 'E') && byte_at(s, 1) == '\'' {
+        let end = escaped_end(s, 1)?
+        expect_literal_end(s, end)?
+        return .Quoted(unquote_escaped(s[2..end - 1])?)
+    }
+    if first == '$' {
+        if dollar_tag_end(s, 0) is .Some(body) {
+            let end = dollar_body_end(s, 0, body)?
+            expect_literal_end(s, end + body)?
+            return .Quoted(owned(s[body..end]))
+        }
+    }
+    if std.text.eq_ignore_ascii_case(s, "null") { return .Null }
+    if std.text.eq_ignore_ascii_case(s, "true") { return .Bare("true") }
+    if std.text.eq_ignore_ascii_case(s, "false") { return .Bare("false") }
+
+    let at: u64 = 0
+    let negative = false
+    while byte_at(s, at) == '-' || byte_at(s, at) == '+' {
+        if s.byte(at) == '-' { negative = !negative }
+        at = skip_space(s, at + 1)
+    }
+    let .Some(digits) = normalize_number(s[at..])? else {
+        fail syntax("expected a literal ${near(s, 0)}")
+    }
+    .Bare(if negative { "-$digits" } else { digits })
+}
+
+priv fn expect_literal_end(s: str, end: u64) fails { Error } {
+    if end != s.len() { fail unexpected(s, end) }
+}
+
+/// Parses a comma-separated list of constants, such as the inside of a `VALUES (...)` tuple.
+pub fn parse_literal_list(raw: str) -> Vec<Literal> fails { Error } {
+    let out: Vec<Literal> = []
+    for (start, end) in split_top_level(raw)? {
+        out.push(parse_literal(raw[start..end])?)
+    }
+    out
+}
+
+/// The value of this constant when stored as `ty`. Quoted constants take the target type.
+/// Bare constants convert only within their own family or to text.
+pub fn Literal.to_value(l: Literal, d: Dialect, ty: bloodsql.value.SqlType) -> bloodsql.value.Value fails { Error } {
+    match l {
+        .Null => .Null,
+        .Quoted(text) => d.parse_input(text, ty)?,
+        .Bare(text) => match ty {
+            .Float(_) | .Decimal(_) if !is_bare_bool(text) => d.parse_input(text, ty)?,
+            .Int(_) if is_integer_text(text) => d.parse_input(text, ty)?,
+            _ => assign_value(bare_value(text)?, ty)?,
+        },
+    }
+}
+
+/// Like `to_value`, and also enforces the column's `NOT NULL`.
+pub fn Literal.to_column_value(l: Literal, d: Dialect, c: bloodsql.value.Column) -> bloodsql.value.Value fails { Error } {
+    let v = l.to_value(d, c.ty)?
+    require_present(v, c)?
+    v
+}
+
+/// The value of this constant with no target type. Quoted constants become text.
+pub fn Literal.infer_value(l: Literal) -> bloodsql.value.Value fails { Error } {
+    match l {
+        .Null => .Null,
+        .Quoted(text) => parse_text(text, .Text)?,
+        .Bare(text) => bare_value(text)?,
+    }
+}
+
+priv fn is_bare_bool(text: str) -> bool { text == "true" || text == "false" }
+
+priv fn bare_value(text: str) -> bloodsql.value.Value fails { Error } {
+    match text {
+        "true" => .Bool(true),
+        "false" => .Bool(false),
+        _ => lift(try bloodsql.value.Value.parse_number(text))?,
+    }
+}

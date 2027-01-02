@@ -1,0 +1,17 @@
+namespace bloodsql.dialect
+
+test "closing paren skips nesting, quotes, and comments" {
+    let sql = "t (a numeric(3,1), b text default ')' , \"c)\" int, d text default E'\\')', e text default $$x$$)$$x$$ -- )\n/* ) */) tail"
+    assert find_closing_paren(sql, 2)? == sql.len() - 6
+    assert state(try find_closing_paren("(a (b)", 0)) == "42601"
+    assert state(try find_closing_paren("abc", 0)) == "42601"
+    assert state(try find_closing_paren("abc", 99)) == "42601"
+    assert state(try find_closing_paren("('abc)", 0)) == "42601"
+}
+
+test "top-level splitting" {
+    assert split_top_level("a, (b, (c, d)), 'e,f', \"g,h\", $$$$i,j$$$$, k$$l")?.len() == 6
+    assert split_top_level("")?.len() == 1
+    assert trim_space(" \t\u{b}x y\r\n") == "x y"
+    assert trim_space("   ") == ""
+}

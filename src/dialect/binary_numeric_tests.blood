@@ -1,0 +1,60 @@
+namespace bloodsql.dialect
+
+test "binary numeric matches postgres" {
+    let cases = [
+        ("0", "0000000000000000"),
+        ("0.00", "0000000000000002"),
+        ("1", "00010000000000000001"),
+        ("-1", "00010000400000000001"),
+        ("12345.678", "0003000100000003000109291a7c"),
+        ("0.0001", "0001ffff000000040001"),
+        ("0.00001", "0001fffe0000000503e8"),
+        ("10000", "00010001000000000001"),
+        ("100000000", "00010002000000000001"),
+        ("-9999999999999999999999999999", "0007000640000000270f270f270f270f270f270f270f"),
+        ("0.0000000000000000000000000001", "0001fff90000001c0001"),
+        ("1.50", "000200000000000200011388"),
+        ("79228162514264337593543950335", "00080007000000000007240c0659059210f1172f112b014f"),
+        ("-0.5", "0001ffff400000011388"),
+        ("120000.00300", "0003000100000005000c0000001e"),
+        ("9999.9999", "0002000000000004270f270f"),
+        ("10000000000000000000000", "00010005000000000064"),
+        ("0.000000000", "0000000000000009"),
+    ]
+    for (w, hex) in cases {
+        let t = any_numeric()
+        let v = D.parse_input(w, t)?
+        assert bin(v, t)? == hex
+        assert show(unbin(hex, t)?, t) == w
+    }
+}
+
+test "binary numeric applies precision and scale" {
+    let t = numeric(8, 2)?
+    assert show(unbin("0003000100000003000109291a7c", t)?, t) == "12345.68"
+    assert show(unbin("0000000000000000", t)?, t) == "0.00"
+    assert bin(D.parse_input("1.5", any_numeric())?, t)? == "000200000000000200011388"
+    assert state(try unbin("00010002000000000001", t)) == "22003"
+    assert state(try unbin("00017fff000000000001", t)) == "22003"
+    // Far below the smallest scale.
+    assert show(unbin("00018000000000000001", t)?, t) == "0.00"
+    assert show(unbin("0001fff0000000000001", t)?, t) == "0.00"
+    // Digits past the display scale are dropped.
+    assert show(unbin("000200000000000000011770", t)?, t) == "1.00"
+    assert show(unbin("000200004000000100011388", any_numeric())?, any_numeric()) == "-1.5"
+    // Leading and trailing zero groups.
+    assert show(unbin("0003000100000000000000050000", any_numeric())?, any_numeric()) == "5"
+    // A display scale past 28 is reduced.
+    assert show(unbin("0000000000000064", any_numeric())?, any_numeric()) == "0.0000000000000000000000000000"
+    assert show(unbin("00010001000000640001", any_numeric())?, any_numeric()) == "10000"
+}
+
+test "malformed binary numeric fails" {
+    let t = any_numeric()
+    for hex in ["", "0000", "0001000000000000", "00000000000000000001", "00010000000000002710", "0000000012340000", "0000000000004000"] {
+        assert state(try unbin(hex, t)) == "22P03"
+    }
+    for hex in ["00000000c0000000", "00000000d0000020", "00000000f0000020"] {
+        assert state(try unbin(hex, t)) == "0A000"
+    }
+}

@@ -1,0 +1,32 @@
+namespace bloodsql.dialect
+
+test "wire format codes" {
+    assert WireFormat.from_code(0)? is .Text
+    assert WireFormat.from_code(1)?.code() == 1
+    assert state(try WireFormat.from_code(2)) == "08P01"
+    let none: Vec<u16> = []
+    assert WireFormat.at(none, 3)? is .Text
+    assert WireFormat.at([1u16], 3)? is .Binary
+    assert WireFormat.at([0u16, 1], 1)? is .Binary
+    assert state(try WireFormat.at([0u16, 1], 2)) == "08P01"
+}
+
+test "fields carry a length prefix" {
+    let out = std.bytes.Bytes.new()
+    encode_field_into(.Null, .Text, .Text, mut out)?
+    encode_field_into(.Int(-5), .Int(.I32), .Text, mut out)?
+    encode_field_into(.Bool(true), .Bool, .Text, mut out)?
+    encode_field_into(.Text(""), .Text, .Text, mut out)?
+    encode_field_into(.Int(5), .Int(.I16), .Binary, mut out)?
+    assert std.enc.hex_str(out) == "ffffffff000000022d35000000017400000000000000020005"
+    let before = out.len()
+    assert state(try encode_field_into(.Int(70000), .Int(.I16), .Binary, mut out)) == "22003"
+    assert out.len() == before
+}
+
+test "fields decode in either format" {
+    assert decode_field(b"42", .Int(.I32), .Text)? == .Int(42)
+    assert decode_field(b"\x00\x2a", .Int(.I16), .Binary)? == .Int(42)
+    assert decode_field(b"hi", .Text, .Text)? == .Text("hi")
+    assert state(try decode_field(b"\xff", .Text, .Text)) == "22021"
+}
