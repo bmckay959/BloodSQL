@@ -240,3 +240,26 @@ test "a checksummed batch with an unknown target is reported as corrupt" {
         assert (try replay("db/log.wal", SMALL)) is .Err(.Corrupt { .. })
     }
 }
+
+test "spares left by an interrupted retirement are pruned on the next run" {
+    provide { std.sys.MemFs } {
+        test_dir()?
+        commit_all("db/a.wal", numbered(200))?
+        let inv = inventory()?
+        assert inv.active.len() > 4
+        for seg in inv.active { mark_spare(seg, .Ordered)? }
+        assert replay("db/log.wal", SMALL)? == 0
+        assert inventory()?.spares.len() == 2
+    }
+}
+
+test "a non-empty log in the old single-file format is refused" {
+    provide { std.sys.MemFs } {
+        test_dir()?
+        std.sys.Fs.write("db/log.wal", [1, 2, 3])?
+        assert (try replay("db/log.wal", SMALL)) is .Err(.LegacyLog { .. })
+        assert std.sys.Fs.read("db/log.wal")? == [1, 2, 3]
+        std.sys.Fs.write("db/log.wal", [])?
+        assert replay("db/log.wal", SMALL)? == 0
+    }
+}

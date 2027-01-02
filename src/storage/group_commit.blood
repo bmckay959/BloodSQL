@@ -11,7 +11,7 @@ pub linear struct WalCommitReq {
 priv fn group_commit_error(e: bloodsql.group_commit.Error) -> DbError {
     match e {
         .Corrupt { at, .. } => .CorruptWal { at },
-        .Io { .. } | .Failed => .Io { msg: "$e" },
+        .Io { .. } | .LegacyLog { .. } | .Failed => .Io { msg: "$e" },
     }
 }
 

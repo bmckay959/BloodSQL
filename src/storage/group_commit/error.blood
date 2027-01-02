@@ -5,6 +5,8 @@ pub enum Error {
     Io { message: str },
     /// A batch passed its checksum but holds bytes no writer produces.
     Corrupt { at: u64, message: str },
+    /// A log in the single-file format of earlier builds still holds writes.
+    LegacyLog { path: str },
     /// An earlier write or flush failed, so the writer accepts nothing more.
     Failed,
 }
@@ -14,6 +16,7 @@ impl std.Show for Error {
         match e {
             .Io { message } => s.push("group commit I/O failed: $message"),
             .Corrupt { at, message } => s.push("corrupt group commit log at byte $at: $message"),
+            .LegacyLog { path } => s.push("$path is a group commit log in an old format that this version of BloodSQL cannot read; recreate the data"),
             .Failed => s.push("group commit log stopped after an earlier I/O failure"),
         }
     }
