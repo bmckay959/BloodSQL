@@ -628,6 +628,12 @@ pub struct ColumnStorageStats {
     pub disk_bytes: u64,
     pub local_bytes: u64,
     pub remote_bytes: u64,
+    pub overlapping_parts: u64,
+    pub dirty_dedup_parts: u64,
+    pub optimizing_parts: u64,
+    pub active_readers: u64,
+    pub pending_gc_files: u64,
+    pub backpressure_active: bool,
 }
 
 pub fn ColumnTable.stats(tbl: ColumnTable) -> ColumnStorageStats {
@@ -638,10 +644,15 @@ pub fn ColumnTable.stats(tbl: ColumnTable) -> ColumnStorageStats {
     let remote_b: u64 = 0
     let local_p: u64 = 0
     let remote_p: u64 = 0
+    let dirty_dd: u64 = 0
+    let dd_on = tbl.dedup_enabled()
     for i in 0..tbl.parts.len() {
         rows += tbl.parts[i].live_count
         dead += tbl.parts[i].deleted_count
         raw_b += tbl.parts[i].raw_bytes
+        if dd_on && !tbl.parts[i].dedup_clean && tbl.parts[i].live_count > 0 {
+            dirty_dd += 1
+        }
         if tbl.parts[i].tier is .Remote {
             remote_p += 1
             remote_b += tbl.parts[i].file_bytes
@@ -650,6 +661,11 @@ pub fn ColumnTable.stats(tbl: ColumnTable) -> ColumnStorageStats {
             local_b += tbl.parts[i].file_bytes
         }
     }
+    let gc_files: u64 = 0
+    for gi in 0..tbl.pending_gc.len() {
+        gc_files += tbl.pending_gc[gi].local_files.len() + tbl.pending_gc[gi].remote_keys.len()
+    }
+    let ov_parts = count_overlapping_segments(tbl)
     ColumnStorageStats {
         total_rows: rows,
         dead_rows: dead,
@@ -660,6 +676,12 @@ pub fn ColumnTable.stats(tbl: ColumnTable) -> ColumnStorageStats {
         disk_bytes: local_b + remote_b,
         local_bytes: local_b,
         remote_bytes: remote_b,
+        overlapping_parts: ov_parts,
+        dirty_dedup_parts: dirty_dd,
+        optimizing_parts: tbl.optimizing_parts.len(),
+        active_readers: tbl.reader_gens.len(),
+        pending_gc_files: gc_files,
+        backpressure_active: tbl.backpressure_active,
     }
 }
 

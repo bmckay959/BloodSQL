@@ -376,6 +376,15 @@ pub fn merge_table_stat_rows(all_rows: Vec<SqlRow>) -> Vec<SqlRow> {
                 let disk_b = parse_u64_or0(cur[9]) + parse_u64_or0(r.values[9])
                 let raw_b = parse_u64_or0(cur[10]) + parse_u64_or0(r.values[10])
                 let (ratio_s, sav_s) = format_compression_stats(raw_b, disk_b)
+                let has_ext = cur.len() >= 22 && r.values.len() >= 22
+                let ov = if has_ext { parse_u64_or0(cur[14]) + parse_u64_or0(r.values[14]) } else { 0 }
+                let ddd = if has_ext { parse_u64_or0(cur[15]) + parse_u64_or0(r.values[15]) } else { 0 }
+                let optp = if has_ext { parse_u64_or0(cur[16]) + parse_u64_or0(r.values[16]) } else { 0 }
+                let rdrs = if has_ext { parse_u64_or0(cur[17]) + parse_u64_or0(r.values[17]) } else { 0 }
+                let gcf = if has_ext { parse_u64_or0(cur[18]) + parse_u64_or0(r.values[18]) } else { 0 }
+                let bp_s = if has_ext && (cur[19] == "true" || r.values[19] == "true") { "true" } else { "false" }
+                let locp = if has_ext { parse_u64_or0(cur[20]) + parse_u64_or0(r.values[20]) } else { 0 }
+                let remp = if has_ext { parse_u64_or0(cur[21]) + parse_u64_or0(r.values[21]) } else { 0 }
                 out[slot].values[4] = "$live_r"
                 out[slot].values[5] = "$dead_r"
                 out[slot].values[6] = "$segs"
@@ -385,6 +394,16 @@ pub fn merge_table_stat_rows(all_rows: Vec<SqlRow>) -> Vec<SqlRow> {
                 out[slot].values[10] = "$raw_b"
                 out[slot].values[11] = ratio_s
                 out[slot].values[12] = sav_s
+                if has_ext {
+                    out[slot].values[14] = "$ov"
+                    out[slot].values[15] = "$ddd"
+                    out[slot].values[16] = "$optp"
+                    out[slot].values[17] = "$rdrs"
+                    out[slot].values[18] = "$gcf"
+                    out[slot].values[19] = bp_s
+                    out[slot].values[20] = "$locp"
+                    out[slot].values[21] = "$remp"
+                }
             }
         }
     }

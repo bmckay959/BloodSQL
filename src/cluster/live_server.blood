@@ -125,6 +125,8 @@ priv fn gather_local_tables_rows(
             let st = col_stripes_table_stats(c0, c1, c2, c3, sc.name) ?? ColumnStorageStats {
                 total_rows: 0, dead_rows: 0, part_count: 0, local_parts: 0, remote_parts: 0,
                 raw_bytes: 0, disk_bytes: 0, local_bytes: 0, remote_bytes: 0,
+                overlapping_parts: 0, dirty_dedup_parts: 0, optimizing_parts: 0,
+                active_readers: 0, pending_gc_files: 0, backpressure_active: false,
             }
             let (ratio_s, sav_s) = format_compression_stats(st.raw_bytes, st.disk_bytes)
             out.push(SqlRow {
@@ -143,6 +145,14 @@ priv fn gather_local_tables_rows(
                     ratio_s,
                     sav_s,
                     idx_s,
+                    "${st.overlapping_parts}",
+                    "${st.dirty_dedup_parts}",
+                    "${st.optimizing_parts}",
+                    "${st.active_readers}",
+                    "${st.pending_gc_files}",
+                    if st.backpressure_active { "true" } else { "false" },
+                    "${st.local_parts}",
+                    "${st.remote_parts}",
                 ],
             })
         } else {
@@ -180,6 +190,14 @@ priv fn gather_local_tables_rows(
                     ratio_s,
                     sav_s,
                     idx_s,
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "false",
+                    "$seg_cnt",
+                    "0",
                 ],
             })
         }
@@ -1052,7 +1070,7 @@ priv fn handle_live_peer_req(
                 return (encode_sql_reply(RemoteSqlReply {
                     ok: true,
                     message: "SELECT ${rows.len()}",
-                    columns: ["table", "engine", "shard_by", "columns", "live_rows", "dead_rows", "segments", "local_bytes", "remote_bytes", "disk_bytes", "raw_bytes", "ratio", "savings_pct", "indexes"],
+                    columns: ["table", "engine", "shard_by", "columns", "live_rows", "dead_rows", "segments", "local_bytes", "remote_bytes", "disk_bytes", "raw_bytes", "ratio", "savings_pct", "indexes", "overlapping_parts", "dirty_dedup_parts", "optimizing_parts", "active_readers", "pending_gc_files", "backpressure", "local_parts", "remote_parts"],
                     rows: rows,
                 }), false)
             } else if lshow == "show columns" || lshow.starts_with("show columns ") {
@@ -1415,7 +1433,7 @@ priv fn live_pg_conn(
                 continue
             } else if lower_show == "show tables" {
                 let rows = gather_live_tables_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, false)
-                send_rows_and_ready(fd, ["table", "engine", "shard_by", "columns", "live_rows", "dead_rows", "segments", "local_bytes", "remote_bytes", "disk_bytes", "raw_bytes", "ratio", "savings_pct", "indexes"], rows)?
+                send_rows_and_ready(fd, ["table", "engine", "shard_by", "columns", "live_rows", "dead_rows", "segments", "local_bytes", "remote_bytes", "disk_bytes", "raw_bytes", "ratio", "savings_pct", "indexes", "overlapping_parts", "dirty_dedup_parts", "optimizing_parts", "active_readers", "pending_gc_files", "backpressure", "local_parts", "remote_parts"], rows)?
                 continue
             } else if lower_show == "show columns" || lower_show.starts_with("show columns ") {
                 let ft = parse_show_target_table(sql_clean, 12)
