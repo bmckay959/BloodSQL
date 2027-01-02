@@ -153,11 +153,16 @@ priv fn resolve_s3_config(args: Vec<str>) -> Option<S3Config> needs { std.sys.En
 }
 
 priv fn run_server(args: Vec<str>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth, PeerPool }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth, PeerPool }
     fails { DbError, std.sys.IoError }
 {
     let data_dir = flag_value(args, "--data") ?? "./bloodsql_data"
-    let pg_port_str = flag_value(args, "--pg-port") ?? "5432"
+    let bind_host = flag_value(args, "--bind") ?? (env_opt("BLOODSQL_BIND") ?? "127.0.0.1")
+    let advertise_opt: Option<str> = match flag_value(args, "--advertise-addr") {
+        .Some(v) => .Some(v)
+        .None => env_opt("BLOODSQL_ADVERTISE_ADDR")
+    }
+    let pg_port_str = flag_value(args, "--pg-port") ?? "12080"
     let peer_port_str = flag_value(args, "--peer-port") ?? "7401"
     let shards_str = flag_value(args, "--shards") ?? "1"
     let metrics_port_str = flag_value(args, "--metrics-port") ?? "0"
@@ -204,13 +209,14 @@ priv fn run_server(args: Vec<str>)
     }
     let pg_port = parse_port(pg_port_str)?
     let peer_port = parse_port(peer_port_str)?
+    let pg_bind_addr = parse_bind_socket_addr(bind_host, pg_port)?
+    let peer_bind_addr = parse_bind_socket_addr(bind_host, peer_port)?
+    let display_host = if is_wildcard_bind(bind_host) { default_advertise_host(bind_host) } else { bind_host.clone() }
     let num_shards = std.num.parse_u64(shards_str) catch { _ => fail .MalformedSql { msg: "invalid --shards: $shards_str" } }
 
     let follow_opt: Option<std.sys.SocketAddr> = match flag_value(args, "--follow") {
         .Some(s) => {
-            let parsed = std.sys.SocketAddr.parse(s) catch {
-                _ => fail .MalformedSql { msg: "invalid --follow address (expected host:port): $s" }
-            }
+            let parsed = resolve_peer_addr(s)?
             .Some(parsed)
         }
         .None => .None
@@ -218,12 +224,14 @@ priv fn run_server(args: Vec<str>)
 
     let join_opt: Option<std.sys.SocketAddr> = match flag_value(args, "--join") {
         .Some(s) => {
-            let parsed = std.sys.SocketAddr.parse(s) catch {
-                _ => fail .MalformedSql { msg: "invalid --join address (expected host:port): $s" }
-            }
+            let parsed = resolve_peer_addr(s)?
             .Some(parsed)
         }
         .None => .None
+    }
+
+    if !is_loopback_bind(bind_host) && (auth_pw.is_empty() || cluster_secret.is_empty()) {
+        write_line("WARNING: binding non-loopback address '$bind_host' without --auth-password and/or --cluster-secret; set BLOODSQL_AUTH_PASSWORD & BLOODSQL_CLUSTER_SECRET in production.")?
     }
 
     // Single-machine multi-shard parallel server mode (when --shards > 1 and standalone)
@@ -234,7 +242,7 @@ priv fn run_server(args: Vec<str>)
             save_rbac_file(data_dir, init_rbac)?
         }
         let node = ParallelNode.open(data_dir, num_shards)?
-        let pg_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(pg_port), std.sys.ListenOptions {}) catch {
+        let pg_listener = std.sys.Net.listen(pg_bind_addr, std.sys.ListenOptions {}) catch {
             e => {
                 node.close()
                 fail io_err(e)
@@ -253,7 +261,7 @@ priv fn run_server(args: Vec<str>)
                 fail e
             }
         }
-        write_line("  Postgres v3 wire : 127.0.0.1:$actual_pg  (connect via: psql -h 127.0.0.1 -p $actual_pg)") catch {
+        write_line("  Postgres v3 wire : $bind_host:$actual_pg  (connect via: psql -h $display_host -p $actual_pg)") catch {
             e => {
                 node.close()
                 fail e
@@ -270,19 +278,19 @@ priv fn run_server(args: Vec<str>)
     }
 
     // Unified Multi-Process Live Cluster Mode (Seed Primary, --follow Read-Only Replica, or --join Peer)
-    let pg_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(pg_port), std.sys.ListenOptions {}) catch {
+    let pg_listener = std.sys.Net.listen(pg_bind_addr, std.sys.ListenOptions {}) catch {
         e => fail io_err(e)
     }
     defer { std.sys.Net.close_quiet(move pg_listener) }
 
-    let peer_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(peer_port), std.sys.ListenOptions {}) catch {
+    let peer_listener = std.sys.Net.listen(peer_bind_addr, std.sys.ListenOptions {}) catch {
         e => fail io_err(e)
     }
     defer { std.sys.Net.close_quiet(move peer_listener) }
 
     let actual_pg = std.sys.Net.local_port(pg_listener) catch { e => fail io_err(e) }
     let actual_peer = std.sys.Net.local_port(peer_listener) catch { e => fail io_err(e) }
-    let self_peer_addr = "127.0.0.1:$actual_peer"
+    let self_peer_addr = resolve_advertise_addr(advertise_opt, bind_host, actual_peer)
 
     let (seed_opt, role, mode_label): (Option<std.sys.SocketAddr>, NodeRole, str) = match follow_opt {
         .Some(s) => (.Some(s), NodeRole.ReadOnly, "Read-Only Replica (following ${s.text()})")
@@ -299,6 +307,7 @@ priv fn run_server(args: Vec<str>)
     }
     let live_node = LiveNode.boot(data_dir, self_peer_addr, seed_opt, role)?
     live_node.meta.with { mut m =>
+        m.bind_host = bind_host.clone()
         m.metrics_port = metrics_port
         m.auto_split_bytes = auto_split_bytes
         m.max_local_disk_pct = max_local_disk_pct
@@ -313,13 +322,13 @@ priv fn run_server(args: Vec<str>)
             fail e
         }
     }
-    write_line("  Postgres v3 wire : 127.0.0.1:$actual_pg  (connect via: psql -h 127.0.0.1 -p $actual_pg)") catch {
+    write_line("  Postgres v3 wire : $bind_host:$actual_pg  (connect via: psql -h $display_host -p $actual_pg)") catch {
         e => {
             live_node.close()
             fail e
         }
     }
-    write_line("  Peer TCP RPC     : $self_peer_addr") catch {
+    write_line("  Peer TCP RPC     : $bind_host:$actual_peer  (advertised: $self_peer_addr)") catch {
         e => {
             live_node.close()
             fail e
@@ -332,7 +341,7 @@ priv fn run_server(args: Vec<str>)
         }
     }
     if metrics_port > 0 {
-        write_line("  Metrics HTTP     : http://127.0.0.1:$metrics_port/metrics  (health: /healthz)") catch {
+        write_line("  Metrics HTTP     : http://$bind_host:$metrics_port/metrics  (health: /healthz)") catch {
             e => {
                 live_node.close()
                 fail e
@@ -348,9 +357,7 @@ priv fn run_stop_cli(args: Vec<str>)
     fails { DbError, std.sys.IoError }
 {
     let addr_str = flag_value(args, "--addr") ?? "127.0.0.1:7401"
-    let addr = std.sys.SocketAddr.parse(addr_str) catch {
-        _ => fail .MalformedSql { msg: "invalid --addr (expected host:port): $addr_str" }
-    }
+    let addr = resolve_peer_addr(addr_str)?
     peer_shutdown(addr)?
     write_line("Shutdown signal sent to $addr_str")?
 }
@@ -360,9 +367,7 @@ priv fn run_sql_cli(args: Vec<str>)
     fails { DbError, std.sys.IoError }
 {
     let addr_str = flag_value(args, "--addr") ?? "127.0.0.1:7401"
-    let addr = std.sys.SocketAddr.parse(addr_str) catch {
-        _ => fail .MalformedSql { msg: "invalid --addr (expected host:port): $addr_str" }
-    }
+    let addr = resolve_peer_addr(addr_str)?
     if args.len() < 2 {
         fail .MalformedSql { msg: "usage: bloodsql sql [--addr host:port] \"<SQL>\"" }
     }
@@ -385,8 +390,8 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("BloodSQL — First-Principles Sharded Primary/Read-Only SQL Database")?
     write_line("Usage:")?
     write_line("  bloodsql demo                                        Run in-memory 1-node -> RO replica -> 2-shard demo")?
-    write_line("  bloodsql start [--data DIR] [--pg-port 5432] [--peer-port 7401] [--metrics-port 9100] [--auto-split-mb N] [--max-local-disk-pct 70]")?
-    write_line("                 [--shards 1..8] [--join HOST:PORT | --follow HOST:PORT]")?
+    write_line("  bloodsql start [--data DIR] [--bind 127.0.0.1] [--advertise-addr HOST[:PORT]] [--pg-port 12080] [--peer-port 7401] [--metrics-port 9100]")?
+    write_line("                 [--auto-split-mb N] [--max-local-disk-pct 70] [--shards 1..8] [--join HOST:PORT | --follow HOST:PORT]")?
     write_line("                 [--auth-user USER] [--auth-password PASS] [--cluster-secret SECRET] [--tls-cert FILE --tls-key FILE]")?
     write_line("                 [--r2-account-id ID | --s3-endpoint URL] [--s3-bucket NAME] [--s3-region auto] [--s3-access-key K] [--s3-secret-key S]")?
     write_line("  bloodsql restore --data DIR [--r2-account-id ID | --s3-endpoint URL] [--s3-bucket NAME] ...")?

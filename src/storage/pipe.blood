@@ -870,7 +870,7 @@ pub fn run_pipe_local(
                                 let .Some(pinfo) = cat.find_node(remote_ids[j]) else {
                                     fail DbError.NodeNotFound { node_id: remote_ids[j].raw }
                                 }
-                                let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail DbError.Io { msg: "bad primary addr" } }
+                                let paddr = resolve_peer_addr(pinfo.addr) catch { _ => fail DbError.Io { msg: "bad primary addr" } }
                                 let rbatch = remote_batches[j]
                                 // Forward in bounded chunks (<= 2,000 rows per peer SQL RPC)
                                 let off: u64 = 0
@@ -909,7 +909,7 @@ pub fn run_pipe_local(
                                 let .Some(pinfo) = cat.find_node(route.primary) else {
                                     fail DbError.NodeNotFound { node_id: route.primary.raw }
                                 }
-                                let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail DbError.Io { msg: "bad primary addr" } }
+                                let paddr = resolve_peer_addr(pinfo.addr) catch { _ => fail DbError.Io { msg: "bad primary addr" } }
                                 rpc_apply_kv(paddr, ApplyKvReq { shard_id: route.id, key: k, val: enc, is_delete: false })?
                                 if !(spec.shard_mode is .Auto) { rerouted_r += 1 }
                             }

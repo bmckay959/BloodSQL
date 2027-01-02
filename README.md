@@ -71,17 +71,17 @@ blood build --release -o ./bloodsql
 
 ### Run a Live 3-Node Cluster Locally
 ```bash
-# Terminal 1 — Primary Seed (Node 1)
-./bloodsql start --data ./n1 --pg-port 5432 --peer-port 7401
+# Terminal 1 — Primary Seed (Node 1; default PG wire port is 12080 — 120/80!)
+./bloodsql start --data ./n1 --pg-port 12080 --peer-port 7401
 
 # Terminal 2 — Read-Only Replica (Node 2, auto-snapshots + background WAL tailing)
-./bloodsql start --data ./n2 --pg-port 5433 --peer-port 7402 --follow 127.0.0.1:7401
+./bloodsql start --data ./n2 --pg-port 12081 --peer-port 7402 --follow 127.0.0.1:7401
 
 # Terminal 3 — Writable Sharded Peer (Node 3)
-./bloodsql start --data ./n3 --pg-port 5434 --peer-port 7403 --join 127.0.0.1:7401
+./bloodsql start --data ./n3 --pg-port 12082 --peer-port 7403 --join 127.0.0.1:7401
 
 # Terminal 4 — Connect via psql (or ./bloodsql sql)
-psql -h 127.0.0.1 -p 5432
+psql -h 127.0.0.1 -p 12080
 ```
 Inside `psql`:
 ```sql
@@ -100,7 +100,7 @@ SHOW RAFT;
 
 You can also run single-machine multi-shard parallel mode (up to 8 independent local shards & WALs):
 ```bash
-./bloodsql start --data ./node1 --pg-port 5432 --shards 8
+./bloodsql start --data ./node1 --pg-port 12080 --shards 8
 ```
 
 ---
@@ -122,14 +122,14 @@ BloodSQL supports compressed, analytics-optimized columnar tables alongside oper
 ### Enabling Cloudflare R2 (Default) or S3-Compatible Storage
 ```bash
 # Cloudflare R2 (defaults to region=auto and https://<account_id>.r2.cloudflarestorage.com)
-./bloodsql start --data ./node1 --pg-port 5432 \
+./bloodsql start --data ./node1 --pg-port 12080 \
   --r2-account-id <YOUR_CF_ACCOUNT_ID> \
   --s3-bucket my-analytics \
   --s3-access-key <R2_ACCESS_KEY> \
   --s3-secret-key <R2_SECRET_KEY>
 
 # Any S3-compatible endpoint (AWS S3, MinIO, Tigris)
-./bloodsql start --data ./node1 --pg-port 5432 \
+./bloodsql start --data ./node1 --pg-port 12080 \
   --s3-endpoint https://s3.us-east-1.amazonaws.com \
   --s3-region us-east-1 \
   --s3-bucket my-analytics \

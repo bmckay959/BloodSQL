@@ -91,7 +91,7 @@ priv fn exec_live_split_sql(
         let .Some(pinfo) = snap_meta.catalog.find_node(route.primary) else {
             fail .NodeNotFound { node_id: route.primary.raw }
         }
-        let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch {
+        let paddr = resolve_peer_addr(pinfo.addr) catch {
             _ => fail .Io { msg: "bad primary addr" }
         }
         let rep = peer_exec_sql(paddr, sql_clean)?
@@ -145,7 +145,7 @@ priv fn exec_live_split_sql(
         let .Some(final_right_route) = cat2.find_shard(right_id) else {
             fail .ShardNotFound { shard_id: right_id.raw }
         }
-        let target_addr = std.sys.SocketAddr.parse(target_info.addr) catch {
+        let target_addr = resolve_peer_addr(target_info.addr) catch {
             _ => fail .Io { msg: "bad target peer addr" }
         }
         let right_entries: Vec<MvccEntry> = []
@@ -300,30 +300,38 @@ priv fn parse_kv_u64_msg(msg: str, key: str) -> u64 {
 
 /// Resolves the current Raft Leader's peer `SocketAddr` when this node is a Read-Only Replica
 /// or a Raft Follower — returns `.None` if this node IS the leader (or single-node).
-pub fn find_raft_leader_addr(meta_lock: std.sync.Mutex<LiveMeta>) -> Option<std.sys.SocketAddr> {
-    meta_lock.with { m =>
+pub fn find_raft_leader_addr(meta_lock: std.sync.Mutex<LiveMeta>) -> Option<std.sys.SocketAddr>
+    needs { PeerPool }
+{
+    let (direct_seed, addr_str_opt): (Option<std.sys.SocketAddr>, Option<str>) = meta_lock.with { m =>
         if m.role is .ReadOnly {
             if m.seed_addr is .Some(s) {
-                return .Some(s)
+                return (.Some(s), .None)
             }
             for ni in 0..m.catalog.nodes.len() {
                 if m.catalog.nodes[ni].role is .PrimaryCapable {
-                    let pr: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(m.catalog.nodes[ni].addr)
-                    if pr is .Some(a) { return .Some(a) }
+                    return (.None, .Some(m.catalog.nodes[ni].addr.clone()))
                 }
             }
-            return .None
+            return (.None, .None)
         }
         if !(m.raft.role is .Leader) && m.catalog.voters.len() > 1 {
             if m.raft.leader_id is .Some(lid) && lid != m.node_id {
                 if m.catalog.find_node(lid) is .Some(linfo) {
-                    let pr: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(linfo.addr)
-                    if pr is .Some(a) { return .Some(a) }
+                    return (.None, .Some(linfo.addr.clone()))
                 }
             }
         }
-        .None
+        (.None, .None)
     }
+    if direct_seed is .Some(s) {
+        return .Some(s)
+    }
+    if addr_str_opt is .Some(astr) {
+        let pr: Option<std.sys.SocketAddr> = try resolve_peer_addr(astr)
+        return pr
+    }
+    .None
 }
 
 priv fn fetch_one_remote_partial_agg(
@@ -651,7 +659,7 @@ pub fn exec_sql_live_cached(
                 for ni in 0..cache.catalog.nodes.len() {
                     let n = cache.catalog.nodes[ni]
                     if n.id == cache.node_id || !(n.role is .PrimaryCapable) { continue }
-                    if (try std.sys.SocketAddr.parse(n.addr)) is .Ok(paddr) {
+                    if (try resolve_peer_addr(n.addr)) is .Ok(paddr) {
                         if (try rpc_snapshot_lsns(paddr)) is .Ok(rpairs) {
                             for ri in 0..rpairs.len() {
                                 let (sid, lsn) = rpairs[ri]
@@ -729,7 +737,7 @@ pub fn exec_sql_live_cached(
                 }
                 if all_same_shard && (first_r.primary != self_id || (self_role is .ReadOnly)) {
                     if cat.find_node(first_r.primary) is .Some(pinfo) {
-                        let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch {
+                        let paddr = resolve_peer_addr(pinfo.addr) catch {
                             _ => fail .Io { msg: "bad primary addr" }
                         }
                         let snap_opt = tx.snapshot_lsns.lookup(first_r.id)
@@ -783,7 +791,7 @@ pub fn exec_sql_live_cached(
                         let .Some(pinfo) = cat.find_node(route.primary) else {
                             fail .NodeNotFound { node_id: route.primary.raw }
                         }
-                        let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch {
+                        let paddr = resolve_peer_addr(pinfo.addr) catch {
                             _ => fail .Io { msg: "bad primary addr" }
                         }
                         rpc_tx_prepare_key(paddr, route.id, tid, snap_opt, writes[wi].key.view_of())?
@@ -802,7 +810,7 @@ pub fn exec_sql_live_cached(
                     if route.primary == self_id && !(self_role is .ReadOnly) {
                         row_unprepare_key(rstripes, route.id, writes[wi].key.view_of(), tid)
                     } else if cat.find_node(route.primary) is .Some(pinfo) {
-                        if (try std.sys.SocketAddr.parse(pinfo.addr)) is .Ok(paddr) {
+                        if (try resolve_peer_addr(pinfo.addr)) is .Ok(paddr) {
                             rpc_tx_unprepare_key(paddr, route.id, tid, writes[wi].key.view_of())
                         }
                     }
@@ -827,7 +835,7 @@ pub fn exec_sql_live_cached(
                         let .Some(pinfo) = cat.find_node(route.primary) else {
                             fail .NodeNotFound { node_id: route.primary.raw }
                         }
-                        let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch {
+                        let paddr = resolve_peer_addr(pinfo.addr) catch {
                             _ => fail .Io { msg: "bad primary addr" }
                         }
                         rpc_apply_kv(paddr, ApplyKvReq {
@@ -974,7 +982,7 @@ pub fn exec_sql_live_cached(
                     for ni in 0..cat.nodes.len() {
                         let nd = cat.nodes[ni]
                         if nd.id == self_id { continue }
-                        let paddr_res = try std.sys.SocketAddr.parse(nd.addr)
+                        let paddr_res = try resolve_peer_addr(nd.addr)
                         if paddr_res is .Ok(paddr) {
                             let pr = try peer_exec_sql(paddr, "LOCAL $sql_clean")
                             if pr is .Err(e) { let _ = e }
@@ -1232,7 +1240,7 @@ pub fn exec_sql_live_cached(
                 for ni in 0..updated_meta.catalog.nodes.len() {
                     let nd = updated_meta.catalog.nodes[ni]
                     if nd.id == updated_meta.node_id || !(nd.role is .PrimaryCapable) { continue }
-                    if (try std.sys.SocketAddr.parse(nd.addr)) is .Ok(paddr) {
+                    if (try resolve_peer_addr(nd.addr)) is .Ok(paddr) {
                         if (try peer_exec_sql(paddr, "LOCAL SELECT * FROM ${sc.name}")) is .Ok(rep) {
                             if rep.ok {
                                 for ri in 0..rep.rows.len() {
@@ -1262,7 +1270,7 @@ pub fn exec_sql_live_cached(
                     if idx_primaries[j] == updated_meta.node_id && row_has_shard(rmeta, idx_sids[j]) {
                         let _ = row_put_batch(rmeta, ratm, rstripes, fast, idx_sids[j], idx_batches[j])?
                     } else if updated_meta.catalog.find_node(idx_primaries[j]) is .Some(pinfo) {
-                        if (try std.sys.SocketAddr.parse(pinfo.addr)) is .Ok(paddr) {
+                        if (try resolve_peer_addr(pinfo.addr)) is .Ok(paddr) {
                             rpc_apply_kv_batch(paddr, idx_sids[j], idx_batches[j])?
                         }
                     }
@@ -1301,7 +1309,7 @@ pub fn exec_sql_live_cached(
                 let .Some(pinfo) = cat.find_node(route.primary) else {
                     fail .NodeNotFound { node_id: route.primary.raw }
                 }
-                let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+                let paddr = resolve_peer_addr(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
                 let rep = peer_exec_sql(paddr, "LOCAL $sql_clean")?
                 if !rep.ok { fail .MalformedSql { msg: rep.message } }
                 return QueryResult.Inserted { shard: route.id, primary: route.primary, lsn: Lsn { raw: 0 } }
@@ -1342,7 +1350,7 @@ pub fn exec_sql_live_cached(
                         if iroute.primary == self_id && row_has_shard(rmeta, iroute.id) {
                             let _ = live_shard_put(rmeta, ratm, rstripes, fast, iroute.id, ik, key.clone())?
                         } else if cat.find_node(iroute.primary) is .Some(ipinfo) {
-                            if (try std.sys.SocketAddr.parse(ipinfo.addr)) is .Ok(ipaddr) {
+                            if (try resolve_peer_addr(ipinfo.addr)) is .Ok(ipaddr) {
                                 rpc_apply_kv(ipaddr, ApplyKvReq { shard_id: iroute.id, key: ik, val: key.clone(), is_delete: false })?
                             }
                         }
@@ -1353,7 +1361,7 @@ pub fn exec_sql_live_cached(
             let .Some(pinfo) = cat.find_node(route.primary) else {
                 fail .NodeNotFound { node_id: route.primary.raw }
             }
-            let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+            let paddr = resolve_peer_addr(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
             let rep = peer_exec_sql(paddr, sql_clean)?
             if !rep.ok { fail .MalformedSql { msg: rep.message } }
             if self_role is .ReadOnly {
@@ -1409,7 +1417,7 @@ pub fn exec_sql_live_cached(
                     let .Some(pinfo) = cat.find_node(remote_ids[j]) else {
                         fail .NodeNotFound { node_id: remote_ids[j].raw }
                     }
-                    let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+                    let paddr = resolve_peer_addr(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
                     let batch_sql = format_col_insert_sql(schema, remote_batches[j])
                     let rep = peer_exec_sql(paddr, batch_sql)?
                     if !rep.ok { fail .MalformedSql { msg: rep.message } }
@@ -1434,7 +1442,7 @@ pub fn exec_sql_live_cached(
                         let .Some(pinfo) = cat.find_node(route.primary) else {
                             fail .NodeNotFound { node_id: route.primary.raw }
                         }
-                        let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+                        let paddr = resolve_peer_addr(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
                         rpc_apply_kv(paddr, ApplyKvReq { shard_id: route.id, key: key.clone(), val: enc, is_delete: false })?
                     }
                     for ii in 0..schema.indexes.len() {
@@ -1443,7 +1451,7 @@ pub fn exec_sql_live_cached(
                             if iroute.primary == self_id && !(self_role is .ReadOnly) && row_has_shard(rmeta, iroute.id) {
                                 let _ = live_shard_put(rmeta, ratm, rstripes, fast, iroute.id, ik, key.clone())?
                             } else if cat.find_node(iroute.primary) is .Some(ipinfo) {
-                                let ipaddr = std.sys.SocketAddr.parse(ipinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+                                let ipaddr = resolve_peer_addr(ipinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
                                 rpc_apply_kv(ipaddr, ApplyKvReq { shard_id: iroute.id, key: ik, val: key.clone(), is_delete: false })?
                             }
                         }
@@ -1458,7 +1466,7 @@ pub fn exec_sql_live_cached(
                 for ni in 0..cat.nodes.len() {
                     let n = cat.nodes[ni]
                     if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
-                    let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                    let paddr_res = try resolve_peer_addr(n.addr)
                     if paddr_res is .Ok(paddr) {
                         let rep = peer_exec_sql(paddr, "LOCAL $sql_clean")?
                         if !rep.ok { fail .MalformedSql { msg: rep.message } }
@@ -1477,7 +1485,7 @@ pub fn exec_sql_live_cached(
                 for ni in 0..cat.nodes.len() {
                     let n = cat.nodes[ni]
                     if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
-                    let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                    let paddr_res = try resolve_peer_addr(n.addr)
                     if paddr_res is .Ok(paddr) {
                         let rep = peer_exec_sql(paddr, "LOCAL $sql_clean")?
                         if !rep.ok { fail .MalformedSql { msg: rep.message } }
@@ -1520,7 +1528,7 @@ pub fn exec_sql_live_cached(
                 for ni in 0..cat.nodes.len() {
                     let n = cat.nodes[ni]
                     if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
-                    let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                    let paddr_res = try resolve_peer_addr(n.addr)
                     if paddr_res is .Ok(paddr) {
                         let rep = peer_exec_sql(paddr, "LOCAL $sql_clean")?
                         if !rep.ok { fail .MalformedSql { msg: rep.message } }
@@ -1556,7 +1564,7 @@ pub fn exec_sql_live_cached(
                 for ni in 0..cat.nodes.len() {
                     let n = cat.nodes[ni]
                     if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
-                    let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                    let paddr_res = try resolve_peer_addr(n.addr)
                     if paddr_res is .Ok(paddr) {
                         let rep = peer_exec_sql(paddr, "LOCAL $sql_clean")?
                         if !rep.ok { fail .MalformedSql { msg: rep.message } }
@@ -1580,7 +1588,7 @@ pub fn exec_sql_live_cached(
                 for ni in 0..cat.nodes.len() {
                     let n = cat.nodes[ni]
                     if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
-                    let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                    let paddr_res = try resolve_peer_addr(n.addr)
                     if paddr_res is .Ok(paddr) {
                         let rep = peer_exec_sql(paddr, "LOCAL $sql_clean")?
                         if !rep.ok { fail .MalformedSql { msg: rep.message } }
@@ -1600,7 +1608,7 @@ pub fn exec_sql_live_cached(
                 for ni in 0..cat.nodes.len() {
                     let n = cat.nodes[ni]
                     if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
-                    let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                    let paddr_res = try resolve_peer_addr(n.addr)
                     if paddr_res is .Ok(paddr) {
                         let rep = peer_exec_sql(paddr, "LOCAL $sql_clean")?
                         if !rep.ok { fail .MalformedSql { msg: rep.message } }
@@ -1620,7 +1628,7 @@ pub fn exec_sql_live_cached(
                 for ni in 0..cat.nodes.len() {
                     let n = cat.nodes[ni]
                     if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
-                    let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                    let paddr_res = try resolve_peer_addr(n.addr)
                     if paddr_res is .Ok(paddr) {
                         let rep = peer_exec_sql(paddr, "LOCAL $sql_clean")?
                         if !rep.ok { fail .MalformedSql { msg: rep.message } }
@@ -1669,7 +1677,7 @@ pub fn exec_sql_live_cached(
             for ni in 0..cat.nodes.len() {
                 let n = cat.nodes[ni]
                 if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
-                let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                let paddr_res = try resolve_peer_addr(n.addr)
                 if paddr_res is .Ok(paddr) {
                     remote_peers.push((n.id, paddr))
                 }
@@ -1772,7 +1780,7 @@ pub fn exec_sql_live_cached(
                     for ni in 0..cat.nodes.len() {
                         let n = cat.nodes[ni]
                         if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
-                        let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                        let paddr_res = try resolve_peer_addr(n.addr)
                         if paddr_res is .Ok(paddr) {
                             let rep = peer_exec_sql(paddr, "LOCAL $sql_clean")?
                             if rep.ok { total_cnt += parse_dml_count_msg(rep.message) }
@@ -1850,7 +1858,7 @@ pub fn exec_sql_live_cached(
                             .None => .None
                         }
                     } else if cat.find_node(route.primary) is .Some(pinfo) {
-                        let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+                        let paddr = resolve_peer_addr(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
                         match rpc_get_kv_at(paddr, route.id, key.view_of(), tx.snapshot_lsns.lookup(route.id))? {
                             .Some(raw) => .Some(decode_row_values(raw.view_of())?)
                             .None => .None
@@ -1937,7 +1945,7 @@ pub fn exec_sql_live_cached(
                     if oprim == self_id && cache.get_shard_meta(osid) is .Some(ism) {
                         let _ = row_commit_batch_atomic_meta(ratm, rstripes, ism, fast, .None, 0, ob)?
                     } else if cat.find_node(oprim) is .Some(ipinfo) {
-                        if (try std.sys.SocketAddr.parse(ipinfo.addr)) is .Ok(ipaddr) {
+                        if (try resolve_peer_addr(ipinfo.addr)) is .Ok(ipaddr) {
                             rpc_apply_kv_ops(ipaddr, osid, ob)?
                         }
                     }
@@ -1947,7 +1955,7 @@ pub fn exec_sql_live_cached(
             let .Some(pinfo) = cat.find_node(route.primary) else {
                 fail .NodeNotFound { node_id: route.primary.raw }
             }
-            let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+            let paddr = resolve_peer_addr(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
             let rep = peer_exec_sql(paddr, sql_clean)?
             if !rep.ok { fail .MalformedSql { msg: rep.message } }
             if self_role is .ReadOnly {
@@ -1972,7 +1980,7 @@ pub fn exec_sql_live_cached(
                     for ni in 0..cat.nodes.len() {
                         let n = cat.nodes[ni]
                         if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
-                        let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                        let paddr_res = try resolve_peer_addr(n.addr)
                         if paddr_res is .Ok(paddr) {
                             let rep = peer_exec_sql(paddr, "LOCAL $sql_clean")?
                             if rep.ok { total_cnt += parse_dml_count_msg(rep.message) }
@@ -2003,7 +2011,7 @@ pub fn exec_sql_live_cached(
                                 if oroute.primary == self_id && row_has_shard(rmeta, oroute.id) {
                                     let _ = live_shard_delete(rmeta, ratm, rstripes, fast, oroute.id, old_ik)?
                                 } else if cat.find_node(oroute.primary) is .Some(opinfo) {
-                                    if (try std.sys.SocketAddr.parse(opinfo.addr)) is .Ok(opaddr) {
+                                    if (try resolve_peer_addr(opinfo.addr)) is .Ok(opaddr) {
                                         rpc_apply_kv(opaddr, ApplyKvReq { shard_id: oroute.id, key: old_ik, val: [], is_delete: true })?
                                     }
                                 }
@@ -2017,7 +2025,7 @@ pub fn exec_sql_live_cached(
             let .Some(pinfo) = cat.find_node(route.primary) else {
                 fail .NodeNotFound { node_id: route.primary.raw }
             }
-            let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+            let paddr = resolve_peer_addr(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
             let rep = peer_exec_sql(paddr, sql_clean)?
             if !rep.ok { fail .MalformedSql { msg: rep.message } }
             if self_role is .ReadOnly {
@@ -2059,7 +2067,7 @@ pub fn exec_sql_live_cached(
                     if scan_limit is .Some(lim) && all_rows.len() >= lim { break }
                     let n = cat.nodes[ni]
                     if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
-                    let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                    let paddr_res = try resolve_peer_addr(n.addr)
                     if paddr_res is .Ok(paddr) {
                         let remote_sql = if or_branches.len() == 0 && filters.len() > 0 {
                             let wparts: Vec<str> = []
@@ -2149,7 +2157,7 @@ pub fn exec_sql_live_cached(
                 let .Some(pinfo) = cat.find_node(route.primary) else {
                     fail .NodeNotFound { node_id: route.primary.raw }
                 }
-                let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+                let paddr = resolve_peer_addr(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
                 let snap_opt: Option<Lsn> = if tx.active { tx.snapshot_lsns.lookup(route.id) } else { .None }
                 let raw_opt = rpc_get_kv_at(paddr, route.id, key.view_of(), snap_opt)?
                 if tx.active {
@@ -2252,7 +2260,7 @@ pub fn exec_sql_live_cached(
                                 let ritems: Vec<Vec<GetKvMultiItem>> = []
                                 for j in 0..rem_nids.len() {
                                     if cat_i.find_node(rem_nids[j]) is .Some(pinfo) {
-                                        if (try std.sys.SocketAddr.parse(pinfo.addr)) is .Ok(paddr) {
+                                        if (try resolve_peer_addr(pinfo.addr)) is .Ok(paddr) {
                                             raddrs.push(paddr)
                                             ritems.push(rem_batches[j].clone())
                                         }
@@ -2275,7 +2283,7 @@ pub fn exec_sql_live_cached(
                             return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
                         } else if !local_only {
                             if cat_i.find_node(iroute.primary) is .Some(pinfo) {
-                                if (try std.sys.SocketAddr.parse(pinfo.addr)) is .Ok(paddr) {
+                                if (try resolve_peer_addr(pinfo.addr)) is .Ok(paddr) {
                                     let rep = peer_exec_sql(paddr, sql_clean)?
                                     if rep.ok {
                                         return QueryResult.Rows { columns: rep.columns, rows: rep.rows, served_by: [iroute.primary] }
@@ -2322,7 +2330,7 @@ pub fn exec_sql_live_cached(
                 } else if !local_only && !queried_remote.contains(r.primary) {
                     queried_remote.push(r.primary)
                     if cat.find_node(r.primary) is .Some(pinfo) {
-                        let paddr_res = try std.sys.SocketAddr.parse(pinfo.addr)
+                        let paddr_res = try resolve_peer_addr(pinfo.addr)
                         if paddr_res is .Ok(paddr) {
                             let rep = peer_exec_sql(paddr, "LOCAL SELECT * FROM ${schema.name}")?
                             if rep.ok {

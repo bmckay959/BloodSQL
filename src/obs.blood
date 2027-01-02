@@ -602,7 +602,12 @@ pub fn serve_metrics_http(
 )
     needs { std.sys.Net, ObjectStore }
 {
-    let lres = try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})
+    let bind_host = meta_lock.with { m => m.bind_host.clone() }
+    let bind_addr = match try parse_bind_socket_addr(bind_host, port) {
+        .Ok(sa) => sa
+        .Err(_) => std.sys.SocketAddr.localhost(port)
+    }
+    let lres = try std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})
     let .Ok(listener) = lres else { return }
     defer { std.sys.Net.close_quiet(move listener) }
     while !stop.load(std.sync.Ordering.Acquire) {

@@ -733,7 +733,7 @@ pub fn exec_advisor_dismiss_sql(
         for ni in 0..cat.nodes.len() {
             let nd = cat.nodes[ni]
             if nd.id == self_id { continue }
-            let paddr_res = try std.sys.SocketAddr.parse(nd.addr)
+            let paddr_res = try resolve_peer_addr(nd.addr)
             if paddr_res is .Ok(paddr) {
                 let pr = try peer_exec_sql(paddr, "LOCAL $sql_clean")
                 if pr is .Err(e) { let _ = e }

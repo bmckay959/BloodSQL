@@ -567,30 +567,214 @@ priv fn peer_pool_put_slot(
     }
 }
 
-/// Pluggable peer RPC transport service:
-///   - `PeerPool.Direct` (default): one-shot connect/send/recv/close (unit tests & CLI)
-///   - `PeerPool.Pooled`: 4-way lock-striped persistent keep-alive TCP socket pool with scan-before-connect
-///     (1 socket for sequential callers, scales to active concurrency up to 16 idle sockets/peer) and stale-socket retry!
-pub shareable service PeerPool default PeerPool.Direct {
-    fn roundtrip(addr: std.sys.SocketAddr, wire: [u8]) -> Vec<u8> fails { DbError };
-}
-
-pub layer PeerPool.Direct: PeerPool needs { std.sys.Net } {
-    fn roundtrip(addr: std.sys.SocketAddr, wire: [u8]) -> Vec<u8> fails { DbError } {
-        peer_roundtrip_wire_direct(addr, wire)?
+/// Parses a bind host (`127.0.0.1`, `0.0.0.0`, `*`, `localhost`, `::`, `::1`, or a specific IP) + port.
+pub fn parse_bind_socket_addr(bind_host: str, port: u16) -> std.sys.SocketAddr fails { DbError } {
+    let h = bind_host.trim()
+    if h.is_empty() || h == "localhost" {
+        return std.sys.SocketAddr.localhost(port)
+    }
+    if h == "*" || h == "0.0.0.0" {
+        return std.sys.SocketAddr.parse("0.0.0.0:$port") catch {
+            _ => fail .MalformedSql { msg: "invalid --bind address: $bind_host" }
+        }
+    }
+    let full = if h.starts_with("[") && h.ends_with("]") {
+        "$h:$port"
+    } else if (try h.find(":")).is_ok() {
+        "[$h]:$port"
+    } else {
+        "$h:$port"
+    }
+    std.sys.SocketAddr.parse(full) catch {
+        _ => fail .MalformedSql { msg: "invalid --bind address (expected IP like 127.0.0.1, 0.0.0.0, or ::): $bind_host" }
     }
 }
 
-pub layer PeerPool.Pooled: PeerPool needs { std.sys.Net } {
+pub fn is_wildcard_bind(bind_host: str) -> bool {
+    let h = bind_host.trim()
+    h == "0.0.0.0" || h == "*" || h == "::" || h == "[::]"
+}
+
+pub fn is_loopback_bind(bind_host: str) -> bool {
+    let h = bind_host.trim()
+    h.is_empty() || h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
+}
+
+pub fn default_advertise_host(bind_host: str) -> str needs { std.sys.Net } {
+    let h = bind_host.trim()
+    if h.is_empty() || h == "localhost" {
+        return "127.0.0.1"
+    }
+    if !is_wildcard_bind(h) {
+        return h.clone()
+    }
+    if (try std.sys.Net.local_addrs()) is .Ok(addrs) {
+        for i in 0..addrs.len() {
+            let s = addrs[i].text()
+            if !s.starts_with("127.") && s != "0.0.0.0" {
+                return s
+            }
+        }
+    }
+    "127.0.0.1"
+}
+
+/// Resolves the advertised peer address stored in the cluster catalog (`host:port`).
+/// Accepts `--advertise-addr` as either `host:port` (or `[ipv6]:port`) or bare `host` (appending `:$actual_peer`).
+pub fn resolve_advertise_addr(adv_opt: Option<str>, bind_host: str, actual_peer: u16) -> str
+    needs { std.sys.Net }
+{
+    match adv_opt {
+        .Some(raw) => {
+            let t = raw.trim()
+            if t.is_empty() {
+                let h = default_advertise_host(bind_host)
+                return "$h:$actual_peer"
+            }
+            if t.starts_with("[") {
+                if (try t.find("]:")).is_ok() {
+                    return t.clone()
+                }
+                return "$t:$actual_peer"
+            }
+            if (try t.find(":")).is_ok() {
+                return t.clone()
+            }
+            "$t:$actual_peer"
+        }
+        .None => {
+            let h = default_advertise_host(bind_host)
+            if (try h.find(":")).is_ok() && !h.starts_with("[") {
+                "[$h]:$actual_peer"
+            } else {
+                "$h:$actual_peer"
+            }
+        }
+    }
+}
+
+priv fn split_host_and_port(addr: str) -> (str, u16) fails { DbError } {
+    let t = addr.trim()
+    if t.is_empty() {
+        fail .MalformedSql { msg: "empty host:port address" }
+    }
+    if t.starts_with("[") {
+        let rb = t.find("]:") catch { _ => fail .MalformedSql { msg: "invalid IPv6 host:port address: $addr" } }
+        let host = t[1..rb].trim().clone()
+        let pstr = t[rb + 2..t.len()].trim()
+        let p = std.num.parse_u64(pstr) catch { _ => fail .MalformedSql { msg: "invalid port in address: $addr" } }
+        if p > 65535 { fail .MalformedSql { msg: "port out of range in address: $addr" } }
+        return (host, p.to_u16())
+    }
+    let bs = std.bytes.of_str(t)
+    let last_colon: Option<u64> = .None
+    for i in 0..bs.len() {
+        if bs[i] == 58 { last_colon = .Some(i) }
+    }
+    let .Some(cpos) = last_colon else {
+        fail .MalformedSql { msg: "expected host:port address: $addr" }
+    }
+    let host = t[0..cpos].trim().clone()
+    let pstr = t[cpos + 1..t.len()].trim()
+    if host.is_empty() || pstr.is_empty() {
+        fail .MalformedSql { msg: "expected host:port address: $addr" }
+    }
+    let p = std.num.parse_u64(pstr) catch { _ => fail .MalformedSql { msg: "invalid port in address: $addr" } }
+    if p > 65535 { fail .MalformedSql { msg: "port out of range in address: $addr" } }
+    (host, p.to_u16())
+}
+
+/// Resolves either a numeric `ip:port` (fast path: zero DNS!) or a DNS `hostname:port`
+/// (e.g. `bloodsql-0.bloodsql-headless:7401`, `node1:7401`, `localhost:7401`) via `std.sys.Dns`.
+pub fn resolve_host_port_dns(addr: str) -> std.sys.SocketAddr
+    needs { std.sys.Dns }
+    fails { DbError }
+{
+    if (try std.sys.SocketAddr.parse(addr)) is .Ok(sa) {
+        return sa
+    }
+    let (host, port) = split_host_and_port(addr)?
+    if host == "localhost" {
+        return std.sys.SocketAddr.localhost(port)
+    }
+    let ips = std.sys.Dns.resolve(host) catch {
+        e => fail .Io { msg: "DNS lookup failed for '$host': ${std.text.show(e)}" }
+    }
+    // Prefer IPv4 first for Docker/K8s compatibility, then fall back to IPv6
+    for i in 0..ips.len() {
+        let ip_s = ips[i].trim()
+        if (try ip_s.find(":")).is_err() {
+            if (try std.sys.SocketAddr.parse("$ip_s:$port")) is .Ok(sa) {
+                return sa
+            }
+        }
+    }
+    for i in 0..ips.len() {
+        let ip_s = ips[i].trim()
+        let cand = if ip_s.starts_with("[") { "$ip_s:$port" } else if (try ip_s.find(":")).is_ok() { "[$ip_s]:$port" } else { "$ip_s:$port" }
+        if (try std.sys.SocketAddr.parse(cand)) is .Ok(sa) {
+            return sa
+        }
+    }
+    fail .Io { msg: "DNS lookup for '$host' returned no usable IP addresses" }
+}
+
+/// Pluggable peer RPC transport & DNS resolution service:
+///   - `PeerPool.Direct` (default): one-shot connect/send/recv/close + direct DNS (unit tests & CLI)
+///   - `PeerPool.Pooled`: 4-way lock-striped persistent keep-alive TCP socket pool with scan-before-connect
+///     (1 socket for sequential callers, scales to active concurrency up to 16 idle sockets/peer),
+///     5s TTL DNS cache for K8s/Docker hostnames, and stale-socket retry!
+pub shareable service PeerPool default PeerPool.Direct {
+    fn roundtrip(addr: std.sys.SocketAddr, wire: [u8]) -> Vec<u8> fails { DbError };
+    fn resolve(addr: str) -> std.sys.SocketAddr fails { DbError };
+}
+
+pub layer PeerPool.Direct: PeerPool needs { std.sys.Net, std.sys.Dns } {
+    fn roundtrip(addr: std.sys.SocketAddr, wire: [u8]) -> Vec<u8> fails { DbError } {
+        peer_roundtrip_wire_direct(addr, wire)?
+    }
+    fn resolve(addr: str) -> std.sys.SocketAddr fails { DbError } {
+        resolve_host_port_dns(addr)?
+    }
+}
+
+priv fn close_dns_cache(move cache: std.sync.Mutex<Map<str, (std.sys.SocketAddr, i64)>>) {
+    let _ = std.sync.Mutex.into_inner(move cache)
+}
+
+pub layer PeerPool.Pooled: PeerPool needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
     let rr: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let b0: std.sync.Mutex<Vec<OpenPeerFd>> = std.sync.Mutex.new(std.Vec.new_linear<OpenPeerFd>())
     let b1: std.sync.Mutex<Vec<OpenPeerFd>> = std.sync.Mutex.new(std.Vec.new_linear<OpenPeerFd>())
     let b2: std.sync.Mutex<Vec<OpenPeerFd>> = std.sync.Mutex.new(std.Vec.new_linear<OpenPeerFd>())
     let b3: std.sync.Mutex<Vec<OpenPeerFd>> = std.sync.Mutex.new(std.Vec.new_linear<OpenPeerFd>())
+    let dns_cache: std.sync.Mutex<Map<str, (std.sys.SocketAddr, i64)>> = std.sync.Mutex.new(Map.new())
     defer close_peer_bucket(move b0)
     defer close_peer_bucket(move b1)
     defer close_peer_bucket(move b2)
     defer close_peer_bucket(move b3)
+    defer close_dns_cache(move dns_cache)
+
+    fn resolve(addr: str) -> std.sys.SocketAddr fails { DbError } {
+        if (try std.sys.SocketAddr.parse(addr)) is .Ok(sa) {
+            return sa
+        }
+        let now_ns = std.time.wall_ns()
+        let cached: Option<std.sys.SocketAddr> = dns_cache.with { m =>
+            match m.lookup(addr.clone()) {
+                .Some((sa, exp_ns)) => if now_ns < exp_ns { .Some(sa) } else { .None }
+                .None => .None
+            }
+        }
+        if cached is .Some(sa) {
+            return sa
+        }
+        let sa = resolve_host_port_dns(addr)?
+        dns_cache.with { mut m =>
+            m.insert(addr.clone(), (sa, now_ns + 5000000000i64))
+        }
+        sa
+    }
 
     fn roundtrip(addr: std.sys.SocketAddr, wire: [u8]) -> Vec<u8> fails { DbError } {
         let slot = rr.fetch_add(1u64, std.sync.Ordering.Relaxed) & 3
@@ -633,6 +817,13 @@ pub layer PeerPool.Pooled: PeerPool needs { std.sys.Net } {
             }
         }
     }
+}
+
+pub fn resolve_peer_addr(addr: str) -> std.sys.SocketAddr
+    needs { PeerPool }
+    fails { DbError }
+{
+    PeerPool.resolve(addr)?
 }
 
 priv fn peer_roundtrip(addr: std.sys.SocketAddr, payload: [u8]) -> Vec<u8>
@@ -762,6 +953,54 @@ test "tcp peer transport: real socket SQL writes + WAL replication to read-only 
             let k2 = encode_row_key("users", "zeta", "2")
             let raw_row = ro_shard.get_at(k2.view_of(), ro_shard.applied_lsn)?
             assert raw_row is .Some(bytes) && decode_row_values(bytes.view_of())?[2] == "Zara"
+        }
+    }
+}
+
+test "bind 0.0.0.0, advertise-addr, and DNS hostname resolution (Docker/K8s networking)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Pooled, ObjectStore.Disabled, PeerAuth.Open, PeerPool.Pooled } {
+        // 1. Bind address parsing: loopback, wildcard IPv4/IPv6, explicit IP
+        assert parse_bind_socket_addr("127.0.0.1", 12080)?.text() == "127.0.0.1:12080"
+        assert parse_bind_socket_addr("localhost", 12080)?.text() == "127.0.0.1:12080"
+        assert parse_bind_socket_addr("0.0.0.0", 12080)?.text() == "0.0.0.0:12080"
+        assert parse_bind_socket_addr("*", 12080)?.text() == "0.0.0.0:12080"
+        assert parse_bind_socket_addr("::", 12080)?.text() == "[::]:12080"
+        assert parse_bind_socket_addr("::1", 12080)?.text() == "[::1]:12080"
+        assert is_wildcard_bind("0.0.0.0") && is_wildcard_bind("::") && !is_wildcard_bind("127.0.0.1")
+        assert is_loopback_bind("127.0.0.1") && is_loopback_bind("localhost") && !is_loopback_bind("0.0.0.0")
+
+        // 2. Advertised peer address resolution
+        assert resolve_advertise_addr(.Some("bloodsql-0.bloodsql-headless:7401"), "0.0.0.0", 7401) == "bloodsql-0.bloodsql-headless:7401"
+        assert resolve_advertise_addr(.Some("bloodsql-1.bloodsql-headless"), "0.0.0.0", 7401) == "bloodsql-1.bloodsql-headless:7401"
+        assert resolve_advertise_addr(.None, "127.0.0.1", 7401) == "127.0.0.1:7401"
+        assert resolve_advertise_addr(.None, "10.0.1.5", 7401) == "10.0.1.5:7401"
+
+        // 3. DNS hostname resolution via PeerPool.Pooled (fast-path IP + hostname lookup + 5s cache)
+        assert resolve_peer_addr("127.0.0.1:7401")?.text() == "127.0.0.1:7401"
+        assert resolve_peer_addr("localhost:7401")?.text() == "127.0.0.1:7401"
+
+        // 4. Real TCP bind on 0.0.0.0:0 + connect via resolved "localhost:<port>"
+        let tmp = std.r#test.TempDir.with_prefix("bloodsql_bind0_")?
+        defer { let _ = try tmp.close() }
+        let db = BloodSql.single_node(tmp.path(), "0.0.0.0:0", 1000)?
+        let bind_any = parse_bind_socket_addr("0.0.0.0", 0)?
+        let listener = std.sys.Net.listen(bind_any, std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        let state = std.sync.Mutex.new(move db)
+        defer { let _ = std.sync.Mutex.into_inner(move state) }
+
+        scope {
+            let srv = fork {
+                let _ = try serve_peer_listener(listener, state)
+            }
+            defer {
+                let _ = try peer_shutdown(std.sys.SocketAddr.localhost(port))
+                std.tasks.Task.join_ok(move srv)
+            }
+            let resolved = resolve_peer_addr("localhost:$port")?
+            let r = peer_exec_sql(resolved, "CREATE TABLE k8s_t (id INT, tenant TEXT) SHARD BY tenant")?
+            assert r.ok
         }
     }
 }
