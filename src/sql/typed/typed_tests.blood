@@ -244,3 +244,11 @@ test "columnar scans stop at LIMIT when rechecking conditions" {
         assert (try db.exec("SELECT id FROM c WHERE 10 / (6 - id) > 0 LIMIT 6", 1000)).is_err()
     }
 }
+
+test "index statistics read the indexed values out of an entry" {
+    let prefix = codec.index_entry_key("t", "ix", [])
+    let key = codec.index_entry_key("t", "ix", [.Text("a/b"), .Int(7), .Text("shard"), .Int(1)])
+    let tuple: Vec<u8> = std.bytes.of_str(codec.index_key([.Text("a/b"), .Int(7)]))
+    let _ = tuple.pop()?
+    assert idx_key_tuple_bytes(key, prefix.len()) == tuple
+}

@@ -631,10 +631,11 @@ priv fn idx_key_tuple_bytes(key: Vec<u8>, prefix_len: u64) -> Vec<u8> {
     if key.len() <= prefix_len { return [] }
     let seps_found: u64 = 0
     let end_pos: u64 = key.len()
-    let pos: u64 = key.len()
+    // Every component ends in '/', so skip the terminator of the last one.
+    let pos: u64 = key.len() - 1
     while pos > prefix_len {
         pos -= 1
-        if key[pos] == 31u8 {
+        if key[pos] == '/' {
             seps_found += 1
             if seps_found == 2 {
                 end_pos = pos
@@ -723,7 +724,7 @@ priv fn gather_local_indexes_rows(
             // 2. Secondary indexes (`i/<table>/<idx_name>/`)
             for ii in 0..sc.indexes.len() {
                 let idx = sc.indexes[ii]
-                let ip = encode_idx_prefix_for(sc.name, idx.name, [])
+                let ip = codec.index_entry_key(sc.name, idx.name, [])
                 let ip_len = ip.len()
                 let entries: u64 = 0
                 let idx_shards: u64 = 0
