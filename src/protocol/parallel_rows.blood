@@ -1,0 +1,192 @@
+namespace bloodsql
+
+// Row and index writes for the `--shards` server. Index entries live in the same slot as
+// their row, so each row change is one atomic batch in one slot.
+
+/// The slot holding a staged write.
+priv fn write_slot(w: TxWrite, num_shards: u64) -> u64 {
+    if !w.owner.is_empty() { return key_slot(w.owner, num_shards) }
+    key_slot(w.key, num_shards)
+}
+
+priv fn slot_write_batch(
+    s0: std.sync.Mutex<ShardEngine>,
+    s1: std.sync.Mutex<ShardEngine>,
+    s2: std.sync.Mutex<ShardEngine>,
+    s3: std.sync.Mutex<ShardEngine>,
+    s4: std.sync.Mutex<ShardEngine>,
+    s5: std.sync.Mutex<ShardEngine>,
+    s6: std.sync.Mutex<ShardEngine>,
+    s7: std.sync.Mutex<ShardEngine>,
+    slot: u64,
+    writes: [TxWrite]
+) -> Lsn
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    let prep: Result<(Lsn, str, Vec<u8>, u8), DbError> = {
+    if slot == 0 {
+        s0.with { mut eng => try slot_prepare_batch(mut eng, writes) }
+    } else if slot == 1 {
+        s1.with { mut eng => try slot_prepare_batch(mut eng, writes) }
+    } else if slot == 2 {
+        s2.with { mut eng => try slot_prepare_batch(mut eng, writes) }
+    } else if slot == 3 {
+        s3.with { mut eng => try slot_prepare_batch(mut eng, writes) }
+    } else if slot == 4 {
+        s4.with { mut eng => try slot_prepare_batch(mut eng, writes) }
+    } else if slot == 5 {
+        s5.with { mut eng => try slot_prepare_batch(mut eng, writes) }
+    } else if slot == 6 {
+        s6.with { mut eng => try slot_prepare_batch(mut eng, writes) }
+    } else {
+        s7.with { mut eng => try slot_prepare_batch(mut eng, writes) }
+    }
+    }
+    let (lsn, path, encoded, sync_mode) = match prep {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    if !encoded.is_empty() { WalSink.append_bytes(path, encoded.view_of(), sync_mode)? }
+    lsn
+}
+
+priv fn slot_prepare_batch(mut eng: ShardEngine, writes: [TxWrite]) -> (Lsn, str, Vec<u8>, u8)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let (lsn, encoded) = eng.prepare_batch(writes)?
+    (lsn, eng.wal.path.clone(), encoded, eng.wal.sync_mode)
+}
+
+/// The value the open transaction sees at row key `key`.
+priv fn slot_tx_get(
+    s0: std.sync.Mutex<ShardEngine>,
+    s1: std.sync.Mutex<ShardEngine>,
+    s2: std.sync.Mutex<ShardEngine>,
+    s3: std.sync.Mutex<ShardEngine>,
+    s4: std.sync.Mutex<ShardEngine>,
+    s5: std.sync.Mutex<ShardEngine>,
+    s6: std.sync.Mutex<ShardEngine>,
+    s7: std.sync.Mutex<ShardEngine>,
+    slot: u64,
+    tx: TxSession,
+    key: [u8]
+) -> Option<Vec<u8>>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    if tx.lookup_staged(key) is .Some(v) { return v }
+    slot_get_at(s0, s1, s2, s3, s4, s5, s6, s7, slot, key, tx.snapshot_lsns.lookup(ShardId { raw: slot }))?
+}
+
+/// Every pair under `prefix` across all slots, as the open transaction sees them.
+priv fn slots_scan(
+    s0: std.sync.Mutex<ShardEngine>,
+    s1: std.sync.Mutex<ShardEngine>,
+    s2: std.sync.Mutex<ShardEngine>,
+    s3: std.sync.Mutex<ShardEngine>,
+    s4: std.sync.Mutex<ShardEngine>,
+    s5: std.sync.Mutex<ShardEngine>,
+    s6: std.sync.Mutex<ShardEngine>,
+    s7: std.sync.Mutex<ShardEngine>,
+    num_shards: u64,
+    tx: TxSession,
+    prefix: [u8]
+) -> Vec<KvPair>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let base: Vec<KvPair> = []
+    for slot in 0..num_shards {
+        let snap: Option<Lsn> = if tx.active { tx.snapshot_lsns.lookup(ShardId { raw: slot }) } else { .None }
+        for kv in slot_scan_at(s0, s1, s2, s3, s4, s5, s6, s7, slot, prefix, snap)? { base.push(kv.clone()) }
+    }
+    if tx.active { tx.overlay_scan(prefix, base) } else { base }
+}
+
+/// Applies `writes` with one batch per slot.
+priv fn slots_write(
+    s0: std.sync.Mutex<ShardEngine>,
+    s1: std.sync.Mutex<ShardEngine>,
+    s2: std.sync.Mutex<ShardEngine>,
+    s3: std.sync.Mutex<ShardEngine>,
+    s4: std.sync.Mutex<ShardEngine>,
+    s5: std.sync.Mutex<ShardEngine>,
+    s6: std.sync.Mutex<ShardEngine>,
+    s7: std.sync.Mutex<ShardEngine>,
+    num_shards: u64,
+    writes: [TxWrite]
+)
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    let groups: Vec<Vec<TxWrite>> = Vec.filled(num_shards, [])
+    for w in writes { groups[write_slot(w, num_shards)].push(w.clone()) }
+    for slot in 0..num_shards {
+        if !groups[slot].is_empty() { let _ = slot_write_batch(s0, s1, s2, s3, s4, s5, s6, s7, slot, groups[slot])? }
+    }
+}
+
+priv fn slots_insert(
+    s0: std.sync.Mutex<ShardEngine>,
+    s1: std.sync.Mutex<ShardEngine>,
+    s2: std.sync.Mutex<ShardEngine>,
+    s3: std.sync.Mutex<ShardEngine>,
+    s4: std.sync.Mutex<ShardEngine>,
+    s5: std.sync.Mutex<ShardEngine>,
+    s6: std.sync.Mutex<ShardEngine>,
+    s7: std.sync.Mutex<ShardEngine>,
+    num_shards: u64,
+    mut tx: TxSession,
+    sc: TableSchema,
+    rows: [value.Row]
+) -> u64
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    let batch = RowBatch {}
+    for r in rows {
+        let key = sc.row_key(r)
+        let slot = key_slot(key, num_shards)
+        let stored: Option<Vec<u8>> = if sc.indexes.is_empty() {
+            .None
+        } else if tx.active {
+            slot_tx_get(s0, s1, s2, s3, s4, s5, s6, s7, slot, tx, key)?
+        } else {
+            slot_get(s0, s1, s2, s3, s4, s5, s6, s7, slot, key.view_of())?
+        }
+        batch.add(sc, key, stored, r)?
+    }
+    if tx.active {
+        tx.stage_all(batch.writes)
+    } else {
+        slots_write(s0, s1, s2, s3, s4, s5, s6, s7, num_shards, batch.writes)?
+    }
+    rows.len()
+}
+
+priv fn slots_clear_table(
+    s0: std.sync.Mutex<ShardEngine>,
+    s1: std.sync.Mutex<ShardEngine>,
+    s2: std.sync.Mutex<ShardEngine>,
+    s3: std.sync.Mutex<ShardEngine>,
+    s4: std.sync.Mutex<ShardEngine>,
+    s5: std.sync.Mutex<ShardEngine>,
+    s6: std.sync.Mutex<ShardEngine>,
+    s7: std.sync.Mutex<ShardEngine>,
+    num_shards: u64,
+    table: str
+)
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    let prefixes = [encode_table_prefix(table), encode_idx_table_prefix(table)]
+    for slot in 0..num_shards {
+        let writes: Vec<TxWrite> = []
+        for prefix in prefixes {
+            for kv in slot_scan(s0, s1, s2, s3, s4, s5, s6, s7, slot, prefix.view_of())? { writes.push(TxWrite.delete(table, kv.key.clone())) }
+        }
+        if !writes.is_empty() { let _ = slot_write_batch(s0, s1, s2, s3, s4, s5, s6, s7, slot, writes)? }
+    }
+}

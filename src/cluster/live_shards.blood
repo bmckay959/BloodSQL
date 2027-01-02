@@ -103,18 +103,6 @@ priv fn live_shard_scan(
     row_scan_prefix_at(rmeta, rstripes, sid, prefix, .None)?
 }
 
-priv fn live_shard_scan_at(
-    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
-    rstripes: Vec<std.sync.Mutex<RowStripe>>,
-    sid: ShardId,
-    prefix: [u8],
-    snap_lsn: Option<Lsn>
-) -> Vec<KvPair>
-    fails { DbError }
-{
-    row_scan_prefix_at(rmeta, rstripes, sid, prefix, snap_lsn)?
-}
-
 priv fn live_snapshot_lsns(
     self_id: NodeId,
     cat: CatalogState,
