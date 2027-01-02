@@ -187,7 +187,7 @@ priv fn exec_live_split_sql(
                         let ship_sql = format_col_insert_sql(csc, move_batch)
                         let ship_rep = peer_exec_sql(target_addr, ship_sql)?
                         if !ship_rep.ok { fail .InvalidSplit { msg: ship_rep.message } }
-                        col_stripes_truncate(c0, c1, c2, c3, csc.name)
+                        col_stripes_truncate(c0, c1, c2, c3, csc.name)?
                         if keep_batch.len() > 0 {
                             let _ = col_stripes_insert_batch(c0, c1, c2, c3, csc.name, keep_batch)?
                         }
@@ -962,7 +962,7 @@ pub fn exec_sql_live_cached(
             let sc_opt = meta_lock.with { m => find_live_schema(m.schemas, table) }
             let .Some(sc) = sc_opt else { fail .TableNotFound { name: table } }
             if sc.engine is .Columnar {
-                col_stripes_truncate(c0, c1, c2, c3, sc.name)
+                col_stripes_truncate(c0, c1, c2, c3, sc.name)?
             } else {
                 live_clear_table(cache, fast, rmeta, ratm, rstripes, sc.name, local_only)?
             }
@@ -979,11 +979,15 @@ pub fn exec_sql_live_cached(
                 }
             }
             let want = std.text.ascii_lower_str(table)
-            let (found_opt, updated_meta): (Option<(str, bool)>, LiveMeta) = meta_lock.with { mut m =>
-                let res: Option<(str, bool)> = for i in 0..m.schemas.len() {
+            // Storage changes first, so a failure leaves the schema as it was.
+            if (meta_lock.with { m => find_live_schema(m.schemas, table) }) is .Some(cur) && cur.engine is .Columnar {
+                col_stripes_add_column(c0, c1, c2, c3, cur.name, col)?
+            }
+            let (found_opt, updated_meta): (Option<str>, LiveMeta) = meta_lock.with { mut m =>
+                let res: Option<str> = for i in 0..m.schemas.len() {
                     if std.text.ascii_lower_str(m.schemas[i].name) == want {
                         if find_col_idx(m.schemas[i], col_name).is_none() { m.schemas[i].add_column(col) }
-                        break .Some((m.schemas[i].name.clone(), m.schemas[i].engine is .Columnar))
+                        break .Some(m.schemas[i].name.clone())
                     }
                 } else { .None }
                 let snap = LiveMeta {
@@ -994,10 +998,7 @@ pub fn exec_sql_live_cached(
                 }
                 (res, snap)
             }
-            let .Some((tname, is_col)) = found_opt else { fail .TableNotFound { name: table } }
-            if is_col {
-                col_stripes_add_column(c0, c1, c2, c3, tname, col)?
-            }
+            let .Some(tname) = found_opt else { fail .TableNotFound { name: table } }
             save_schemas_file(updated_meta.data_dir, updated_meta.schemas)?
             FastMeta.bump(fast)
             if !local_only && !(updated_meta.role is .ReadOnly) {
@@ -1781,7 +1782,11 @@ pub fn exec_sql_live_cached(
             let .Some(schema) = cache.find_schema(table) else { fail .TableNotFound { name: table } }
             let filter = RowFilter.bind(filters, schema.cols)?
             let scan_limit = scan_row_limit(proj_cols, distinct, order_by, offset, limit)
-            let plan = plan_top_n(schema.cols, proj_cols, distinct, order_by, offset, limit)
+            let plan = if local_only {
+                plan_local_top_n(schema.cols, proj_cols, distinct, order_by, offset, limit)
+            } else {
+                plan_top_n(schema.cols, proj_cols, distinct, order_by, offset, limit)
+            }
             if schema.engine is .Columnar {
                 let cat = cache.catalog
                 let qtimer = std.time.Timer.start()

@@ -1410,7 +1410,7 @@ priv fn stripe_drop_table(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str)
         let kept: Vec<ColumnTable> = []
         for i in 0..cts.len() {
             if std.text.ascii_lower_str(cts[i].name) == want {
-                cts[i].truncate()
+                cts[i].discard_rows()
             } else {
                 kept.push(cts[i].clone())
             }
@@ -1438,15 +1438,19 @@ pub fn col_stripes_drop_table(
 
 priv fn stripe_truncate(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str)
     needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
 {
-    bucket.with { mut cts =>
-        for i in 0..cts.len() {
-            if std.text.ascii_lower_str(cts[i].name) == want {
-                cts[i].truncate()
-                break
+    let r: Result<(), DbError> = bucket.with { mut cts =>
+        try {
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    cts[i].truncate()?
+                    break ()
+                }
             }
         }
     }
+    if r is .Err(e) { fail e }
 }
 
 pub fn col_stripes_truncate(
@@ -1457,13 +1461,14 @@ pub fn col_stripes_truncate(
     table: str
 )
     needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
 {
     let want = std.text.ascii_lower_str(table)
     let slot = col_stripe_slot(table)
-    if slot == 0 { stripe_truncate(c0, want) }
-    else if slot == 1 { stripe_truncate(c1, want) }
-    else if slot == 2 { stripe_truncate(c2, want) }
-    else { stripe_truncate(c3, want) }
+    if slot == 0 { stripe_truncate(c0, want)? }
+    else if slot == 1 { stripe_truncate(c1, want)? }
+    else if slot == 2 { stripe_truncate(c2, want)? }
+    else { stripe_truncate(c3, want)? }
 }
 
 priv fn stripe_add_col(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str, col: value.Column)

@@ -33,6 +33,8 @@ priv fn check_live_col_top_n(local: std.sys.SocketAddr, remote: std.sys.SocketAd
     assert live_first_cells(local, "SELECT id, 0 - latency_ms AS neg FROM events WHERE kind = 'buy' ORDER BY neg LIMIT 2")? == "5,4"
     assert live_first_cells(local, "SELECT id FROM events LIMIT 2 OFFSET 3")? == "4,5"
     assert live_first_cells(remote, "LOCAL SELECT * FROM events ORDER BY 5 DESC LIMIT 1")? == "5"
+    assert live_first_cells(remote, "LOCAL SELECT amount FROM events ORDER BY amount DESC LIMIT 1")? == "5"
+    assert live_first_cells(remote, "LOCAL SELECT amount FROM events ORDER BY 0 - amount DESC LIMIT 1")? == "4"
     assert peer_exec_sql(local, "UPDATE events SET amount = amount + 1 WHERE id = 4")?.ok
     assert live_first_cells(local, "SELECT amount FROM events WHERE id = 4")? == "301"
     assert peer_exec_sql(local, "UPDATE events SET amount = amount - 1 WHERE id = 4")?.ok

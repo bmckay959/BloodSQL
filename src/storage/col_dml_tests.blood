@@ -1,0 +1,107 @@
+namespace bloodsql
+
+// `ADD COLUMN`, `TRUNCATE`, and mutations over duplicates that deduplication has not settled.
+
+priv fn dml_table(dir: str, cfg: ColumnarConfig) -> ColumnTable {
+    ColumnTable.new("t", dir, ["k", "v", "x"], [ColType.Int64, ColType.Int64, ColType.Int64], 0, cfg)
+}
+
+priv fn dml_cfg() -> ColumnarConfig {
+    ColumnarConfig { part_rows: 2, auto_compact_dead_pct: 0, dedup_key: "k", dedup_version: "v", dedup_mode: .Auto, dedup_bloom: true, ..ColumnarConfig.default() }
+}
+
+priv fn dml_rows(mut tbl: ColumnTable, all: bool = false) -> Vec<str>
+    needs { std.sys.Fs, ObjectStore }
+    fails { DbError }
+{
+    [std.text.join([if is_sql_null(c) { "NULL" } else { c.clone() } for c in r.values], "|") for r in tbl.select_rows_opts([], .None, all)?]
+}
+
+test "ADD COLUMN keeps soft-deleted rows and pending duplicates" {
+    provide { std.sys.MemFs, ObjectStore.Disabled } {
+        let cfg = ColumnarConfig { dedup_retention: .Soft, ..dml_cfg() }
+        let tbl = dml_table("add_soft", cfg)
+        let _ = tbl.insert_batch([["1", "1", "10"], ["1", "2", "20"], ["1", "3", "30"], ["2", "1", "40"], ["2", "2", "50"]])?
+        assert dml_rows(mut tbl)? == ["1|3|30", "2|2|50"]
+        tbl.add_typed_column(typed_col("n", "bigint")?)?
+        let want = ["1|3|30|NULL", "2|2|50|NULL"]
+        let all = ["1|1|10|NULL", "1|2|20|NULL", "1|3|30|NULL", "2|1|40|NULL", "2|2|50|NULL"]
+        assert dml_rows(mut tbl)? == want
+        assert dml_rows(mut tbl, true)? == all
+        let again = ColumnTable.open_typed("t", "add_soft", tbl.cols, 0, cfg)?
+        assert dml_rows(mut again)? == want
+        assert dml_rows(mut again, true)? == all
+        let (_, losers) = again.deduplicate_parts(false)?
+        assert losers == 1
+        assert dml_rows(mut again)? == want
+    }
+}
+
+test "ADD COLUMN keeps duplicates on tables with manual deduplication" {
+    provide { std.sys.MemFs, ObjectStore.Disabled } {
+        let tbl = dml_table("add_manual", ColumnarConfig { dedup_mode: .Manual, ..dml_cfg() })
+        let _ = tbl.insert_batch([["1", "1", "10"], ["2", "1", "20"], ["1", "2", "30"], ["3", "1", "40"]])?
+        tbl.add_typed_column(typed_col("n", "text")?)?
+        assert dml_rows(mut tbl)?.len() == 4
+    }
+}
+
+test "a failed ADD COLUMN leaves the table unchanged" {
+    provide { std.sys.MemFs, ObjectStore.Disabled } {
+        let cfg = ColumnarConfig { part_rows: 2, ..ColumnarConfig.default() }
+        let tbl = dml_table("add_fail", cfg)
+        let _ = tbl.insert_batch([["1", "1", "10"], ["2", "1", "20"], ["3", "1", "30"]])?
+        let want = ["1|1|10", "2|1|20", "3|1|30"]
+        tbl.config.cold_tier = .R2
+        tbl.config.cold_only = true
+        assert (try tbl.add_typed_column(typed_col("n", "bigint")?)).is_err()
+        tbl.config = cfg.clone()
+        assert tbl.cols.len() == 3 && tbl.columns.len() == 3
+        assert dml_rows(mut tbl)? == want
+        let again = ColumnTable.open_typed("t", "add_fail", tbl.cols, 0, cfg)?
+        assert dml_rows(mut again)? == want
+        tbl.add_typed_column(typed_col("n", "bigint")?)?
+        tbl.insert_row(["4", "1", "40", "7"])?
+        assert dml_rows(mut tbl)? == ["1|1|10|NULL", "2|1|20|NULL", "3|1|30|NULL", "4|1|40|7"]
+    }
+}
+
+test "TRUNCATE empties the table durably" {
+    provide { std.sys.MemFs, ObjectStore.Disabled } {
+        let cfg = ColumnarConfig { part_rows: 2, ..ColumnarConfig.default() }
+        let tbl = dml_table("trunc", cfg)
+        let _ = tbl.insert_batch([["1", "1", "10"], ["2", "1", "20"], ["3", "1", "30"]])?
+        tbl.truncate()?
+        assert dml_rows(mut tbl)?.is_empty()
+        let again = ColumnTable.open_typed("t", "trunc", tbl.cols, 0, cfg)?
+        assert dml_rows(mut again)?.is_empty()
+    }
+}
+
+test "DELETE and UPDATE act only on the winning version of a key" {
+    provide { std.sys.MemFs, ObjectStore.Disabled } {
+        let tbl = dml_table("dml_shadow", dml_cfg())
+        let _ = tbl.insert_batch([["1", "1", "10"], ["2", "1", "20"], ["1", "2", "11"], ["2", "2", "21"], ["3", "1", "30"]])?
+        // The superseded version matches nothing.
+        assert tbl.delete_rows([PredFilter { col: "x", op: .Eq, val: "10" }])? == 0
+        assert tbl.update_rows([WhereFilter { col: "x", val: "99" }], [PredFilter { col: "x", op: .Eq, val: "20" }])? == 0
+        assert dml_rows(mut tbl)? == ["1|2|11", "2|2|21", "3|1|30"]
+        // Deleting the winner removes the key.
+        assert tbl.delete_rows([PredFilter { col: "k", op: .Eq, val: "1" }])? == 1
+        // Lowering the version keeps the update.
+        assert tbl.update_rows([WhereFilter { col: "v", val: "0" }], [PredFilter { col: "k", op: .Eq, val: "2" }])? == 1
+        assert dml_rows(mut tbl)? == ["3|1|30", "2|0|21"]
+        let _ = tbl.flush_part()?
+        let _ = tbl.deduplicate_parts(true)?
+        assert dml_rows(mut tbl)? == ["3|1|30", "2|0|21"]
+    }
+}
+
+test "UPDATE settles duplicates held in the write buffer" {
+    provide { std.sys.MemFs, ObjectStore.Disabled } {
+        let tbl = dml_table("dml_buf", ColumnarConfig { part_rows: 10, ..dml_cfg() })
+        let _ = tbl.insert_batch([["1", "5", "10"], ["1", "3", "20"]])?
+        assert tbl.update_rows([WhereFilter { col: "v", val: "1" }], [])? == 1
+        assert dml_rows(mut tbl)? == ["1|1|10"]
+    }
+}

@@ -604,29 +604,30 @@ priv fn exec_sql_parallel(
         .TruncateTable { table } => {
             let .Some(sc) = lookup_schema_cached(mut schema_cache, tables, table) else { fail .TableNotFound { name: table } }
             if sc.engine is .Columnar {
-                col_stripes_truncate(c0, c1, c2, c3, sc.name)
+                col_stripes_truncate(c0, c1, c2, c3, sc.name)?
             } else {
                 slots_clear_table(s0, s1, s2, s3, s4, s5, s6, s7, num_shards, sc.name)?
             }
             QueryResult.Truncated { table: sc.name }
         }
         .AlterTableAddCol { table, col } => {
-            if lookup_schema_cached(mut schema_cache, tables, table) is .Some(cur) { cur.check_new_column(col)? }
+            if lookup_schema_cached(mut schema_cache, tables, table) is .Some(cur) {
+                cur.check_new_column(col)?
+                // Storage changes first, so a failure leaves the schema as it was.
+                if cur.engine is .Columnar { col_stripes_add_column(c0, c1, c2, c3, cur.name, col)? }
+            }
             let col_name = col.name.clone()
             let want = std.text.ascii_lower_str(table)
-            let (found_opt, all_schemas): (Option<(str, bool)>, Vec<TableSchema>) = tables.with { mut ts =>
-                let res: Option<(str, bool)> = for i in 0..ts.len() {
+            let (found_opt, all_schemas): (Option<str>, Vec<TableSchema>) = tables.with { mut ts =>
+                let res: Option<str> = for i in 0..ts.len() {
                     if std.text.ascii_lower_str(ts[i].name) == want {
                         if find_col_idx(ts[i], col_name).is_none() { ts[i].add_column(col) }
-                        break .Some((ts[i].name.clone(), ts[i].engine is .Columnar))
+                        break .Some(ts[i].name.clone())
                     }
                 } else { .None }
                 (res, ts.clone())
             }
-            let .Some((tname, is_col)) = found_opt else { fail .TableNotFound { name: table } }
-            if is_col {
-                col_stripes_add_column(c0, c1, c2, c3, tname, col)?
-            }
+            let .Some(tname) = found_opt else { fail .TableNotFound { name: table } }
             save_schemas_file(data_dir, all_schemas)?
             schema_cache.clear()
             QueryResult.Altered { table: tname, summary: "ADD COLUMN $col_name" }

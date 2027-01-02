@@ -69,6 +69,13 @@ pub fn TopNPlan.peer_suffix(p: TopNPlan) -> str {
     "$order LIMIT ${p.fetch()}"
 }
 
+/// The plan for a `LOCAL SELECT`, whose rows keep every table column. `ORDER BY` positions and
+/// names refer to those columns.
+pub fn plan_local_top_n(cols: [value.Column], proj: [str], distinct: bool, order_by: [expr.OrderTerm], offset: u64, limit: Option<u64>) -> Option<TopNPlan> {
+    if has_any_window_proj(proj) { return .None }
+    plan_top_n(cols, [], distinct, order_by, offset, limit)
+}
+
 pub fn peer_top_n(plan: Option<TopNPlan>) -> Option<TopNPlan> {
     if plan is .Some(p) { .Some(p.for_peer()) } else { .None }
 }

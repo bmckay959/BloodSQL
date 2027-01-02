@@ -195,7 +195,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                 let kept_c: Vec<ColumnTable> = []
                 for i in 0..db.col_tables.len() {
                     if std.text.ascii_lower_str(db.col_tables[i].name) == want {
-                        db.col_tables[i].truncate()
+                        db.col_tables[i].discard_rows()
                     } else {
                         kept_c.push(db.col_tables[i].clone())
                     }
@@ -212,7 +212,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
             if sc.engine is .Columnar {
                 for i in 0..db.col_tables.len() {
                     if std.text.ascii_lower_str(db.col_tables[i].name) == want {
-                        db.col_tables[i].truncate()
+                        db.col_tables[i].truncate()?
                         return QueryResult.Truncated { table: sc.name }
                     }
                 }
@@ -227,7 +227,6 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
             for i in 0..db.tables.len() {
                 if std.text.ascii_lower_str(db.tables[i].name) == want {
                     db.tables[i].check_new_column(col)?
-                    db.tables[i].add_column(col)
                     if db.tables[i].engine is .Columnar {
                         for ci in 0..db.col_tables.len() {
                             if std.text.ascii_lower_str(db.col_tables[ci].name) == want {
@@ -236,6 +235,7 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
                             }
                         }
                     }
+                    db.tables[i].add_column(col)
                     return QueryResult.Altered { table: db.tables[i].name.clone(), summary: "ADD COLUMN $col_name" }
                 }
             }
