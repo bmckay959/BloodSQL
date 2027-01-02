@@ -373,3 +373,101 @@ test "P0.5 3-node Raft consensus & automatic primary failover over TCP: kill Nod
         }
     }
 }
+
+priv fn pg_test_query(fd: std.os.Fd, sql: str) -> (Vec<Vec<str>>, str)
+    needs { std.sys.Net }
+    fails { DbError }
+{
+    pg_client_send_query(fd, sql)?
+    pg_client_read_until_ready(fd)?
+}
+
+test "live PG wire dispatch routes UNDISMISS ADVISOR and UNPIN TABLE past the UPDATE fast path" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        WalSink.Pooled,
+        ObjectStore.Disabled,
+        PeerAuth.Open,
+        PeerPool.Direct,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodsql_dispatch_")?
+        defer { let _ = try tmp.close() }
+        let dir = std.path.join(tmp.path(), "n1")
+        let pg = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move pg) }
+        let peer = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move peer) }
+        let pg_addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(pg)?)
+        let peer_port = std.sys.Net.local_port(peer)?
+        let peer_addr = std.sys.SocketAddr.localhost(peer_port)
+        let rdy = std.sync.Channel.new<bool>(1)
+        defer { std.sync.Channel.release(move rdy) }
+
+        scope {
+            let srv = fork {
+                match try LiveNode.boot(dir, "127.0.0.1:$peer_port", .None, NodeRole.PrimaryCapable) {
+                    .Ok(node) => {
+                        let _ = rdy.send(true)
+                        serve_live_node(pg, peer, move node, 1)
+                    }
+                    .Err(_) => {
+                        let _ = rdy.send(false)
+                    }
+                }
+            }
+            defer {
+                let _ = try peer_shutdown(peer_addr)
+                std.tasks.Task.join_ok(move srv)
+            }
+            assert rdy.recv()?
+
+            let cli = std.sys.Net.connect(pg_addr, .None) catch { e => fail io_err(e) }
+            defer { std.sys.Net.close_quiet(move cli) }
+            let startup = std.bytes.Bytes.new()
+            startup.push_u32_be(0)
+            startup.push_u32_be(pg_v3_protocol_code())
+            startup.push_str("user")
+            startup.push_byte(0)
+            startup.push_str("postgres")
+            startup.push_byte(0)
+            startup.push_byte(0)
+            startup.put_u32_be(0, startup.len().to_u32())
+            send_all(cli, startup.view_of())?
+            let _ = pg_client_read_until_ready(cli)?
+
+            let _ = pg_test_query(cli, "DISMISS ADVISOR events CLUSTERING")?
+            let _ = pg_test_query(cli, "DISMISS ADVISOR events COMPACTION")?
+            let (both, _) = pg_test_query(cli, "SHOW ADVISOR DISMISSED")?
+            assert both.len() == 2
+
+            let (_, one_tag) = pg_test_query(cli, "UNDISMISS ADVISOR events CLUSTERING")?
+            assert one_tag == "UNDISMISS ADVISOR events CLUSTERING"
+            let (one, _) = pg_test_query(cli, "SHOW ADVISOR DISMISSED")?
+            assert one.len() == 1
+
+            let (_, all_tag) = pg_test_query(cli, "undismiss advisor all;")?
+            assert all_tag == "UNDISMISS ADVISOR ALL"
+            let (none, _) = pg_test_query(cli, "SHOW ADVISOR DISMISSED")?
+            assert none.len() == 0
+
+            let _ = pg_test_query(cli, "CREATE TABLE events (id BIGINT, tenant TEXT) ENGINE = COLUMNAR")?
+            let (_, unpin_tag) = pg_test_query(cli, "UNPIN TABLE events")?
+            assert unpin_tag == "UNPIN events unpinned=0"
+
+            let _ = pg_test_query(cli, "CREATE TABLE users (id TEXT, tenant TEXT, name TEXT) SHARD BY tenant")?
+            let (_, ins_tag) = pg_test_query(cli, "insert into users VALUES ('1', 'acme', 'Alice')")?
+            assert ins_tag == "INSERT 0 1"
+            let (_, upd_tag) = pg_test_query(cli, "UPDATE users SET name = 'Alicia' WHERE tenant = 'acme' AND id = '1'")?
+            assert upd_tag == "UPDATE 1"
+            let (rows, _) = pg_test_query(cli, "SELECT * FROM users WHERE tenant = 'acme'")?
+            assert rows.len() == 1 && rows[0][2] == "Alicia"
+        }
+    }
+}

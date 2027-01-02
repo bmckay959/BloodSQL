@@ -1839,8 +1839,11 @@ priv fn live_pg_conn(
         // O(1) first-byte hot-path fast-lane for OLTP (`SELECT`, `UPDATE`, `INSERT`, `BEGIN`, `COMMIT`, `ROLLBACK`):
         // skips RBAC/SHOW/SET/PIPE/EXPLAIN/BACKUP/SPLIT/COPY checks and eliminates all `ascii_lower_str` allocs!
         let b0 = std.bytes.of_str(sql_clean)[0]
-        let is_oltp_fast = if b0 == 85 || b0 == 117 || b0 == 73 || b0 == 105 { // 'U'/'u' UPDATE, 'I'/'i' INSERT
-            true
+        // Match whole keywords: other commands share these first bytes (e.g. `UNDISMISS ADVISOR`).
+        let is_oltp_fast = if b0 == 85 || b0 == 117 { // 'U'/'u'
+            starts_with_ci(sql_clean, "update ")
+        } else if b0 == 73 || b0 == 105 { // 'I'/'i'
+            starts_with_ci(sql_clean, "insert ")
         } else if (b0 == 66 || b0 == 98) && sql_clean.len() != 11 { // 'B'/'b' BEGIN (not 'backup pitr')
             true
         } else if (b0 == 67 || b0 == 99) && sql_clean.len() == 6 && starts_with_ci(sql_clean, "commit") {
