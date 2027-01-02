@@ -31,7 +31,7 @@ priv fn gather_live_nodes_rows(
             seed_addr: m.seed_addr, data_dir: m.data_dir.clone(), catalog: m.catalog.clone(),
             schemas: m.schemas.clone(), sync_mode: m.sync_mode, next_tx_id: m.next_tx_id,
             raft: m.raft.clone(), rbac: m.rbac.clone(), metrics: m.metrics,
-            metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, bg_max_cpus: m.bg_max_cpus, bg_cpu_idle_max_pct: m.bg_cpu_idle_max_pct, pipes: m.pipes.clone(),
+            metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, bg_max_cpus: m.bg_max_cpus, bg_burst_cpus: m.bg_burst_cpus, bg_cpu_idle_max_pct: m.bg_cpu_idle_max_pct, pipes: m.pipes.clone(),
         }
         (m.node_id, m.catalog.clone(), m.data_dir.clone(), snap)
     }
@@ -532,7 +532,7 @@ priv fn exec_set_max_disk_pct(
     }
 }
 
-/// Updates cluster-wide background maintenance CPU caps (`bg_max_cpus` or `bg_cpu_idle_max_pct`).
+/// Updates cluster-wide background maintenance CPU caps (`bg_max_cpus`, `bg_burst_cpus`, or `bg_cpu_idle_max_pct`).
 priv fn exec_set_bg_config(
     meta_lock: std.sync.Mutex<LiveMeta>,
     sql_clean: str,
@@ -543,8 +543,9 @@ priv fn exec_set_bg_config(
 {
     let low = std.text.ascii_lower_str(sql_clean.trim())
     let is_cpus = low.starts_with("set bg_max_cpus")
+    let is_burst = low.starts_with("set bg_burst_cpus")
     let eq_pos = sql_clean.find("=") catch {
-        _ => fail .MalformedSql { msg: "usage: SET bg_max_cpus = <0..64> | SET bg_cpu_idle_max_pct = <1..100>" }
+        _ => fail .MalformedSql { msg: "usage: SET bg_max_cpus = <0..64> | SET bg_burst_cpus = <1..64> | SET bg_cpu_idle_max_pct = <1..100>" }
     }
     let val_s = sql_clean[eq_pos + 1..sql_clean.len()].trim()
     let n = std.num.parse_u64(val_s) catch {
@@ -553,18 +554,23 @@ priv fn exec_set_bg_config(
     if is_cpus && n > 64 {
         fail .MalformedSql { msg: "bg_max_cpus must be 0..64 (0 disables background optimize/compact)" }
     }
-    if !is_cpus && (n < 1 || n > 100) {
+    if is_burst && (n < 1 || n > 64) {
+        fail .MalformedSql { msg: "bg_burst_cpus must be 1..64" }
+    }
+    if !is_cpus && !is_burst && (n < 1 || n > 100) {
         fail .MalformedSql { msg: "bg_cpu_idle_max_pct must be 1..100" }
     }
     let (self_id, cat) = meta_lock.with { mut m =>
         if is_cpus {
             m.bg_max_cpus = n
+        } else if is_burst {
+            m.bg_burst_cpus = n
         } else {
             m.bg_cpu_idle_max_pct = n
         }
         (m.node_id, m.catalog.clone())
     }
-    let key_s = if is_cpus { "bg_max_cpus" } else { "bg_cpu_idle_max_pct" }
+    let key_s = if is_cpus { "bg_max_cpus" } else if is_burst { "bg_burst_cpus" } else { "bg_cpu_idle_max_pct" }
     if !local_only {
         for ni in 0..cat.nodes.len() {
             let nd = cat.nodes[ni]
@@ -817,7 +823,7 @@ priv fn handle_live_peer_req(
                     sync_mode: m.sync_mode,
                     next_tx_id: m.next_tx_id,
                     raft: m.raft.clone(),
-                    rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, bg_max_cpus: m.bg_max_cpus, bg_cpu_idle_max_pct: m.bg_cpu_idle_max_pct, pipes: m.pipes.clone(),
+                    rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, bg_max_cpus: m.bg_max_cpus, bg_burst_cpus: m.bg_burst_cpus, bg_cpu_idle_max_pct: m.bg_cpu_idle_max_pct, pipes: m.pipes.clone(),
                 }
                 (rep, snap)
             }
@@ -1186,7 +1192,10 @@ priv fn handle_live_peer_req(
             }
             return (encode_sql_reply(rep), false)
         }
-        if starts_with_ci(sql_clean, "set bg_max_cpus") || starts_with_ci(sql_clean, "set bg_cpu_idle_max_pct") {
+        if starts_with_ci(sql_clean, "set bg_max_cpus")
+            || starts_with_ci(sql_clean, "set bg_burst_cpus")
+            || starts_with_ci(sql_clean, "set bg_cpu_idle_max_pct")
+        {
             let sres = try exec_set_bg_config(meta_lock, sql_clean, local_only)
             let rep = match sres {
                 .Ok(msg) => RemoteSqlReply { ok: true, message: msg, columns: [], rows: [] }
@@ -1467,7 +1476,10 @@ priv fn live_pg_conn(
                 }
                 continue
             }
-            if lower.starts_with("set bg_max_cpus") || lower.starts_with("set bg_cpu_idle_max_pct") {
+            if lower.starts_with("set bg_max_cpus")
+                || lower.starts_with("set bg_burst_cpus")
+                || lower.starts_with("set bg_cpu_idle_max_pct")
+            {
                 let sres = try exec_set_bg_config(meta_lock, sql_clean, false)
                 match sres {
                     .Ok(msg) => send_frame_and_ready(fd, pg_command_complete(msg).view_of())?
@@ -2036,22 +2048,29 @@ priv fn live_bg_maintenance_loop(
     let boot_sampled = false
     let sampler = SysMetricsSamplerState.new()
     while !stop.load(std.sync.Ordering.Acquire) {
-        let sleep_res = try std.tasks.sleep(std.time.millis(500))
+        let sleep_res = try std.tasks.sleep(std.time.millis(250))
         if sleep_res is .Err(_) { return }
         if stop.load(std.sync.Ordering.Acquire) { return }
         ticks += 1
-        if !boot_sampled && ticks >= 2 {
+        if !boot_sampled && ticks >= 4 {
             boot_sampled = true
             let now_boot_s = std.time.wall_ns() / 1000000000
             sample_local_sys_metrics_tick(meta_lock, c0, c1, c2, c3, mut sampler, now_boot_s)
         }
-        let bp_now = (ticks % 2) == 0 && col_stripes_has_backpressure(c0, c1, c2, c3)
-        if !bp_now && ticks < 10 {
-            continue // every 5s normally, every 1s when Pipe backpressure is active!
-        }
-        let full_5s_tick = ticks >= 10
+        let full_5s_tick = ticks >= 20
         if full_5s_tick {
             ticks = 0
+        }
+        let (role, max_cpus, burst_cpus, idle_max_pct) = meta_lock.with { m =>
+            (m.role, m.bg_max_cpus, m.bg_burst_cpus, m.bg_cpu_idle_max_pct)
+        }
+        let pressure = if !(role is .ReadOnly) && max_cpus > 0 {
+            col_stripes_optimize_pressure(c0, c1, c2, c3)
+        } else {
+            0u8
+        }
+        if pressure == 0 && !full_5s_tick {
+            continue // every 5s when calm; every 250ms in catch-up; zero-sleep burst loop under backpressure!
         }
         // Always drain any unpinned deferred GC files from completed snapshots (negligible overhead)
         let _ = col_stripes_gc_drain_tick(c0, c1, c2, c3)
@@ -2067,20 +2086,36 @@ priv fn live_bg_maintenance_loop(
                 sample_local_sys_metrics_tick(meta_lock, c0, c1, c2, c3, mut sampler, now_s)
             }
         }
-        let (role, max_cpus, idle_max_pct) = meta_lock.with { m =>
-            (m.role, m.bg_max_cpus, m.bg_cpu_idle_max_pct)
-        }
         if (role is .ReadOnly) || max_cpus == 0 {
             continue
         }
-        if bp_now {
-            // Backpressure active: Pipes paused waiting for OPTIMIZE — bypass CPU-idle gate (still capped at bg_max_cpus!)
-            let opt_bp = col_stripes_bg_optimize_tick(c0, c1, c2, c3, max_cpus)
-            if opt_bp.groups_merged > 0 {
-                meta_lock.with { mut m => m.metrics.bg_optimize_runs += opt_bp.groups_merged }
+        if pressure == 2 {
+            // Gear 3 — Hard Backpressure Drain: zero-sleep continuous burst waves (`bg_burst_cpus`, k>=16) until cleared!
+            let eff_burst = if burst_cpus > max_cpus { burst_cpus } else { max_cpus }
+            for _wave in 0..8u64 {
+                if stop.load(std.sync.Ordering.Acquire) { return }
+                let opt_bp = col_stripes_bg_optimize_tick_mode(c0, c1, c2, c3, eff_burst, true)
+                if opt_bp.groups_merged > 0 {
+                    meta_lock.with { mut m => m.metrics.bg_optimize_runs += opt_bp.groups_merged }
+                } else {
+                    break
+                }
+                if col_stripes_optimize_pressure(c0, c1, c2, c3) < 2 {
+                    break
+                }
             }
             continue
         }
+        if pressure == 1 {
+            // Gear 2 — Catch-Up Mode (50%..100% of limit): Pipes keep running full speed while burst OPTIMIZE keeps pace!
+            let eff_burst = if burst_cpus > max_cpus { burst_cpus } else { max_cpus }
+            let opt_cu = col_stripes_bg_optimize_tick_mode(c0, c1, c2, c3, eff_burst, true)
+            if opt_cu.groups_merged > 0 {
+                meta_lock.with { mut m => m.metrics.bg_optimize_runs += opt_cu.groups_merged }
+            }
+            continue
+        }
+        // Gear 1 — Gentle Idle: strictly obeys CPU-idle gate so user queries feel zero impact!
         let cpu_now = sample_process_cpu_pct()
         if cpu_now > idle_max_pct {
             continue
@@ -2092,7 +2127,7 @@ priv fn live_bg_maintenance_loop(
         if stop.load(std.sync.Ordering.Acquire) { return }
         let cpu_after = sample_process_cpu_pct()
         if cpu_after <= idle_max_pct {
-            let opt_st = col_stripes_bg_optimize_tick(c0, c1, c2, c3, max_cpus)
+            let opt_st = col_stripes_bg_optimize_tick_mode(c0, c1, c2, c3, max_cpus, false)
             if opt_st.groups_merged > 0 {
                 meta_lock.with { mut m => m.metrics.bg_optimize_runs += opt_st.groups_merged }
             }

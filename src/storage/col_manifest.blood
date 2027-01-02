@@ -911,27 +911,49 @@ priv fn enforce_tier_policy_collect(mut tbl: ColumnTable) -> Vec<u64>
             local_bytes += tbl.parts[pi].file_bytes
         }
     }
+    let sort_cols_ev = if tbl.config.auto_optimize {
+        resolve_optimize_sort_cols(tbl.columns, tbl.shard_idx, tbl.config.sort_by)
+    } else {
+        []
+    }
     while local_bytes > tbl.config.hot_local_bytes {
+        // Prefer spilling already-clustered (non-L0) parts to Remote/R2 FIRST so freshly ingested
+        // wide L0 segments stay on Local disk until OPTIMIZE merges them (avoids upload->download->delete churn!).
         let victim_opt: Option<u64> = if tbl.config.tier_eviction is .Lru {
-            let best_idx: Option<u64> = .None
-            let best_seq: u64 = 18446744073709551615
+            let best_clean: Option<u64> = .None
+            let best_clean_seq: u64 = 18446744073709551615
+            let best_any: Option<u64> = .None
+            let best_any_seq: u64 = 18446744073709551615
             for pi in 0..tbl.parts.len() {
-                if (tbl.parts[pi].tier is .Local) && !tbl.parts[pi].pinned {
-                    if best_idx.is_none() || tbl.parts[pi].last_used_seq < best_seq {
-                        best_idx = .Some(pi)
-                        best_seq = tbl.parts[pi].last_used_seq
+                let p = tbl.parts[pi]
+                if (p.tier is .Local) && !p.pinned {
+                    let is_l0 = sort_cols_ev.len() > 0 && part_is_wide_l0(p, sort_cols_ev, tbl.col_types)
+                    if !is_l0 && (best_clean.is_none() || p.last_used_seq < best_clean_seq) {
+                        best_clean = .Some(pi)
+                        best_clean_seq = p.last_used_seq
+                    }
+                    if best_any.is_none() || p.last_used_seq < best_any_seq {
+                        best_any = .Some(pi)
+                        best_any_seq = p.last_used_seq
                     }
                 }
             }
-            best_idx
+            match best_clean { .Some(i) => .Some(i), .None => best_any }
         } else {
+            let first_clean: Option<u64> = .None
+            let first_any: Option<u64> = .None
             for pi in 0..tbl.parts.len() {
-                if (tbl.parts[pi].tier is .Local) && !tbl.parts[pi].pinned {
-                    break .Some(pi)
+                let p = tbl.parts[pi]
+                if (p.tier is .Local) && !p.pinned {
+                    if first_any.is_none() { first_any = .Some(pi) }
+                    let is_l0 = sort_cols_ev.len() > 0 && part_is_wide_l0(p, sort_cols_ev, tbl.col_types)
+                    if !is_l0 {
+                        first_clean = .Some(pi)
+                        break
+                    }
                 }
-            } else {
-                .None
             }
+            match first_clean { .Some(i) => .Some(i), .None => first_any }
         }
         let .Some(vi) = victim_opt else {
             break // all remaining local parts are pinned

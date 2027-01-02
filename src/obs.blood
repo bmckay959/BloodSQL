@@ -514,6 +514,7 @@ pub fn config_status_rows(
         out.push(SqlRow { values: ["node", "auto_split_bytes", "${m.auto_split_bytes}"] })
         out.push(SqlRow { values: ["node", "max_local_disk_pct", "${m.max_local_disk_pct}"] })
         out.push(SqlRow { values: ["node", "bg_max_cpus", "${m.bg_max_cpus}"] })
+        out.push(SqlRow { values: ["node", "bg_burst_cpus", "${m.bg_burst_cpus}"] })
         out.push(SqlRow { values: ["node", "bg_cpu_idle_max_pct", "${m.bg_cpu_idle_max_pct}"] })
         out.push(SqlRow { values: ["node", "sys_metrics_ttl_days", "$sys_days"] })
         out.push(SqlRow { values: ["node", "metrics_port", "${m.metrics_port}"] })

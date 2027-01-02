@@ -211,8 +211,8 @@ pub fn ColumnarConfig.default() -> ColumnarConfig {
         dedup_retention: DedupRetention.Hard,
         dedup_bloom: false,
         auto_optimize: true,
-        max_unoptimized_segments: 256,
-        optimize_group_parts: 4,
+        max_unoptimized_segments: 512,
+        optimize_group_parts: 8,
         optimize_lock_wait_ms: 10000,
         ttl_col: "",
         ttl_seconds: 0,
@@ -470,8 +470,8 @@ pub fn apply_columnar_options(base: ColumnarConfig, opts: Vec<WhereFilter>) -> C
             let n = std.num.parse_u64(v_raw) catch {
                 _ => fail .MalformedSql { msg: "invalid optimize_group_parts value '$v_raw'" }
             }
-            if n < 2 || n > 16 {
-                fail .MalformedSql { msg: "optimize_group_parts must be between 2 and 16" }
+            if n < 2 || n > 32 {
+                fail .MalformedSql { msg: "optimize_group_parts must be between 2 and 32" }
             }
             cfg.optimize_group_parts = n
         } else if k == "optimize_lock_wait_ms" {

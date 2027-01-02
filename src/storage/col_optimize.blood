@@ -179,8 +179,26 @@ priv fn part_overlaps_group(
     false
 }
 
+/// Returns `true` when a part is a freshly ingested wide L0 segment (spans multiple primary sort-key values)
+/// so L0→L1 merge groups can cluster unsorted Pipe batches together WITHOUT rewriting already-clean L1 parts!
+pub fn part_is_wide_l0(part: ColumnPart, sort_cols: Vec<(u64, bool)>, col_types: Vec<ColType>) -> bool {
+    if sort_cols.len() == 0 {
+        return false
+    }
+    let (ci, _) = sort_cols[0]
+    if ci >= part.zones.len() || ci >= col_types.len() {
+        return false
+    }
+    if col_types[ci] is .Int64 {
+        return false
+    }
+    let z = part.zones[ci]
+    z.distinct_count > 1 && z.min_str != z.max_str
+}
+
 /// Selects up to `max_groups` disjoint merge groups of overlapping (or under-filled) parts,
 /// skipping any part IDs listed in `skip_ids` (e.g. already pinned by another active OPTIMIZE wave).
+/// Runs L0-first grouping on wide unsorted segments before touching already-tight L1 segments!
 pub fn select_optimize_groups_filtered(
     parts: Vec<ColumnPart>,
     skip_ids: Vec<u64>,
@@ -237,6 +255,38 @@ pub fn select_optimize_groups_filtered(
         }
     }
     let groups: Vec<Vec<u64>> = []
+
+    // Pass 1 (L0 → L1 priority): batch freshly ingested wide unsorted segments together first!
+    let l0_idxs: Vec<u64> = []
+    for oi in 0..n {
+        let pi = order[oi]
+        if !used[pi] && parts[pi].total_rows() > 0 && part_is_wide_l0(parts[pi], sort_cols, col_types) {
+            l0_idxs.push(pi)
+        }
+    }
+    if l0_idxs.len() >= 2 {
+        let li: u64 = 0
+        while li < l0_idxs.len() && groups.len() < max_groups {
+            let seed_pi = l0_idxs[li]
+            if used[seed_pi] { li += 1; continue }
+            let cur: Vec<u64> = [seed_pi]
+            let lj = li + 1
+            while lj < l0_idxs.len() && cur.len() < max_k {
+                let cand_pi = l0_idxs[lj]
+                if !used[cand_pi] && parts_overlap_for_optimize(parts[seed_pi], parts[cand_pi], sort_cols, col_types) {
+                    cur.push(cand_pi)
+                }
+                lj += 1
+            }
+            if cur.len() >= 2 {
+                for ci in 0..cur.len() { used[cur[ci]] = true }
+                groups.push(cur)
+            }
+            li += 1
+        }
+    }
+
+    // Pass 2: remaining overlapping L1 segments and small under-filled segments
     for oi in 0..n {
         if groups.len() >= max_groups {
             break
@@ -1229,6 +1279,47 @@ priv fn stripe_any_bp(bucket: std.sync.Mutex<Vec<ColumnTable>>) -> bool {
     }
 }
 
+priv fn stripe_opt_pressure(bucket: std.sync.Mutex<Vec<ColumnTable>>) -> u8 {
+    bucket.with { mut cts =>
+        let lvl: u8 = 0
+        for i in 0..cts.len() {
+            if !cts[i].config.auto_optimize { continue }
+            let (bp, ov, lim) = cts[i].refresh_backpressure()
+            if bp {
+                break 2u8
+            }
+            if lim > 0 && ov * 2 >= lim {
+                lvl = 1u8
+            } else if lim == 0 && ov >= 32 {
+                lvl = 1u8
+            }
+        } else {
+            lvl
+        }
+    }
+}
+
+/// Returns cluster optimize pressure level across all 4 stripes:
+///   - `0`: normal idle (gentle background schedule)
+///   - `1`: catch-up (`overlapping >= 50%` of limit — Pipes stay at full speed while OPTIMIZE shifts into burst waves!)
+///   - `2`: hard backpressure (`overlapping >= 100%` — Pipes paused; drain at full burst speed with zero sleep!)
+pub fn col_stripes_optimize_pressure(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>
+) -> u8 {
+    let p0 = stripe_opt_pressure(c0)
+    if p0 == 2 { return 2 }
+    let p1 = stripe_opt_pressure(c1)
+    if p1 == 2 { return 2 }
+    let p2 = stripe_opt_pressure(c2)
+    if p2 == 2 { return 2 }
+    let p3 = stripe_opt_pressure(c3)
+    if p3 == 2 { return 2 }
+    if p0 == 1 || p1 == 1 || p2 == 1 || p3 == 1 { 1 } else { 0 }
+}
+
 /// Returns `true` when ANY columnar table on this node is currently under Pipe backpressure.
 pub fn col_stripes_has_backpressure(
     c0: std.sync.Mutex<Vec<ColumnTable>>,
@@ -1274,8 +1365,8 @@ priv fn stripe_optimize_one_pass(
                     }
                     let sort_cols = resolve_optimize_sort_cols(cts[i].columns, cts[i].shard_idx, cts[i].config.sort_by)
                     let target_rows = if cts[i].config.part_rows < 1 { 16384u64 } else { cts[i].config.part_rows }
-                    let cfg_k = if cts[i].config.optimize_group_parts < 2 { 4u64 } else { cts[i].config.optimize_group_parts }
-                    let eff_k = if fast_mode && cfg_k < 8 { 8u64 } else { cfg_k }
+                    let cfg_k = if cts[i].config.optimize_group_parts < 2 { 8u64 } else { cts[i].config.optimize_group_parts }
+                    let eff_k = if fast_mode && cfg_k < 16 { 16u64 } else { cfg_k }
                     let groups = select_optimize_groups_filtered(
                         cts[i].parts,
                         cts[i].optimizing_parts,
@@ -1555,21 +1646,24 @@ priv fn stripe_list_table_names(bucket: std.sync.Mutex<Vec<ColumnTable>>) -> Vec
     }
 }
 
-/// CPU-budgeted idle background `OPTIMIZE` tick across all 4 stripes!
-/// Merges at most `max_workers` overlapping groups per tick so background clustering NEVER starves queries.
-pub fn col_stripes_bg_optimize_tick(
+/// CPU-budgeted background `OPTIMIZE` tick across all 4 stripes!
+///   - Normal idle (`burst == false`): runs up to `max_workers * 2` groups at `optimize_group_parts` (default 8).
+///   - Catch-up / Backpressure (`burst == true`): widens fan-in to `k >= 16` (`fast_mode = true`) and merges
+///     up to `max_workers * 6` parallel groups per wave to keep pace with high-speed Pipe ingest!
+pub fn col_stripes_bg_optimize_tick_mode(
     c0: std.sync.Mutex<Vec<ColumnTable>>,
     c1: std.sync.Mutex<Vec<ColumnTable>>,
     c2: std.sync.Mutex<Vec<ColumnTable>>,
     c3: std.sync.Mutex<Vec<ColumnTable>>,
-    max_workers: u64
+    max_workers: u64,
+    burst: bool
 ) -> OptimizeStats
     needs { std.sys.Fs, ObjectStore, std.tasks.Tasks }
 {
     if max_workers == 0 {
         return OptimizeStats.zero()
     }
-    let budget = max_workers
+    let budget = if burst { max_workers * 6 } else { max_workers * 2 }
     let total = OptimizeStats.zero()
     let buckets = [0u64, 1u64, 2u64, 3u64]
     for bi in 0..buckets.len() {
@@ -1583,13 +1677,13 @@ pub fn col_stripes_bg_optimize_tick(
             let tname = names[ni]
             let want = std.text.ascii_lower_str(tname)
             let res = if bi == 0 {
-                try stripe_optimize_one_pass(c0, want, tname, false, false, budget, max_workers)
+                try stripe_optimize_one_pass(c0, want, tname, false, burst, budget, max_workers)
             } else if bi == 1 {
-                try stripe_optimize_one_pass(c1, want, tname, false, false, budget, max_workers)
+                try stripe_optimize_one_pass(c1, want, tname, false, burst, budget, max_workers)
             } else if bi == 2 {
-                try stripe_optimize_one_pass(c2, want, tname, false, false, budget, max_workers)
+                try stripe_optimize_one_pass(c2, want, tname, false, burst, budget, max_workers)
             } else {
-                try stripe_optimize_one_pass(c3, want, tname, false, false, budget, max_workers)
+                try stripe_optimize_one_pass(c3, want, tname, false, burst, budget, max_workers)
             }
             if res is .Ok(st) && st.groups_merged > 0 {
                 total.groups_merged += st.groups_merged
@@ -1601,6 +1695,19 @@ pub fn col_stripes_bg_optimize_tick(
         }
     }
     total
+}
+
+/// Convenience wrapper for normal idle background `OPTIMIZE` tick.
+pub fn col_stripes_bg_optimize_tick(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    max_workers: u64
+) -> OptimizeStats
+    needs { std.sys.Fs, ObjectStore, std.tasks.Tasks }
+{
+    col_stripes_bg_optimize_tick_mode(c0, c1, c2, c3, max_workers, false)
 }
 
 // --- Lock-Free CPU-Budgeted Background COMPACT Engine ---
