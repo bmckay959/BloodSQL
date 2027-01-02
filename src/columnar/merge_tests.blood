@@ -1,0 +1,39 @@
+namespace bloodsql.columnar
+
+test "merging sorted inputs matches one full sort" {
+    let b = events(0, 240, true)?
+    for keys in key_sets() {
+        let inputs: Vec<Batch> = []
+        for (lo, hi) in [(0u64, 60u64), (60, 60), (60, 200), (200, 240)] { inputs.push(b.slice(lo, hi).sorted(keys)?) }
+        assert merge_sorted(b.columns, inputs, keys)?.to_rows() == expected_top(b, keys, 240, 0)?
+        assert merge_sorted(b.columns, inputs, keys, .Some(20), 30)?.to_rows() == expected_top(b, keys, 20, 30)?
+        assert merge_sorted(b.columns, inputs, keys, .Some(20), 500)?.is_empty()
+    }
+    assert merge_sorted(b.columns, [], [key(0)])?.columns.len() == 4
+    assert (try merge_sorted(b.columns, [int_col([])?], [])).is_err()
+}
+
+test "peer results merge into the single-node answer" {
+    let b = events(0, 400, true)?
+    let peers = [split_parts(b.slice(0, 130), 40)?, split_parts(b.slice(130, 400), 90)?, []]
+    let projections: Vec<Option<Vec<u64>>> = [.None, .Some([0, 3]), .Some([2])]
+    for projection in projections {
+        let o = TopNOptions { keys: [desc_key(3), key(1)], limit: 25, offset: 10, projection: projection.clone(), predicate: cmp_p(1, .Lt, .Int(120)) }
+        let replies: Vec<Batch> = []
+        for p in peers { replies.push(read_all(write_part(top_n_parts(b.columns, p, o.for_peer())?)?)?) }
+        let want = top_n_parts(b.columns, split_parts(b, 400)?, o)?
+        let got = merge_peers(b.columns, replies, o)?
+        assert got.columns == want.columns && got.to_rows() == want.to_rows()
+    }
+    assert TopNOptions { limit: 0, offset: 9 }.for_peer().limit == 0
+    assert (try merge_peers(b.columns, [b.clone()], TopNOptions { keys: [desc_key(0)], limit: 5 })).is_err()
+}
+
+test "sort keys remap onto projections" {
+    assert with_key_columns([3, 1], [key(1), key(2), desc_key(2)]) == [3u64, 1, 2]
+    assert remap_keys([desc_key(1)], [3, 1])? == [desc_key(1)]
+    assert (try remap_keys([key(0)], [3, 1])).is_err()
+    let b = events(0, 50, false)?
+    assert b.is_sorted([key(0)])? && !b.is_sorted([desc_key(0)])?
+    assert b.slice(0, 0).is_sorted([key(0)])?
+}

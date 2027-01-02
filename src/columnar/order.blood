@@ -33,20 +33,71 @@ pub struct SortKey {
     pub order: bloodsql.value.SortOrder = bloodsql.value.SortOrder {},
 }
 
+/// Whether NULLs come before every value under `order`.
+priv fn nulls_first(order: bloodsql.value.SortOrder, sem: bloodsql.value.Semantics) -> bool {
+    match order.nulls {
+        .Some(n) => n is .First,
+        .None => (sem.null_order is .First) != (order.direction is .Desc),
+    }
+}
+
 priv fn sort_rows_cmp(c: Chunk, a: u64, b: u64, order: bloodsql.value.SortOrder, sem: bloodsql.value.Semantics) -> Ordering {
-    let desc = order.direction is .Desc
     let an = c.nulls.is_null(a)
     let bn = c.nulls.is_null(b)
     if an || bn {
         if an && bn { return .Equal }
-        let first = match order.nulls {
-            .Some(n) => n is .First,
-            .None => (sem.null_order is .First) != desc,
-        }
-        return if an == first { .Less } else { .Greater }
+        return if an == nulls_first(order, sem) { .Less } else { .Greater }
     }
     let o = cmp_rows(c.data, a, b)
-    if desc { o.reverse() } else { o }
+    if order.direction is .Desc { o.reverse() } else { o }
+}
+
+priv fn cmp_text_across(x: Data, a: u64, y: Data, b: u64) -> Ordering {
+    match (x, y) {
+        (.Text(u), .DictText(v)) => std.text.cmp(u[a], v.at(b)),
+        (.DictText(u), .Text(v)) => std.text.cmp(u.at(a), v[b]),
+        (.DictText(u), .DictText(v)) => std.text.cmp(u.at(a), v.at(b)),
+        _ => .Equal,
+    }
+}
+
+/// Orders non-NULL rows of two chunks of one kind.
+priv fn cmp_across(x: Data, a: u64, y: Data, b: u64) -> Ordering {
+    match (x, y) {
+        (.Bool(u), .Bool(v)) => u[a].cmp(v[b]),
+        (.Int(u), .Int(v)) => u[a].cmp(v[b]),
+        (.Float(u), .Float(v)) => bloodsql.value.cmp_float(u[a], v[b]),
+        (.Decimal(u), .Decimal(v)) => u[a].cmp(v[b]),
+        (.Text(u), .Text(v)) => std.text.cmp(u[a], v[b]),
+        (.Bytes(u), .Bytes(v)) => std.bytes.cmp(u.at(a), v.at(b)),
+        (.Date(u), .Date(v)) => u[a].cmp(v[b]),
+        (.Timestamp(u), .Timestamp(v)) => u[a].cmp(v[b]),
+        (.Instant(u), .Instant(v)) => u[a].cmp(v[b]),
+        (.Uuid(u), .Uuid(v)) => u[a].cmp(v[b]),
+        (.Json(u), .Json(v)) => std.text.cmp(u[a].as_str(), v[b].as_str()),
+        _ => cmp_text_across(x, a, y, b),
+    }
+}
+
+/// Orders row `a` of `x` against row `b` of `y`, two chunks of one kind.
+priv fn sort_across(x: Chunk, a: u64, y: Chunk, b: u64, order: bloodsql.value.SortOrder, sem: bloodsql.value.Semantics) -> Ordering {
+    let an = x.nulls.is_null(a)
+    let bn = y.nulls.is_null(b)
+    if an || bn {
+        if an && bn { return .Equal }
+        return if an == nulls_first(order, sem) { .Less } else { .Greater }
+    }
+    let o = cmp_across(x.data, a, y.data, b)
+    if order.direction is .Desc { o.reverse() } else { o }
+}
+
+/// Orders row `a` of `xs` against row `b` of `ys`, two sets of chunks with one layout.
+priv fn cmp_keys_across(xs: [Chunk], a: u64, ys: [Chunk], b: u64, keys: [SortKey], sem: bloodsql.value.Semantics) -> Ordering {
+    for k in keys {
+        let o = sort_across(xs[k.column], a, ys[k.column], b, k.order, sem)
+        if !(o is .Equal) { return o }
+    }
+    .Equal
 }
 
 priv fn cmp_keys(b: Batch, keys: [SortKey], x: u64, y: u64, sem: bloodsql.value.Semantics) -> Ordering {

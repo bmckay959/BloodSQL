@@ -1,0 +1,152 @@
+namespace bloodsql.columnar
+
+/// `SELECT projection FROM ... WHERE predicate ORDER BY keys LIMIT limit OFFSET offset`.
+/// Every column index refers to the table's columns.
+@derive(Eq, Show)
+pub struct TopNOptions {
+    pub keys: Vec<SortKey> = [],
+    pub limit: u64,
+    pub offset: u64 = 0,
+    /// Columns to return. `.None` returns every column.
+    pub projection: Option<Vec<u64>> = .None,
+    pub predicate: Predicate = Predicate.And([]),
+    pub semantics: bloodsql.value.Semantics = bloodsql.value.Semantics {},
+}
+
+/// Runs a top-N query over many parts. The caller does the reading:
+/// while `next_part` names a part, read its bytes and pass them to `add_part`.
+pub struct TopNScan {
+    priv top: TopN,
+    priv order: VisitOrder,
+    priv part_rows: Vec<u64>,
+    priv projection: Vec<u64>,
+    priv predicate: Predicate,
+    priv parts: u64,
+    priv read: u64 = 0,
+    priv extra: u64 = 0,
+}
+
+/// Plans the scan from each part's metadata. Rows tie-break by part index, then row.
+pub fn TopNScan.new(columns: [bloodsql.value.Column], metas: [PartMeta], options: TopNOptions) -> TopNScan fails { Error } {
+    let sem = options.semantics
+    let projection = match options.projection {
+        .Some(p) => p.clone(),
+        .None => all_columns(columns.len()),
+    }
+    for i in projection { check_column(i, columns.len())? }
+    for k in options.keys { check_column(k.column, columns.len())? }
+    check_predicate(options.predicate, columns, sem)?
+
+    let keep: Vec<bool> = Vec.filled(columns.len(), false)
+    for i in projection { keep[i] = true }
+    for k in options.keys { keep[k.column] = true }
+    let stored: Vec<u64> = [i for i in 0..columns.len() if keep[i]]
+
+    let zones: Vec<Zone> = []
+    for m in metas {
+        check_same_types(columns, m.columns)?
+        if m.zones.len() != columns.len() { fail .ColumnCount { expected: columns.len(), got: m.zones.len() } }
+        let live = m.rows > 0 && m.may_match_where(options.predicate, sem)
+        let z = if options.keys.is_empty() { Zone { ty: .Bool, rows: m.rows } } else { m.zones[options.keys[0].column].clone() }
+        if !live { z.rows = 0; z.null_count = 0 }
+        zones.push(z)
+    }
+    TopNScan {
+        top: new_top_n(columns, options.keys, stored, options.limit, options.offset, sem),
+        order: VisitOrder.new(zones, options.keys, sem)?,
+        part_rows: [m.rows for m in metas],
+        projection,
+        predicate: options.predicate.clone(),
+        parts: metas.len(),
+    }
+}
+
+/// The next part worth reading. `.None` when the result is final.
+pub fn TopNScan.next_part(mut s: TopNScan) -> Option<u64> { s.order.next(s.top) }
+
+/// Number of parts whose contents were read.
+pub fn TopNScan.parts_read(s: TopNScan) -> u64 { s.read }
+
+/// Adds the rows of part `i` from its bytes. `deleted` is empty or flags each row to skip.
+pub fn TopNScan.add_part(mut s: TopNScan, i: u64, raw: [u8], deleted: [bool] = []) fails { Error } {
+    check_part(s, i)?
+    let meta = read_whole_meta(raw)?
+    check_same_types(s.top.columns, meta.columns)?
+    if meta.rows != s.part_rows[i] { fail mismatch("part $i has ${meta.rows} rows, expected ${s.part_rows[i]}") }
+    check_deleted(deleted, meta.rows)?
+    s.read += 1
+    if s.top.capacity == 0 { return }
+    let sem = s.top.sem
+    let bounds = bounds_of(meta.zones, s.predicate, sem)
+    if !bounds.may_true { return }
+    let evaluate_rows = bounds.may_false || bounds.may_unknown
+
+    let have: Vec<bool> = Vec.filled(meta.columns.len(), false)
+    if evaluate_rows { mark_columns(s.predicate, mut have) }
+    for k in s.top.keys { have[k.column] = true }
+    let loaded: Vec<Chunk> = Vec.with_capacity(have.len())
+    for c in 0..have.len() {
+        loaded.push(if have[c] { read_chunk(meta, raw, c)? } else { empty_chunk(meta.columns[c].ty, 0) })
+    }
+    let rows = if evaluate_rows { select_where_chunks(loaded, meta.rows, s.predicate, sem)? } else { all_columns(meta.rows) }
+    if deleted.len() > 0 { rows.retain { r => !deleted[r] } }
+    let picked = contenders(s.top, loaded, rows, i)
+    if picked.is_empty() { return }
+    for c in s.top.stored {
+        if !have[c] { loaded[c] = read_chunk(meta, raw, c)? }
+    }
+    admit(mut s.top, loaded, picked, i)
+}
+
+/// Adds the rows of part `i` from an already decoded batch of all its columns.
+pub fn TopNScan.add_decoded(mut s: TopNScan, i: u64, b: Batch, deleted: [bool] = []) fails { Error } {
+    check_part(s, i)?
+    if b.rows != s.part_rows[i] { fail mismatch("part $i has ${b.rows} rows, expected ${s.part_rows[i]}") }
+    add_batch_rows(mut s, b, deleted, i)?
+    s.read += 1
+}
+
+priv fn check_part(s: TopNScan, i: u64) fails { Error } {
+    if i >= s.parts { fail mismatch("part $i is outside the ${s.parts} parts of the scan") }
+}
+
+/// Adds rows held outside the parts, such as an unflushed buffer. They tie-break after every
+/// part. Add them before reading parts so they help rule parts out.
+pub fn TopNScan.add_batch(mut s: TopNScan, b: Batch, deleted: [bool] = []) fails { Error } {
+    let source = s.parts + s.extra
+    add_batch_rows(mut s, b, deleted, source)?
+    s.extra += 1
+}
+
+priv fn add_batch_rows(mut s: TopNScan, b: Batch, deleted: [bool], source: u64) fails { Error } {
+    check_top_n_input(s.top, b)?
+    check_deleted(deleted, b.rows)?
+    if s.top.capacity == 0 { return }
+    let rows = select_where_chunks(b.chunks, b.rows, s.predicate, s.top.sem)?
+    if deleted.len() > 0 { rows.retain { r => !deleted[r] } }
+    admit(mut s.top, b.chunks, rows, source)
+}
+
+priv fn check_deleted(deleted: [bool], rows: u64) fails { Error } {
+    if deleted.len() > 0 && deleted.len() != rows { fail mismatch("${deleted.len()} deleted flags for $rows rows") }
+}
+
+/// The projected columns of the result, in order.
+pub fn TopNScan.finish(s: TopNScan) -> Batch {
+    let order = ranked(s.top)
+    let out = Batch { rows: order.len() }
+    for c in s.projection {
+        out.columns.push(s.top.columns[c].clone())
+        out.chunks.push(take_chunk(s.top.held[c], order))
+    }
+    out
+}
+
+/// Runs a top-N query over parts already in memory.
+pub fn top_n_parts(columns: [bloodsql.value.Column], parts: [Vec<u8>], options: TopNOptions) -> Batch fails { Error } {
+    let metas: Vec<PartMeta> = Vec.with_capacity(parts.len())
+    for raw in parts { metas.push(read_whole_meta(raw)?) }
+    let s = TopNScan.new(columns, metas, options)?
+    while s.next_part() is .Some(i) { s.add_part(i, parts[i])? }
+    s.finish()
+}

@@ -1,0 +1,60 @@
+namespace bloodsql
+
+// Multi-key writes to one `ShardEngine` that reach the WAL in a single append.
+
+/// Applies `writes` in memory and returns the last LSN with the WAL bytes still to append.
+pub fn ShardEngine.prepare_batch(mut eng: ShardEngine, writes: [TxWrite]) -> (Lsn, Vec<u8>)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    for w in writes {
+        if !key_in_bounds(w.key.view_of(), eng.start_key.view_of(), eng.end_key.view_of()) { fail .KeyOutOfBounds }
+    }
+    let batch = WalBatch.new(writes.len())
+    for w in writes {
+        let lsn = Lsn { raw: eng.next_lsn.raw + 1 }
+        let kind = if w.is_delete {
+            WalKind.Delete { key: w.key.clone() }
+        } else {
+            WalKind.Put { key: w.key.clone(), val: w.val.clone() }
+        }
+        let frame = WalFrame { lsn, epoch: eng.epoch, kind }
+        let encoded = encode_wal_frame(frame)
+        batch.push(frame, encoded)
+        eng.wal.push_frame_mem(lsn, encoded)
+        eng.apply_frame_in_memory(frame)
+    }
+    if eng.entries.len() >= eng.flush_threshold { let _ = eng.flush_memtable()? }
+    (eng.applied_lsn, batch.finish())
+}
+
+/// Writes `writes` to the WAL in one append, then applies them.
+pub fn ShardEngine.write_batch(mut eng: ShardEngine, writes: [TxWrite]) -> Lsn
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    if writes.is_empty() { return eng.applied_lsn }
+    let frames: Vec<WalFrame> = Vec.with_capacity(writes.len())
+    let batch = WalBatch.new(writes.len())
+    let lsn = eng.next_lsn.raw
+    for w in writes {
+        if !key_in_bounds(w.key.view_of(), eng.start_key.view_of(), eng.end_key.view_of()) { fail .KeyOutOfBounds }
+        lsn += 1
+        let kind = if w.is_delete {
+            WalKind.Delete { key: w.key.clone() }
+        } else {
+            WalKind.Put { key: w.key.clone(), val: w.val.clone() }
+        }
+        let frame = WalFrame { lsn: Lsn { raw: lsn }, epoch: eng.epoch, kind }
+        batch.push(frame, encode_wal_frame(frame))
+        frames.push(frame)
+    }
+    let raw = batch.finish()
+    WalSink.append_bytes(eng.wal.path, raw.view_of(), eng.wal.sync_mode)?
+    for f in frames {
+        eng.wal.push_frame_mem(f.lsn, encode_wal_frame(f))
+        eng.apply_frame_in_memory(f)
+    }
+    if eng.entries.len() >= eng.flush_threshold { let _ = eng.flush_memtable()? }
+    eng.applied_lsn
+}

@@ -1,0 +1,191 @@
+namespace bloodsql
+
+// A script every executor runs to check that transactions maintain secondary indexes.
+
+pub fn tx_index_setup() -> Vec<str> {
+    [
+        "CREATE TABLE acct (id BIGINT, tenant TEXT, bal BIGINT, tag TEXT) SHARD BY tenant",
+        "CREATE INDEX by_bal ON acct (bal)",
+        "CREATE INDEX by_tag ON acct (tag, bal)",
+    ]
+}
+
+priv fn tx_index_writes() -> Vec<(str, str)> {
+    [
+        ("BEGIN", ""),
+        ("UPDATE acct SET bal = 500 WHERE tenant = 'a' AND id = 1", ""),
+        ("INSERT INTO acct VALUES (5, 'z', 600, 'new')", ""),
+        ("INSERT INTO acct VALUES (6, 'a', 700, 'new'), (7, 'z', 800, NULL), (6, 'a', 750, 'new')", ""),
+        ("DELETE FROM acct WHERE tenant = 'z' AND id = 2", ""),
+        ("DELETE FROM acct WHERE tenant = 'a' AND id = 3 AND bal = 1", ""),
+        // Replacing a row, and moving a value away and back.
+        ("INSERT INTO acct VALUES (4, 'z', 450, 'b')", ""),
+        ("UPDATE acct SET bal = 1 WHERE tenant = 'a' AND id = 3", ""),
+        ("UPDATE acct SET bal = 300 WHERE tenant = 'a' AND id = 3", ""),
+        ("INSERT INTO acct VALUES (8, 'a', 900, 'gone')", ""),
+        ("DELETE FROM acct WHERE tenant = 'a' AND id = 8", ""),
+    ]
+}
+
+priv fn tx_index_before() -> Vec<(str, str)> {
+    [
+        ("SELECT id FROM acct WHERE bal >= 400 ORDER BY id", "4"),
+        ("SELECT id FROM acct WHERE bal = 100", "1"),
+        ("SELECT id FROM acct WHERE bal = 300", "3"),
+        ("SELECT id FROM acct WHERE tag = 'a' ORDER BY id", "1 2"),
+        ("SELECT id FROM acct WHERE tag = 'new'", ""),
+        ("SELECT COUNT(*) FROM acct", "4"),
+    ]
+}
+
+priv fn tx_index_after() -> Vec<(str, str)> {
+    [
+        ("SELECT id FROM acct WHERE bal >= 400 ORDER BY id", "1 4 5 6 7"),
+        ("SELECT id FROM acct WHERE bal > 400 AND bal < 700 ORDER BY id", "1 4 5"),
+        ("SELECT id FROM acct WHERE bal = 100", ""),
+        ("SELECT id FROM acct WHERE bal = 1", ""),
+        ("SELECT id FROM acct WHERE bal = 300", "3"),
+        ("SELECT id FROM acct WHERE bal = 400", ""),
+        ("SELECT id FROM acct WHERE bal = 700", ""),
+        ("SELECT id FROM acct WHERE bal = 900", ""),
+        ("SELECT id FROM acct WHERE tag = 'a'", "1"),
+        ("SELECT id FROM acct WHERE tag = 'new' AND bal > 700", "6"),
+        ("SELECT id FROM acct WHERE tag = 'new' ORDER BY id", "5 6"),
+        ("SELECT id FROM acct ORDER BY id", "1 3 4 5 6 7"),
+        ("SELECT id FROM acct WHERE tenant = 'z' ORDER BY id", "4 5 7"),
+        ("SELECT COUNT(*) FROM acct WHERE bal >= 400", "5"),
+    ]
+}
+
+/// Statements with the rows each must return.
+pub fn tx_index_script() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [
+        ("INSERT INTO acct VALUES (1, 'a', 100, 'a'), (2, 'z', 200, 'a'), (3, 'a', 300, 'b'), (4, 'z', 400, 'b')", ""),
+    ]
+    for part in [tx_index_before(), tx_index_writes(), tx_index_after(), [("ROLLBACK", "")], tx_index_before(),
+        tx_index_writes(), tx_index_after(), [("COMMIT", "")], tx_index_after(), [("BEGIN", "")], tx_index_after(),
+        [("ROLLBACK", "")]]
+    {
+        for step in part { out.push(step.clone()) }
+    }
+    out
+}
+
+/// Statements run after the script, with the rows each must return.
+pub fn tx_index_cleanup_script() -> Vec<(str, str)> {
+    [
+        // An autocommit INSERT over an existing key replaces that row's index entries.
+        ("INSERT INTO acct VALUES (1, 'a', 550, 'c')", ""),
+        ("INSERT INTO acct VALUES (5, 'z', 650, NULL)", ""),
+        ("INSERT INTO acct VALUES (7, 'z', 800, 'c')", ""),
+        ("SELECT id FROM acct WHERE bal = 500", ""),
+        ("SELECT id FROM acct WHERE bal = 600", ""),
+        ("SELECT id FROM acct WHERE tag = 'a'", ""),
+        ("SELECT id FROM acct WHERE tag = 'new'", "6"),
+        ("SELECT id FROM acct WHERE tag = 'c' ORDER BY id", "1 7"),
+        ("SELECT id FROM acct WHERE bal = 650", "5"),
+        ("DELETE FROM acct WHERE tenant = 'z' AND id = 5", ""),
+        ("DELETE FROM acct WHERE tenant = 'a' AND id = 1", ""),
+        ("SELECT id FROM acct WHERE bal >= 400 ORDER BY id", "4 6 7"),
+        ("TRUNCATE TABLE acct", ""),
+        ("SELECT id FROM acct WHERE bal >= 0", ""),
+        ("INSERT INTO acct VALUES (1, 'a', 100, 'a'), (2, 'z', 200, 'a')", ""),
+        ("DROP TABLE acct", ""),
+        ("CREATE TABLE acct (id BIGINT, tenant TEXT, bal BIGINT, tag TEXT) SHARD BY tenant", ""),
+        ("CREATE INDEX by_bal ON acct (bal)", ""),
+        ("SELECT id FROM acct", ""),
+        ("SELECT id FROM acct WHERE bal >= 0", ""),
+    ]
+}
+
+pub fn tx_index_check(sql: str, res: QueryResult, want: str) fails { DbError } {
+    if res is .Rows { rows, .. } {
+        let got = std.text.join([std.text.join(r.values, "|") for r in rows], " ")
+        if got != want { fail .MalformedSql { msg: "$sql returned '$got', expected '$want'" } }
+    }
+}
+
+/// Fails unless `entries` holds exactly the index entries of `rows`.
+pub fn tx_index_check_entries(sc: TableSchema, rows: [KvPair], entries: [KvPair]) fails { DbError } {
+    let want: Vec<KvPair> = []
+    for kv in rows {
+        let row = decode_stored_row(sc, kv.val.view_of())?
+        for idx in sc.indexes {
+            if encode_idx_key_opt(sc, idx, row) is .Some(k) { want.push(KvPair { key: k, val: kv.key.clone() }) }
+        }
+    }
+    want.sort_by { a, b => std.bytes.cmp(a.key.view_of(), b.key.view_of()) }
+    let got = entries.to_vec()
+    got.sort_by { a, b => std.bytes.cmp(a.key.view_of(), b.key.view_of()) }
+    if got != want { fail .MalformedSql { msg: "found ${got.len()} index entries, expected ${want.len()} matching the rows" } }
+}
+
+/// Logs one byte to the file `log` for every WAL append.
+pub layer WalSink.Counting(log: str): WalSink needs { WalSink } {
+    fn append_bytes(path: str, data: [u8], sync_mode: u8) fails { DbError } {
+        WalSink.append_bytes(log, [1u8], 0)?
+        WalSink.append_bytes(path, data, sync_mode)?
+    }
+}
+
+priv fn tx_index_embedded(mut db: BloodSql) needs { std.sys.Fs, WalSink, ObjectStore } fails { DbError } {
+    let .Some(sc) = find_live_schema(db.tables, "acct") else { fail .TableNotFound { name: "acct" } }
+    for (sql, want) in tx_index_script() {
+        tx_index_check(sql, db.exec(sql, 1000)?, want)?
+        let rows = db.cluster.scan_prefix_at_snapshot(encode_table_prefix("acct"), Map.new())?.rows
+        let entries = db.cluster.scan_prefix_at_snapshot(encode_idx_table_prefix("acct"), Map.new())?.rows
+        tx_index_check_entries(sc, rows, entries)?
+    }
+    for (sql, want) in tx_index_cleanup_script() {
+        tx_index_check(sql, db.exec(sql, 1000)?, want)?
+        let rows = db.cluster.scan_prefix_at_snapshot(encode_table_prefix("acct"), Map.new())?.rows
+        let entries = db.cluster.scan_prefix_at_snapshot(encode_idx_table_prefix("acct"), Map.new())?.rows
+        tx_index_check_entries(sc, rows, entries)?
+    }
+}
+
+test "embedded transactions maintain secondary indexes" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Disabled } {
+        let db = BloodSql.single_node("tx_index_one", "127.0.0.1:7990", 1000)?
+        for sql in tx_index_setup() { let _ = db.exec(sql, 1000)? }
+        tx_index_embedded(mut db)?
+
+        let split = BloodSql.single_node("tx_index_split", "127.0.0.1:7990", 1000)?
+        for sql in tx_index_setup() { let _ = split.exec(sql, 1000)? }
+        let _ = split.exec("PRESPLIT TABLE acct AT ('m')", 1000)?
+        assert split.cluster.catalog.shards.len() == 2
+        tx_index_embedded(mut split)?
+    }
+}
+
+/// Statements that each change several keys of one shard and so must append to the WAL once.
+pub fn tx_index_batch_script() -> Vec<str> {
+    [
+        "INSERT INTO acct VALUES (1, 'a', 100, 'a'), (2, 'a', 200, 'a'), (3, 'a', 300, 'b')",
+        "DELETE FROM acct WHERE tenant = 'a' AND id = 1",
+        "TRUNCATE TABLE acct",
+        "INSERT INTO acct VALUES (1, 'a', 100, 'a'), (2, 'a', 200, 'a')",
+        "DROP TABLE acct",
+    ]
+}
+
+pub fn wal_appends(log: str = "wal_appends") -> u64 needs { std.sys.Fs } {
+    match try std.sys.Fs.read(log) {
+        .Ok(b) => b.len(),
+        .Err(_) => 0,
+    }
+}
+
+test "embedded DELETE, TRUNCATE and DROP TABLE append to the WAL once" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Disabled } {
+        provide { WalSink.Counting("wal_appends") } {
+            let db = BloodSql.single_node("tx_index_wal", "127.0.0.1:7990", 1000)?
+            for sql in tx_index_setup() { let _ = db.exec(sql, 1000)? }
+            for sql in tx_index_batch_script() {
+                let before = wal_appends()
+                let _ = db.exec(sql, 1000)?
+                assert wal_appends() == before + 1
+            }
+        }
+    }
+}

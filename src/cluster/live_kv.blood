@@ -1,0 +1,187 @@
+namespace bloodsql
+
+// Routed key access across the shards of a live cluster.
+
+/// The writes or keys of one shard.
+pub struct ShardWrites {
+    pub route: ShardRoute,
+    pub writes: Vec<TxWrite>,
+}
+
+priv struct ShardKeys {
+    route: ShardRoute,
+    keys: Vec<Vec<u8>> = [],
+    /// Position of each key in the caller's list.
+    at: Vec<u64> = [],
+}
+
+pub fn live_peer_addr(cat: CatalogState, node: NodeId) -> std.sys.SocketAddr needs { PeerPool } fails { DbError } {
+    let .Some(info) = cat.find_node(node) else { fail .NodeNotFound { node_id: node.raw } }
+    resolve_peer_addr(info.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+}
+
+/// Groups `writes` by shard, in ascending shard order.
+pub fn group_writes_by_shard(cat: CatalogState, writes: [TxWrite]) -> Vec<ShardWrites> fails { DbError } {
+    let out: Vec<ShardWrites> = []
+    let slots: Map<u64, u64> = Map.new()
+    for w in writes {
+        let route = cat.locate(w.key.view_of())?
+        if slots.lookup(route.id.raw) is .Some(i) {
+            out[i].writes.push(w.clone())
+        } else {
+            slots.insert(route.id.raw, out.len())
+            out.push(ShardWrites { route, writes: [w.clone()] })
+        }
+    }
+    if out.len() > 1 {
+        out.sort_by { a, b =>
+            if a.route.id.raw < b.route.id.raw { Ordering.Less }
+            else if a.route.id.raw > b.route.id.raw { Ordering.Greater }
+            else { Ordering.Equal }
+        }
+    }
+    out
+}
+
+priv fn group_keys_by_shard(cat: CatalogState, keys: [Vec<u8>]) -> Vec<ShardKeys> fails { DbError } {
+    let out: Vec<ShardKeys> = []
+    let slots: Map<u64, u64> = Map.new()
+    for i in 0..keys.len() {
+        let route = cat.locate(keys[i].view_of())?
+        let slot = match slots.lookup(route.id.raw) {
+            .Some(s) => s,
+            .None => {
+                slots.insert(route.id.raw, out.len())
+                out.push(ShardKeys { route })
+                out.len() - 1
+            },
+        }
+        out[slot].keys.push(keys[i].clone())
+        out[slot].at.push(i)
+    }
+    out
+}
+
+/// The local copy of a shard when this node may read from it.
+pub fn live_local_reader(cache: ConnMetaCache, route: ShardRoute) -> Option<LiveShardMeta> {
+    if route.primary == cache.node_id || cache.role is .ReadOnly { return cache.get_shard_meta(route.id) }
+    .None
+}
+
+/// The local shard when this node is its primary.
+pub fn live_local_writer(
+    cache: ConnMetaCache,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    route: ShardRoute
+) -> Option<LiveShardMeta> fails { DbError } {
+    if route.primary != cache.node_id || cache.role is .ReadOnly { return .None }
+    if cache.get_shard_meta(route.id) is .Some(sm) { return .Some(sm) }
+    let .Some(sm) = row_get_meta(rmeta, route.id) else { fail .ShardNotFound { shard_id: route.id.raw } }
+    .Some(sm)
+}
+
+/// Reads one key from the shard that owns it.
+pub fn live_kv_get(
+    cache: ConnMetaCache,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    key: [u8],
+    snaps: Map<ShardId, Lsn>
+) -> Option<Vec<u8>>
+    needs { std.sys.Net, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    if cache.single_local_sid is .Some(sid) && cache.get_shard_meta(sid) is .Some(sm) {
+        return row_get_at_meta(rstripes, sm, key, snaps.lookup(sid))
+    }
+    let route = cache.catalog.locate(key)?
+    let snap = snaps.lookup(route.id)
+    if live_local_reader(cache, route) is .Some(sm) { return row_get_at_meta(rstripes, sm, key, snap) }
+    rpc_get_kv_at(live_peer_addr(cache.catalog, route.primary)?, route.id, key, snap)?
+}
+
+/// Reads many keys with one request per shard.
+pub fn live_kv_get_many(
+    cache: ConnMetaCache,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    keys: Vec<Vec<u8>>,
+    snaps: Map<ShardId, Lsn>
+) -> Vec<Option<Vec<u8>>>
+    needs { PeerAuth, PeerPool }
+    fails { DbError }
+{
+    if keys.is_empty() { return [] }
+    if cache.single_local_sid is .Some(sid) && cache.get_shard_meta(sid) is .Some(sm) {
+        return row_get_batch_at_meta(rstripes, sm, keys, snaps.lookup(sid))
+    }
+    let out: Vec<Option<Vec<u8>>> = Vec.filled(keys.len(), .None)
+    for g in group_keys_by_shard(cache.catalog, keys)? {
+        let snap = snaps.lookup(g.route.id)
+        let vals = if live_local_reader(cache, g.route) is .Some(sm) {
+            row_get_batch_at_meta(rstripes, sm, g.keys, snap)
+        } else {
+            rpc_get_kv_batch_at(live_peer_addr(cache.catalog, g.route.primary)?, KeysAtReq { shard_id: g.route.id, snap_lsn: snap, keys: g.keys.clone() })?
+        }
+        for i in 0..g.at.len() { out[g.at[i]] = vals[i].clone() }
+    }
+    out
+}
+
+/// Runs a scan against a shard held on this node.
+pub fn live_scan_local(
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    sm: LiveShardMeta,
+    req: ScanKvAtReq
+) -> Vec<KvPair> fails { DbError } {
+    if req.is_index {
+        return row_scan_index_at_meta(rstripes, ratm, sm, req.prefix, req.lo, req.lo_inclusive, req.hi, req.hi_inclusive, req.snap_lsn)
+    }
+    row_scan_prefix_at(rmeta, rstripes, sm.id, req.prefix.view_of(), req.snap_lsn)?
+}
+
+/// Runs `req` on the shard `route` names.
+pub fn live_scan_shard(
+    cache: ConnMetaCache,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    route: ShardRoute,
+    req: ScanKvAtReq
+) -> Vec<KvPair>
+    needs { PeerAuth, PeerPool }
+    fails { DbError }
+{
+    if live_local_reader(cache, route) is .Some(sm) { return live_scan_local(rmeta, ratm, rstripes, sm, req)? }
+    rpc_scan_kv_at(live_peer_addr(cache.catalog, route.primary)?, req)?
+}
+
+/// Applies one shard's writes in a single atomic commit. With `tx_id` set, this also releases
+/// that transaction's prepare locks.
+pub fn live_apply_shard(
+    cache: ConnMetaCache,
+    fast: FastMeta,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    group: ShardWrites,
+    tx_id: u64
+) -> Lsn
+    needs { std.sys.Fs, std.sys.Net, WalSink, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    if group.writes.is_empty() { return Lsn { raw: 0 } }
+    if live_local_writer(cache, rmeta, group.route)? is .Some(sm) {
+        return row_commit_batch_atomic_meta(ratm, rstripes, sm, fast, .None, tx_id, group.writes)?
+    }
+    let addr = live_peer_addr(cache.catalog, group.route.primary)?
+    if tx_id == 0 {
+        rpc_apply_kv_ops(addr, group.route.id, group.writes)?
+    } else {
+        rpc_tx_commit_remote_shard(addr, group.route.id, tx_id, .None, group.writes)?
+    }
+    if cache.role is .ReadOnly {
+        let _ = sync_one_replica_shard(addr, fast, rmeta, ratm, rstripes, group.route.id)
+    }
+    Lsn { raw: 0 }
+}

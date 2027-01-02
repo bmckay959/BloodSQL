@@ -1,0 +1,193 @@
+namespace bloodsql
+
+// Batched snapshot reads and two-phase commit preparation on a remote shard.
+
+pub fn rpc_tag_scan_kv_at() -> u8 { 36 }
+pub fn rpc_tag_get_kv_batch_at() -> u8 { 37 }
+pub fn rpc_tag_tx_prepare_batch() -> u8 { 38 }
+
+/// A prefix scan of one shard at a snapshot, optionally bounded like an index range scan.
+pub struct ScanKvAtReq {
+    pub shard_id: ShardId,
+    pub snap_lsn: Option<Lsn>,
+    pub prefix: Vec<u8>,
+    pub is_index: bool = false,
+    pub lo: Option<Vec<u8>> = .None,
+    pub lo_inclusive: bool = true,
+    pub hi: Option<Vec<u8>> = .None,
+    pub hi_inclusive: bool = true,
+}
+
+/// Several keys of one shard at a snapshot.
+pub struct KeysAtReq {
+    pub shard_id: ShardId,
+    pub tx_id: u64 = 0,
+    pub snap_lsn: Option<Lsn>,
+    pub keys: Vec<Vec<u8>>,
+}
+
+priv fn rpc_u64(mut r: std.bytes.Reader) -> u64 fails { DbError } {
+    let .Some(v) = r.u64_be() else { fail .CorruptWal { at: 0 } }
+    v
+}
+
+priv fn rpc_u32(mut r: std.bytes.Reader) -> u64 fails { DbError } {
+    let .Some(v) = r.u32_be() else { fail .CorruptWal { at: 0 } }
+    v.to_u64()
+}
+
+priv fn rpc_flag(mut r: std.bytes.Reader) -> bool fails { DbError } {
+    let .Some(v) = r.u8() else { fail .CorruptWal { at: 0 } }
+    v != 0
+}
+
+priv fn push_flag(mut b: std.bytes.Bytes, v: bool) { b.push_byte(if v { 1u8 } else { 0u8 }) }
+
+priv fn push_snap(mut b: std.bytes.Bytes, snap: Option<Lsn>) {
+    push_flag(mut b, snap.is_some())
+    b.push_u64_be((snap ?? Lsn { raw: 0 }).raw)
+}
+
+priv fn read_snap(mut r: std.bytes.Reader) -> Option<Lsn> fails { DbError } {
+    let has = rpc_flag(mut r)?
+    let raw = rpc_u64(mut r)?
+    if has { .Some(Lsn { raw }) } else { .None }
+}
+
+priv fn push_opt_bytes(mut b: std.bytes.Bytes, v: Option<Vec<u8>>) {
+    push_flag(mut b, v.is_some())
+    if v is .Some(x) { push_bytes_lp(mut b, x.view_of()) }
+}
+
+priv fn read_opt_bytes(mut r: std.bytes.Reader) -> Option<Vec<u8>> fails { DbError } {
+    if rpc_flag(mut r)? { return .Some(read_bytes_lp(mut r)?) }
+    .None
+}
+
+/// The body of a reply whose first byte reports success.
+priv fn rpc_reply_body(resp: [u8], what: str) -> Vec<u8> fails { DbError } {
+    if resp.is_empty() || resp[0] == 0 { fail .Io { msg: "$what rejected by remote shard primary" } }
+    resp[1..resp.len()].to_vec()
+}
+
+pub fn decode_scan_kv_at_req(raw: [u8]) -> ScanKvAtReq fails { DbError } {
+    let r = std.bytes.Reader.new(raw)
+    let _ = r.skip(1)
+    let shard_id = ShardId { raw: rpc_u64(mut r)? }
+    let snap_lsn = read_snap(mut r)?
+    let prefix = read_bytes_lp(mut r)?
+    let is_index = rpc_flag(mut r)?
+    let lo = read_opt_bytes(mut r)?
+    let lo_inclusive = rpc_flag(mut r)?
+    let hi = read_opt_bytes(mut r)?
+    let hi_inclusive = rpc_flag(mut r)?
+    ScanKvAtReq { shard_id, snap_lsn, prefix, is_index, lo, lo_inclusive, hi, hi_inclusive }
+}
+
+pub fn encode_scan_kv_at_resp(pairs: [KvPair]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(5 + pairs.len() * 96)
+    b.push_byte(1)
+    b.push_u32_be(pairs.len().to_u32())
+    for p in pairs {
+        push_bytes_lp(mut b, p.key.view_of())
+        push_bytes_lp(mut b, p.val.view_of())
+    }
+    b.into_vec()
+}
+
+pub fn rpc_scan_kv_at(addr: std.sys.SocketAddr, req: ScanKvAtReq) -> Vec<KvPair>
+    needs { PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let b = std.bytes.Bytes.with_capacity(48 + req.prefix.len())
+    b.push_byte(rpc_tag_scan_kv_at())
+    b.push_u64_be(req.shard_id.raw)
+    push_snap(mut b, req.snap_lsn)
+    push_bytes_lp(mut b, req.prefix.view_of())
+    push_flag(mut b, req.is_index)
+    push_opt_bytes(mut b, req.lo)
+    push_flag(mut b, req.lo_inclusive)
+    push_opt_bytes(mut b, req.hi)
+    push_flag(mut b, req.hi_inclusive)
+    let body = rpc_reply_body(cluster_rpc_call(addr, b.view_of())?, "ScanKvAt")?
+    let r = std.bytes.Reader.new(body.view_of())
+    let n = rpc_u32(mut r)?
+    let out: Vec<KvPair> = Vec.with_capacity(n)
+    for _i in 0..n {
+        let key = read_bytes_lp(mut r)?
+        let val = read_bytes_lp(mut r)?
+        out.push(KvPair { key, val })
+    }
+    out
+}
+
+priv fn encode_keys_at_req(tag: u8, req: KeysAtReq) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(32 + req.keys.len() * 48)
+    b.push_byte(tag)
+    b.push_u64_be(req.shard_id.raw)
+    b.push_u64_be(req.tx_id)
+    push_snap(mut b, req.snap_lsn)
+    b.push_u32_be(req.keys.len().to_u32())
+    for k in req.keys { push_bytes_lp(mut b, k.view_of()) }
+    b.into_vec()
+}
+
+pub fn decode_keys_at_req(raw: [u8]) -> KeysAtReq fails { DbError } {
+    let r = std.bytes.Reader.new(raw)
+    let _ = r.skip(1)
+    let shard_id = ShardId { raw: rpc_u64(mut r)? }
+    let tx_id = rpc_u64(mut r)?
+    let snap_lsn = read_snap(mut r)?
+    let n = rpc_u32(mut r)?
+    let keys: Vec<Vec<u8>> = []
+    for _i in 0..n { keys.push(read_bytes_lp(mut r)?) }
+    KeysAtReq { shard_id, tx_id, snap_lsn, keys }
+}
+
+pub fn encode_get_kv_batch_at_resp(vals: [Option<Vec<u8>>]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(5 + vals.len() * 64)
+    b.push_byte(1)
+    b.push_u32_be(vals.len().to_u32())
+    for v in vals { push_opt_bytes(mut b, v) }
+    b.into_vec()
+}
+
+pub fn rpc_get_kv_batch_at(addr: std.sys.SocketAddr, req: KeysAtReq) -> Vec<Option<Vec<u8>>>
+    needs { PeerAuth, PeerPool }
+    fails { DbError }
+{
+    if req.keys.is_empty() { return [] }
+    let body = rpc_reply_body(cluster_rpc_call(addr, encode_keys_at_req(rpc_tag_get_kv_batch_at(), req))?, "GetKvBatchAt")?
+    let r = std.bytes.Reader.new(body.view_of())
+    let n = rpc_u32(mut r)?
+    if n != req.keys.len() { fail .CorruptWal { at: 0 } }
+    let out: Vec<Option<Vec<u8>>> = Vec.with_capacity(n)
+    for _i in 0..n { out.push(read_opt_bytes(mut r)?) }
+    out
+}
+
+/// `req` with `tx_id` set prepares every key; the reply names the first conflicting key.
+pub fn encode_tx_prepare_batch_resp(conflict: Option<str>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    match conflict {
+        .Some(k) => {
+            b.push_byte(2)
+            push_str_lp(mut b, k)
+        },
+        .None => b.push_byte(1),
+    }
+    b.into_vec()
+}
+
+/// Takes prepare locks on every key of `req`, or on none when one conflicts.
+pub fn rpc_tx_prepare_batch(addr: std.sys.SocketAddr, req: KeysAtReq)
+    needs { PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let resp = cluster_rpc_call(addr, encode_keys_at_req(rpc_tag_tx_prepare_batch(), req))?
+    let body = rpc_reply_body(resp, "TxPrepareBatch")?
+    if resp[0] == 2 {
+        let r = std.bytes.Reader.new(body.view_of())
+        fail .WriteConflict { key: read_str_lp(mut r)? }
+    }
+}

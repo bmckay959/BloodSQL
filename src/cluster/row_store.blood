@@ -587,6 +587,16 @@ pub fn row_get_batch_meta(
     sm: LiveShardMeta,
     keys: Vec<Vec<u8>>
 ) -> Vec<Option<Vec<u8>>> {
+    row_get_batch_at_meta(rstripes, sm, keys, .None)
+}
+
+/// Batched multi-key point lookup at `snap_lsn`, locking each involved stripe once.
+pub fn row_get_batch_at_meta(
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    sm: LiveShardMeta,
+    keys: Vec<Vec<u8>>,
+    snap_lsn: Option<Lsn>
+) -> Vec<Option<Vec<u8>>> {
     let n = keys.len()
     let out: Vec<Option<Vec<u8>>> = Vec.with_capacity(n)
     for _i in 0..n { out.push(.None) }
@@ -608,7 +618,7 @@ pub fn row_get_batch_meta(
                 .Some(slot_i) => {
                     for ii in 0..idxs.len() {
                         let ki = idxs[ii]
-                        res.push(stripe_get_at_in_data(stripe.slots[slot_i].data, keys[ki].view_of(), .None))
+                        res.push(stripe_get_at_in_data(stripe.slots[slot_i].data, keys[ki].view_of(), snap_lsn))
                     }
                 }
                 .None => {
@@ -1116,18 +1126,6 @@ pub fn row_try_prepare_key_meta(
     }
 }
 
-pub fn row_try_prepare_key(
-    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
-    rstripes: Vec<std.sync.Mutex<RowStripe>>,
-    sid: ShardId,
-    key: [u8],
-    snap_lsn: Option<Lsn>,
-    tx_id: u64
-) -> bool {
-    if !row_has_shard(rmeta, sid) { return false }
-    row_try_prepare_key_meta(rstripes, sid, key, snap_lsn, tx_id)
-}
-
 pub fn row_unprepare_key(
     rstripes: Vec<std.sync.Mutex<RowStripe>>,
     sid: ShardId,
@@ -1152,6 +1150,7 @@ priv fn apply_writes_to_stripe(
     record_tail: bool,
     writes: Vec<TxWrite>,
     w_idxs: Vec<u64>,
+    release_tx_id: u64,
     mut wal_buf: std.bytes.Bytes
 ) {
     let slot_i = stripe_ensure_slot(mut stripe, sid_raw)
@@ -1177,6 +1176,9 @@ priv fn apply_writes_to_stripe(
             val: if w.is_delete { [] } else { w.val.clone() },
         }
         stripe_apply_entry_in_data(mut stripe.slots[slot_i].data, entry)
+        if release_tx_id != 0 {
+            stripe_unprepare_in_data(mut stripe.slots[slot_i].data, w.key.view_of(), release_tx_id)
+        }
         if record_tail {
             stripe_push_wal_tail(mut stripe.slots[slot_i].data, lsn.raw, enc)
         }
@@ -1255,7 +1257,7 @@ pub fn row_commit_batch_atomic_meta(
                 }
                 let base = ratm.lsn_slots[aslot].fetch_add(n_writes, std.sync.Ordering.AcqRel)
                 let wal_buf = std.bytes.Bytes.with_capacity(n_writes * 128)
-                apply_writes_to_stripe(mut st0, sm.id.raw, ep, base, rec_tail, writes, by_stripe[s0], mut wal_buf)
+                apply_writes_to_stripe(mut st0, sm.id.raw, ep, base, rec_tail, writes, by_stripe[s0], tx_id, mut wal_buf)
                 (Lsn { raw: base + n_writes }, std.bytes.Bytes.into_vec(move wal_buf))
             }
         }
@@ -1273,8 +1275,8 @@ pub fn row_commit_batch_atomic_meta(
                     }
                     let base = ratm.lsn_slots[aslot].fetch_add(n_writes, std.sync.Ordering.AcqRel)
                     let wal_buf = std.bytes.Bytes.with_capacity(n_writes * 128)
-                    apply_writes_to_stripe(mut st0, sm.id.raw, ep, base, rec_tail, writes, by_stripe[s0], mut wal_buf)
-                    apply_writes_to_stripe(mut st1, sm.id.raw, ep, base, rec_tail, writes, by_stripe[s1], mut wal_buf)
+                    apply_writes_to_stripe(mut st0, sm.id.raw, ep, base, rec_tail, writes, by_stripe[s0], tx_id, mut wal_buf)
+                    apply_writes_to_stripe(mut st1, sm.id.raw, ep, base, rec_tail, writes, by_stripe[s1], tx_id, mut wal_buf)
                     (Lsn { raw: base + n_writes }, std.bytes.Bytes.into_vec(move wal_buf))
                 }
             }
@@ -1298,9 +1300,9 @@ pub fn row_commit_batch_atomic_meta(
                         }
                         let base = ratm.lsn_slots[aslot].fetch_add(n_writes, std.sync.Ordering.AcqRel)
                         let wal_buf = std.bytes.Bytes.with_capacity(n_writes * 128)
-                        apply_writes_to_stripe(mut st0, sm.id.raw, ep, base, rec_tail, writes, by_stripe[s0], mut wal_buf)
-                        apply_writes_to_stripe(mut st1, sm.id.raw, ep, base, rec_tail, writes, by_stripe[s1], mut wal_buf)
-                        apply_writes_to_stripe(mut st2, sm.id.raw, ep, base, rec_tail, writes, by_stripe[s2], mut wal_buf)
+                        apply_writes_to_stripe(mut st0, sm.id.raw, ep, base, rec_tail, writes, by_stripe[s0], tx_id, mut wal_buf)
+                        apply_writes_to_stripe(mut st1, sm.id.raw, ep, base, rec_tail, writes, by_stripe[s1], tx_id, mut wal_buf)
+                        apply_writes_to_stripe(mut st2, sm.id.raw, ep, base, rec_tail, writes, by_stripe[s2], tx_id, mut wal_buf)
                         (Lsn { raw: base + n_writes }, std.bytes.Bytes.into_vec(move wal_buf))
                     }
                 }
@@ -1330,10 +1332,10 @@ pub fn row_commit_batch_atomic_meta(
                             }
                             let base = ratm.lsn_slots[aslot].fetch_add(n_writes, std.sync.Ordering.AcqRel)
                             let wal_buf = std.bytes.Bytes.with_capacity(n_writes * 128)
-                            apply_writes_to_stripe(mut st0, sm.id.raw, ep, base, rec_tail, writes, by_stripe[s0], mut wal_buf)
-                            apply_writes_to_stripe(mut st1, sm.id.raw, ep, base, rec_tail, writes, by_stripe[s1], mut wal_buf)
-                            apply_writes_to_stripe(mut st2, sm.id.raw, ep, base, rec_tail, writes, by_stripe[s2], mut wal_buf)
-                            apply_writes_to_stripe(mut st3, sm.id.raw, ep, base, rec_tail, writes, by_stripe[s3], mut wal_buf)
+                            apply_writes_to_stripe(mut st0, sm.id.raw, ep, base, rec_tail, writes, by_stripe[s0], tx_id, mut wal_buf)
+                            apply_writes_to_stripe(mut st1, sm.id.raw, ep, base, rec_tail, writes, by_stripe[s1], tx_id, mut wal_buf)
+                            apply_writes_to_stripe(mut st2, sm.id.raw, ep, base, rec_tail, writes, by_stripe[s2], tx_id, mut wal_buf)
+                            apply_writes_to_stripe(mut st3, sm.id.raw, ep, base, rec_tail, writes, by_stripe[s3], tx_id, mut wal_buf)
                             (Lsn { raw: base + n_writes }, std.bytes.Bytes.into_vec(move wal_buf))
                         }
                     }
@@ -1359,7 +1361,13 @@ pub fn row_commit_batch_atomic_meta(
                 fail_k
             }
             if c_opt is .Some(ck) {
-                conflict_opt = .Some(ck)
+                conflict_opt = .Some(ck.clone())
+                // Release the keys this stripe prepared before the conflict.
+                for ii in 0..idxs.len() {
+                    let wk = writes[idxs[ii]].key
+                    if (std.bytes.to_str(wk.view_of()) ?? "<key>") == ck { break }
+                    prep_keys.push(wk.clone())
+                }
                 break
             }
             for ii in 0..idxs.len() {
@@ -1379,7 +1387,7 @@ pub fn row_commit_batch_atomic_meta(
                 let idxs = by_stripe[st]
                 let part_wal: Vec<u8> = rstripes[st].with { mut stripe =>
                     let pw = std.bytes.Bytes.with_capacity(idxs.len() * 128)
-                    apply_writes_to_stripe(mut stripe, sm.id.raw, ep, base, rec_tail, writes, idxs, mut pw)
+                    apply_writes_to_stripe(mut stripe, sm.id.raw, ep, base, rec_tail, writes, idxs, 0, mut pw)
                     if stripe_find_slot(stripe, sm.id.raw) is .Some(slot_i) {
                         for ii in 0..idxs.len() {
                             stripe_unprepare_in_data(mut stripe.slots[slot_i].data, writes[idxs[ii]].key.view_of(), tx_id)
@@ -1399,13 +1407,15 @@ pub fn row_commit_batch_atomic_meta(
     }
     if wal_bytes.len() > 0 {
         let smode = ratm.sync_mode.load(std.sync.Ordering.Acquire).to_u8()
-        WalSink.append_bytes(stripe_wal_path(sm.wal_path, primary_st), wal_bytes.view_of(), smode)?
+        let sealed = seal_wal_frames(wal_bytes.view_of(), n_writes)
+        WalSink.append_bytes(stripe_wal_path(sm.wal_path, primary_st), sealed.view_of(), smode)?
     }
     final_lsn
 }
 
 // --- High-Throughput 4-Way Parallel Batched Put (Row-Store COPY FROM STDIN & Index Backfill) ---
 
+/// Applies `pairs` to one stripe and returns their WAL frames.
 priv fn apply_put_batch_to_one_stripe(
     rstripes: Vec<std.sync.Mutex<RowStripe>>,
     ratm: RowAtomics,
@@ -1413,14 +1423,11 @@ priv fn apply_put_batch_to_one_stripe(
     st: u64,
     rec_tail: bool,
     pairs: Vec<(Vec<u8>, Vec<u8>)>
-) -> u64
-    needs { WalSink }
-    fails { DbError }
-{
-    if pairs.len() == 0 { return 0 }
+) -> Vec<u8> {
+    if pairs.len() == 0 { return [] }
     let aslot = shard_atomic_slot(sm.id)
     let ep = ratm.epoch_slots[aslot].load(std.sync.Ordering.Acquire)
-    let wal_bytes: Vec<u8> = rstripes[st].with { mut stripe =>
+    rstripes[st].with { mut stripe =>
         let slot_i = stripe_ensure_slot(mut stripe, sm.id.raw)
         let n = pairs.len()
         let base = ratm.lsn_slots[aslot].fetch_add(n, std.sync.Ordering.AcqRel)
@@ -1447,42 +1454,28 @@ priv fn apply_put_batch_to_one_stripe(
         }
         std.bytes.Bytes.into_vec(move wal_buf)
     }
-    if wal_bytes.len() > 0 {
-        let smode = ratm.sync_mode.load(std.sync.Ordering.Acquire).to_u8()
-        WalSink.append_bytes(stripe_wal_path(sm.wal_path, st), wal_bytes.view_of(), smode)?
-    }
-    pairs.len()
 }
 
+/// Applies every fourth stripe starting at `first` and returns their WAL frames.
 priv fn apply_put_batch_stripe_group(
     rstripes: Vec<std.sync.Mutex<RowStripe>>,
     ratm: RowAtomics,
     sm: LiveShardMeta,
     rec_tail: bool,
-    st_a: u64,
-    pa: Vec<(Vec<u8>, Vec<u8>)>,
-    st_b: u64,
-    pb: Vec<(Vec<u8>, Vec<u8>)>,
-    st_c: u64,
-    pc: Vec<(Vec<u8>, Vec<u8>)>,
-    st_d: u64,
-    pd: Vec<(Vec<u8>, Vec<u8>)>
-) -> Result<u64, DbError>
-    needs { WalSink }
-{
-    try {
-        let cnt: u64 = 0
-        cnt += apply_put_batch_to_one_stripe(rstripes, ratm, sm, st_a, rec_tail, pa)?
-        cnt += apply_put_batch_to_one_stripe(rstripes, ratm, sm, st_b, rec_tail, pb)?
-        cnt += apply_put_batch_to_one_stripe(rstripes, ratm, sm, st_c, rec_tail, pc)?
-        cnt += apply_put_batch_to_one_stripe(rstripes, ratm, sm, st_d, rec_tail, pd)?
-        cnt
+    first: u64,
+    group: Vec<Vec<(Vec<u8>, Vec<u8>)>>
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..group.len() {
+        let part = apply_put_batch_to_one_stripe(rstripes, ratm, sm, first + i * 4, rec_tail, group[i])
+        out.push_bytes(part.view_of())
     }
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// High-throughput 16-stripe batched put (used by row-store `COPY FROM STDIN` & `CREATE INDEX` backfill):
-/// partitions pairs across 16 stripes and executes large batches across 4 parallel cores with
-/// collision-free WAL files (`_p0.._p7.wal`)!
+/// partitions pairs across 16 stripes, applies large batches across 4 parallel cores, and logs the
+/// whole batch in one atomic WAL append.
 pub fn row_put_batch_meta(
     ratm: RowAtomics,
     rstripes: Vec<std.sync.Mutex<RowStripe>>,
@@ -1505,44 +1498,34 @@ pub fn row_put_batch_meta(
         per_stripe[st].push((k.clone(), v.clone()))
     }
     let rec_tail = fast.has_peers.load(std.sync.Ordering.Acquire)
+    let wal_buf = std.bytes.Bytes.with_capacity(pairs.len() * 96)
     if pairs.len() >= 1024 {
-        let p0 = per_stripe[0].clone()
-        let p1 = per_stripe[1].clone()
-        let p2 = per_stripe[2].clone()
-        let p3 = per_stripe[3].clone()
-        let p4 = per_stripe[4].clone()
-        let p5 = per_stripe[5].clone()
-        let p6 = per_stripe[6].clone()
-        let p7 = per_stripe[7].clone()
-        let p8 = per_stripe[8].clone()
-        let p9 = per_stripe[9].clone()
-        let p10 = per_stripe[10].clone()
-        let p11 = per_stripe[11].clone()
-        let p12 = per_stripe[12].clone()
-        let p13 = per_stripe[13].clone()
-        let p14 = per_stripe[14].clone()
-        let p15 = per_stripe[15].clone()
+        let groups: Vec<Vec<Vec<(Vec<u8>, Vec<u8>)>>> = [[], [], [], []]
+        for st in 0..16u64 {
+            groups[st % 4].push(std.mem.take(mut per_stripe[st]))
+        }
         let (r0, r1, r2, r3) = scope {
-            let t0 = fork { apply_put_batch_stripe_group(rstripes, ratm, sm, rec_tail, 0, p0, 1, p1, 8, p8, 9, p9) }
-            let t1 = fork { apply_put_batch_stripe_group(rstripes, ratm, sm, rec_tail, 2, p2, 3, p3, 10, p10, 11, p11) }
-            let t2 = fork { apply_put_batch_stripe_group(rstripes, ratm, sm, rec_tail, 4, p4, 5, p5, 12, p12, 13, p13) }
-            let v3 = apply_put_batch_stripe_group(rstripes, ratm, sm, rec_tail, 6, p6, 7, p7, 14, p14, 15, p15)
+            let t0 = fork { apply_put_batch_stripe_group(rstripes, ratm, sm, rec_tail, 0, groups[0]) }
+            let t1 = fork { apply_put_batch_stripe_group(rstripes, ratm, sm, rec_tail, 1, groups[1]) }
+            let t2 = fork { apply_put_batch_stripe_group(rstripes, ratm, sm, rec_tail, 2, groups[2]) }
+            let v3 = apply_put_batch_stripe_group(rstripes, ratm, sm, rec_tail, 3, groups[3])
             (std.tasks.Task.join_ok(move t0), std.tasks.Task.join_ok(move t1), std.tasks.Task.join_ok(move t2), v3)
         }
-        let tot: u64 = 0
-        match r0 { .Ok(c) => tot += c, .Err(e) => fail e }
-        match r1 { .Ok(c) => tot += c, .Err(e) => fail e }
-        match r2 { .Ok(c) => tot += c, .Err(e) => fail e }
-        match r3 { .Ok(c) => tot += c, .Err(e) => fail e }
-        return tot
-    }
-    let total: u64 = 0
-    for st in 0..16u64 {
-        if per_stripe[st].len() > 0 {
-            total += apply_put_batch_to_one_stripe(rstripes, ratm, sm, st, rec_tail, per_stripe[st])?
+        wal_buf.push_bytes(r0.view_of())
+        wal_buf.push_bytes(r1.view_of())
+        wal_buf.push_bytes(r2.view_of())
+        wal_buf.push_bytes(r3.view_of())
+    } else {
+        for st in 0..16u64 {
+            let part = apply_put_batch_to_one_stripe(rstripes, ratm, sm, st, rec_tail, per_stripe[st])
+            wal_buf.push_bytes(part.view_of())
         }
     }
-    total
+    let (first_key, _) = pairs[0]
+    let smode = ratm.sync_mode.load(std.sync.Ordering.Acquire).to_u8()
+    let sealed = seal_wal_frames(wal_buf.view_of(), pairs.len())
+    WalSink.append_bytes(stripe_wal_path(sm.wal_path, row_stripe_for_key(first_key.view_of())), sealed.view_of(), smode)?
+    pairs.len()
 }
 
 pub fn row_put_batch(

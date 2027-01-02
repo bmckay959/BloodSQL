@@ -1,0 +1,244 @@
+namespace bloodsql.columnar
+
+/// Where a row came from. Rows that tie on every sort key order by `source`, then `row`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct RowRef {
+    pub source: u64,
+    pub row: u64,
+}
+
+/// The number of rows each peer or shard must return so that merging them can serve
+/// `LIMIT limit OFFSET offset`.
+pub fn top_n_fetch(offset: u64, limit: u64) -> u64 { offset.saturating_add(limit) }
+
+/// Collects the first rows of `ORDER BY keys LIMIT limit OFFSET offset` from any number of
+/// inputs while holding about `offset + limit` of them.
+pub struct TopN {
+    priv columns: Vec<bloodsql.value.Column>,
+    priv keys: Vec<SortKey>,
+    priv offset: u64,
+    priv capacity: u64,
+    priv sem: bloodsql.value.Semantics,
+    /// Admitted rows, some of them since evicted, laid out like the input.
+    priv held: Vec<Chunk>,
+    /// Columns stored for each admitted row.
+    priv stored: Vec<u64>,
+    priv refs: Vec<RowRef> = [],
+    /// Heap of indices into `held`, with the row that sorts last at the root.
+    priv heap: Vec<u64> = [],
+    priv next_source: u64 = 0,
+}
+
+/// A collector for inputs with these columns. `keys` index `columns`. With no keys, rows keep
+/// their input order.
+pub fn TopN.new(columns: [bloodsql.value.Column], keys: [SortKey], limit: u64, offset: u64 = 0, sem: bloodsql.value.Semantics = bloodsql.value.Semantics {}) -> TopN fails { Error } {
+    for k in keys { check_column(k.column, columns.len())? }
+    new_top_n(columns, keys, all_columns(columns.len()), limit, offset, sem)
+}
+
+priv fn new_top_n(columns: [bloodsql.value.Column], keys: [SortKey], move stored: Vec<u64>, limit: u64, offset: u64, sem: bloodsql.value.Semantics) -> TopN {
+    let capacity = if limit == 0 { 0u64 } else { top_n_fetch(offset, limit) }
+    let held: Vec<Chunk> = [empty_chunk(c.ty, 0) for c in columns]
+    TopN { columns: columns.to_vec(), keys: keys.to_vec(), offset, capacity, sem, held, stored }
+}
+
+/// Rows held, including those `offset` will skip.
+pub fn TopN.len(t: TopN) -> u64 { t.heap.len() }
+
+/// Whether the collector holds all the rows it needs.
+pub fn TopN.is_full(t: TopN) -> bool { t.heap.len() >= t.capacity }
+
+/// The leading sort key of the last row held, once the collector is full. A row whose leading
+/// key sorts after this value cannot enter. `.None` before then, for `LIMIT 0`, and without keys.
+pub fn TopN.threshold(t: TopN) -> Option<bloodsql.value.Value> {
+    if t.heap.is_empty() || !t.is_full() || t.keys.is_empty() { return .None }
+    .Some(t.held[t.keys[0].column].value(t.heap[0]))
+}
+
+/// Offers every row of `b`. Ties go to rows offered earlier.
+pub fn TopN.push(mut t: TopN, b: Batch) fails { Error } {
+    let source = t.next_source
+    t.push_from(b, source)?
+}
+
+/// Offers every row of `b`, breaking ties by `source` so that the result does not depend on the
+/// order in which inputs arrive. Use each `source` once.
+pub fn TopN.push_from(mut t: TopN, b: Batch, source: u64) fails { Error } {
+    check_top_n_input(t, b)?
+    admit(mut t, b.chunks, all_columns(b.rows), source)
+}
+
+/// Offers only the given rows of `b`, such as those from `Batch.select`.
+pub fn TopN.push_rows(mut t: TopN, b: Batch, rows: [u64], source: u64) fails { Error } {
+    check_top_n_input(t, b)?
+    for r in rows {
+        if r >= b.rows { fail .RowOutOfRange { index: r, count: b.rows } }
+    }
+    admit(mut t, b.chunks, rows, source)
+}
+
+/// The collected rows in order, after skipping `offset`.
+pub fn TopN.finish(t: TopN) -> Batch {
+    let order = ranked(t)
+    let chunks: Vec<Chunk> = [take_chunk(c, order) for c in t.held]
+    Batch { columns: t.columns.clone(), chunks, rows: order.len() }
+}
+
+/// Where each row of `finish` came from. To defer reading other columns, collect only the key
+/// columns and fetch the rest for these rows.
+pub fn TopN.winners(t: TopN) -> Vec<RowRef> { [t.refs[i] for i in ranked(t)] }
+
+priv fn check_top_n_input(t: TopN, b: Batch) fails { Error } {
+    check_shape(b)?
+    check_same_types(t.columns, b.columns)?
+}
+
+priv fn check_same_types(want: [bloodsql.value.Column], got: [bloodsql.value.Column]) fails { Error } {
+    if want.len() != got.len() { fail .ColumnCount { expected: want.len(), got: got.len() } }
+    for i in 0..want.len() {
+        if want[i].ty != got[i].ty {
+            fail mismatch("column '${want[i].name}' is ${want[i].ty} but the input holds ${got[i].ty}")
+        }
+    }
+}
+
+priv fn ranked(t: TopN) -> Vec<u64> {
+    if t.heap.len() <= t.offset { return [] }
+    let order = t.heap.clone()
+    order.sort_by { a, b => cmp_held(t.held, t.keys, t.refs, t.sem, a, b) }
+    order.drop_front(t.offset)
+    order
+}
+
+priv fn cmp_held(held: [Chunk], keys: [SortKey], refs: [RowRef], sem: bloodsql.value.Semantics, a: u64, b: u64) -> Ordering {
+    for k in keys {
+        let o = sort_rows_cmp(held[k.column], a, b, k.order, sem)
+        if !(o is .Equal) { return o }
+    }
+    refs[a].cmp(refs[b])
+}
+
+/// Offers `rows` of `input`, which is laid out like `held`.
+priv fn admit(mut t: TopN, input: [Chunk], rows: [u64], source: u64) {
+    if source >= t.next_source { t.next_source = source.saturating_add(1) }
+    if t.capacity == 0 { return }
+    let i: u64 = 0
+    while i < rows.len() {
+        if t.heap.len() == t.capacity {
+            i = skip_losers(t, input, rows, i, source)
+            if i == rows.len() { return }
+        }
+        let r = rows[i]
+        i += 1
+        let at = t.refs.len()
+        for c in t.stored { push_from_chunk(mut t.held[c], input[c], r) }
+        t.refs.push(RowRef { source, row: r })
+        if t.heap.len() < t.capacity {
+            t.heap.push(at)
+            sift_up(mut t)
+        } else {
+            t.heap[0] = at
+            sift_down(mut t)
+        }
+        if t.refs.len() > t.capacity.saturating_mul(2).saturating_add(1024) { compact(mut t) }
+    }
+}
+
+/// The subset of `rows` that could enter the collector, in input order. Reads only key columns.
+priv fn contenders(t: TopN, input: [Chunk], move rows: Vec<u64>, source: u64) -> Vec<u64> {
+    if t.capacity == 0 { return [] }
+    let out: Vec<u64> = []
+    if t.heap.len() < t.capacity {
+        out = rows
+    } else {
+        let i = skip_losers(t, input, rows, 0, source)
+        while i < rows.len() {
+            out.push(rows[i])
+            i = skip_losers(t, input, rows, i + 1, source)
+        }
+    }
+    if out.len() <= t.capacity { return out }
+    // More rows than fit: keep the best of this input alone.
+    let order = out.clone()
+    order.sort_by { a, b => {
+        let o: Ordering = .Equal
+        for k in t.keys {
+            o = sort_rows_cmp(input[k.column], a, b, k.order, t.sem)
+            if !(o is .Equal) { break }
+        }
+        o.then(a.cmp(b))
+    } }
+    order.truncate(t.capacity)
+    order.sort()
+    order
+}
+
+/// The index of the first entry of `rows` at or after `start` that sorts before the worst held row.
+priv fn skip_losers(t: TopN, input: [Chunk], rows: [u64], start: u64, source: u64) -> u64 {
+    let worst = t.heap[0]
+    let wref = t.refs[worst]
+    let i = start
+    if !t.keys.is_empty() {
+        let k = t.keys[0]
+        let x = input[k.column]
+        let y = t.held[t.keys[0].column]
+        if x.data is .Int(u) && y.data is .Int(v) && !y.nulls.is_null(worst) {
+            let bound = v[worst]
+            let desc = k.order.direction is .Desc
+            let skip_nulls = !nulls_first(k.order, t.sem)
+            let ties_lose = t.keys.len() == 1 && source > wref.source
+            while i < rows.len() {
+                let r = rows[i]
+                if x.nulls.is_null(r) {
+                    if !skip_nulls { break }
+                } else {
+                    let val = u[r]
+                    if val == bound {
+                        if !ties_lose { break }
+                    } else if (val > bound) == desc {
+                        break
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    while i < rows.len() {
+        let r = rows[i]
+        let o = cmp_keys_across(input, r, t.held, worst, t.keys, t.sem).then((RowRef { source, row: r }).cmp(wref))
+        if o is .Less { return i }
+        i += 1
+    }
+    i
+}
+
+priv fn sift_up(mut t: TopN) {
+    let i = t.heap.len() - 1
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if !(cmp_held(t.held, t.keys, t.refs, t.sem, t.heap[i], t.heap[parent]) is .Greater) { return }
+        t.heap.swap(i, parent)
+        i = parent
+    }
+}
+
+priv fn sift_down(mut t: TopN) {
+    let n = t.heap.len()
+    let i: u64 = 0
+    while true {
+        let l = 2 * i + 1
+        if l >= n { return }
+        let r = l + 1
+        let c = if r < n && cmp_held(t.held, t.keys, t.refs, t.sem, t.heap[r], t.heap[l]) is .Greater { r } else { l }
+        if !(cmp_held(t.held, t.keys, t.refs, t.sem, t.heap[c], t.heap[i]) is .Greater) { return }
+        t.heap.swap(i, c)
+        i = c
+    }
+}
+
+/// Drops evicted rows. The heap keeps its shape.
+priv fn compact(mut t: TopN) {
+    for c in t.stored { t.held[c] = take_chunk(t.held[c], t.heap) }
+    t.refs = [t.refs[h] for h in t.heap]
+    t.heap = all_columns(t.refs.len())
+}

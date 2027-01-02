@@ -1,0 +1,254 @@
+namespace bloodsql
+
+// Transaction reads, staged writes, and two-phase commit on a live cluster.
+
+/// The value the transaction sees at `key`.
+pub fn live_tx_get(
+    cache: ConnMetaCache,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    tx: TxSession,
+    key: [u8]
+) -> Option<Vec<u8>>
+    needs { std.sys.Net, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    if tx.lookup_staged(key) is .Some(v) { return v }
+    if tx.remote_reads.len() > 0 && tx.remote_reads.lookup(key.to_vec()) is .Some(v) { return .Some(v) }
+    live_kv_get(cache, rstripes, key, tx.snapshot_lsns)?
+}
+
+/// The values the transaction sees at `keys`.
+pub fn live_tx_get_many(
+    cache: ConnMetaCache,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    tx: TxSession,
+    keys: Vec<Vec<u8>>
+) -> Vec<Option<Vec<u8>>>
+    needs { PeerAuth, PeerPool }
+    fails { DbError }
+{
+    if tx.writes.is_empty() { return live_kv_get_many(cache, rstripes, keys, tx.snapshot_lsns)? }
+    let out: Vec<Option<Vec<u8>>> = Vec.filled(keys.len(), .None)
+    let missing: Vec<Vec<u8>> = []
+    let at: Vec<u64> = []
+    for i in 0..keys.len() {
+        if tx.lookup_staged(keys[i]) is .Some(v) {
+            out[i] = v
+        } else {
+            missing.push(keys[i].clone())
+            at.push(i)
+        }
+    }
+    let vals = live_kv_get_many(cache, rstripes, missing, tx.snapshot_lsns)?
+    for i in 0..at.len() { out[at[i]] = vals[i].clone() }
+    out
+}
+
+/// The writes that insert `rows`, replacing whatever the transaction (or, outside one, the
+/// store) holds under the same keys.
+pub fn live_insert_changes(
+    cache: ConnMetaCache,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    tx: TxSession,
+    sc: TableSchema,
+    rows: [value.Row]
+) -> Vec<TxWrite>
+    needs { PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let keys: Vec<Vec<u8>> = [sc.row_key(r) for r in rows]
+    let stored: Vec<Option<Vec<u8>>> = if sc.indexes.is_empty() {
+        Vec.filled(keys.len(), .None)
+    } else if tx.active {
+        live_tx_get_many(cache, rstripes, tx, keys)?
+    } else {
+        live_kv_get_many(cache, rstripes, keys, Map.new())?
+    }
+    let batch = RowBatch {}
+    for i in 0..rows.len() { batch.add(sc, keys[i], stored[i], rows[i])? }
+    batch.writes
+}
+
+/// Every pair under `prefix` the transaction sees, across all shards.
+pub fn live_tx_scan(
+    cache: ConnMetaCache,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    tx: TxSession,
+    prefix: [u8],
+    plan: Option<IndexScanPlan>,
+    local_only: bool,
+    mut served_by: Vec<NodeId>
+) -> Vec<KvPair>
+    needs { PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let base: Vec<KvPair> = []
+    for route in cache.catalog.shards_for_prefix(prefix) {
+        let local = live_local_reader(cache, route).is_some()
+        if local_only && !local { continue }
+        let req = ScanKvAtReq { shard_id: route.id, snap_lsn: tx.snapshot_lsns.lookup(route.id), prefix: prefix.to_vec() }
+        if plan is .Some(p) {
+            req.is_index = true
+            req.lo = p.range_lo.clone()
+            req.lo_inclusive = p.lo_inclusive
+            req.hi = p.range_hi.clone()
+            req.hi_inclusive = p.hi_inclusive
+        }
+        for kv in live_scan_shard(cache, rmeta, ratm, rstripes, route, req)? { base.push(kv.clone()) }
+        let node = if local { cache.node_id } else { route.primary }
+        if !served_by.contains(node) { served_by.push(node) }
+    }
+    tx.overlay_scan(prefix, base)
+}
+
+/// The rows matching `filter` that the transaction sees, read through an index when one fits.
+pub fn live_tx_select(
+    cache: ConnMetaCache,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    tx: TxSession,
+    sc: TableSchema,
+    filter: RowFilter,
+    limit: Option<u64>,
+    local_only: bool,
+    mut served_by: Vec<NodeId>
+) -> Vec<value.Row>
+    needs { PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let rows: Vec<value.Row> = []
+    if find_best_index_plan(sc, filter) is .Some(plan) {
+        let entries = live_tx_scan(cache, rmeta, ratm, rstripes, tx, plan.prefix, .Some(plan.clone()), local_only, mut served_by)?
+        let keys = index_plan_rows(plan, entries)
+        let vals = live_tx_get_many(cache, rstripes, tx, keys)?
+        for v in vals {
+            if limit is .Some(n) && rows.len() >= n { break }
+            if v is .Some(raw) { collect_stored_row(sc, filter, raw.view_of(), mut rows)? }
+        }
+        return rows
+    }
+    let prefix = filter.scan_prefix(sc)
+    for kv in live_tx_scan(cache, rmeta, ratm, rstripes, tx, prefix, .None, local_only, mut served_by)? {
+        if limit is .Some(n) && rows.len() >= n { break }
+        collect_stored_row(sc, filter, kv.val.view_of(), mut rows)?
+    }
+    rows
+}
+
+/// Takes prepare locks on every key, or on none. Returns the first conflicting key.
+pub fn row_try_prepare_batch(
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    sid: ShardId,
+    keys: [Vec<u8>],
+    snap_lsn: Option<Lsn>,
+    tx_id: u64
+) -> Option<str> {
+    for i in 0..keys.len() {
+        if !row_try_prepare_key_meta(rstripes, sid, keys[i].view_of(), snap_lsn, tx_id) {
+            for j in 0..i { row_unprepare_key(rstripes, sid, keys[j].view_of(), tx_id) }
+            return .Some(std.bytes.to_str(keys[i].view_of()) ?? "<key>")
+        }
+    }
+    .None
+}
+
+priv fn live_prepare_shard(
+    cache: ConnMetaCache,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    group: ShardWrites,
+    snap_lsn: Option<Lsn>,
+    tx_id: u64
+)
+    needs { PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let keys: Vec<Vec<u8>> = [w.key.clone() for w in group.writes]
+    if live_local_writer(cache, rmeta, group.route)?.is_some() {
+        if row_try_prepare_batch(rstripes, group.route.id, keys, snap_lsn, tx_id) is .Some(key) {
+            fail .WriteConflict { key }
+        }
+        return
+    }
+    rpc_tx_prepare_batch(live_peer_addr(cache.catalog, group.route.primary)?, KeysAtReq { shard_id: group.route.id, tx_id, snap_lsn, keys })?
+}
+
+priv fn live_unprepare_shard(
+    cache: ConnMetaCache,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    group: ShardWrites,
+    tx_id: u64
+) needs { std.sys.Net, PeerAuth, PeerPool } {
+    if group.route.primary == cache.node_id && !(cache.role is .ReadOnly) {
+        for w in group.writes { row_unprepare_key(rstripes, group.route.id, w.key.view_of(), tx_id) }
+    } else if (try live_peer_addr(cache.catalog, group.route.primary)) is .Ok(addr) {
+        for w in group.writes { rpc_tx_unprepare_key(addr, group.route.id, tx_id, w.key.view_of()) }
+    }
+}
+
+/// Two-phase commit across shards. Each shard is prepared in one request and, once the commit
+/// decision is durable, applies all of its writes in one atomic batch.
+pub fn live_commit_2pc(
+    cache: ConnMetaCache,
+    fast: FastMeta,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    tx_id: u64,
+    snaps: Map<ShardId, Lsn>,
+    writes: Vec<TxWrite>
+)
+    needs { std.sys.Fs, std.sys.Net, WalSink, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    if writes.is_empty() { return }
+    let sync_mode = fast.sync_mode.load(std.sync.Ordering.Acquire).to_u8()
+    let groups = group_writes_by_shard(cache.catalog, writes)?
+    let prepared: u64 = 0
+    let res: Result<(), DbError> = try {
+        for g in groups {
+            live_prepare_shard(cache, rmeta, rstripes, g, snaps.lookup(g.route.id), tx_id)?
+            prepared += 1
+        }
+        log_2pc_prepare_and_commit(cache.data_dir, tx_id, writes, sync_mode)?
+    }
+    if res is .Err(e) {
+        for i in 0..prepared { live_unprepare_shard(cache, rstripes, groups[i], tx_id) }
+        log_2pc_abort(cache.data_dir, tx_id, sync_mode)?
+        fail e
+    }
+    for g in groups {
+        let _ = live_apply_shard(cache, fast, rmeta, ratm, rstripes, g, tx_id)?
+    }
+    log_2pc_done(cache.data_dir, tx_id)?
+}
+
+/// Serves the batched snapshot read and prepare requests for a shard on this node.
+pub fn handle_live_tx_rpc(
+    cache: ConnMetaCache,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    req: [u8]
+) -> Vec<u8> {
+    if req[0] == rpc_tag_scan_kv_at() {
+        let .Ok(q) = try decode_scan_kv_at_req(req) else { return [0u8] }
+        let .Some(sm) = live_served_shard(cache, rmeta, q.shard_id) else { return [0u8] }
+        let .Ok(pairs) = try live_scan_local(rmeta, ratm, rstripes, sm, q) else { return [0u8] }
+        return encode_scan_kv_at_resp(pairs)
+    }
+    let .Ok(q) = try decode_keys_at_req(req) else { return [0u8] }
+    let .Some(sm) = live_served_shard(cache, rmeta, q.shard_id) else { return [0u8] }
+    if req[0] == rpc_tag_get_kv_batch_at() {
+        return encode_get_kv_batch_at_resp(row_get_batch_at_meta(rstripes, sm, q.keys, q.snap_lsn))
+    }
+    encode_tx_prepare_batch_resp(row_try_prepare_batch(rstripes, q.shard_id, q.keys, q.snap_lsn, q.tx_id))
+}
+
+priv fn live_served_shard(cache: ConnMetaCache, rmeta: std.sync.Mutex<Vec<LiveShardMeta>>, sid: ShardId) -> Option<LiveShardMeta> {
+    if cache.get_shard_meta(sid) is .Some(sm) { return .Some(sm) }
+    row_get_meta(rmeta, sid)
+}

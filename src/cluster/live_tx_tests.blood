@@ -1,0 +1,252 @@
+namespace bloodsql
+
+priv fn live_exec(n: LiveNode, mut tx: TxSession, sql: str) -> QueryResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    exec_sql_live(n.meta, n.fast, n.c0, n.c1, n.c2, n.c3, n.rmeta, n.ratm, n.rstripes, mut tx, sql, false)?
+}
+
+priv fn live_cache(n: LiveNode) -> ConnMetaCache {
+    let cache = ConnMetaCache.empty()
+    cache.refresh_if_needed(n.fast, n.meta, n.rmeta)
+    cache
+}
+
+priv fn live_schema(n: LiveNode) -> TableSchema fails { DbError } {
+    let .Some(sc) = live_cache(n).find_schema("acct") else { fail .TableNotFound { name: "acct" } }
+    sc
+}
+
+/// Checks that the committed index entries on every shard match the committed rows.
+priv fn live_check_entries(n: LiveNode, sc: TableSchema) needs { PeerAuth, PeerPool } fails { DbError } {
+    let cache = live_cache(n)
+    let idle = TxSession.idle()
+    let served: Vec<NodeId> = []
+    let rows = live_tx_scan(cache, n.rmeta, n.ratm, n.rstripes, idle, encode_table_prefix(sc.name), .None, false, mut served)?
+    let entries = live_tx_scan(cache, n.rmeta, n.ratm, n.rstripes, idle, encode_idx_table_prefix(sc.name), .None, false, mut served)?
+    tx_index_check_entries(sc, rows, entries)?
+}
+
+priv fn live_run_scripts(n: LiveNode)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let sc = live_schema(n)?
+    let tx = TxSession.idle()
+    for script in [tx_index_script(), tx_index_cleanup_script()] {
+        for (sql, want) in script {
+            tx_index_check(sql, live_exec(n, mut tx, sql)?, want)?
+            live_check_entries(n, sc)?
+        }
+    }
+}
+
+priv fn live_setup(n: LiveNode, split: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let tx = TxSession.idle()
+    for sql in tx_index_setup() { let _ = live_exec(n, mut tx, sql)? }
+    if split { let _ = live_exec(n, mut tx, "PRESPLIT TABLE acct AT ('m')")? }
+}
+
+/// A snapshot keeps its index entries after another session moves them, and a transaction that
+/// loses a conflict leaves no index entries and no locks behind.
+priv fn live_check_isolation(n: LiveNode)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let sc = live_schema(n)?
+    let a = TxSession.idle()
+    let b = TxSession.idle()
+    let _ = live_exec(n, mut a, "INSERT INTO acct VALUES (1, 'a', 100, 'a'), (2, 'z', 200, 'z')")?
+    let _ = live_exec(n, mut a, "BEGIN")?
+    let _ = live_exec(n, mut b, "UPDATE acct SET bal = 150 WHERE tenant = 'a' AND id = 1")?
+    for (sql, want) in [("SELECT id FROM acct WHERE bal = 100", "1"), ("SELECT id FROM acct WHERE bal > 120 AND bal < 180", "")] {
+        tx_index_check(sql, live_exec(n, mut a, sql)?, want)?
+    }
+    let _ = live_exec(n, mut a, "UPDATE acct SET bal = 250 WHERE tenant = 'z' AND id = 2")?
+    let _ = live_exec(n, mut a, "UPDATE acct SET bal = 170 WHERE tenant = 'a' AND id = 1")?
+    if (try live_exec(n, mut a, "COMMIT")) is .Ok(_) { fail .MalformedSql { msg: "conflicting COMMIT succeeded" } }
+    live_check_entries(n, sc)?
+    let _ = live_exec(n, mut b, "BEGIN")?
+    let _ = live_exec(n, mut b, "UPDATE acct SET bal = 250 WHERE tenant = 'z' AND id = 2")?
+    let _ = live_exec(n, mut b, "UPDATE acct SET bal = 170 WHERE tenant = 'a' AND id = 1")?
+    let _ = live_exec(n, mut b, "COMMIT")?
+    let sql = "SELECT id FROM acct WHERE bal >= 170 ORDER BY id"
+    tx_index_check(sql, live_exec(n, mut b, sql)?, "1 2")?
+    live_check_entries(n, sc)?
+}
+
+test "live transactions maintain secondary indexes on one shard and across shards" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Pooled, ObjectStore.Disabled, PeerAuth.Open, PeerPool.Direct } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodsql_txidx_")?
+        defer { let _ = try tmp.close() }
+        for split in [false, true] {
+            let n = LiveNode.boot(std.path.join(tmp.path(), "n$split"), "127.0.0.1:7991", .None, NodeRole.PrimaryCapable)?
+            defer { LiveNode.close(move n) }
+            row_set_sync_all(n.ratm, 0)
+            live_setup(n, split)?
+            assert live_cache(n).catalog.shards.len() == if split { 2u64 } else { 1u64 }
+            live_run_scripts(n)?
+            let tx = TxSession.idle()
+            let _ = live_exec(n, mut tx, "CREATE INDEX by_tag ON acct (tag, bal)")?
+            live_check_isolation(n)?
+        }
+    }
+}
+
+test "live DELETE, TRUNCATE, DROP TABLE and COPY chunks append to the WAL once and survive a restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Direct, ObjectStore.Disabled, PeerAuth.Open, PeerPool.Direct } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodsql_txwal_")?
+        defer { let _ = try tmp.close() }
+        let dir = std.path.join(tmp.path(), "n")
+        let log = std.path.join(tmp.path(), "appends")
+        provide { WalSink.Counting(log) } {
+            let tx = TxSession.idle()
+            {
+                let n = LiveNode.boot(dir, "127.0.0.1:7991", .None, NodeRole.PrimaryCapable)?
+                defer { LiveNode.close(move n) }
+                row_set_sync_all(n.ratm, 0)
+                live_setup(n, false)?
+                for sql in tx_index_batch_script() {
+                    let before = wal_appends(log)
+                    let _ = live_exec(n, mut tx, sql)?
+                    assert wal_appends(log) == before + 1
+                }
+                live_setup(n, false)?
+                let sc = live_schema(n)?
+                // Enough keys to take the parallel path of a COPY chunk.
+                let cells = [SqlRow { values: ["$i", "a", "$i", "x"] } for i in 0..500u64]
+                let before = wal_appends(log)
+                assert live_insert_rows(live_cache(n), n.fast, n.rmeta, n.ratm, n.rstripes, mut tx, sc, read_rows(cells, sc.cols)?)? == 500
+                assert wal_appends(log) == before + 1
+                let _ = live_exec(n, mut tx, "DELETE FROM acct WHERE tenant = 'a' AND id = 7")?
+                let _ = live_exec(n, mut tx, "BEGIN")?
+                let _ = live_exec(n, mut tx, "UPDATE acct SET bal = 1000 WHERE tenant = 'a' AND id = 8")?
+                let _ = live_exec(n, mut tx, "COMMIT")?
+            }
+            let n = LiveNode.boot(dir, "127.0.0.1:7991", .None, NodeRole.PrimaryCapable)?
+            defer { LiveNode.close(move n) }
+            live_check_entries(n, live_schema(n)?)?
+            for (sql, want) in [("SELECT COUNT(*) FROM acct WHERE bal >= 0", "499"), ("SELECT id FROM acct WHERE bal = 1000", "8")] {
+                tx_index_check(sql, live_exec(n, mut tx, sql)?, want)?
+            }
+        }
+    }
+}
+
+priv fn remote_scan(shards: [(std.sys.SocketAddr, ShardId)], prefix: [u8]) -> Vec<KvPair>
+    needs { PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let out: Vec<KvPair> = []
+    for (addr, sid) in shards {
+        for kv in rpc_scan_kv_at(addr, ScanKvAtReq { shard_id: sid, snap_lsn: .None, prefix: prefix.to_vec() })? { out.push(kv.clone()) }
+    }
+    out
+}
+
+priv fn remote_check_entries(sc: TableSchema, shards: [(std.sys.SocketAddr, ShardId)])
+    needs { PeerAuth, PeerPool }
+    fails { DbError }
+{
+    tx_index_check_entries(sc, remote_scan(shards, encode_table_prefix(sc.name))?, remote_scan(shards, encode_idx_table_prefix(sc.name))?)?
+}
+
+test "live transactions maintain secondary indexes across nodes" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        WalSink.Pooled,
+        ObjectStore.Disabled,
+        PeerAuth.Open,
+        PeerPool.Direct,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodsql_txnodes_")?
+        defer { let _ = try tmp.close() }
+        let d1 = std.path.join(tmp.path(), "n1")
+        let d2 = std.path.join(tmp.path(), "n2")
+        let db = BloodSql.single_node(std.path.join(tmp.path(), "schema"), "127.0.0.1:7990", 1000)?
+        for sql in tx_index_setup() { let _ = db.exec(sql, 1000)? }
+        let .Some(sc) = find_live_schema(db.tables, "acct") else { fail DbError.TableNotFound { name: "acct" } }
+
+        let blood1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move blood1) }
+        let peer1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move peer1) }
+        let blood2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move blood2) }
+        let peer2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move peer2) }
+        let p1 = std.sys.Net.local_port(peer1)?
+        let p2 = std.sys.Net.local_port(peer2)?
+        let a1 = std.sys.SocketAddr.localhost(p1)
+        let a2 = std.sys.SocketAddr.localhost(p2)
+        let rdy = std.sync.Channel.new<bool>(1)
+        defer { std.sync.Channel.release(move rdy) }
+
+        scope {
+            let srv1 = fork {
+                match try LiveNode.boot(d1, "127.0.0.1:$p1", .None, NodeRole.PrimaryCapable) {
+                    .Ok(node) => {
+                        let _ = rdy.send(true)
+                        serve_live_node(blood1, peer1, move node, 1)
+                    },
+                    .Err(_) => { let _ = rdy.send(false) },
+                }
+            }
+            defer {
+                let _ = try peer_shutdown(a1)
+                std.tasks.Task.join_ok(move srv1)
+            }
+            assert rdy.recv()?
+            for sql in tx_index_setup() { assert peer_exec_sql(a1, sql)?.ok }
+            let srv2 = fork {
+                match try LiveNode.boot(d2, "127.0.0.1:$p2", .Some(a1), NodeRole.PrimaryCapable) {
+                    .Ok(node) => {
+                        let _ = rdy.send(true)
+                        serve_live_node(blood2, peer2, move node, 1)
+                    },
+                    .Err(_) => { let _ = rdy.send(false) },
+                }
+            }
+            defer {
+                let _ = try peer_shutdown(a2)
+                std.tasks.Task.join_ok(move srv2)
+            }
+            assert rdy.recv()?
+            // The split leaves index entries and low tenants in shard 1 on node 1, high tenants in shard 2 on node 2.
+            assert peer_exec_sql(a1, "SPLIT TABLE acct AT 'm' TO node2")?.ok
+            let shards = [(a1, ShardId { raw: 1 }), (a2, ShardId { raw: 2 })]
+
+            let c1 = wire_connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(blood1)?))?
+            defer { std.sys.Net.close_quiet(move c1) }
+            let c2 = wire_connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(blood2)?))?
+            defer { std.sys.Net.close_quiet(move c2) }
+
+            // Node 2 coordinates first, so index reads and prepares cross the network.
+            for (sql, want) in tx_index_script() {
+                wire_check(c2, sql, want)?
+                remote_check_entries(sc, shards)?
+            }
+            wire_check_copy(c2)?
+            remote_check_entries(sc, shards)?
+            wire_check(c1, "TRUNCATE TABLE acct", "")?
+            remote_check_entries(sc, shards)?
+            for script in [tx_index_script(), tx_index_cleanup_script()] {
+                for (sql, want) in script {
+                    wire_check(c1, sql, want)?
+                    remote_check_entries(sc, shards)?
+                }
+            }
+        }
+    }
+}
