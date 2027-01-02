@@ -19,8 +19,9 @@ COPY --from=builder /usr/local/bin/bloodsql /usr/local/bin/bloodsql
 USER bloodsql
 WORKDIR /var/lib/bloodsql
 
+ENV BLOODSQL_BIND=0.0.0.0
 EXPOSE 5432 7401 9100
 VOLUME ["/var/lib/bloodsql"]
 
 ENTRYPOINT ["/usr/local/bin/bloodsql"]
-CMD ["start", "--data", "/var/lib/bloodsql", "--pg-port", "5432", "--peer-port", "7401", "--metrics-port", "9100"]
+CMD ["start", "--bind", "0.0.0.0", "--data", "/var/lib/bloodsql", "--pg-port", "5432", "--peer-port", "7401", "--metrics-port", "9100"]

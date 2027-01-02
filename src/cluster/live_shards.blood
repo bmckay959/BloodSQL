@@ -21,6 +21,7 @@ pub struct LiveMeta {
     pub rbac: RbacState,
     pub metrics: NodeMetrics,
     pub metrics_port: u16,
+    pub bind_host: str = "127.0.0.1",
     pub auto_split_bytes: u64,
     pub max_local_disk_pct: u64,
     pub bg_max_cpus: u64,
@@ -157,9 +158,7 @@ pub fn LiveNode.boot(
                 let r = joined.catalog.shards[i]
                 if r.primary == joined.assigned_id { continue }
                 if joined.catalog.find_node(r.primary) is .Some(pinfo) {
-                    let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch {
-                        std.Malformed { .. } => fail .Io { msg: "invalid primary address: ${pinfo.addr}" }
-                    }
+                    let paddr = resolve_peer_addr(pinfo.addr)?
                     let snap = peer_get_snapshot(paddr, r.id)?
                     row_install_from_snapshot(
                         rmeta,
@@ -418,7 +417,7 @@ priv fn raft_replicate_meta(meta_lock: std.sync.Mutex<LiveMeta>, skip_id: NodeId
             let vid = cat.voters[i]
             if vid == self_id || vid == skip_id { continue }
             if cat.find_node(vid) is .Some(ninfo) {
-                let addr_res = try std.sys.SocketAddr.parse(ninfo.addr)
+                let addr_res = try resolve_peer_addr(ninfo.addr)
                 if addr_res is .Ok(paddr) {
                     let resp_res = if raft_snap.needs_snapshot_for(vid) {
                         try rpc_raft_install_snapshot(paddr, InstallSnapshotReq {
@@ -448,7 +447,7 @@ priv fn raft_replicate_meta(meta_lock: std.sync.Mutex<LiveMeta>, skip_id: NodeId
                 let vid = cat.voters[i]
                 if vid == self_id || vid == skip_id { continue }
                 if cat.find_node(vid) is .Some(ninfo) {
-                    let addr_res = try std.sys.SocketAddr.parse(ninfo.addr)
+                    let addr_res = try resolve_peer_addr(ninfo.addr)
                     if addr_res is .Ok(paddr) {
                         let ae2 = snap2.build_append_entries(vid)
                         let r2 = try rpc_raft_append(paddr, ae2)
@@ -464,7 +463,7 @@ priv fn raft_replicate_meta(meta_lock: std.sync.Mutex<LiveMeta>, skip_id: NodeId
         let n = cat.nodes[i]
         if n.id == self_id || n.id == skip_id { continue }
         if is_leader && cat.voters.contains(n.id) { continue }
-        let addr_res = try std.sys.SocketAddr.parse(n.addr)
+        let addr_res = try resolve_peer_addr(n.addr)
         if addr_res is .Ok(peer_addr) {
             let sync_res = try rpc_sync_cluster_state(peer_addr, pkt)
             if sync_res is .Err(e) { let _ = e }

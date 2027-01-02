@@ -77,10 +77,11 @@ spec:
             - /bin/sh
             - -c
             - |
+              ADV="${HOSTNAME}.bloodsql-headless:7401"
               if [ "$HOSTNAME" = "bloodsql-0" ]; then
-                exec bloodsql start --data /var/lib/bloodsql --pg-port 5432 --peer-port 7401 --metrics-port 9100
+                exec bloodsql start --bind 0.0.0.0 --advertise-addr "$ADV" --data /var/lib/bloodsql --pg-port 5432 --peer-port 7401 --metrics-port 9100
               else
-                exec bloodsql start --data /var/lib/bloodsql --pg-port 5432 --peer-port 7401 --metrics-port 9100 --join bloodsql-0.bloodsql-headless:7401
+                exec bloodsql start --bind 0.0.0.0 --advertise-addr "$ADV" --data /var/lib/bloodsql --pg-port 5432 --peer-port 7401 --metrics-port 9100 --join bloodsql-0.bloodsql-headless:7401
               fi
           livenessProbe:
             httpGet:

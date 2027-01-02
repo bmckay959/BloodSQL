@@ -46,7 +46,7 @@ priv fn gather_live_nodes_rows(
         let n = cat.nodes[ni]
         if n.id == self_id { continue }
         let pushed = false
-        let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+        let paddr_res = try resolve_peer_addr(n.addr)
         if paddr_res is .Ok(paddr) {
             let rep_res = try peer_exec_sql(paddr, "LOCAL SHOW NODES")
             if rep_res is .Ok(rep) && rep.ok && rep.rows.len() > 0 {
@@ -88,7 +88,7 @@ priv fn gather_live_segment_rows(
     for ni in 0..cat.nodes.len() {
         let n = cat.nodes[ni]
         if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
-        let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+        let paddr_res = try resolve_peer_addr(n.addr)
         if paddr_res is .Ok(paddr) {
             let rep_res = try peer_exec_sql(paddr, "LOCAL $sql_clean")
             if rep_res is .Ok(rep) && rep.ok {
@@ -195,7 +195,7 @@ priv fn gather_live_explain_tiers(
         for ni in 0..cat.nodes.len() {
             let n = cat.nodes[ni]
             if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
-            let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+            let paddr_res = try resolve_peer_addr(n.addr)
             if paddr_res is .Ok(paddr) {
                 let rep_res = try peer_exec_sql(paddr, "LOCAL EXPLAIN_TIERS $inner_sql")
                 if rep_res is .Ok(rep) && rep.ok {
@@ -444,7 +444,7 @@ priv fn gather_live_tables_rows(
     for ni in 0..cat.nodes.len() {
         let n = cat.nodes[ni]
         if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
-        let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+        let paddr_res = try resolve_peer_addr(n.addr)
         if paddr_res is .Ok(paddr) {
             let rep_res = try peer_exec_sql(paddr, "LOCAL SHOW TABLES")
             if rep_res is .Ok(rep) && rep.ok {
@@ -476,7 +476,7 @@ priv fn gather_live_system_tables_rows(
     for ni in 0..cat.nodes.len() {
         let n = cat.nodes[ni]
         if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
-        let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+        let paddr_res = try resolve_peer_addr(n.addr)
         if paddr_res is .Ok(paddr) {
             let rep_res = try peer_exec_sql(paddr, "LOCAL SHOW SYSTEM TABLES")
             if rep_res is .Ok(rep) && rep.ok {
@@ -613,7 +613,7 @@ priv fn gather_live_columns_rows(
     for ni in 0..cat.nodes.len() {
         let n = cat.nodes[ni]
         if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
-        let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+        let paddr_res = try resolve_peer_addr(n.addr)
         if paddr_res is .Ok(paddr) {
             let rep_res = try peer_exec_sql(paddr, "LOCAL $sql_clean")
             if rep_res is .Ok(rep) && rep.ok {
@@ -631,7 +631,7 @@ priv fn broadcast_rbac_to_peers(meta_lock: std.sync.Mutex<LiveMeta>, rbac: RbacS
     for ni in 0..cat.nodes.len() {
         let n = cat.nodes[ni]
         if n.id == self_id { continue }
-        let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+        let paddr_res = try resolve_peer_addr(n.addr)
         if paddr_res is .Ok(paddr) {
             rpc_sync_rbac(paddr, rbac)
         }
@@ -645,7 +645,7 @@ priv fn broadcast_pipes_to_peers(meta_lock: std.sync.Mutex<LiveMeta>, specs: Vec
     for ni in 0..cat.nodes.len() {
         let n = cat.nodes[ni]
         if n.id == self_id { continue }
-        let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+        let paddr_res = try resolve_peer_addr(n.addr)
         if paddr_res is .Ok(paddr) {
             rpc_sync_pipes(paddr, specs)
         }
@@ -663,7 +663,7 @@ priv fn gather_live_pipes_rows(meta_lock: std.sync.Mutex<LiveMeta>, local_only: 
     for ni in 0..cat.nodes.len() {
         let n = cat.nodes[ni]
         if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
-        let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+        let paddr_res = try resolve_peer_addr(n.addr)
         if paddr_res is .Ok(paddr) {
             let rep_res = try peer_exec_sql(paddr, "LOCAL SHOW PIPES")
             if rep_res is .Ok(rep) && rep.ok {
@@ -690,7 +690,7 @@ priv fn gather_live_pipe_batches_rows(
     for ni in 0..cat.nodes.len() {
         let n = cat.nodes[ni]
         if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
-        let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+        let paddr_res = try resolve_peer_addr(n.addr)
         if paddr_res is .Ok(paddr) {
             let rep_res = try peer_exec_sql(paddr, "LOCAL $sql_clean")
             if rep_res is .Ok(rep) && rep.ok {
@@ -730,7 +730,7 @@ priv fn exec_set_max_disk_pct(
         for ni in 0..cat.nodes.len() {
             let n = cat.nodes[ni]
             if n.id == self_id { continue }
-            let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+            let paddr_res = try resolve_peer_addr(n.addr)
             if paddr_res is .Ok(paddr) {
                 let pr = try peer_exec_sql(paddr, "LOCAL SET max_local_disk_pct = $pct")
                 if pr is .Err(e) { let _ = e }
@@ -792,7 +792,7 @@ priv fn exec_set_bg_config(
         for ni in 0..cat.nodes.len() {
             let nd = cat.nodes[ni]
             if nd.id == self_id { continue }
-            let paddr_res = try std.sys.SocketAddr.parse(nd.addr)
+            let paddr_res = try resolve_peer_addr(nd.addr)
             if paddr_res is .Ok(paddr) {
                 let pr = try peer_exec_sql(paddr, "LOCAL SET $key_s = $n")
                 if pr is .Err(e) { let _ = e }
@@ -912,7 +912,7 @@ priv fn exec_pipe_sql(
             for ni in 0..cat.nodes.len() {
                 let n = cat.nodes[ni]
                 if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
-                let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                let paddr_res = try resolve_peer_addr(n.addr)
                 if paddr_res is .Ok(paddr) {
                     let rep_res = try peer_exec_sql(paddr, "LOCAL RUN PIPE $tname")
                     if rep_res is .Ok(rep) && rep.ok {
@@ -2218,7 +2218,7 @@ priv fn live_pg_conn(
                                     let .Some(pinfo) = cat.find_node(remote_ids[j]) else {
                                         fail .NodeNotFound { node_id: remote_ids[j].raw }
                                     }
-                                    let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+                                    let paddr = resolve_peer_addr(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
                                     let bsql = format_col_insert_sql(schema, remote_batches[j])
                                     let rep = peer_exec_sql(paddr, bsql)?
                                     if !rep.ok { fail .MalformedSql { msg: rep.message } }
@@ -2273,7 +2273,7 @@ priv fn live_pg_conn(
                                         let .Some(pinfo) = cat.find_node(shard_primaries[j]) else {
                                             fail .NodeNotFound { node_id: shard_primaries[j].raw }
                                         }
-                                        let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+                                        let paddr = resolve_peer_addr(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
                                         rpc_apply_kv_batch(paddr, shard_ids[j], shard_pairs[j])?
                                         cnt += shard_pairs[j].len()
                                     }
@@ -2476,7 +2476,7 @@ priv fn live_wal_tailer(
                 for ni in 0..cat.nodes.len() {
                     let n = cat.nodes[ni]
                     if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
-                    let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                    let paddr_res = try resolve_peer_addr(n.addr)
                     if paddr_res is .Ok(paddr) {
                         let st_res = try rpc_get_cluster_state(paddr)
                         if st_res is .Ok(pkt) {
@@ -2501,7 +2501,7 @@ priv fn live_wal_tailer(
                 let r = cur_cat.shards[i]
                 if r.primary == self_id { continue }
                 if cur_cat.find_node(r.primary) is .Some(pinfo) {
-                    let paddr_res = try std.sys.SocketAddr.parse(pinfo.addr)
+                    let paddr_res = try resolve_peer_addr(pinfo.addr)
                     if paddr_res is .Ok(paddr) {
                         if !row_has_shard(rmeta, r.id) {
                             let snap_res = try peer_get_snapshot(paddr, r.id)
@@ -2554,7 +2554,7 @@ priv fn live_wal_tailer(
                     if !(n.role is .PrimaryCapable) { continue }
                     let ckey = "${n.id.raw}:${sc.name}"
                     let known = col_revs.lookup(ckey) ?? 0
-                    let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                    let paddr_res = try resolve_peer_addr(n.addr)
                     if paddr_res is .Ok(paddr) {
                         let rep_res = try rpc_col_sync(paddr, sc.name, known)
                         if rep_res is .Ok(rep) && rep.changed {
@@ -2733,7 +2733,7 @@ priv fn live_raft_ticker(
                 let vid = cat.voters[vi]
                 if vid == self_id { continue }
                 if cat.find_node(vid) is .Some(ninfo) {
-                    let addr_res = try std.sys.SocketAddr.parse(ninfo.addr)
+                    let addr_res = try resolve_peer_addr(ninfo.addr)
                     if addr_res is .Ok(paddr) {
                         let ae = raft_snap.build_append_entries(vid)
                         let r_res = try rpc_raft_append(paddr, ae)
@@ -2829,7 +2829,7 @@ priv fn live_raft_ticker(
                     let vid = cur_cat.voters[vi]
                     if vid == self_id { continue }
                     if cur_cat.find_node(vid) is .Some(ninfo) {
-                        let addr_res = try std.sys.SocketAddr.parse(ninfo.addr)
+                        let addr_res = try resolve_peer_addr(ninfo.addr)
                         if addr_res is .Ok(paddr) {
                             let vr = try rpc_raft_vote(paddr, rv)
                             if vr is .Ok(vresp) {
@@ -3001,7 +3001,7 @@ pub fn serve_live_node(
     move node: LiveNode,
     pg_workers: u64
 )
-    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
 {
     let LiveNode { meta, fast, c0, c1, c2, c3, rmeta, ratm, rstripes } = move node
     defer {
