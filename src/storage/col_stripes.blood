@@ -177,6 +177,33 @@ pub fn col_stripes_column_rows(
     else { stripe_column_rows(c3, want) }
 }
 
+priv fn stripe_index_rows(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str) -> Vec<SqlRow> {
+    bucket.with { cts =>
+        for i in 0..cts.len() {
+            if std.text.ascii_lower_str(cts[i].name) == want {
+                break columnar_index_rows(cts[i])
+            }
+        } else {
+            []
+        }
+    }
+}
+
+pub fn col_stripes_index_rows(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table_name: str
+) -> Vec<SqlRow> {
+    let want = std.text.ascii_lower_str(table_name)
+    let slot = col_stripe_slot(table_name)
+    if slot == 0 { stripe_index_rows(c0, want) }
+    else if slot == 1 { stripe_index_rows(c1, want) }
+    else if slot == 2 { stripe_index_rows(c2, want) }
+    else { stripe_index_rows(c3, want) }
+}
+
 /// Takes a point-in-time read snapshot under a µs stripe lock and pins `gc_gen` in `reader_gens`
 /// so concurrent `OPTIMIZE`/`COMPACT`/`PURGE` NEVER unlinks `.bcol` files while this reader is in flight!
 pub fn stripe_take_snapshot_pinned(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str) -> Option<(ColumnTable, u64)> {
