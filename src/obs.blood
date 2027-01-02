@@ -637,11 +637,83 @@ priv fn find_schema_ci(schemas: Vec<TableSchema>, name: str) -> Option<TableSche
             return .Some(schemas[i].clone())
         }
     }
+    find_builtin_sys_schema(name)
+}
+
+priv fn fmt_explain_bytes(b: u64) -> str {
+    if b >= 1073741824 {
+        let g100 = (b * 100) / 1073741824
+        let rem = g100 % 100
+        let pad = if rem < 10 { "0" } else { "" }
+        "${g100 / 100}.$pad$rem GB"
+    } else if b >= 1048576 {
+        let m10 = (b * 10) / 1048576
+        "${m10 / 10}.${m10 % 10} MB"
+    } else if b >= 1024 {
+        let k10 = (b * 10) / 1024
+        "${k10 / 10}.${k10 % 10} KB"
+    } else {
+        "$b B"
+    }
+}
+
+priv fn find_explain_tier(tier_stats: Vec<(str, ExplainTierStats)>, table: str) -> Option<ExplainTierStats> {
+    let want = std.text.ascii_lower_str(table)
+    for i in 0..tier_stats.len() {
+        let (tn, st) = tier_stats[i]
+        if std.text.ascii_lower_str(tn) == want {
+            return .Some(st.clone())
+        }
+    }
     .None
 }
 
-/// P4.3: Generates a human-readable execution plan for `EXPLAIN <sql>`.
-pub fn explain_sql_plan(sql_inner: str, schemas: Vec<TableSchema>, cat: CatalogState) -> Vec<SqlRow> fails { DbError } {
+pub fn classify_explain_tier_label(st: ExplainTierStats) -> str {
+    let matched = st.parts_hot + st.parts_cold
+    if matched == 0 && st.buf_rows == 0 {
+        "PRUNED (0 segments)"
+    } else if st.parts_cold == 0 {
+        "HOT (local)"
+    } else if st.parts_hot == 0 && st.buf_rows == 0 {
+        "COLD (remote)"
+    } else {
+        "MIXED (hot + cold)"
+    }
+}
+
+priv fn format_explain_tier_lines(label: str, st: ExplainTierStats) -> Vec<str> {
+    let out: Vec<str> = []
+    let matched = st.parts_hot + st.parts_cold
+    let tier_tag = classify_explain_tier_label(st)
+    let prune_s = if st.parts_total > 0 {
+        let skipped = if st.parts_total >= matched { st.parts_total - matched } else { 0u64 }
+        let p10 = (skipped * 1000) / st.parts_total
+        "${p10 / 10}.${p10 % 10}% pruned"
+    } else {
+        "0.0% pruned"
+    }
+    if matched == 0 && st.buf_rows == 0 {
+        out.push("  -> $label: $tier_tag — 0/${st.parts_total} segments matched ($prune_s, 0 hot, 0 cold)")
+        return out
+    }
+    let pin_s = if st.parts_pinned > 0 { " (${st.parts_pinned} pinned)" } else { "" }
+    let prom_s = if st.parts_cold > 0 && st.promote_on_read { " [promote_on_read=on]" } else { "" }
+    let buf_s = if st.buf_rows > 0 { " + ${st.buf_rows} RAM buf" } else { "" }
+    let zm_s = if st.parts_zm_only > 0 { " | zone-map header pushdown: ${st.parts_zm_only}/$matched seg(s)" } else { "" }
+    out.push("  -> $label: $tier_tag — $matched/${st.parts_total} segments matched ($prune_s): ${st.parts_hot} hot/local$pin_s, ${st.parts_cold} cold/remote$prom_s | ${st.hot_rows} hot rows (${fmt_explain_bytes(st.hot_bytes)})$buf_s, ${st.cold_rows} cold rows (${fmt_explain_bytes(st.cold_bytes)})$zm_s")
+    if st.node_summaries.len() > 1 {
+        out.push("  -> ${label}ByNode: ${std.text.join(st.node_summaries, ", ")}")
+    }
+    out
+}
+
+/// P4.3: Generates a human-readable execution plan for `EXPLAIN <sql>` with optional live hot/cold tier stats.
+pub fn explain_sql_plan_with_tiers(
+    sql_inner: str,
+    schemas: Vec<TableSchema>,
+    cat: CatalogState,
+    tier_stats: Vec<(str, ExplainTierStats)>
+) -> Vec<SqlRow> fails { DbError } {
     let stmt = parse_sql(sql_inner)?
     let lines: Vec<str> = []
     match stmt {
@@ -655,6 +727,10 @@ pub fn explain_sql_plan(sql_inner: str, schemas: Vec<TableSchema>, cat: CatalogS
             }
             if sc.engine is .Columnar {
                 lines.push("  -> ColumnarZoneMapScan (parts pruned by min/max Zone Maps, column pruning enabled)")
+                if find_explain_tier(tier_stats, sc.name) is .Some(st) {
+                    let tlines = format_explain_tier_lines("StorageTier", st)
+                    for ti in 0..tlines.len() { lines.push(tlines[ti].clone()) }
+                }
                 if !sc.col_config.sort_by.is_empty() {
                     lines.push("  -> ClusteredSortOrder: ${sc.col_config.sort_by}")
                 }
@@ -676,6 +752,7 @@ pub fn explain_sql_plan(sql_inner: str, schemas: Vec<TableSchema>, cat: CatalogS
                     let routes = cat.shards_for_prefix(encode_table_prefix(sc.name).view_of())
                     lines.push("  -> ClusterScatterScan across ${routes.len()} shard(s)")
                 }
+                lines.push("  -> StorageTier: HOT (local row-store MVCC/SSTable)")
             }
             if filters.len() > 0 { lines.push("  -> Filter: ${filters.len()} AND predicate(s)") }
             if or_branches.len() > 0 { lines.push("  -> Filter: ${or_branches.len()} OR branch(es)") }
@@ -698,8 +775,13 @@ pub fn explain_sql_plan(sql_inner: str, schemas: Vec<TableSchema>, cat: CatalogS
             }
             if sc.engine is .Columnar {
                 lines.push("  -> DistributedPartialAggregate (${aggs.len()} agg(s), Zone Map + Dict-ID pushdown)")
+                if find_explain_tier(tier_stats, sc.name) is .Some(st) {
+                    let tlines = format_explain_tier_lines("StorageTier", st)
+                    for ti in 0..tlines.len() { lines.push(tlines[ti].clone()) }
+                }
             } else {
                 lines.push("  -> RowTableScan + HashAggregate (${aggs.len()} agg(s))")
+                lines.push("  -> StorageTier: HOT (local row-store MVCC/SSTable)")
             }
             if filters.len() > 0 { lines.push("  -> Filter: ${filters.len()} predicate(s)") }
             if group_by is .Some(gb) { lines.push("  -> GroupBy: $gb") }
@@ -711,7 +793,19 @@ pub fn explain_sql_plan(sql_inner: str, schemas: Vec<TableSchema>, cat: CatalogS
             let jkind = if is_left { "LEFT JOIN" } else { "INNER JOIN" }
             lines.push("HashJoin ($jkind): $left_table $jkind $right_table ON $left_col = $right_col")
             lines.push("  -> BuildHashTable: $right_table ($right_col)")
+            if find_explain_tier(tier_stats, right_table) is .Some(rst) {
+                let tlines = format_explain_tier_lines("RightStorageTier($right_table)", rst)
+                for ti in 0..tlines.len() { lines.push(tlines[ti].clone()) }
+            } else if find_schema_ci(schemas, right_table) is .Some(rsc) && !(rsc.engine is .Columnar) {
+                lines.push("  -> RightStorageTier($right_table): HOT (local row-store MVCC/SSTable)")
+            }
             lines.push("  -> ProbeStream: $left_table ($left_col)")
+            if find_explain_tier(tier_stats, left_table) is .Some(lst) {
+                let tlines = format_explain_tier_lines("LeftStorageTier($left_table)", lst)
+                for ti in 0..tlines.len() { lines.push(tlines[ti].clone()) }
+            } else if find_schema_ci(schemas, left_table) is .Some(lsc) && !(lsc.engine is .Columnar) {
+                lines.push("  -> LeftStorageTier($left_table): HOT (local row-store MVCC/SSTable)")
+            }
             if filters.len() > 0 { lines.push("  -> PostJoinFilter: ${filters.len()} predicate(s)") }
             if order_by.len() > 0 { lines.push("  -> Sort: ${format_order_by_list(order_by)}") }
             if limit is .Some(l) { lines.push("  -> Limit: $l") }
@@ -723,6 +817,11 @@ pub fn explain_sql_plan(sql_inner: str, schemas: Vec<TableSchema>, cat: CatalogS
                 lines.push("  -> MaterializeCTE '$cname': $csql")
             }
             lines.push("  -> FinalQuery: $main_sql")
+            for ti in 0..tier_stats.len() {
+                let (tn, st) = tier_stats[ti]
+                let tlines = format_explain_tier_lines("StorageTier($tn)", st)
+                for li in 0..tlines.len() { lines.push(tlines[li].clone()) }
+            }
         }
         _ => {
             lines.push("DirectExecution: $sql_inner")
@@ -733,6 +832,11 @@ pub fn explain_sql_plan(sql_inner: str, schemas: Vec<TableSchema>, cat: CatalogS
         out.push(SqlRow { values: [lines[i].clone()] })
     }
     out
+}
+
+/// P4.3: Generates a human-readable execution plan for `EXPLAIN <sql>`.
+pub fn explain_sql_plan(sql_inner: str, schemas: Vec<TableSchema>, cat: CatalogState) -> Vec<SqlRow> fails { DbError } {
+    explain_sql_plan_with_tiers(sql_inner, schemas, cat, [])?
 }
 
 // --- P4.3: PITR Continuous WAL & Metadata Backup / Restore via ObjectStore (R2/S3) ---
@@ -808,6 +912,20 @@ test "P4.3 Observability (EXPLAIN, Prometheus /metrics), PITR Backup/Restore & L
         assert (try p_col[1].values[0].find("ColumnarZoneMapScan")).is_ok()
         let p_join = explain_sql_plan("SELECT * FROM events JOIN accounts ON events.tenant = accounts.tenant", db.tables, db.cluster.catalog)?
         assert (try p_join[0].values[0].find("HashJoin")).is_ok()
+        // 1b. Verify EXPLAIN reports HOT / COLD / MIXED / PRUNED storage tiers accurately
+        let st_hot = ExplainTierStats { parts_total: 10, parts_hot: 4, parts_pinned: 2, parts_cold: 0, parts_zm_only: 0, hot_rows: 4000, cold_rows: 0, hot_bytes: 8192, cold_bytes: 0, buf_rows: 0, promote_on_read: false, node_summaries: ["node1(2 hot, 0 cold)", "node2(2 hot, 0 cold)"] }
+        let p_hot = explain_sql_plan_with_tiers("SELECT * FROM events WHERE tenant = 'acme'", db.tables, db.cluster.catalog, [("events", st_hot)])?
+        assert (try p_hot[2].values[0].find("HOT (local)")).is_ok() && (try p_hot[2].values[0].find("4 hot/local (2 pinned), 0 cold/remote")).is_ok()
+        assert (try p_hot[3].values[0].find("StorageTierByNode: node1(2 hot, 0 cold), node2(2 hot, 0 cold)")).is_ok()
+        let st_cold = ExplainTierStats { parts_total: 10, parts_hot: 0, parts_pinned: 0, parts_cold: 3, parts_zm_only: 0, hot_rows: 0, cold_rows: 3000, hot_bytes: 0, cold_bytes: 6144, buf_rows: 0, promote_on_read: true, node_summaries: [] }
+        let p_cold = explain_sql_plan_with_tiers("SELECT * FROM events WHERE tenant = 'zeta'", db.tables, db.cluster.catalog, [("events", st_cold)])?
+        assert (try p_cold[2].values[0].find("COLD (remote)")).is_ok() && (try p_cold[2].values[0].find("0 hot/local, 3 cold/remote [promote_on_read=on]")).is_ok()
+        let st_mix = ExplainTierStats { parts_total: 10, parts_hot: 2, parts_pinned: 1, parts_cold: 2, parts_zm_only: 0, hot_rows: 2000, cold_rows: 2000, hot_bytes: 4096, cold_bytes: 4096, buf_rows: 0, promote_on_read: false, node_summaries: [] }
+        let p_mix = explain_sql_plan_with_tiers("SELECT * FROM events", db.tables, db.cluster.catalog, [("events", st_mix)])?
+        assert (try p_mix[2].values[0].find("MIXED (hot + cold)")).is_ok()
+        let st_pruned = ExplainTierStats { parts_total: 10, parts_hot: 0, parts_pinned: 0, parts_cold: 0, parts_zm_only: 0, hot_rows: 0, cold_rows: 0, hot_bytes: 0, cold_bytes: 0, buf_rows: 0, promote_on_read: false, node_summaries: [] }
+        let p_pruned = explain_sql_plan_with_tiers("SELECT * FROM events WHERE tenant = 'none'", db.tables, db.cluster.catalog, [("events", st_pruned)])?
+        assert (try p_pruned[2].values[0].find("PRUNED (0 segments)")).is_ok()
 
         // 2. Verify Prometheus metrics output format
         let raft = RaftState.new_seed(NodeId { raw: 1 }, db.cluster.catalog, db.tables)

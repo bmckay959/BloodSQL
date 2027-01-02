@@ -99,6 +99,227 @@ priv fn gather_live_segment_rows(
     rows
 }
 
+priv fn push_local_explain_tier_row(
+    mut out: Vec<SqlRow>,
+    node_lbl: str,
+    schemas: Vec<TableSchema>,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    filters: Vec<PredFilter>,
+    or_branches: Vec<Vec<PredFilter>>,
+    check_zm_agg: bool,
+    include_soft_deletes: bool
+) {
+    let .Some(sc) = find_schema_ci(schemas, table) else { return }
+    if !(sc.engine is .Columnar) { return }
+    let st = col_stripes_explain_tier(c0, c1, c2, c3, sc.name, filters, or_branches, check_zm_agg, include_soft_deletes)
+    let prom_s = if st.promote_on_read { "1" } else { "0" }
+    out.push(SqlRow {
+        values: [
+            node_lbl.clone(),
+            sc.name.clone(),
+            "${st.parts_total}",
+            "${st.parts_hot}",
+            "${st.parts_pinned}",
+            "${st.parts_cold}",
+            "${st.parts_zm_only}",
+            "${st.hot_rows}",
+            "${st.cold_rows}",
+            "${st.hot_bytes}",
+            "${st.cold_bytes}",
+            "${st.buf_rows}",
+            prom_s,
+        ],
+    })
+}
+
+priv fn local_explain_tier_rows_inner(
+    mut out: Vec<SqlRow>,
+    node_lbl: str,
+    schemas: Vec<TableSchema>,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    inner_sql: str,
+    depth: u64
+) {
+    if depth > 4 { return }
+    let .Ok(stmt) = (try parse_sql(inner_sql)) else { return }
+    match stmt {
+        .Select { table, filters, or_branches, include_soft_deletes, .. } => {
+            push_local_explain_tier_row(mut out, node_lbl, schemas, c0, c1, c2, c3, table, filters, or_branches, false, include_soft_deletes)
+        }
+        .SelectAgg { table, filters, group_by, having, include_soft_deletes, .. } => {
+            let chk_zm = group_by.is_none() && having.is_none()
+            push_local_explain_tier_row(mut out, node_lbl, schemas, c0, c1, c2, c3, table, filters, [], chk_zm, include_soft_deletes)
+        }
+        .SelectJoin { left_table, right_table, .. } => {
+            push_local_explain_tier_row(mut out, node_lbl, schemas, c0, c1, c2, c3, left_table, [], [], false, false)
+            push_local_explain_tier_row(mut out, node_lbl, schemas, c0, c1, c2, c3, right_table, [], [], false, false)
+        }
+        .WithCte { ctes, main_sql } => {
+            for ci in 0..ctes.len() {
+                let (_, csql) = ctes[ci]
+                local_explain_tier_rows_inner(mut out, node_lbl, schemas, c0, c1, c2, c3, csql, depth + 1)
+            }
+            local_explain_tier_rows_inner(mut out, node_lbl, schemas, c0, c1, c2, c3, main_sql, depth + 1)
+        }
+        _ => {}
+    }
+}
+
+priv fn parse_tier_u64(s: str) -> u64 {
+    std.text.parse_u64(s.trim()) catch { _ => 0 }
+}
+
+priv fn gather_live_explain_tiers(
+    meta_lock: std.sync.Mutex<LiveMeta>,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    inner_sql: str
+) -> Vec<(str, ExplainTierStats)>
+    needs { std.sys.Net, PeerAuth }
+{
+    let (self_id, self_role, cat, schemas) = meta_lock.with { m =>
+        (m.node_id, m.role, m.catalog.clone(), m.schemas.clone())
+    }
+    let raw_rows: Vec<SqlRow> = []
+    local_explain_tier_rows_inner(mut raw_rows, "node${self_id.raw}", schemas, c0, c1, c2, c3, inner_sql, 0)
+    if !(self_role is .ReadOnly) {
+        for ni in 0..cat.nodes.len() {
+            let n = cat.nodes[ni]
+            if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
+            let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+            if paddr_res is .Ok(paddr) {
+                let rep_res = try peer_exec_sql(paddr, "LOCAL EXPLAIN_TIERS $inner_sql")
+                if rep_res is .Ok(rep) && rep.ok {
+                    for ri in 0..rep.rows.len() { raw_rows.push(rep.rows[ri].clone()) }
+                }
+            }
+        }
+    }
+    let merged: Vec<(str, ExplainTierStats)> = []
+    for i in 0..raw_rows.len() {
+        let v = raw_rows[i].values
+        if v.len() < 13 { continue }
+        let nd = v[0].clone()
+        let tn = v[1].clone()
+        let ptot = parse_tier_u64(v[2])
+        let phot = parse_tier_u64(v[3])
+        let ppin = parse_tier_u64(v[4])
+        let pcold = parse_tier_u64(v[5])
+        let pzm = parse_tier_u64(v[6])
+        let hrows = parse_tier_u64(v[7])
+        let crows = parse_tier_u64(v[8])
+        let hbytes = parse_tier_u64(v[9])
+        let cbytes = parse_tier_u64(v[10])
+        let brows = parse_tier_u64(v[11])
+        let prom = v[12] == "1"
+        let nsum = "$nd($phot hot, $pcold cold)"
+        let want = std.text.ascii_lower_str(tn)
+        let found_idx: Option<u64> = .None
+        for mi in 0..merged.len() {
+            let (mtn, _) = merged[mi]
+            if std.text.ascii_lower_str(mtn) == want {
+                found_idx = .Some(mi)
+                break
+            }
+        }
+        if found_idx is .Some(mi) {
+            let (mtn, cur) = merged[mi]
+            let nsums = cur.node_summaries.clone()
+            if ptot > 0 || brows > 0 { nsums.push(nsum) }
+            merged[mi] = (mtn.clone(), ExplainTierStats {
+                parts_total: cur.parts_total + ptot,
+                parts_hot: cur.parts_hot + phot,
+                parts_pinned: cur.parts_pinned + ppin,
+                parts_cold: cur.parts_cold + pcold,
+                parts_zm_only: cur.parts_zm_only + pzm,
+                hot_rows: cur.hot_rows + hrows,
+                cold_rows: cur.cold_rows + crows,
+                hot_bytes: cur.hot_bytes + hbytes,
+                cold_bytes: cur.cold_bytes + cbytes,
+                buf_rows: cur.buf_rows + brows,
+                promote_on_read: cur.promote_on_read || prom,
+                node_summaries: nsums,
+            })
+        } else {
+            let nsums: Vec<str> = []
+            if ptot > 0 || brows > 0 { nsums.push(nsum) }
+            merged.push((tn, ExplainTierStats {
+                parts_total: ptot,
+                parts_hot: phot,
+                parts_pinned: ppin,
+                parts_cold: pcold,
+                parts_zm_only: pzm,
+                hot_rows: hrows,
+                cold_rows: crows,
+                hot_bytes: hbytes,
+                cold_bytes: cbytes,
+                buf_rows: brows,
+                promote_on_read: prom,
+                node_summaries: nsums,
+            }))
+        }
+    }
+    merged
+}
+
+priv fn is_readonly_explain_stmt(stmt: SqlStmt) -> bool {
+    match stmt {
+        .Select { .. } => true
+        .SelectAgg { .. } => true
+        .SelectJoin { .. } => true
+        .WithCte { .. } => true
+        _ => false
+    }
+}
+
+priv fn format_actual_source_label(tier_stats: Vec<(str, ExplainTierStats)>, d_gets: u64, d_hits: u64) -> str {
+    if tier_stats.len() == 0 {
+        return "HOT (local row-store)"
+    }
+    let tot_hot: u64 = 0
+    let tot_cold: u64 = 0
+    let tot_zm: u64 = 0
+    let tot_buf: u64 = 0
+    for i in 0..tier_stats.len() {
+        let (_, st) = tier_stats[i]
+        tot_hot += st.parts_hot
+        tot_cold += st.parts_cold
+        tot_zm += st.parts_zm_only
+        tot_buf += st.buf_rows
+    }
+    let matched = tot_hot + tot_cold
+    if matched == 0 && tot_buf == 0 {
+        return "PRUNED (0 segments)"
+    }
+    if tot_zm == matched && tot_buf == 0 && d_gets == 0 && d_hits == 0 {
+        let underlying = if tot_cold == 0 {
+            "HOT/local"
+        } else if tot_hot == 0 {
+            "COLD/remote"
+        } else {
+            "MIXED hot+cold"
+        }
+        return "ZONE-MAP IN-MEMORY (underlying: $underlying, 0 data I/O)"
+    }
+    if tot_cold == 0 && d_gets == 0 && d_hits == 0 {
+        "HOT (local)"
+    } else if tot_hot == 0 && tot_buf == 0 {
+        if d_gets == 0 && d_hits > 0 { "COLD (remote — range-cache hit)" }
+        else { "COLD (remote)" }
+    } else {
+        "MIXED (hot + cold)"
+    }
+}
+
 priv fn gather_local_tables_rows(
     self_id: NodeId,
     cat: CatalogState,
@@ -1223,6 +1444,14 @@ priv fn handle_live_peer_req(
             }
             return (encode_sql_reply(rep), false)
         }
+        if starts_with_ci(sql_clean, "explain_tiers ") {
+            let inner_t = sql_clean[14..sql_clean.len()].trim()
+            let (self_id, schemas_t) = meta_lock.with { m => (m.node_id, m.schemas.clone()) }
+            let trows: Vec<SqlRow> = []
+            local_explain_tier_rows_inner(mut trows, "node${self_id.raw}", schemas_t, c0, c1, c2, c3, inner_t, 0)
+            let rep = RemoteSqlReply { ok: true, message: "EXPLAIN_TIERS", columns: [], rows: trows }
+            return (encode_sql_reply(rep), false)
+        }
         if starts_with_ci(sql_clean, "create role ")
             || starts_with_ci(sql_clean, "create user ")
             || starts_with_ci(sql_clean, "grant ")
@@ -1584,10 +1813,51 @@ priv fn live_pg_conn(
             }
             continue
         } else if starts_with_ci(sql_clean, "explain ") {
-            let inner_sql = sql_clean[8..sql_clean.len()].trim()
+            let after_exp = sql_clean[8..sql_clean.len()].trim()
+            let (is_analyze, inner_sql) = if starts_with_ci(after_exp, "analyze ") {
+                (true, after_exp[8..after_exp.len()].trim())
+            } else {
+                (false, after_exp)
+            }
             let (schemas_e, cat_e) = meta_lock.with { m => (m.schemas.clone(), m.catalog.clone()) }
-            match try explain_sql_plan(inner_sql, schemas_e, cat_e) {
-                .Ok(prows) => send_rows_and_ready_tx(fd, ["QUERY PLAN"], prows, tx.active)?
+            let tier_stats = gather_live_explain_tiers(meta_lock, c0, c1, c2, c3, inner_sql)
+            match try explain_sql_plan_with_tiers(inner_sql, schemas_e, cat_e, tier_stats.clone()) {
+                .Ok(prows) => {
+                    if is_analyze {
+                        let chk_res = try parse_sql(inner_sql)
+                        let ro_ok = match chk_res {
+                            .Ok(st) => is_readonly_explain_stmt(st)
+                            .Err(_) => false
+                        }
+                        if !ro_ok {
+                            send_frame_and_ready_tx(fd, pg_error_response("EXPLAIN ANALYZE supports SELECT / WITH queries only").view_of(), tx.active)?
+                            continue
+                        }
+                        let obj0 = ObjectStore.stats()
+                        let atimer = std.time.Timer.start()
+                        match try exec_sql_live(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, mut tx, inner_sql, false) {
+                            .Ok(qres) => {
+                                let dur_ms = atimer.elapsed_ms()
+                                let obj1 = ObjectStore.stats()
+                                let d_gets = if obj1.range_get_count >= obj0.range_get_count { obj1.range_get_count - obj0.range_get_count } else { 0 }
+                                let d_bytes = if obj1.range_bytes_read >= obj0.range_bytes_read { obj1.range_bytes_read - obj0.range_bytes_read } else { 0 }
+                                let d_hits = if obj1.cache_hits >= obj0.cache_hits { obj1.cache_hits - obj0.cache_hits } else { 0 }
+                                let ret_n: u64 = match qres {
+                                    .Rows { rows, .. } => rows.len()
+                                    _ => 0
+                                }
+                                let src_lbl = format_actual_source_label(tier_stats, d_gets, d_hits)
+                                prows.push(SqlRow {
+                                    values: ["  -> ActualExecution: ${dur_ms} ms | returned=$ret_n row(s) | source=$src_lbl | remote_gets=$d_gets (${fmt_explain_bytes(d_bytes)}), range_cache_hits=$d_hits"],
+                                })
+                                send_rows_and_ready_tx(fd, ["QUERY PLAN"], prows, tx.active)?
+                            }
+                            .Err(e) => send_frame_and_ready_tx(fd, pg_error_response(std.text.show(e)).view_of(), tx.active)?
+                        }
+                    } else {
+                        send_rows_and_ready_tx(fd, ["QUERY PLAN"], prows, tx.active)?
+                    }
+                }
                 .Err(e) => send_frame_and_ready_tx(fd, pg_error_response(std.text.show(e)).view_of(), tx.active)?
             }
             continue

@@ -415,11 +415,18 @@ def test_real_http_s3_and_pitr_restore(tmp: str):
         assert s3_state.puts >= 2, f"expected S3 PUTs for cold_only part & manifest, got {s3_state.puts}"
 
         # First analytical query fetches column slices over real HTTP Range; second query hits RAM LRU cache!
+        exp_cold = [r[0] for r in pg_query(c, "EXPLAIN SELECT COUNT(*), SUM(amt) FROM cold_ev WHERE tenant = 'acme'")[1]]
+        assert any("StorageTier: COLD (remote)" in line and "0 hot/local, 1 cold/remote" in line for line in exp_cold), exp_cold
         assert pg_query(c, "SELECT COUNT(*), SUM(amt) FROM cold_ev WHERE tenant = 'acme'")[1] == [["2", "300"]]
         r1 = s3_state.range_gets
         assert r1 >= 1, f"expected >= 1 HTTP Range GET, got {r1}"
         assert pg_query(c, "SELECT COUNT(*), SUM(amt) FROM cold_ev WHERE tenant = 'acme'")[1] == [["2", "300"]]
         assert s3_state.range_gets == r1, f"expected LRU cache hit (0 new Range GETs), got {s3_state.range_gets} vs {r1}"
+        exp_ana_cold = [r[0] for r in pg_query(c, "EXPLAIN ANALYZE SELECT COUNT(*), SUM(amt) FROM cold_ev WHERE tenant = 'acme'")[1]]
+        assert any("StorageTier: COLD (remote)" in line for line in exp_ana_cold), exp_ana_cold
+        assert any("ActualExecution:" in line and "COLD (remote" in line for line in exp_ana_cold), exp_ana_cold
+        # EXPLAIN ANALYZE must reject mutating DML so read-only users cannot bypass guards
+        assert pg_query(c, "EXPLAIN ANALYZE DELETE FROM cold_ev WHERE id = 1")[3] is not None
 
         # WARM TABLE ... WHERE ... PIN pulls remote segment onto local disk (local_bytes > 0), UNPIN releases it back to R2!
         assert pg_query(c, "ALTER TABLE cold_ev SET (tier_eviction = 'lru')")[3] is None
@@ -427,11 +434,16 @@ def test_real_http_s3_and_pitr_restore(tmp: str):
         assert werr is None and "warmed=1 pinned=1" in (wtag or ""), (wtag, werr)
         st_warm = [r for r in pg_query(c, "SHOW STORAGE")[1] if r[0] == "cold_ev"][0]
         assert int(st_warm[6]) > 0 and int(st_warm[7]) == 0, f"expected local_bytes>0 after WARM PIN, got {st_warm}"
+        exp_hot = [r[0] for r in pg_query(c, "EXPLAIN ANALYZE SELECT COUNT(*), SUM(amt) FROM cold_ev WHERE tenant = 'acme'")[1]]
+        assert any("StorageTier: HOT (local)" in line and "1 hot/local (1 pinned), 0 cold/remote" in line for line in exp_hot), exp_hot
+        assert any("ActualExecution:" in line and "source=HOT (local)" in line for line in exp_hot), exp_hot
         assert pg_query(c, "SELECT COUNT(*), SUM(amt) FROM cold_ev WHERE tenant = 'acme'")[1] == [["2", "300"]]
         _, _, utag, uerr = pg_query(c, "UNPIN TABLE cold_ev WHERE tenant = 'acme'")
         assert uerr is None and "unpinned=1" in (utag or ""), (utag, uerr)
         st_unpin = [r for r in pg_query(c, "SHOW STORAGE")[1] if r[0] == "cold_ev"][0]
         assert int(st_unpin[6]) == 0 and int(st_unpin[7]) > 0, f"expected local_bytes==0 after UNPIN in cold_only, got {st_unpin}"
+        exp_cold2 = [r[0] for r in pg_query(c, "EXPLAIN SELECT * FROM cold_ev WHERE tenant = 'acme'")[1]]
+        assert any("StorageTier: COLD (remote)" in line for line in exp_cold2), exp_cold2
 
         # PITR Backup over HTTP S3 + CLI `bloodsql restore` into empty directory!
         _, _, btag, berr = pg_query(c, "BACKUP PITR")

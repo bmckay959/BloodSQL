@@ -1245,6 +1245,161 @@ pub fn col_stripes_estimate_part_pruning(
     else { stripe_estimate_pruning(c3, want, filters) }
 }
 
+/// Hot (local) vs Cold (remote R2/S3) segment breakdown for `EXPLAIN` / `EXPLAIN ANALYZE`.
+pub struct ExplainTierStats {
+    pub parts_total: u64,
+    pub parts_hot: u64,
+    pub parts_pinned: u64,
+    pub parts_cold: u64,
+    pub parts_zm_only: u64,
+    pub hot_rows: u64,
+    pub cold_rows: u64,
+    pub hot_bytes: u64,
+    pub cold_bytes: u64,
+    pub buf_rows: u64,
+    pub promote_on_read: bool,
+    pub node_summaries: Vec<str>,
+}
+
+pub fn ExplainTierStats.empty() -> ExplainTierStats {
+    ExplainTierStats {
+        parts_total: 0,
+        parts_hot: 0,
+        parts_pinned: 0,
+        parts_cold: 0,
+        parts_zm_only: 0,
+        hot_rows: 0,
+        cold_rows: 0,
+        hot_bytes: 0,
+        cold_bytes: 0,
+        buf_rows: 0,
+        promote_on_read: false,
+        node_summaries: [],
+    }
+}
+
+priv fn stripe_explain_tier(
+    bucket: std.sync.Mutex<Vec<ColumnTable>>,
+    want: str,
+    filters: Vec<PredFilter>,
+    or_branches: Vec<Vec<PredFilter>>,
+    check_zm_agg: bool,
+    include_soft_deletes: bool
+) -> ExplainTierStats {
+    bucket.with { cts =>
+        for i in 0..cts.len() {
+            if std.text.ascii_lower_str(cts[i].name) == want {
+                let tbl = cts[i]
+                let total = tbl.parts.len()
+                let hot_p: u64 = 0
+                let pin_p: u64 = 0
+                let cold_p: u64 = 0
+                let zm_p: u64 = 0
+                let hot_r: u64 = tbl.buf_rows
+                let cold_r: u64 = 0
+                let hot_b: u64 = 0
+                let cold_b: u64 = 0
+                let compiled_opt: Option<Vec<CompiledFilter>> = if check_zm_agg && or_branches.len() == 0 {
+                    match try compile_filters(tbl, filters) {
+                        .Ok(cf) => .Some(cf)
+                        .Err(_) => .None
+                    }
+                } else {
+                    .None
+                }
+                for pi in 0..total {
+                    let p = tbl.parts[pi]
+                    let eff_rows = if include_soft_deletes { p.total_rows() } else { p.live_count }
+                    if eff_rows == 0 { continue }
+                    let may = if or_branches.len() > 0 {
+                        let m = if filters.len() == 0 {
+                            true
+                        } else {
+                            match try part_may_match_filters(tbl, p, filters) {
+                                .Ok(b) => b
+                                .Err(_) => true
+                            }
+                        }
+                        if !m {
+                            for bi in 0..or_branches.len() {
+                                let bm = match try part_may_match_filters(tbl, p, or_branches[bi]) {
+                                    .Ok(b) => b
+                                    .Err(_) => true
+                                }
+                                if bm {
+                                    m = true
+                                    break
+                                }
+                            }
+                        }
+                        m
+                    } else if filters.len() == 0 {
+                        true
+                    } else {
+                        match try part_may_match_filters(tbl, p, filters) {
+                            .Ok(b) => b
+                            .Err(_) => true
+                        }
+                    }
+                    if may {
+                        if p.tier is .Remote {
+                            cold_p += 1
+                            cold_r += eff_rows
+                            cold_b += p.file_bytes
+                        } else {
+                            hot_p += 1
+                            if p.pinned { pin_p += 1 }
+                            hot_r += eff_rows
+                            hot_b += p.file_bytes
+                        }
+                        if compiled_opt is .Some(cf) {
+                            if part_all_rows_match_filters_core(p, cf) && (include_soft_deletes || p.deleted_count == 0) {
+                                zm_p += 1
+                            }
+                        }
+                    }
+                }
+                break ExplainTierStats {
+                    parts_total: total,
+                    parts_hot: hot_p,
+                    parts_pinned: pin_p,
+                    parts_cold: cold_p,
+                    parts_zm_only: zm_p,
+                    hot_rows: hot_r,
+                    cold_rows: cold_r,
+                    hot_bytes: hot_b,
+                    cold_bytes: cold_b,
+                    buf_rows: tbl.buf_rows,
+                    promote_on_read: tbl.config.promote_on_read,
+                    node_summaries: [],
+                }
+            }
+        } else {
+            ExplainTierStats.empty()
+        }
+    }
+}
+
+/// Zero-I/O in-memory Zone Map inspection reporting whether matched segments live in HOT (local) or COLD (remote) storage.
+pub fn col_stripes_explain_tier(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str,
+    filters: Vec<PredFilter>,
+    or_branches: Vec<Vec<PredFilter>>,
+    check_zm_agg: bool,
+    include_soft_deletes: bool
+) -> ExplainTierStats {
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    if slot == 0 { stripe_explain_tier(c0, want, filters, or_branches, check_zm_agg, include_soft_deletes) }
+    else if slot == 1 { stripe_explain_tier(c1, want, filters, or_branches, check_zm_agg, include_soft_deletes) }
+    else if slot == 2 { stripe_explain_tier(c2, want, filters, or_branches, check_zm_agg, include_soft_deletes) }
+    else { stripe_explain_tier(c3, want, filters, or_branches, check_zm_agg, include_soft_deletes) }
+}
+
 priv fn stripe_drop_table(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str)
     needs { std.sys.Fs, ObjectStore }
 {
