@@ -729,7 +729,7 @@ priv fn part_may_match_filters(tbl: ColumnTable, part: ColumnPart, filters: Vec<
                 let target = std.num.parse_i64(f.val) catch {
                     _ => fail .MalformedSql { msg: "invalid integer predicate '${f.val}'" }
                 }
-                if z.has_i64_nulls() { continue }
+                if z.may_have_i64_nulls() { continue }
                 match f.op {
                     .Eq => if target < z.min_i64 || target > z.max_i64 { return false }
                     .Gt => if z.max_i64 <= target { return false }
@@ -823,7 +823,7 @@ priv fn part_all_rows_match_compiled(part: ColumnPart, compiled: Vec<CompiledFil
         }
         let z = part.zones[cf.col_idx]
         if cf.is_int {
-            if z.has_i64_nulls() {
+            if z.may_have_i64_nulls() {
                 return false // Part may contain NULLs; fall back to row-level scan
             }
             let ok = match cf.op {
@@ -1116,7 +1116,7 @@ priv fn part_all_rows_match_filters_core(part: ColumnPart, compiled: Vec<Compile
         }
         let z = part.zones[cf.col_idx]
         if cf.is_int {
-            if z.has_i64_nulls() {
+            if z.may_have_i64_nulls() {
                 return false
             }
             let ok = match cf.op {
@@ -1187,7 +1187,7 @@ priv fn part_single_group_key(tbl: ColumnTable, part: ColumnPart, gb_idx: u64) -
     }
     let z = part.zones[gb_idx]
     if tbl.col_types[gb_idx] is .Int64 {
-        if !z.has_i64_nulls() && z.min_i64 == z.max_i64 {
+        if !z.may_have_i64_nulls() && z.min_i64 == z.max_i64 {
             return .Some("${z.min_i64}")
         }
         return .None

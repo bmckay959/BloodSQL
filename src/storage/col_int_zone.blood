@@ -89,9 +89,15 @@ pub fn ColZoneMeta.all_i64_nulls(z: ColZoneMeta) -> bool {
     z.has_i64_nulls() && is_col_i64_null(z.max_i64)
 }
 
+/// Whether this zone may cover NULL rows. Externally built `.bcol` files can store the raw
+/// minimum, so a minimum below the sentinel is treated as ambiguous too.
+pub fn ColZoneMeta.may_have_i64_nulls(z: ColZoneMeta) -> bool {
+    z.min_i64 <= col_i64_null_sentinel()
+}
+
 /// Whether aggregates can be answered from this zone alone.
 pub fn ColZoneMeta.can_aggregate_i64(z: ColZoneMeta) -> bool {
-    !z.has_i64_nulls() && z.distinct_count == 0
+    !z.may_have_i64_nulls() && z.distinct_count == 0
 }
 
 /// Moves one value from the live sum to the deleted sum.

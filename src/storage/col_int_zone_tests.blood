@@ -164,3 +164,16 @@ test "OPTIMIZE keeps NULL and overflow zone markers and handles extreme descendi
         assert zone_test_run(mut tbl, [zone_test_agg(.CountAll)], [zone_test_pred("x", .IsNull, "")], .None)? == ["2"]
     }
 }
+
+test "zone shortcuts stay off when an imported part records a minimum below the NULL sentinel" {
+    provide { std.sys.MemFs, ObjectStore.Disabled } {
+        let tbl = zone_test_table("raw_min", ColumnarConfig { part_rows: 2, ..ColumnarConfig.default() })
+        let _ = tbl.insert_batch([["1", "a", "${std.i64.MIN}"], ["2", "a", sql_null_sentinel()]])?
+        tbl.parts[0].zones[2].min_i64 = std.i64.MIN
+        tbl.parts[0].zones[2].max_i64 = col_i64_null_sentinel()
+        tbl.parts[0].zones[2].live_sum_i64 = 0
+        assert zone_test_run(mut tbl, [zone_test_agg(.Sum), zone_test_agg(.Max)], [], .None)? == ["${std.i64.MIN},${std.i64.MIN}"]
+        assert tbl.delete_rows([zone_test_pred("x", .Lt, "0")])? == 1
+        assert zone_test_run(mut tbl, [zone_test_agg(.CountAll)], [], .None)? == ["1"]
+    }
+}
