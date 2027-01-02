@@ -1,0 +1,80 @@
+namespace bloodsql
+
+/// Fails every append to a WAL file whose path contains `part`.
+pub layer WalSink.FailOn(part: str): WalSink needs { WalSink } {
+    fn append_bytes(path: str, data: [u8], sync_mode: u8) fails { DbError } {
+        if path.contains(part) { fail .Io { msg: "injected WAL failure" } }
+        WalSink.append_bytes(path, data, sync_mode)?
+    }
+}
+
+/// Splits in this order give the shard of high tenants a lower ID than the shard of indexes.
+pub fn write_order_setup() -> Vec<str> {
+    let out = tx_index_setup()
+    out.push("PRESPLIT TABLE acct AT ('t')")
+    out.push("PRESPLIT TABLE acct AT ('m')")
+    out.push("INSERT INTO acct VALUES (1, 'p', 10, 'x'), (2, 'z', 20, 'x')")
+    out
+}
+
+pub fn write_order_script() -> Vec<str> {
+    [
+        "INSERT INTO acct VALUES (1, 'p', 11, 'y'), (2, 'z', 21, 'y'), (3, 'z', 31, 'y')",
+        "INSERT INTO acct VALUES (2, 'z', 22, 'w')",
+        "DELETE FROM acct WHERE tenant = 'z' AND id = 3",
+    ]
+}
+
+test "embedded writes that fail on the index shard can be retried" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Disabled } {
+        let db = BloodSql.single_node("write_order", "127.0.0.1:7990", 1000)?
+        for sql in write_order_setup() { let _ = db.exec(sql, 1000)? }
+        let .Some(sc) = find_live_schema(db.tables, "acct") else { fail DbError.TableNotFound { name: "acct" } }
+        let idx = db.cluster.catalog.locate(encode_idx_table_prefix("acct"))?
+        let row = db.cluster.catalog.locate(codec.shard_prefix("acct", .Text("z"), false))?
+        assert row.id.raw < idx.id.raw
+        let wal = db.cluster.nodes[0].shards[db.cluster.nodes[0].find_shard_idx(idx.id) ?? 0].wal.path.clone()
+        for sql in write_order_script() {
+            provide { WalSink.FailOn(wal) } {
+                assert (try db.exec(sql, 1000)) is .Err(_)
+            }
+            let _ = db.exec(sql, 1000)?
+            let rows = db.cluster.scan_prefix_at_snapshot(encode_table_prefix("acct"), Map.new())?.rows
+            let entries = db.cluster.scan_prefix_at_snapshot(encode_idx_table_prefix("acct"), Map.new())?.rows
+            tx_index_check_entries(sc, rows, entries)?
+        }
+    }
+}
+
+test "live writes that fail on the index shard can be retried" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Direct, ObjectStore.Disabled, PeerAuth.Open, PeerPool.Direct } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodsql_order_")?
+        defer { let _ = try tmp.close() }
+        let n = LiveNode.boot(std.path.join(tmp.path(), "n"), "127.0.0.1:7991", .None, NodeRole.PrimaryCapable)?
+        defer { LiveNode.close(move n) }
+        row_set_sync_all(n.ratm, 0)
+        let tx = TxSession.idle()
+        for sql in write_order_setup() { let _ = live_exec(n, mut tx, sql)? }
+        let sc = live_schema(n)?
+        let cat = live_cache(n).catalog
+        let idx = cat.locate(encode_idx_table_prefix("acct"))?
+        let row = cat.locate(codec.shard_prefix("acct", .Text("z"), false))?
+        assert row.id.raw < idx.id.raw
+        // The index shard's owner is unreachable for the first attempt.
+        let broken = live_cache(n)
+        for i in 0..broken.catalog.shards.len() {
+            if broken.catalog.shards[i].id == idx.id { broken.catalog.shards[i].primary = NodeId { raw: 99 } }
+        }
+        let cells = [SqlRow { values: ["1", "p", "11", "y"] }, SqlRow { values: ["2", "z", "21", "y"] }]
+        let rows = read_rows(cells, sc.cols)?
+        assert (try live_insert_rows(broken, n.fast, n.rmeta, n.ratm, n.rstripes, mut tx, sc, rows)) is .Err(_)
+        let _ = live_insert_rows(live_cache(n), n.fast, n.rmeta, n.ratm, n.rstripes, mut tx, sc, rows)?
+        live_check_entries(n, sc)?
+
+        let key = sc.row_key(rows[1])
+        let writes = row_delete_changes(sc, key, .Some(rows[1].clone()))
+        assert (try live_apply_writes(broken, n.fast, n.rmeta, n.ratm, n.rstripes, writes)) is .Err(_)
+        let _ = live_exec(n, mut tx, "DELETE FROM acct WHERE tenant = 'z' AND id = 2")?
+        live_check_entries(n, sc)?
+    }
+}

@@ -2,9 +2,8 @@ namespace bloodsql
 
 // Autocommit writes that touch several keys: each shard applies its share in one atomic batch.
 
-/// Applies `writes` with one batch per shard. Shards holding only index entries go first, so a
-/// failure part way leaves the old row in place and a retry of the statement finishes the job.
-/// Returns the LSN of the shard that owns `writes[0]`.
+/// Applies `writes` with one batch per shard, index entries ahead of their rows. Returns the LSN
+/// of the shard that owns `writes[0]`.
 pub fn live_apply_writes(
     cache: ConnMetaCache,
     fast: FastMeta,
@@ -21,14 +20,12 @@ pub fn live_apply_writes(
         return row_commit_batch_atomic_meta(ratm, rstripes, sm, fast, .None, 0, writes)?
     }
     let home = cache.catalog.locate(writes[0].key.view_of())?
-    let groups = group_writes_by_shard(cache.catalog, writes)?
-    for g in groups {
-        if g.route.id != home.id { let _ = live_apply_shard(cache, fast, rmeta, ratm, rstripes, g, 0)? }
+    let at = Lsn { raw: 0 }
+    for g in group_writes_index_first(cache.catalog, writes)? {
+        let lsn = live_apply_shard(cache, fast, rmeta, ratm, rstripes, g, 0)?
+        if g.route.id == home.id { at = lsn }
     }
-    for g in groups {
-        if g.route.id == home.id { return live_apply_shard(cache, fast, rmeta, ratm, rstripes, g, 0)? }
-    }
-    Lsn { raw: 0 }
+    at
 }
 
 /// Stores one chunk of inserted or copied rows with their index entries. Inside a transaction
@@ -57,7 +54,7 @@ pub fn live_insert_rows(
         tx.stage_all(writes)
         return rows.len()
     }
-    for g in group_writes_by_shard(cache.catalog, writes)? {
+    for g in group_writes_index_first(cache.catalog, writes)? {
         let has_delete = for w in g.writes { if w.is_delete { break true } } else { false }
         if has_delete {
             let _ = live_apply_shard(cache, fast, rmeta, ratm, rstripes, g, 0)?

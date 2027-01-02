@@ -2,12 +2,13 @@ namespace bloodsql
 
 // Row and index writes for the embedded engine.
 
-/// Applies `writes` with one atomic batch per shard. Returns one receipt per shard.
+/// Applies `writes` with one atomic batch per shard, index entries ahead of their rows. Returns
+/// one receipt per shard.
 pub fn Cluster.write_batch(mut c: Cluster, writes: [TxWrite], now_ms: u64) -> Vec<WriteReceipt>
     needs { std.sys.Fs, WalSink }
     fails { DbError }
 {
-    let groups = group_writes_by_shard(c.catalog, writes)?
+    let groups = group_writes_index_first(c.catalog, writes)?
     for g in groups {
         if now_ms > g.route.lease_until_ms { fail .LeaseExpired { shard_id: g.route.id.raw } }
     }

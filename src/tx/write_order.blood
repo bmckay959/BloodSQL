@@ -1,0 +1,48 @@
+namespace bloodsql
+
+// The order in which autocommit writes reach several shards.
+
+/// Groups `writes` by shard so that every index entry lands no later than its row. A failure
+/// part way then leaves the old row in place, and retrying the statement finishes the job.
+pub fn group_writes_index_first(cat: CatalogState, writes: [TxWrite]) -> Vec<ShardWrites> fails { DbError } {
+    let groups = group_writes_by_shard(cat, writes)?
+    if groups.len() <= 1 { return groups }
+    let slots: Map<u64, u64> = Map.new()
+    let homes: Map<Vec<u8>, u64> = Map.new()
+    for i in 0..groups.len() {
+        slots.insert(groups[i].route.id.raw, i)
+        for w in groups[i].writes {
+            if w.owner.is_empty() { homes.insert(w.key.clone(), i) }
+        }
+    }
+    // `waiting[i]` counts the shards holding index entries of shard i's rows still to be written.
+    let waiting: Vec<u64> = Vec.filled(groups.len(), 0)
+    let after: Vec<Vec<u64>> = Vec.filled(groups.len(), [])
+    for i in 0..groups.len() {
+        for w in groups[i].writes {
+            if w.owner.is_empty() { continue }
+            let home = match homes.lookup(w.owner) {
+                .Some(h) => h,
+                .None => slots.lookup(cat.locate(w.owner.view_of())?.id.raw) ?? i,
+            }
+            if home != i && !after[i].contains(home) {
+                after[i].push(home)
+                waiting[home] += 1
+            }
+        }
+    }
+    let order: Vec<u64> = [i for i in 0..groups.len() if waiting[i] == 0]
+    let next: u64 = 0
+    while next < order.len() {
+        for h in after[order[next]] {
+            waiting[h] -= 1
+            if waiting[h] == 0 { order.push(h) }
+        }
+        next += 1
+    }
+    // Shards that index each other's rows have no safe order and keep their place at the end.
+    for i in 0..groups.len() {
+        if waiting[i] > 0 { order.push(i) }
+    }
+    [groups[i].clone() for i in order]
+}
