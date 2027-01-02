@@ -1,0 +1,97 @@
+namespace bloodsql.agg
+
+priv fn encoded(a: Accumulator) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    a.encode_into(mut out)
+    out.into_vec()
+}
+
+priv fn assert_round_trip(a: Accumulator) -> bool fails { Error } {
+    let raw = encoded(a)
+    let b = Accumulator.decode(raw, STRICT)?
+    b.func() == a.func() && b.input_type() == a.input_type() && b.count() == a.count()
+        && "${b.finish()?}" == "${a.finish()?}" && encoded(b) == raw
+}
+
+test "every aggregate round trips" {
+    let fs: [Func; 7] = [.CountAll, .Count, .CountDistinct, .Sum, .Min, .Max, .Avg]
+    for f in fs {
+        assert assert_round_trip(filled(f, I64, [])?)?
+        assert assert_round_trip(filled(f, I64, [int(std.i64.MIN), int(std.i64.MAX), int(-7)])?)?
+        assert assert_round_trip(filled(f, bloodsql.value.SqlType.FLOAT32, [flt(1.5), flt(-0.25)])?)?
+        assert assert_round_trip(filled(f, dec_type(12, 3)?, [dec("-1.250")?, dec("0.125")?])?)?
+        assert assert_round_trip(filled(f, EXACT_RESULT, [dec("79228162514264337593543950335")?, dec("0.0000000000000000000000000001")?])?)?
+    }
+    assert assert_round_trip(filled(.Avg, I64, [int(std.i64.MIN), int(std.i64.MIN)])?)?
+    let over = Accumulator.decode(encoded(filled(.Sum, F64, [flt(std.f64.MAX), flt(std.f64.MAX)])?), STRICT)?
+    assert (try over.finish()).err() == overflow_of(.Float)
+}
+
+test "every value kind round trips" {
+    let cases: Vec<(bloodsql.value.SqlType, str)> = [
+        (.Bool, "true"), (.Text, "héllo"), (.Text, ""), (.Bytes, "0x00ff"), (.Date, "1900-01-01"),
+        (.Timestamp, "1960-05-06 07:08:09.5"), (.Instant, "2030-01-01 00:00:00Z"),
+        (.Uuid, "123e4567-e89b-12d3-a456-426614174000"), (.Json, r#"{"a":[1,2]}"#),
+    ]
+    for c in cases {
+        let v = parse(c.1, c.0)?
+        assert assert_round_trip(filled(.Max, c.0, [v.clone()])?)?
+        assert assert_round_trip(filled(.CountDistinct, c.0, [v])?)?
+    }
+}
+
+test "distinct encoding ignores insertion order" {
+    let a = filled(.CountDistinct, I64, [int(3), int(1), int(2)])?
+    let b = filled(.CountDistinct, I64, [int(1), int(2), int(3)])?
+    assert encoded(a) == encoded(b)
+}
+
+test "decode_from reads consecutive states" {
+    let out = std.bytes.Bytes.new()
+    filled(.Sum, I64, [int(2)])?.encode_into(mut out)
+    filled(.Max, I64, [int(9)])?.encode_into(mut out)
+    let raw = out.into_vec()
+    assert (try Accumulator.decode(raw, STRICT)) is .Err(.Malformed { .. })
+    let r = std.bytes.Reader.new(raw)
+    assert Accumulator.decode_from(mut r, STRICT)?.finish()? == int(2)
+    assert Accumulator.decode_from(mut r, STRICT)?.finish()? == int(9)
+    assert r.is_empty()
+}
+
+test "truncated and corrupt encodings are refused" {
+    let samples = [
+        encoded(filled(.Sum, EXACT_RESULT, [dec("12.5")?])?),
+        encoded(filled(.Min, .Text, [txt("abc")])?),
+        encoded(filled(.CountDistinct, I64, [int(1), int(2)])?),
+        encoded(filled(.Avg, F64, [flt(1.0)])?),
+    ]
+    for raw in samples {
+        for n in 0..raw.len() {
+            assert (try Accumulator.decode(raw.view_of()[0..n], STRICT)).is_err()
+        }
+        // Flipping any single byte must never trap.
+        for i in 0..raw.len() {
+            let bad = raw.clone()
+            bad[i] = bad[i] ^ 0xff
+            let _ = try Accumulator.decode(bad, STRICT)
+        }
+    }
+    let v2 = samples[0].clone()
+    v2[1] = 2
+    assert (try Accumulator.decode(v2, STRICT)) is .Err(.Malformed { .. })
+}
+
+test "inconsistent states are refused" {
+    // MIN(int64) holding a float.
+    let raw = encoded(filled(.Min, I64, [int(1)])?)
+    raw[13] = bloodsql.value.Kind.Float.id()
+    assert (try Accumulator.decode(raw, STRICT)) is .Err(.Malformed { .. })
+    // Two equal distinct values.
+    let dup = encoded(filled(.CountDistinct, I64, [int(1), int(2)])?)
+    dup[dup.len() - 8] = 1
+    assert (try Accumulator.decode(dup, STRICT)) is .Err(.Malformed { .. })
+    // A huge distinct count.
+    let huge = encoded(filled(.CountDistinct, I64, [int(1)])?)
+    huge[10] = 0x10
+    assert (try Accumulator.decode(huge, STRICT)) is .Err(.Malformed { .. })
+}

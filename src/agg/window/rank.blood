@@ -1,0 +1,30 @@
+namespace bloodsql.agg
+
+priv fn rank_value(n: u64) -> bloodsql.value.Value { .Int(n.to_i64()) }
+
+priv fn row_numbers(m: u64) -> Vec<bloodsql.value.Value> { [rank_value(p + 1) for p in 0..m] }
+
+priv fn ranks(part: Partition) -> Vec<bloodsql.value.Value> { [rank_value(lo + 1) for lo in part.peer_lo] }
+
+priv fn dense_ranks(part: Partition) -> Vec<bloodsql.value.Value> {
+    let out: Vec<bloodsql.value.Value> = Vec.with_capacity(part.rows.len())
+    let rank: u64 = 0
+    for p in 0..part.rows.len() {
+        if part.peer_lo[p] == p { rank += 1 }
+        out.push(rank_value(rank))
+    }
+    out
+}
+
+/// The first `m % n` buckets hold one extra row. Requires `n > 0`.
+priv fn ntiles(m: u64, n: u64) -> Vec<bloodsql.value.Value> {
+    let base = m / n
+    let extra = m % n
+    let wide = extra * (base + 1)
+    let out: Vec<bloodsql.value.Value> = Vec.with_capacity(m)
+    for p in 0..m {
+        let bucket = if p < wide { p / (base + 1) } else { extra + (p - wide) / base }
+        out.push(rank_value(bucket + 1))
+    }
+    out
+}

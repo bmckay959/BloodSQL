@@ -1,0 +1,61 @@
+namespace bloodsql.agg
+
+priv fn before(n: i64) -> RangeBound { .Preceding(int(n)) }
+priv fn after(n: i64) -> RangeBound { .Following(int(n)) }
+
+test "range frames measure distance" {
+    let cells = "1;2;4;4;8"
+    let count = wagg(.CountAll)
+    assert over(framed(count.clone(), range_frame(.CurrentRow, .CurrentRow)), I64, cells)? == "1,1,2,2,1"
+    assert over(framed(count.clone(), range_frame(before(2), .CurrentRow)), I64, cells)? == "1,2,3,3,1"
+    assert over(framed(count.clone(), range_frame(before(1), after(2))), I64, cells)? == "2,4,2,2,1"
+    assert over(framed(count.clone(), range_frame(after(1), after(3))), I64, cells)? == "3,2,0,0,0"
+    assert over(framed(count.clone(), range_frame(before(5), before(3))), I64, cells)? == "0,0,1,1,2"
+    assert over(framed(count.clone(), range_frame(.UnboundedPreceding, before(1))), I64, cells)? == "0,1,2,2,4"
+    let down = Window { func: count, order_by: [desc(0)], frame: .Some(range_frame(before(2), .CurrentRow)) }
+    assert over(down, I64, cells)? == "2,3,2,2,1"
+}
+
+test "range frames treat NULLs as their own peers" {
+    let cells = "1;NULL;2;NULL"
+    let count = wagg(.CountAll)
+    assert over(framed(count.clone(), range_frame(before(5), after(5))), I64, cells)? == "2,2,2,2"
+    assert over(framed(count.clone(), range_frame(before(5), .UnboundedFollowing)), I64, cells)? == "4,2,4,2"
+    assert over(framed(count.clone(), range_frame(.UnboundedPreceding, after(0))), I64, cells)? == "1,4,2,4"
+    let down = Window { func: count.clone(), order_by: [desc(0)], frame: .Some(range_frame(.UnboundedPreceding, after(0))) }
+    assert over(down, I64, cells)? == "4,2,3,2"
+    assert over(framed(count, range_frame(before(1), after(1))), I64, "NULL;NULL")? == "2,2"
+}
+
+test "range offsets across types" {
+    let count = wagg(.CountAll)
+    assert over(framed(count.clone(), range_frame(before(10), after(10))), I64, "-9223372036854775808;9223372036854775807")? == "1,1"
+    assert over(framed(count.clone(), range_frame(.Preceding(dec("0.5")?), .CurrentRow)), I64, "1;2;3")? == "1,1,1"
+    assert over(framed(count.clone(), range_frame(.Preceding(dec("0.5")?), .CurrentRow)), EXACT_RESULT, "1.0;1.5;2.1")? == "1,2,1"
+    assert over(framed(count.clone(), range_frame(before(1), after(1))), F64, "0.5;1.25;3")? == "2,2,1"
+    assert over(framed(count.clone(), range_frame(before(2), .CurrentRow)), .Date, "2024-02-28;2024-03-01;2024-03-10")? == "1,2,1"
+    assert over(framed(count.clone(), range_frame(before(1), .CurrentRow)), .Date, "0001-01-01;9999-12-31")? == "1,1"
+    assert over(framed(count, range_frame(.CurrentRow, .CurrentRow)), .Text, "a;a;b")? == "2,2,1"
+}
+
+test "range frames with infinities and NaN" {
+    let count = wagg(.CountAll)
+    assert over(framed(count.clone(), range_frame(before(1), after(1))), F64, "-inf;0;inf;nan;nan")? == "1,1,1,2,2"
+    let inf = flt(std.f64.INFINITY)
+    assert over(framed(count.clone(), range_frame(.Preceding(inf.clone()), .CurrentRow)), F64, "-inf;0;inf")? == "1,2,3"
+    assert over(framed(count, range_frame(.CurrentRow, .Following(inf))), F64, "-inf;0;inf")? == "3,2,1"
+}
+
+test "invalid range offsets are refused" {
+    let cols = [col("x", I64), col("t", .Text), col("d", .Date)]
+    let f = range_frame(before(1), .CurrentRow)
+    assert (try Window { func: .Rank, frame: .Some(f.clone()) }.result_type(cols)) is .Err(.InvalidWindow(_))
+    assert (try Window { func: .Rank, order_by: [asc(0), asc(1)], frame: .Some(f.clone()) }.result_type(cols)) is .Err(.InvalidWindow(_))
+    assert (try Window { func: .Rank, order_by: [asc(1)], frame: .Some(f) }.result_type(cols)) is .Err(.InvalidWindow(_))
+    let offsets = [int(-1), .Null, flt(std.f64.NAN), txt("1"), dec("-0.5")?]
+    for o in move offsets {
+        assert (try framed(.Rank, range_frame(.Preceding(o), .CurrentRow)).result_type(cols)) is .Err(.InvalidWindow(_))
+    }
+    let days = Window { func: .Rank, order_by: [asc(2)], frame: .Some(range_frame(.Preceding(flt(1.5)), .CurrentRow)) }
+    assert (try days.result_type(cols)).err() == .Some(.Value(.TypeMismatch { expected: .Int, got: .Float }))
+}

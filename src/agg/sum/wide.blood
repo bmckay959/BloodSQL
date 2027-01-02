@@ -1,0 +1,124 @@
+namespace bloodsql.agg
+
+/// Unsigned 256-bit integer, least significant limb first. Holds the exact sum of up to
+/// 2^63 decimals at any mix of scales.
+@derive(Copy, Eq, Show)
+priv struct Wide {
+    priv limbs: [u64; 4] = [0, 0, 0, 0],
+}
+
+priv const WIDE_LIMBS: u64 = 4
+
+priv fn wide_of(lo: u64, hi: u64) -> Wide { Wide { limbs: [lo, hi, 0, 0] } }
+
+priv fn wide_is_zero(w: Wide) -> bool {
+    w.limbs[0] == 0 && w.limbs[1] == 0 && w.limbs[2] == 0 && w.limbs[3] == 0
+}
+
+priv fn wide_cmp(a: Wide, b: Wide) -> Ordering {
+    let i = WIDE_LIMBS
+    while i > 0 {
+        i -= 1
+        if a.limbs[i] < b.limbs[i] { return .Less }
+        if a.limbs[i] > b.limbs[i] { return .Greater }
+    }
+    .Equal
+}
+
+/// Returns false and leaves `a` unchanged when the sum exceeds 256 bits.
+priv fn wide_add(mut a: Wide, b: Wide) -> bool {
+    let out = a
+    let carry: u64 = 0
+    for i in 0..WIDE_LIMBS {
+        let (s, c) = std.u64.add_carry(a.limbs[i], b.limbs[i], carry)
+        out.limbs[i] = s
+        carry = c
+    }
+    if carry != 0 { return false }
+    a = out
+    true
+}
+
+/// Requires `a >= b`.
+priv fn wide_sub(a: Wide, b: Wide) -> Wide {
+    let out = a
+    let borrow: u64 = 0
+    for i in 0..WIDE_LIMBS {
+        let (d, c) = std.u64.sub_borrow(a.limbs[i], b.limbs[i], borrow)
+        out.limbs[i] = d
+        borrow = c
+    }
+    out
+}
+
+/// Returns false and leaves `a` unchanged when the product exceeds 256 bits.
+priv fn wide_mul(mut a: Wide, m: u64) -> bool {
+    let out = a
+    let carry: u64 = 0
+    for i in 0..WIDE_LIMBS {
+        let p = std.u64.mul_wide(a.limbs[i], m)
+        let (s, c) = std.u64.add_carry(p.lo, carry, 0)
+        out.limbs[i] = s
+        carry = p.hi + c
+    }
+    if carry != 0 { return false }
+    a = out
+    true
+}
+
+/// `(hi * 2^64 + lo) / d` and its remainder. Requires `hi < d`.
+priv fn div_rem_128(hi: u64, lo: u64, d: u64) -> (u64, u64) {
+    if hi == 0 { return (lo / d, lo % d) }
+    std.u64.div_rem_wide(std.u64.Wide { hi, lo }, d) ?? (0, 0)
+}
+
+/// Divides `a` in place and returns the remainder. Requires `d > 0`.
+priv fn wide_div(mut a: Wide, d: u64) -> u64 {
+    let rem: u64 = 0
+    let i = WIDE_LIMBS
+    while i > 0 {
+        i -= 1
+        let (q, r) = div_rem_128(rem, a.limbs[i], d)
+        a.limbs[i] = q
+        rem = r
+    }
+    rem
+}
+
+/// 10^n for n <= 19.
+priv fn pow10(n: u64) -> u64 {
+    let p: u64 = 1
+    for _i in 0..n { p *= 10 }
+    p
+}
+
+/// Multiplies by 10^n. Returns false when the product exceeds 256 bits.
+priv fn wide_scale_up(mut a: Wide, n: u64) -> bool {
+    let left = n
+    while left > 0 {
+        let step = std.num.min(left, 19)
+        if !wide_mul(mut a, pow10(step)) { return false }
+        left -= step
+    }
+    true
+}
+
+priv fn wide_fits_mantissa(w: Wide) -> bool {
+    w.limbs[1] <= 0xffff_ffff && w.limbs[2] == 0 && w.limbs[3] == 0
+}
+
+/// Number of decimal digits, 0 for zero.
+priv fn wide_digits(w: Wide) -> u64 {
+    let rest = w
+    let n: u64 = 0
+    while rest.limbs[1] != 0 || rest.limbs[2] != 0 || rest.limbs[3] != 0 {
+        let _ = wide_div(mut rest, 10_000_000_000_000_000_000)
+        n += 19
+    }
+    let x = rest.limbs[0]
+    while x > 0 {
+        x /= 10
+        n += 1
+    }
+    n
+}

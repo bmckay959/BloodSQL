@@ -1,0 +1,71 @@
+namespace bloodsql.agg
+
+/// Aggregate over a frame that slides forward. `front` holds suffix aggregates ending where
+/// `back` begins, nearest the frame start last, so each value is folded in O(1) amortized.
+priv struct Slider {
+    priv empty: Accumulator,
+    priv front: Vec<Accumulator> = [],
+    priv back: Accumulator,
+    priv lo: u64 = 0,
+    priv hi: u64 = 0,
+}
+
+priv fn slide_to(mut s: Slider, span: Span, values: [bloodsql.value.Value]) fails { Error } {
+    if span.lo >= s.hi || span.lo < s.lo || span.hi < s.hi {
+        s.front.clear()
+        s.back = s.empty.clone()
+        s.lo = span.lo
+        s.hi = span.lo
+    }
+    if span.lo > s.lo {
+        if span.lo - s.lo >= s.front.len() {
+            s.front.clear()
+            s.back = s.empty.clone()
+            let acc = s.empty.clone()
+            let q = s.hi
+            while q > span.lo {
+                q -= 1
+                acc.add(values[q])?
+                s.front.push(acc.clone())
+            }
+        } else {
+            s.front.truncate(s.front.len() - (span.lo - s.lo))
+        }
+        s.lo = span.lo
+    }
+    while s.hi < span.hi {
+        s.back.add(values[s.hi])?
+        s.hi += 1
+    }
+}
+
+priv fn slider_result(s: Slider) -> bloodsql.value.Value fails { Error } {
+    let n = s.front.len()
+    if n == 0 { return s.back.finish()? }
+    if s.back.count == 0 { return s.front[n - 1].finish()? }
+    let acc = s.front[n - 1].clone()
+    acc.merge(s.back)?
+    acc.finish()?
+}
+
+/// `values` is in partition order.
+priv fn frame_aggregates(empty: Accumulator, values: [bloodsql.value.Value], spans: [Span]) -> Vec<bloodsql.value.Value> fails { Error } {
+    let out: Vec<bloodsql.value.Value> = Vec.with_capacity(spans.len())
+    let s = Slider { empty: empty.clone(), back: empty.clone() }
+    let none = empty.finish()?
+    let prev = Span {}
+    let current = none.clone()
+    for span in spans {
+        if span.lo == span.hi {
+            out.push(none.clone())
+            continue
+        }
+        if span != prev {
+            slide_to(mut s, span, values)?
+            current = slider_result(s)?
+            prev = span
+        }
+        out.push(current.clone())
+    }
+    out
+}

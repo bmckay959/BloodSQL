@@ -1,0 +1,80 @@
+namespace bloodsql.agg
+
+/// What `LAG` and `LEAD` return past the edge of a partition.
+@derive(Eq, Show)
+pub enum Fallback {
+    Null,
+    /// A constant, converted to the input type.
+    Constant(bloodsql.value.Value),
+    /// A column read from the current row.
+    Column(u64),
+}
+
+/// A window function over precomputed input columns.
+@derive(Eq, Show)
+pub enum WindowFunc {
+    RowNumber,
+    Rank,
+    DenseRank,
+    /// Splits each partition into this many buckets.
+    Ntile(u64),
+    /// The input `offset` rows earlier. A negative offset looks ahead.
+    Lag { input: u64, offset: i64 = 1, fallback: Fallback = .Null },
+    /// The input `offset` rows later. A negative offset looks back.
+    Lead { input: u64, offset: i64 = 1, fallback: Fallback = .Null },
+    FirstValue(u64),
+    LastValue(u64),
+    /// An aggregate over the frame. `COUNT(DISTINCT)` is not supported.
+    Aggregate(Call),
+}
+
+@derive(Copy, Eq, Show)
+pub struct OrderKey {
+    pub column: u64,
+    pub order: bloodsql.value.SortOrder = bloodsql.value.SortOrder {},
+}
+
+/// One window call. Without a frame, each row sees its partition up to its last peer, which is
+/// the whole partition when there is no ordering.
+@derive(Eq, Show)
+pub struct Window {
+    pub func: WindowFunc,
+    pub partition_by: Vec<u64> = [],
+    pub order_by: Vec<OrderKey> = [],
+    pub frame: Option<Frame> = .None,
+}
+
+/// Validates `w` against `columns` and returns the type of its results.
+pub fn Window.result_type(w: Window, columns: [bloodsql.value.Column]) -> bloodsql.value.SqlType fails { Error } {
+    for k in w.partition_by { check_column(k, columns.len())? }
+    for k in w.order_by { check_column(k.column, columns.len())? }
+    if w.frame is .Some(f) { check_frame(f, w.order_by, columns)? }
+    match w.func {
+        .RowNumber | .Rank | .DenseRank => bloodsql.value.SqlType.INT64,
+        .Ntile(n) => {
+            if n == 0 { fail invalid_window("ntile needs a positive bucket count") }
+            bloodsql.value.SqlType.INT64
+        },
+        .Lag { input, fallback, .. } | .Lead { input, fallback, .. } => {
+            check_column(input, columns.len())?
+            offset_result_type(columns[input].ty, fallback, columns)?
+        },
+        .FirstValue(input) | .LastValue(input) => {
+            check_column(input, columns.len())?
+            columns[input].ty
+        },
+        .Aggregate(c) => {
+            if c.func is .CountDistinct { fail invalid_window("count(distinct) is not supported in windows") }
+            result_type(c.func, call_input(c, columns)?)?
+        },
+    }
+}
+
+/// Whether results of `w` can be NULL.
+pub fn Window.is_nullable(w: Window) -> bool {
+    match w.func {
+        .RowNumber | .Rank | .DenseRank | .Ntile(_) => false,
+        .Aggregate(c) => !c.func.is_count(),
+        _ => true,
+    }
+}

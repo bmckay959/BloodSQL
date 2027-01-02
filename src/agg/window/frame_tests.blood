@@ -1,0 +1,28 @@
+namespace bloodsql.agg
+
+test "rows frames" {
+    let cells = "1;2;3;4;5"
+    let count = wagg(.CountAll)
+    assert over(framed(count.clone(), rows_frame(.Preceding(1), .Following(1))), I64, cells)? == "2,3,3,3,2"
+    assert over(framed(count.clone(), rows_frame(.CurrentRow, .UnboundedFollowing)), I64, cells)? == "5,4,3,2,1"
+    assert over(framed(count.clone(), rows_frame(.Preceding(3), .Preceding(1))), I64, cells)? == "0,1,2,3,3"
+    assert over(framed(count.clone(), rows_frame(.Preceding(1), .Preceding(2))), I64, cells)? == "0,0,0,0,0"
+    assert over(framed(count.clone(), rows_frame(.Following(1), .Following(2))), I64, cells)? == "2,2,2,1,0"
+    assert over(framed(count.clone(), rows_frame(.Preceding(std.u64.MAX), .Following(std.u64.MAX))), I64, cells)? == "5,5,5,5,5"
+    assert over(framed(count.clone(), rows_frame(.Following(std.u64.MAX), .UnboundedFollowing)), I64, cells)? == "0,0,0,0,0"
+    assert over(framed(count, .Rows { start: .Preceding(1) }), I64, cells)? == "1,2,2,2,2"
+}
+
+test "invalid frame shapes are refused" {
+    let bad: Vec<Frame> = [
+        rows_frame(.UnboundedFollowing, .UnboundedFollowing),
+        rows_frame(.UnboundedPreceding, .UnboundedPreceding),
+        rows_frame(.CurrentRow, .Preceding(1)),
+        rows_frame(.Following(1), .CurrentRow),
+        range_frame(.CurrentRow, .Preceding(int(1))),
+        range_frame(.UnboundedFollowing, .UnboundedFollowing),
+    ]
+    for f in move bad {
+        assert (try framed(.RowNumber, f).result_type([col("x", I64)])) is .Err(.InvalidWindow(_))
+    }
+}

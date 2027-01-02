@@ -1,0 +1,70 @@
+namespace bloodsql.agg
+
+/// Rows of one partition in window order. Peers of position `p` span `[peer_lo[p], peer_hi[p])`.
+priv struct Partition {
+    priv rows: Vec<u64>,
+    priv peer_lo: Vec<u64>,
+    priv peer_hi: Vec<u64>,
+    /// The ordering values when there is exactly one ordering column.
+    priv keys: Vec<bloodsql.value.Value> = [],
+    priv descending: bool = false,
+}
+
+/// One column's values, converted to the column's kind.
+priv fn column_values(rows: [bloodsql.value.Row], columns: [bloodsql.value.Column], k: u64, sem: bloodsql.value.Semantics) -> Vec<bloodsql.value.Value> fails { Error } {
+    let out: Vec<bloodsql.value.Value> = Vec.with_capacity(rows.len())
+    for row in rows { out.push(coerce(row.values[k], columns[k].ty, sem)?) }
+    out
+}
+
+priv fn partition_rows(w: Window, rows: [bloodsql.value.Row], columns: [bloodsql.value.Column], sem: bloodsql.value.Semantics) -> Vec<Vec<u64>> fails { Error } {
+    if w.partition_by.len() == 0 {
+        return [[i for i in 0..rows.len()]]
+    }
+    let index: Map<Vec<bloodsql.value.Value>, ()> = []
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..rows.len() {
+        let key: Vec<bloodsql.value.Value> = Vec.with_capacity(w.partition_by.len())
+        for k in w.partition_by { key.push(coerce(rows[i].values[k], columns[k].ty, sem)?) }
+        if index.index_of_slice_opt(key) is .Some(slot) {
+            groups[slot].push(i)
+        } else {
+            index.insert(key, ())
+            groups.push([i])
+        }
+    }
+    groups
+}
+
+priv fn order_cmp(a: u64, b: u64, keys: [Vec<bloodsql.value.Value>], order_by: [OrderKey], sem: bloodsql.value.Semantics) -> Ordering {
+    for j in 0..order_by.len() {
+        let o = bloodsql.value.sort_cmp(keys[j][a], keys[j][b], order_by[j].order, sem)
+        if !(o is .Equal) { return o }
+    }
+    .Equal
+}
+
+priv fn build_partition(move rows: Vec<u64>, keys: [Vec<bloodsql.value.Value>], order_by: [OrderKey], sem: bloodsql.value.Semantics) -> Partition {
+    let m = rows.len()
+    if order_by.len() == 0 {
+        return Partition { rows, peer_lo: Vec.filled(m, 0), peer_hi: Vec.filled(m, m) }
+    }
+    rows.sort_by { a, b => order_cmp(a, b, keys, order_by, sem) }
+    let peer_lo: Vec<u64> = Vec.filled(m, 0)
+    let peer_hi: Vec<u64> = Vec.filled(m, m)
+    let lo: u64 = 0
+    while lo < m {
+        let hi = lo + 1
+        while hi < m && (order_cmp(rows[lo], rows[hi], keys, order_by, sem) is .Equal) { hi += 1 }
+        for p in lo..hi {
+            peer_lo[p] = lo
+            peer_hi[p] = hi
+        }
+        lo = hi
+    }
+    if order_by.len() == 1 {
+        let sorted = [keys[0][i].clone() for i in rows]
+        return Partition { rows, peer_lo, peer_hi, keys: sorted, descending: order_by[0].order.direction is .Desc }
+    }
+    Partition { rows, peer_lo, peer_hi }
+}

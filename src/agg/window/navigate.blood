@@ -1,0 +1,78 @@
+namespace bloodsql.agg
+
+priv fn offset_result_type(input: bloodsql.value.SqlType, fallback: Fallback, columns: [bloodsql.value.Column]) -> bloodsql.value.SqlType fails { Error } {
+    match fallback {
+        .Null => input,
+        .Constant(v) => {
+            if v.inferred_type() is .Some(t) && !bloodsql.value.can_cast(t, input) {
+                fail .Value(.CannotCast { from: t.kind(), to: input.kind() })
+            }
+            input
+        },
+        .Column(k) => {
+            check_column(k, columns.len())?
+            let other = columns[k].ty
+            let .Some(t) = bloodsql.value.common_type(input, other) else {
+                fail .Value(.Incompatible { left: input.kind(), right: other.kind() })
+            }
+            t
+        },
+    }
+}
+
+/// Input and fallback values for `LAG` or `LEAD`, in input row order.
+priv struct OffsetInputs {
+    priv values: Vec<bloodsql.value.Value>,
+    priv constant: bloodsql.value.Value = .Null,
+    priv per_row: Vec<bloodsql.value.Value> = [],
+}
+
+priv fn converted_column(rows: [bloodsql.value.Row], columns: [bloodsql.value.Column], k: u64, ty: bloodsql.value.SqlType, sem: bloodsql.value.Semantics) -> Vec<bloodsql.value.Value> fails { Error } {
+    if columns[k].ty == ty { return column_values(rows, columns, k, sem)? }
+    let out: Vec<bloodsql.value.Value> = Vec.with_capacity(rows.len())
+    for row in rows { out.push(coerce(row.values[k], ty, sem)?) }
+    out
+}
+
+priv fn offset_inputs(input: u64, fallback: Fallback, ty: bloodsql.value.SqlType, rows: [bloodsql.value.Row], columns: [bloodsql.value.Column], sem: bloodsql.value.Semantics) -> OffsetInputs fails { Error } {
+    let values = converted_column(rows, columns, input, ty, sem)?
+    match fallback {
+        .Null => OffsetInputs { values },
+        .Constant(v) => {
+            // A constant is written in the query, so text such as '0' is accepted as a literal.
+            let constant = v.cast(ty, sem) catch { e => fail .Value(e) }
+            OffsetInputs { values, constant }
+        },
+        .Column(k) => OffsetInputs { values, per_row: converted_column(rows, columns, k, ty, sem)? },
+    }
+}
+
+/// The value `ahead` rows after each position, or before it when negative.
+priv fn offset_values(inputs: OffsetInputs, part: Partition, ahead: i64) -> Vec<bloodsql.value.Value> {
+    let m = part.rows.len()
+    let out: Vec<bloodsql.value.Value> = Vec.with_capacity(m)
+    for p in 0..m {
+        let target = p.to_i64().saturating_add(ahead)
+        if target >= 0 && target < m.to_i64() {
+            out.push(inputs.values[part.rows[target.to_u64()]].clone())
+        } else if inputs.per_row.len() > 0 {
+            out.push(inputs.per_row[part.rows[p]].clone())
+        } else {
+            out.push(inputs.constant.clone())
+        }
+    }
+    out
+}
+
+priv fn edge_values(values: [bloodsql.value.Value], part: Partition, spans: [Span], last: bool) -> Vec<bloodsql.value.Value> {
+    let out: Vec<bloodsql.value.Value> = Vec.with_capacity(spans.len())
+    for s in spans {
+        if s.lo == s.hi {
+            out.push(.Null)
+        } else {
+            let q = if last { s.hi - 1 } else { s.lo }
+            out.push(values[part.rows[q]].clone())
+        }
+    }
+    out
+}

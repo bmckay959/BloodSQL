@@ -1,0 +1,75 @@
+namespace bloodsql.agg
+
+/// An aggregate function.
+@derive(Copy, Eq, Hash, Show)
+pub enum Func { CountAll, Count, CountDistinct, Sum, Min, Max, Avg }
+
+/// One aggregate over an input column. `CountAll` ignores `input`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Call {
+    pub func: Func,
+    pub input: u64 = 0,
+}
+
+/// Lowercase SQL name, such as `count` or `avg`.
+pub fn Func.name(f: Func) -> str {
+    match f {
+        .CountAll | .Count | .CountDistinct => "count",
+        .Sum => "sum",
+        .Min => "min",
+        .Max => "max",
+        .Avg => "avg",
+    }
+}
+
+/// Whether `f` counts rows, so its result is never NULL.
+pub fn Func.is_count(f: Func) -> bool { f is .CountAll | .Count | .CountDistinct }
+
+/// Stable identifier for encodings. Never renumber.
+priv fn func_id(f: Func) -> u8 {
+    match f {
+        .CountAll => 1,
+        .Count => 2,
+        .CountDistinct => 3,
+        .Sum => 4,
+        .Min => 5,
+        .Max => 6,
+        .Avg => 7,
+    }
+}
+
+priv fn func_from_id(id: u8) -> Option<Func> {
+    match id {
+        1 => .Some(.CountAll),
+        2 => .Some(.Count),
+        3 => .Some(.CountDistinct),
+        4 => .Some(.Sum),
+        5 => .Some(.Min),
+        6 => .Some(.Max),
+        7 => .Some(.Avg),
+        _ => .None,
+    }
+}
+
+priv const EXACT_RESULT: bloodsql.value.SqlType = bloodsql.value.SqlType.Decimal(bloodsql.value.DecimalSpec.UNCONSTRAINED)
+
+/// The type `f` produces over `input`. Counts and integer sums are 64-bit integers, decimal sums
+/// and averages of exact numbers are unconstrained decimals, and float sums and averages are
+/// 64-bit floats. `MIN` and `MAX` keep the input type and accept every kind.
+pub fn result_type(f: Func, input: bloodsql.value.SqlType) -> bloodsql.value.SqlType fails { Error } {
+    match f {
+        .CountAll | .Count | .CountDistinct => bloodsql.value.SqlType.INT64,
+        .Min | .Max => input,
+        .Sum => match input {
+            .Int(_) => bloodsql.value.SqlType.INT64,
+            .Decimal(_) => EXACT_RESULT,
+            .Float(_) => bloodsql.value.SqlType.FLOAT64,
+            _ => fail .UnsupportedInput { func: f, input },
+        },
+        .Avg => match input {
+            .Int(_) | .Decimal(_) => EXACT_RESULT,
+            .Float(_) => bloodsql.value.SqlType.FLOAT64,
+            _ => fail .UnsupportedInput { func: f, input },
+        },
+    }
+}

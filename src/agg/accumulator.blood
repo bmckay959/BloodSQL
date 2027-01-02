@@ -1,0 +1,171 @@
+namespace bloodsql.agg
+
+/// Mergeable partial state of one aggregate. Every function except `COUNT(*)` skips NULLs.
+/// Overflow of a sum is reported by `finish`, so it does not depend on how input was split.
+pub struct Accumulator {
+    priv func: Func,
+    priv input: bloodsql.value.SqlType,
+    priv sem: bloodsql.value.Semantics,
+    priv count: u64 = 0,
+    priv exact: ExactSum = ExactSum {},
+    priv float: FloatSum = FloatSum {},
+    /// The running `MIN` or `MAX`, NULL until the first value.
+    priv best: bloodsql.value.Value = .Null,
+    /// Empty, or one set for `COUNT(DISTINCT)`. Held out of line to keep other states small.
+    priv distinct: Vec<Set<bloodsql.value.Value>> = [],
+}
+
+priv const MAX_COUNT: u64 = 0x7fff_ffff_ffff_ffff
+
+pub fn Accumulator.new(f: Func, input: bloodsql.value.SqlType, sem: bloodsql.value.Semantics) -> Accumulator fails { Error } {
+    let _ = result_type(f, input)?
+    let kept = if f is .CountAll { bloodsql.value.SqlType.INT64 } else { input }
+    let distinct: Vec<Set<bloodsql.value.Value>> = if f is .CountDistinct { [Set.new()] } else { [] }
+    Accumulator { func: f, input: kept, sem, distinct }
+}
+
+pub fn Accumulator.func(a: Accumulator) -> Func { a.func }
+pub fn Accumulator.input_type(a: Accumulator) -> bloodsql.value.SqlType { a.input }
+pub fn Accumulator.output_type(a: Accumulator) -> bloodsql.value.SqlType { result_type(a.func, a.input) ?? a.input }
+
+/// Values accumulated so far: rows for `COUNT(*)`, distinct values for `COUNT(DISTINCT)`.
+pub fn Accumulator.count(a: Accumulator) -> u64 { a.count }
+
+priv fn grown_count(count: u64, n: u64) -> u64 fails { Error } {
+    if n > MAX_COUNT - count { fail overflow(.Int) }
+    count + n
+}
+
+/// Adds one value. A value of another kind converts implicitly to the input type.
+pub fn Accumulator.add(mut a: Accumulator, v: bloodsql.value.Value) fails { Error } {
+    match a.func {
+        .CountAll => { a.count = grown_count(a.count, 1)? },
+        .Count => {
+            if !v.is_null() { a.count = grown_count(a.count, 1)? }
+        },
+        _ => {
+            if v.is_null() { return }
+            if has_kind_of(v, a.input) {
+                accumulate(mut a, v)?
+            } else {
+                let c = coerce(v, a.input, a.sem)?
+                accumulate(mut a, c)?
+            }
+        },
+    }
+}
+
+/// `add` for an integer, without building a `Value`.
+pub fn Accumulator.add_int(mut a: Accumulator, x: i64) fails { Error } {
+    if (a.func is .Sum | .Avg) && (a.input is .Int(_)) {
+        let next = grown_count(a.count, 1)?
+        exact_combine(mut a.exact, exact_of_int(x), false)?
+        a.count = next
+        return
+    }
+    a.add(.Int(x))?
+}
+
+/// `add` for a float, without building a `Value`.
+pub fn Accumulator.add_float(mut a: Accumulator, x: f64) fails { Error } {
+    if (a.func is .Sum | .Avg) && (a.input is .Float(_)) {
+        a.count = grown_count(a.count, 1)?
+        float_combine(mut a.float, x)
+        return
+    }
+    a.add(.Float(x))?
+}
+
+/// Counts `n` more values for `COUNT(*)` or `COUNT`.
+pub fn Accumulator.add_count(mut a: Accumulator, n: u64) fails { Error } {
+    if !(a.func is .CountAll | .Count) {
+        fail .InvalidSummary("${a.func.name()} needs values, not only a count")
+    }
+    a.count = grown_count(a.count, n)?
+}
+
+priv fn beats(f: Func, candidate: bloodsql.value.Value, best: bloodsql.value.Value) -> bool {
+    if best.is_null() { return true }
+    if f is .Min { candidate < best } else { candidate > best }
+}
+
+priv fn add_to_sum(mut a: Accumulator, v: bloodsql.value.Value) fails { Error } {
+    match v {
+        .Int(x) => exact_combine(mut a.exact, exact_of_int(x), false)?,
+        .Decimal(x) => exact_combine(mut a.exact, exact_of_decimal(x), false)?,
+        .Float(x) => float_combine(mut a.float, x),
+        _ => fail .UnsupportedInput { func: a.func, input: a.input },
+    }
+}
+
+/// Adds a non-NULL value of the input kind.
+priv fn accumulate(mut a: Accumulator, v: bloodsql.value.Value) fails { Error } {
+    match a.func {
+        .CountAll | .Count => { a.count = grown_count(a.count, 1)? },
+        .CountDistinct => {
+            if !a.distinct[0].contains(v) {
+                let next = grown_count(a.count, 1)?
+                let _ = a.distinct[0].insert(v.clone())
+                a.count = next
+            }
+        },
+        .Sum | .Avg => {
+            let next = grown_count(a.count, 1)?
+            add_to_sum(mut a, v)?
+            a.count = next
+        },
+        .Min | .Max => {
+            let next = grown_count(a.count, 1)?
+            if beats(a.func, v, a.best) { a.best = v.clone() }
+            a.count = next
+        },
+    }
+}
+
+priv fn same_aggregate(a: Accumulator, b: Accumulator) -> bool {
+    a.func == b.func && a.input == b.input
+}
+
+/// Folds `other` into `a`. Both must compute the same function over the same input type.
+pub fn Accumulator.merge(mut a: Accumulator, other: Accumulator) fails { Error } {
+    if !same_aggregate(a, other) {
+        fail mismatch("cannot merge ${other.func.name()}(${other.input}) into ${a.func.name()}(${a.input})")
+    }
+    if other.count == 0 { return }
+    if a.func is .CountDistinct {
+        for v in other.distinct[0].items_view() { accumulate(mut a, v)? }
+        return
+    }
+    let next = grown_count(a.count, other.count)?
+    match a.func {
+        .Sum | .Avg => {
+            exact_combine(mut a.exact, other.exact, false)?
+            float_combine(mut a.float, other.float.total)
+            if other.float.overflowed { a.float.overflowed = true }
+        },
+        .Min | .Max => {
+            if beats(a.func, other.best, a.best) { a.best = other.best.clone() }
+        },
+        .CountAll | .Count | .CountDistinct => {},
+    }
+    a.count = next
+}
+
+/// The aggregate's result. Counts are 0 and everything else is NULL when nothing was added.
+pub fn Accumulator.finish(a: Accumulator) -> bloodsql.value.Value fails { Error } {
+    if a.func.is_count() { return .Int(a.count.to_i64()) }
+    if a.count == 0 { return .Null }
+    let rounding = a.sem.decimal_rounding
+    match a.func {
+        .Sum => match a.input {
+            .Int(_) => .Int(exact_to_i64(a.exact)?),
+            .Float(_) => .Float(float_total(a.float)?),
+            _ => .Decimal(exact_total(a.exact, rounding)?),
+        },
+        .Avg => match a.input {
+            .Float(_) => .Float(float_total(a.float)? / a.count.to_f64()),
+            _ => .Decimal(exact_average(a.exact, a.count, rounding)?),
+        },
+        _ => a.best.clone(),
+    }
+}

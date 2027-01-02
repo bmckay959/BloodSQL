@@ -1,0 +1,49 @@
+namespace bloodsql.agg
+
+/// Precomputed statistics over one column of a batch, such as a columnar zone map.
+/// Leave a statistic NULL when it is unavailable.
+@derive(Eq, Show)
+pub struct Summary {
+    /// Non-NULL values in the batch.
+    pub count: u64,
+    /// NULLs in the batch. `COUNT(*)` counts these along with `count`.
+    pub nulls: u64,
+    pub sum: bloodsql.value.Value = .Null,
+    pub min: bloodsql.value.Value = .Null,
+    pub max: bloodsql.value.Value = .Null,
+}
+
+/// Whether `add_summary` can feed `f` from a `Summary` that carries the needed statistic.
+pub fn Func.accepts_summary(f: Func) -> bool { !(f is .CountDistinct) }
+
+/// Adds every value a `Summary` describes. `COUNT(*)` adds every row, NULLs included.
+pub fn Accumulator.add_summary(mut a: Accumulator, s: Summary) fails { Error } {
+    if a.func is .CountDistinct { fail .InvalidSummary("count(distinct) cannot use a summary") }
+    if a.func is .CountAll {
+        a.count = grown_count(grown_count(a.count, s.count)?, s.nulls)?
+        return
+    }
+    if s.count == 0 { return }
+    let next = grown_count(a.count, s.count)?
+    match a.func {
+        .CountAll | .Count | .CountDistinct => {},
+        .Sum | .Avg => {
+            let v = summary_value(a, s.sum, "sum", a.input.kind().widest())?
+            add_to_sum(mut a, v)?
+        },
+        .Min => {
+            let v = summary_value(a, s.min, "min", a.input)?
+            if beats(a.func, v, a.best) { a.best = v }
+        },
+        .Max => {
+            let v = summary_value(a, s.max, "max", a.input)?
+            if beats(a.func, v, a.best) { a.best = v }
+        },
+    }
+    a.count = next
+}
+
+priv fn summary_value(a: Accumulator, v: bloodsql.value.Value, what: str, ty: bloodsql.value.SqlType) -> bloodsql.value.Value fails { Error } {
+    if v.is_null() { fail .InvalidSummary("${a.func.name()} needs the summary's $what") }
+    coerce(v, ty, a.sem)?
+}

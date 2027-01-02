@@ -1,0 +1,47 @@
+namespace bloodsql.agg
+
+priv const GROUPS_TAG: u8 = 'G'
+
+/// Appends a versioned, self-describing encoding of `g`.
+pub fn Groups.encode_into(g: Groups, mut out: std.bytes.Bytes) {
+    put_header(mut out, GROUPS_TAG)
+    out.push_u64_le(g.key_types.len())
+    for t in g.key_types { put_type(mut out, t) }
+    let n = g.templates.len()
+    out.push_u64_le(n)
+    for t in g.templates { put_call_type(mut out, t) }
+    let keys = g.index.keys_view()
+    out.push_u64_le(keys.len())
+    for j in 0..keys.len() {
+        for k in keys[j] { put_value(mut out, k) }
+        for i in 0..n { put_state(mut out, g.states[j * n + i]) }
+    }
+}
+
+/// Reads exactly one grouped state written by `Groups.encode_into`. The result can be merged
+/// and finished; it has no input layout, so `add` refuses rows.
+pub fn Groups.decode(raw: [u8], sem: bloodsql.value.Semantics) -> Groups fails { Error } {
+    let r = std.bytes.Reader.new(raw)
+    expect_header(mut r, GROUPS_TAG)?
+    let key_types: Vec<bloodsql.value.SqlType> = []
+    for _i in 0..get_len(mut r, 1)? { key_types.push(get_type(mut r)?) }
+    let templates: Vec<Accumulator> = []
+    for _i in 0..get_len(mut r, 2)? { templates.push(get_call_type(mut r, sem)?) }
+    let n = templates.len()
+    let g = Groups { key_types, templates, sem, detached: true }
+    let groups = if g.key_types.len() == 0 {
+        if get_u64(mut r)? != 1 { fail malformed(r, "ungrouped state needs exactly one group") }
+        1u64
+    } else {
+        get_len(mut r, g.key_types.len() + n * 8)?
+    }
+    for _j in 0..groups {
+        let key: Vec<bloodsql.value.Value> = Vec.with_capacity(g.key_types.len())
+        for t in g.key_types { key.push(get_typed_value(mut r, t, true)?) }
+        if g.index.contains(key) { fail malformed(r, "duplicate group") }
+        let slot = open_group(mut g, key)
+        for i in 0..n { get_state(mut r, mut g.states[slot * n + i])? }
+    }
+    expect_end(r)?
+    g
+}

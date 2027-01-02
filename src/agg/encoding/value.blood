@@ -1,0 +1,122 @@
+namespace bloodsql.agg
+
+priv fn put_type(mut out: std.bytes.Bytes, ty: bloodsql.value.SqlType) {
+    out.push_byte(ty.kind().id())
+    match ty {
+        .Int(w) => out.push_byte(w.bits()),
+        .Float(w) => out.push_byte(w.bits()),
+        .Decimal(spec) => {
+            out.push_byte(spec.precision())
+            out.push_byte(spec.scale())
+        },
+        _ => {},
+    }
+}
+
+priv fn get_kind(mut r: std.bytes.Reader, id: u8) -> bloodsql.value.Kind fails { Error } {
+    let .Some(k) = bloodsql.value.Kind.from_id(id) else { fail malformed(r, "unknown kind $id") }
+    k
+}
+
+priv fn get_type(mut r: std.bytes.Reader) -> bloodsql.value.SqlType fails { Error } {
+    let id = get_u8(mut r)?
+    let kind = get_kind(mut r, id)?
+    match kind {
+        .Int => {
+            let bits = get_u8(mut r)?
+            let .Some(w) = bloodsql.value.IntWidth.from_bits(bits) else { fail malformed(r, "invalid integer width $bits") }
+            .Int(w)
+        },
+        .Float => {
+            let bits = get_u8(mut r)?
+            let .Some(w) = bloodsql.value.FloatWidth.from_bits(bits) else { fail malformed(r, "invalid float width $bits") }
+            .Float(w)
+        },
+        .Decimal => {
+            let precision = get_u8(mut r)?
+            let scale = get_u8(mut r)?
+            if precision == 0 && scale == 0 { return .Decimal(bloodsql.value.DecimalSpec.UNCONSTRAINED) }
+            let spec = bloodsql.value.DecimalSpec.new(precision.to_u64(), scale.to_u64()) catch {
+                _ => fail malformed(r, "invalid decimal($precision,$scale)"),
+            }
+            .Decimal(spec)
+        },
+        _ => kind.widest(),
+    }
+}
+
+priv fn put_value(mut out: std.bytes.Bytes, v: bloodsql.value.Value) {
+    let .Some(kind) = v.kind() else {
+        out.push_byte(0)
+        return
+    }
+    out.push_byte(kind.id())
+    match v {
+        .Null => {},
+        .Bool(b) => put_bool(mut out, b),
+        .Int(x) => put_i64(mut out, x),
+        .Float(x) => put_f64(mut out, x),
+        .Decimal(x) => {
+            let raw = x.to_le_bytes()
+            out.push_bytes(raw)
+        },
+        .Text(s) => put_blob(mut out, s),
+        .Bytes(b) => put_blob(mut out, b),
+        .Date(d) => out.push_u32_le(d.days().to_u32()),
+        .Timestamp(t) => put_i64(mut out, t.micros()),
+        .Instant(t) => put_i64(mut out, t.micros()),
+        .Uuid(u) => {
+            out.push_u64_le(u.hi)
+            out.push_u64_le(u.lo)
+        },
+        .Json(j) => put_blob(mut out, j.as_str()),
+    }
+}
+
+priv fn get_value(mut r: std.bytes.Reader) -> bloodsql.value.Value fails { Error } {
+    let id = get_u8(mut r)?
+    if id == 0 { return .Null }
+    match get_kind(mut r, id)? {
+        .Bool => .Bool(get_bool(mut r)?),
+        .Int => .Int(get_i64(mut r)?),
+        .Float => .Float(get_f64(mut r)?),
+        .Decimal => {
+            let raw = get_bytes(mut r, decimal.Decimal.BYTES)?
+            .Decimal(decimal.Decimal.from_le_slice_exact(raw) catch { std.Malformed { .. } => fail malformed(r, "invalid decimal") })
+        },
+        .Text => .Text(get_text(mut r)?),
+        .Bytes => {
+            let n = get_u64(mut r)?
+            .Bytes(get_bytes(mut r, n)?.to_vec())
+        },
+        .Date => {
+            let .Some(days) = r.i32_le() else { fail truncated(r) }
+            .Date(bloodsql.value.Date.from_days(days.to_i64()) catch { e => fail .Value(e) })
+        },
+        .Timestamp => {
+            let micros = get_i64(mut r)?
+            .Timestamp(bloodsql.value.Timestamp.from_micros(micros) catch { e => fail .Value(e) })
+        },
+        .Instant => {
+            let micros = get_i64(mut r)?
+            .Instant(bloodsql.value.Instant.from_micros(micros) catch { e => fail .Value(e) })
+        },
+        .Uuid => {
+            let hi = get_u64(mut r)?
+            let lo = get_u64(mut r)?
+            .Uuid(std.Uuid { hi, lo })
+        },
+        .Json => {
+            let text = get_text(mut r)?
+            .Json(bloodsql.value.Json.parse(text) catch { e => fail .Value(e) })
+        },
+    }
+}
+
+/// A value of `ty`'s kind. NULL passes only when `nullable`.
+priv fn get_typed_value(mut r: std.bytes.Reader, ty: bloodsql.value.SqlType, nullable: bool) -> bloodsql.value.Value fails { Error } {
+    let v = get_value(mut r)?
+    if v.is_null() && !nullable { fail malformed(r, "unexpected NULL") }
+    if !has_kind_of(v, ty) { fail malformed(r, "value does not match type $ty") }
+    v
+}

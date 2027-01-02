@@ -1,0 +1,38 @@
+namespace bloodsql.agg
+
+/// Whether `v` is NULL or already has the kind of `ty`.
+priv fn has_kind_of(v: bloodsql.value.Value, ty: bloodsql.value.SqlType) -> bool {
+    match v.kind() {
+        .Some(k) => k == ty.kind(),
+        .None => true,
+    }
+}
+
+/// Converts `v` to the kind of `ty` through implicit assignment.
+priv fn coerce(v: bloodsql.value.Value, ty: bloodsql.value.SqlType, sem: bloodsql.value.Semantics) -> bloodsql.value.Value fails { Error } {
+    if has_kind_of(v, ty) { return v.clone() }
+    v.assign(ty, sem) catch { e => fail .Value(e) }
+}
+
+priv fn check_column(index: u64, columns: u64) fails { Error } {
+    if index >= columns { fail .UnknownColumn { index, columns } }
+}
+
+priv fn check_row(row: bloodsql.value.Row, columns: u64) fails { Error } {
+    if row.values.len() < columns { fail .ShortRow { expected: columns, got: row.values.len() } }
+}
+
+/// The input type of `call` over `columns`.
+priv fn call_input(call: Call, columns: [bloodsql.value.Column]) -> bloodsql.value.SqlType fails { Error } {
+    if call.func is .CountAll { return bloodsql.value.SqlType.INT64 }
+    check_column(call.input, columns.len())?
+    columns[call.input].ty
+}
+
+priv fn feed(mut a: Accumulator, call: Call, row: bloodsql.value.Row) fails { Error } {
+    if call.func is .CountAll {
+        a.add(.Null)?
+    } else {
+        a.add(row.values[call.input])?
+    }
+}

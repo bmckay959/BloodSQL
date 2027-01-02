@@ -1,0 +1,134 @@
+namespace bloodsql.agg
+
+/// Aggregates `rows` per distinct combination of the `group_by` columns. Each output row holds
+/// the group keys followed by one result per call, in order of first appearance. Without keys
+/// there is exactly one output row, even for no input.
+pub fn group_aggregate(
+    rows: [bloodsql.value.Row],
+    columns: [bloodsql.value.Column],
+    group_by: [u64],
+    calls: [Call],
+    sem: bloodsql.value.Semantics,
+) -> Vec<bloodsql.value.Row> fails { Error } {
+    let g = Groups.new(columns, group_by, calls, sem)?
+    for row in rows { g.add(row)? }
+    g.finish()?
+}
+
+/// The columns `group_aggregate` produces. Results are named after their function.
+pub fn group_columns(columns: [bloodsql.value.Column], group_by: [u64], calls: [Call]) -> Vec<bloodsql.value.Column> fails { Error } {
+    let out: Vec<bloodsql.value.Column> = Vec.with_capacity(group_by.len() + calls.len())
+    for k in group_by {
+        check_column(k, columns.len())?
+        out.push(columns[k].clone())
+    }
+    for c in calls {
+        let ty = result_type(c.func, call_input(c, columns)?)?
+        out.push(bloodsql.value.Column { name: c.func.name(), ty, nullable: !c.func.is_count() })
+    }
+    out
+}
+
+/// Mergeable grouped aggregation state. Each peer fills its own, and one node merges them.
+pub struct Groups {
+    priv key_types: Vec<bloodsql.value.SqlType>,
+    /// One empty accumulator per call.
+    priv templates: Vec<Accumulator>,
+    priv sem: bloodsql.value.Semantics,
+    priv width: u64 = 0,
+    /// Decoded state carries no input layout.
+    priv detached: bool = false,
+    priv group_by: Vec<u64> = [],
+    priv calls: Vec<Call> = [],
+    /// Keys in first-seen order; the entry index is the group number.
+    priv index: Map<Vec<bloodsql.value.Value>, ()> = [],
+    /// `templates.len()` accumulators per group.
+    priv states: Vec<Accumulator> = [],
+}
+
+pub fn Groups.new(
+    columns: [bloodsql.value.Column],
+    group_by: [u64],
+    calls: [Call],
+    sem: bloodsql.value.Semantics,
+) -> Groups fails { Error } {
+    let key_types: Vec<bloodsql.value.SqlType> = []
+    for k in group_by {
+        check_column(k, columns.len())?
+        key_types.push(columns[k].ty)
+    }
+    let templates: Vec<Accumulator> = []
+    for c in calls { templates.push(Accumulator.new(c.func, call_input(c, columns)?, sem)?) }
+    let g = Groups { key_types, templates, sem, width: columns.len(), group_by: group_by.to_vec(), calls: calls.to_vec() }
+    if group_by.len() == 0 { let _ = open_group(mut g, []) }
+    g
+}
+
+/// Number of groups seen so far.
+pub fn Groups.len(g: Groups) -> u64 { g.index.len() }
+
+priv fn open_group(mut g: Groups, move key: Vec<bloodsql.value.Value>) -> u64 {
+    let slot = g.index.len()
+    g.index.insert(key, ())
+    for t in g.templates { g.states.push(t.clone()) }
+    slot
+}
+
+priv fn find_or_open(mut g: Groups, key: [bloodsql.value.Value]) -> u64 {
+    if g.index.index_of_slice_opt(key) is .Some(slot) { return slot }
+    open_group(mut g, key.to_vec())
+}
+
+pub fn Groups.add(mut g: Groups, row: bloodsql.value.Row) fails { Error } {
+    if g.detached { fail mismatch("decoded grouped state accepts merges only") }
+    check_row(row, g.width)?
+    let slot: u64 = 0
+    if g.group_by.len() > 0 {
+        if g.group_by.len() == 1 && has_kind_of(row.values[g.group_by[0]], g.key_types[0]) {
+            let k = g.group_by[0]
+            slot = find_or_open(mut g, row.values.view_of()[k..k + 1])
+        } else {
+            let key: Vec<bloodsql.value.Value> = Vec.with_capacity(g.group_by.len())
+            for i in 0..g.group_by.len() {
+                key.push(coerce(row.values[g.group_by[i]], g.key_types[i], g.sem)?)
+            }
+            slot = match g.index.index_of_slice_opt(key) {
+                .Some(s) => s,
+                .None => open_group(mut g, key),
+            }
+        }
+    }
+    let base = slot * g.calls.len()
+    for i in 0..g.calls.len() { feed(mut g.states[base + i], g.calls[i], row)? }
+}
+
+/// Folds another partial result of the same aggregation into `g`.
+pub fn Groups.merge(mut g: Groups, other: Groups) fails { Error } {
+    if g.key_types != other.key_types || g.templates.len() != other.templates.len() {
+        fail mismatch("cannot merge grouped aggregates with different shapes")
+    }
+    let n = g.templates.len()
+    for i in 0..n {
+        if !same_aggregate(g.templates[i], other.templates[i]) {
+            fail mismatch("cannot merge grouped aggregates with different calls")
+        }
+    }
+    let keys = other.index.keys_view()
+    for j in 0..keys.len() {
+        let slot = find_or_open(mut g, keys[j])
+        for i in 0..n { g.states[slot * n + i].merge(other.states[j * n + i])? }
+    }
+}
+
+pub fn Groups.finish(g: Groups) -> Vec<bloodsql.value.Row> fails { Error } {
+    let n = g.templates.len()
+    let keys = g.index.keys_view()
+    let out: Vec<bloodsql.value.Row> = Vec.with_capacity(keys.len())
+    for j in 0..keys.len() {
+        let values: Vec<bloodsql.value.Value> = Vec.with_capacity(keys[j].len() + n)
+        for k in keys[j] { values.push(k.clone()) }
+        for i in 0..n { values.push(g.states[j * n + i].finish()?) }
+        out.push(bloodsql.value.Row { values })
+    }
+    out
+}

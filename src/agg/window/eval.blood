@@ -1,0 +1,96 @@
+namespace bloodsql.agg
+
+/// Per-row inputs gathered once for all partitions.
+priv struct WindowInputs {
+    priv values: Vec<bloodsql.value.Value> = [],
+    priv offsets: OffsetInputs = OffsetInputs { values: [] },
+    priv empty: Option<Accumulator> = .None,
+}
+
+priv fn gather_inputs(w: Window, ty: bloodsql.value.SqlType, rows: [bloodsql.value.Row], columns: [bloodsql.value.Column], sem: bloodsql.value.Semantics) -> WindowInputs fails { Error } {
+    match w.func {
+        .RowNumber | .Rank | .DenseRank | .Ntile(_) => WindowInputs {},
+        .Lag { input, fallback, .. } | .Lead { input, fallback, .. } => {
+            WindowInputs { offsets: offset_inputs(input, fallback, ty, rows, columns, sem)? }
+        },
+        .FirstValue(input) | .LastValue(input) => WindowInputs { values: column_values(rows, columns, input, sem)? },
+        .Aggregate(c) => {
+            let empty = Accumulator.new(c.func, call_input(c, columns)?, sem)?
+            let values = if c.func is .CountAll {
+                Vec.filled(rows.len(), bloodsql.value.Value.Null)
+            } else if c.func is .Count {
+                [row.values[c.input].clone() for row in rows]
+            } else {
+                column_values(rows, columns, c.input, sem)?
+            }
+            WindowInputs { values, empty: .Some(empty) }
+        },
+    }
+}
+
+priv fn eval_partition(w: Window, inputs: WindowInputs, part: Partition, columns: [bloodsql.value.Column]) -> Vec<bloodsql.value.Value> fails { Error } {
+    let m = part.rows.len()
+    match w.func {
+        .RowNumber => row_numbers(m),
+        .Rank => ranks(part),
+        .DenseRank => dense_ranks(part),
+        .Ntile(n) => ntiles(m, n),
+        .Lag { offset, .. } => offset_values(inputs.offsets, part, 0i64.saturating_sub(offset)),
+        .Lead { offset, .. } => offset_values(inputs.offsets, part, offset),
+        .FirstValue(_) => edge_values(inputs.values, part, frame_spans(w, part, columns)?, false),
+        .LastValue(_) => edge_values(inputs.values, part, frame_spans(w, part, columns)?, true),
+        .Aggregate(_) => {
+            let .Some(empty) = inputs.empty else { return [] }
+            let values = [inputs.values[i].clone() for i in part.rows]
+            frame_aggregates(empty, values, frame_spans(w, part, columns)?)?
+        },
+    }
+}
+
+/// Evaluates `w` over `rows`, returning one value per row in input order. Ties in the ordering
+/// keep their input order.
+pub fn Window.eval(w: Window, rows: [bloodsql.value.Row], columns: [bloodsql.value.Column], sem: bloodsql.value.Semantics) -> Vec<bloodsql.value.Value> fails { Error } {
+    let ty = w.result_type(columns)?
+    for row in rows { check_row(row, columns.len())? }
+    if rows.len() == 0 { return [] }
+    let inputs = gather_inputs(w, ty, rows, columns, sem)?
+    let keys: Vec<Vec<bloodsql.value.Value>> = []
+    for k in w.order_by { keys.push(column_values(rows, columns, k.column, sem)?) }
+    let out: Vec<bloodsql.value.Value> = Vec.filled(rows.len(), .Null)
+    for group in move partition_rows(w, rows, columns, sem)? {
+        let part = build_partition(group, keys, w.order_by, sem)
+        let results = eval_partition(w, inputs, part, columns)?
+        let p: u64 = 0
+        for v in move results {
+            out[part.rows[p]] = v
+            p += 1
+        }
+    }
+    out
+}
+
+/// Appends the results of each window as a new column named by `names`. Every window reads the
+/// original columns only.
+pub fn append_windows(windows: [Window], names: [str], mut rows: Vec<bloodsql.value.Row>, mut columns: Vec<bloodsql.value.Column>, sem: bloodsql.value.Semantics) fails { Error } {
+    if names.len() != windows.len() { fail invalid_window("each window needs one column name") }
+    for row in rows {
+        if row.values.len() > columns.len() {
+            fail mismatch("row has ${row.values.len()} values for ${columns.len()} columns")
+        }
+    }
+    let added: Vec<bloodsql.value.Column> = []
+    let results: Vec<Vec<bloodsql.value.Value>> = []
+    for i in 0..windows.len() {
+        let ty = windows[i].result_type(columns)?
+        added.push(bloodsql.value.Column { name: names[i].clone(), ty, nullable: windows[i].is_nullable() })
+        results.push(windows[i].eval(rows, columns, sem)?)
+    }
+    for column in move results {
+        let i: u64 = 0
+        for v in move column {
+            rows[i].values.push(v)
+            i += 1
+        }
+    }
+    columns.append_move(added)
+}

@@ -1,0 +1,108 @@
+namespace bloodsql.agg
+
+priv const ACCUMULATOR_TAG: u8 = 'A'
+
+/// Appends a versioned, self-describing encoding of `a`. Equal states encode identically.
+pub fn Accumulator.encode_into(a: Accumulator, mut out: std.bytes.Bytes) {
+    put_header(mut out, ACCUMULATOR_TAG)
+    put_call_type(mut out, a)
+    put_state(mut out, a)
+}
+
+/// Reads exactly one accumulator written by `encode_into`.
+pub fn Accumulator.decode(raw: [u8], sem: bloodsql.value.Semantics) -> Accumulator fails { Error } {
+    let r = std.bytes.Reader.new(raw)
+    let a = Accumulator.decode_from(mut r, sem)?
+    expect_end(r)?
+    a
+}
+
+/// Reads one accumulator from the front of `r`, leaving what follows.
+pub fn Accumulator.decode_from(mut r: std.bytes.Reader, sem: bloodsql.value.Semantics) -> Accumulator fails { Error } {
+    expect_header(mut r, ACCUMULATOR_TAG)?
+    let a = get_call_type(mut r, sem)?
+    get_state(mut r, mut a)?
+    a
+}
+
+priv fn put_call_type(mut out: std.bytes.Bytes, a: Accumulator) {
+    out.push_byte(func_id(a.func))
+    put_type(mut out, a.input)
+}
+
+priv fn get_call_type(mut r: std.bytes.Reader, sem: bloodsql.value.Semantics) -> Accumulator fails { Error } {
+    let id = get_u8(mut r)?
+    let .Some(f) = func_from_id(id) else { fail malformed(r, "unknown aggregate $id") }
+    let input = get_type(mut r)?
+    Accumulator.new(f, input, sem)?
+}
+
+priv fn put_state(mut out: std.bytes.Bytes, a: Accumulator) {
+    out.push_u64_le(a.count)
+    if a.count == 0 { return }
+    match a.func {
+        .CountAll | .Count => {},
+        .CountDistinct => {
+            let items = a.distinct[0].items()
+            items.sort()
+            for v in items { put_value(mut out, v) }
+        },
+        .Min | .Max => put_value(mut out, a.best),
+        .Sum | .Avg => {
+            if a.input is .Float(_) {
+                put_f64(mut out, a.float.total)
+                put_bool(mut out, a.float.overflowed)
+            } else {
+                put_exact(mut out, a.exact)
+            }
+        },
+    }
+}
+
+priv fn get_state(mut r: std.bytes.Reader, mut a: Accumulator) fails { Error } {
+    let count = get_u64(mut r)?
+    if count > MAX_COUNT { fail malformed(r, "count out of range") }
+    if count == 0 { return }
+    a.count = count
+    match a.func {
+        .CountAll | .Count => {},
+        .CountDistinct => {
+            if count > r.remaining() { fail truncated(r) }
+            for _i in 0..count {
+                let v = get_typed_value(mut r, a.input, false)?
+                if !a.distinct[0].insert(v) { fail malformed(r, "duplicate distinct value") }
+            }
+        },
+        .Min | .Max => { a.best = get_typed_value(mut r, a.input, false)? },
+        .Sum | .Avg => {
+            if a.input is .Float(_) {
+                a.float.total = get_f64(mut r)?
+                a.float.overflowed = get_bool(mut r)?
+            } else {
+                a.exact = get_exact(mut r, a.input is .Int(_))?
+            }
+        },
+    }
+}
+
+/// Sign and scale, the number of significant limbs, then those limbs.
+priv fn put_exact(mut out: std.bytes.Bytes, s: ExactSum) {
+    put_bool(mut out, s.negative)
+    out.push_byte(s.scale)
+    let used = WIDE_LIMBS
+    while used > 0 && s.magnitude.limbs[used - 1] == 0 { used -= 1 }
+    out.push_byte(used.to_u8())
+    for i in 0..used { out.push_u64_le(s.magnitude.limbs[i]) }
+}
+
+priv fn get_exact(mut r: std.bytes.Reader, integer: bool) -> ExactSum fails { Error } {
+    let negative = get_bool(mut r)?
+    let scale = get_u8(mut r)?
+    if scale.to_u64() > MAX_SCALE || (integer && scale != 0) { fail malformed(r, "invalid sum scale $scale") }
+    let used = get_u8(mut r)?.to_u64()
+    if used > WIDE_LIMBS { fail malformed(r, "invalid sum length") }
+    let m = Wide {}
+    for i in 0..used { m.limbs[i] = get_u64(mut r)? }
+    if negative && wide_is_zero(m) { fail malformed(r, "negative zero sum") }
+    ExactSum { magnitude: m, negative, scale }
+}

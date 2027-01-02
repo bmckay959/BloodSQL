@@ -1,0 +1,7 @@
+namespace bloodsql.agg
+
+test "errors read as messages" {
+    assert "${invalid_window("bad frame")}" == "bad frame"
+    assert "${Error.UnsupportedInput { func: .Sum, input: .Text }}" == "function sum(text) does not exist"
+    assert "${Error.Malformed { at: 3, message: "oops" }}" == "corrupt aggregate state at byte 3: oops"
+}

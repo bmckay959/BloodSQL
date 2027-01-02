@@ -1,0 +1,152 @@
+namespace bloodsql.agg
+
+/// A validated `RANGE` bound.
+@derive(Copy)
+priv enum Edge {
+    Start,
+    End,
+    Current,
+    /// `offset` before the current row in window order, or after it when `after`.
+    Offset { offset: Distance, after: bool },
+}
+
+@derive(Copy)
+priv enum Distance { Exact(ExactSum), Float(f64) }
+
+priv fn resolve_range_bound(b: RangeBound, order_by: [OrderKey], columns: [bloodsql.value.Column]) -> Edge fails { Error } {
+    match b {
+        .UnboundedPreceding => .Start,
+        .UnboundedFollowing => .End,
+        .CurrentRow => .Current,
+        .Preceding(v) => .Offset { offset: resolve_distance(v, order_by, columns)?, after: false },
+        .Following(v) => .Offset { offset: resolve_distance(v, order_by, columns)?, after: true },
+    }
+}
+
+priv fn resolve_distance(v: bloodsql.value.Value, order_by: [OrderKey], columns: [bloodsql.value.Column]) -> Distance fails { Error } {
+    if order_by.len() != 1 { fail invalid_window("RANGE with an offset needs exactly one ORDER BY column") }
+    let ty = columns[order_by[0].column].ty
+    let .Some(kind) = v.kind() else { fail invalid_window("frame offset must not be null") }
+    let negative = match v {
+        .Int(x) => x < 0,
+        .Decimal(x) => x.is_negative(),
+        .Float(x) => x < 0.0 || x.is_nan(),
+        _ => false,
+    }
+    if negative { fail invalid_window("invalid preceding or following size in window function") }
+    match ty {
+        .Date => {
+            let .Int(days) = v else { fail .Value(.TypeMismatch { expected: .Int, got: kind }) }
+            .Exact(exact_of_int(days))
+        },
+        _ if ty.is_numeric() && kind.is_numeric() => {
+            if ty is .Float(_) || kind is .Float { return .Float(as_f64(v)) }
+            .Exact(as_exact(v))
+        },
+        _ => fail invalid_window("RANGE with an offset of type ${kind.widest()} is not supported for column type $ty"),
+    }
+}
+
+priv fn as_f64(v: bloodsql.value.Value) -> f64 {
+    match v {
+        .Int(x) => x.to_f64(),
+        .Decimal(x) => x.to_f64(),
+        .Float(x) => x,
+        _ => 0.0,
+    }
+}
+
+priv fn as_exact(v: bloodsql.value.Value) -> ExactSum {
+    match v {
+        .Int(x) => exact_of_int(x),
+        .Decimal(x) => exact_of_decimal(x),
+        .Date(d) => exact_of_int(d.days().to_i64()),
+        _ => ExactSum {},
+    }
+}
+
+/// The threshold `base ± offset` for one peer group.
+@derive(Copy)
+priv enum Limit { Exact(ExactSum), Float(f64), Everything }
+
+priv fn limit_of(base: bloodsql.value.Value, offset: Distance, subtract: bool) -> Limit fails { Error } {
+    match offset {
+        .Exact(d) => {
+            let t = as_exact(base)
+            exact_combine(mut t, d, subtract)?
+            .Exact(t)
+        },
+        .Float(d) => {
+            let b = as_f64(base)
+            if b.is_nan() { return .Float(b) }
+            // Moving an infinite base inward by infinity reaches every value.
+            if d.is_infinite() && b.is_infinite() && (b > 0.0) == subtract { return .Everything }
+            .Float(if subtract { b - d } else { b + d })
+        },
+    }
+}
+
+/// Orders `key` against `limit` in ascending value order.
+priv fn cmp_limit(key: bloodsql.value.Value, limit: Limit) -> Ordering fails { Error } {
+    match limit {
+        .Exact(t) => exact_cmp(as_exact(key), t)?,
+        .Float(t) => bloodsql.value.cmp_float(as_f64(key), t),
+        .Everything => .Equal,
+    }
+}
+
+priv fn cmp_in_order(key: bloodsql.value.Value, limit: Limit, descending: bool) -> Ordering fails { Error } {
+    let o = cmp_limit(key, limit)?
+    if descending { o.reverse() } else { o }
+}
+
+/// Advances `cursor` to the edge for the peer group starting at `p`. Cursors only move forward
+/// because limits are monotone along the partition.
+priv fn advance_edge(edge: Edge, part: Partition, p: u64, is_start: bool, mut cursor: u64, live_hi: u64) -> u64 fails { Error } {
+    match edge {
+        .Start => 0,
+        .End => part.rows.len(),
+        .Current => if is_start { part.peer_lo[p] } else { part.peer_hi[p] },
+        .Offset { offset, after } => {
+            let limit = limit_of(part.keys[p], offset, after == part.descending)?
+            while cursor < live_hi {
+                let o = cmp_in_order(part.keys[cursor], limit, part.descending)?
+                let passed = if is_start { o is .Less } else { !(o is .Greater) }
+                if !passed { break }
+                cursor += 1
+            }
+            cursor
+        },
+    }
+}
+
+priv fn range_spans(start: Edge, end: Edge, part: Partition) -> Vec<Span> fails { Error } {
+    let m = part.rows.len()
+    // Non-NULL keys form one contiguous run.
+    let live_lo: u64 = 0
+    let live_hi = m
+    if part.keys.len() == m {
+        while live_lo < m && part.keys[live_lo].is_null() { live_lo += 1 }
+        while live_hi > live_lo && part.keys[live_hi - 1].is_null() { live_hi -= 1 }
+    }
+    let lo_cursor = live_lo
+    let hi_cursor = live_lo
+    let spans: Vec<Span> = Vec.with_capacity(m)
+    let p: u64 = 0
+    while p < m {
+        let next = part.peer_hi[p]
+        let s = start
+        let e = end
+        if p < live_lo || p >= live_hi {
+            // Offsets from NULL cover only the NULL peers.
+            if s is .Offset { .. } { s = .Current }
+            if e is .Offset { .. } { e = .Current }
+        }
+        let lo = advance_edge(s, part, p, true, mut lo_cursor, live_hi)?
+        let hi = advance_edge(e, part, p, false, mut hi_cursor, live_hi)?
+        let span = span_of(lo, hi)
+        for _q in p..next { spans.push(span) }
+        p = next
+    }
+    spans
+}

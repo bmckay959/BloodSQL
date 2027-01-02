@@ -1,0 +1,150 @@
+namespace bloodsql.agg
+
+test "empty input counts zero and is NULL otherwise" {
+    assert agg_of(.CountAll, I64, [])? == "0"
+    assert agg_of(.Count, I64, [.Null])? == "0"
+    assert agg_of(.CountDistinct, I64, [.Null])? == "0"
+    let fs: [Func; 4] = [.Sum, .Min, .Max, .Avg]
+    for f in fs {
+        assert agg_of(f, I64, [])? == "NULL"
+        assert agg_of(f, F64, [.Null, .Null])? == "NULL"
+        assert agg_of(f, EXACT_RESULT, [.Null])? == "NULL"
+    }
+}
+
+test "counts skip NULL except COUNT(*)" {
+    let vs = [int(1), .Null, int(1), int(2)]
+    assert agg_of(.CountAll, I64, vs)? == "4"
+    assert agg_of(.Count, I64, vs)? == "3"
+    assert agg_of(.CountDistinct, I64, vs)? == "2"
+}
+
+test "distinct counts use value equality" {
+    assert agg_of(.CountDistinct, EXACT_RESULT, [dec("1.0")?, dec("1.00")?, int(1), dec("2")?])? == "2"
+    assert agg_of(.CountDistinct, F64, [flt(0.0), flt(-0.0), flt(std.f64.NAN), flt(std.f64.NAN)])? == "2"
+    assert agg_of(.CountDistinct, .Text, [txt("a"), txt("A"), txt("a")])? == "2"
+}
+
+test "integer aggregates" {
+    let vs = [int(3), .Null, int(-4), int(10)]
+    assert agg_of(.Sum, I64, vs)? == "9"
+    assert agg_of(.Min, I64, vs)? == "-4"
+    assert agg_of(.Max, I64, vs)? == "10"
+    assert agg_of(.Avg, I64, vs)? == "3"
+    assert agg_of(.Avg, I64, [int(1), int(2)])? == "1.5"
+    assert agg_of(.Avg, I64, [int(-1), int(0)])? == "-0.5"
+    assert agg_of(.Avg, I64, [int(1), int(0), int(0)])? == "0.33333333333333333"
+    assert agg_of(.Avg, I64, [int(1), int(2), int(2)])? == "1.6666666666666667"
+    assert filled(.Avg, I64, [int(1)])?.finish()? is .Decimal(_)
+}
+
+test "integer sum overflow depends only on the total" {
+    let hi = int(std.i64.MAX)
+    let lo = int(std.i64.MIN)
+    assert agg_of(.Sum, I64, [hi.clone(), int(1), int(-1)])? == "9223372036854775807"
+    assert agg_of(.Sum, I64, [lo.clone(), int(-1), int(1)])? == "-9223372036854775808"
+    assert (try filled(.Sum, I64, [hi.clone(), int(1)])?.finish()).err() == overflow_of(.Int)
+    assert (try filled(.Sum, I64, [lo.clone(), int(-1)])?.finish()).err() == overflow_of(.Int)
+    assert (try filled(.Sum, I64, [hi.clone(), hi.clone(), hi.clone()])?.finish()).err() == overflow_of(.Int)
+    assert agg_of(.Avg, I64, [hi.clone(), hi.clone(), hi.clone()])? == "9223372036854775807"
+    assert agg_of(.Avg, I64, [lo.clone(), lo.clone()])? == "-9223372036854775808"
+}
+
+test "decimal aggregates are exact" {
+    let ty = dec_type(10, 2)?
+    let vs = [dec("0.10")?, dec("0.20")?, .Null]
+    assert agg_of(.Sum, ty, vs)? == "0.30"
+    assert agg_of(.Avg, ty, vs)? == "0.15"
+    assert agg_of(.Avg, ty, [dec("1.00")?, dec("3.00")?])? == "2.00"
+    assert agg_of(.Min, ty, vs)? == "0.10"
+    assert agg_of(.Max, ty, vs)? == "0.20"
+    assert agg_of(.Sum, ty, [int(2), dec("0.50")?])? == "2.50"
+}
+
+test "float aggregates" {
+    let vs = [flt(1.5), flt(2.25), .Null]
+    assert agg_of(.Sum, F64, vs)? == "3.75"
+    assert agg_of(.Avg, F64, vs)? == "1.875"
+    assert agg_of(.Min, F64, vs)? == "1.5"
+    assert agg_of(.Sum, F64, [int(2), flt(0.5)])? == "2.5"
+    assert (try filled(.Sum, F64, [flt(std.f64.MAX), flt(std.f64.MAX)])?.finish()).err() == overflow_of(.Float)
+    assert filled(.Sum, F64, [flt(std.f64.INFINITY), flt(1.0)])?.finish()? == flt(std.f64.INFINITY)
+    assert filled(.Max, F64, [flt(1.0), flt(std.f64.NAN)])?.finish()? == flt(std.f64.NAN)
+    assert filled(.Min, F64, [flt(std.f64.NAN), flt(1.0)])?.finish()? == flt(1.0)
+}
+
+test "min and max work on every kind" {
+    let cases: Vec<(bloodsql.value.SqlType, str, str)> = [
+        (.Bool, "false", "true"),
+        (.Text, "apple", "pear"),
+        (.Bytes, "0x01", "0x0203"),
+        (.Date, "1999-12-31", "2024-02-29"),
+        (.Timestamp, "2024-01-01 10:00:00", "2024-01-01 10:00:01"),
+        (.Instant, "2024-01-01 10:00:00Z", "2025-01-01 00:00:00Z"),
+        (.Uuid, "00000000-0000-0000-0000-000000000001", "f0000000-0000-0000-0000-000000000000"),
+        (.Json, "[1]", "[2]"),
+    ]
+    for c in cases {
+        let vs = [parse(c.2, c.0)?, parse(c.1, c.0)?, .Null]
+        assert agg_of(.Min, c.0, vs)? == c.1
+        assert agg_of(.Max, c.0, vs)? == c.2
+    }
+}
+
+test "other kinds convert only where assignment allows" {
+    let a = Accumulator.new(.Sum, I64, STRICT)?
+    assert (try a.add(txt("5"))).err() == .Some(.Value(.CannotCast { from: .Text, to: .Int }))
+    assert a.count() == 0
+    let loose = Accumulator.new(.Sum, I64, bloodsql.value.Semantics { coercion: .Loose })?
+    loose.add(txt("5"))?
+    assert loose.finish()? == int(5)
+}
+
+test "merging partial states matches one pass" {
+    let left = [int(5), int(1), .Null, int(5)]
+    let right = [int(9), int(1), int(-3)]
+    let fs: [Func; 7] = [.CountAll, .Count, .CountDistinct, .Sum, .Min, .Max, .Avg]
+    for f in fs {
+        let whole = filled(f, I64, left)?
+        for v in right { whole.add(v)? }
+        let a = filled(f, I64, left)?
+        a.merge(filled(f, I64, [])?)?
+        a.merge(filled(f, I64, right)?)?
+        assert a.finish()? == whole.finish()?
+        let b = filled(f, I64, [])?
+        b.merge(a)?
+        assert b.finish()? == whole.finish()?
+    }
+    let x = filled(.Avg, F64, [flt(1.0)])?
+    x.merge(filled(.Avg, F64, [flt(2.0)])?)?
+    assert x.finish()? == flt(1.5)
+}
+
+test "merging different aggregates fails" {
+    let a = Accumulator.new(.Sum, I64, STRICT)?
+    assert (try a.merge(Accumulator.new(.Avg, I64, STRICT)?)) is .Err(.Mismatch(_))
+    assert (try a.merge(Accumulator.new(.Sum, F64, STRICT)?)) is .Err(.Mismatch(_))
+    let c = Accumulator.new(.CountAll, .Text, STRICT)?
+    c.merge(filled(.CountAll, I64, [.Null])?)?
+    assert c.finish()? == int(1)
+}
+
+test "typed fast paths agree with add" {
+    let a = Accumulator.new(.Sum, I64, STRICT)?
+    a.add_int(4)?
+    a.add_float(2.0)?
+    assert a.finish()? == int(6)
+    let b = Accumulator.new(.Avg, F64, STRICT)?
+    b.add_float(1.0)?
+    b.add_int(2)?
+    assert b.finish()? == flt(1.5)
+    let c = Accumulator.new(.Max, I64, STRICT)?
+    c.add_int(7)?
+    assert c.finish()? == int(7)
+    assert c.func() == .Max && c.input_type() == I64 && c.output_type() == I64
+    let d = Accumulator.new(.Count, I64, STRICT)?
+    d.add_count(40)?
+    assert d.finish()? == int(40)
+    assert (try d.add_count(std.u64.MAX)).err() == overflow_of(.Int)
+    assert (try c.add_count(1)) is .Err(.InvalidSummary(_))
+}

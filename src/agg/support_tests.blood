@@ -1,0 +1,53 @@
+namespace bloodsql.agg
+
+priv const I64: bloodsql.value.SqlType = bloodsql.value.SqlType.INT64
+priv const F64: bloodsql.value.SqlType = bloodsql.value.SqlType.FLOAT64
+priv const STRICT: bloodsql.value.Semantics = bloodsql.value.Semantics {}
+
+priv fn int(x: i64) -> bloodsql.value.Value { .Int(x) }
+priv fn flt(x: f64) -> bloodsql.value.Value { .Float(x) }
+priv fn txt(s: str) -> bloodsql.value.Value { .Text(s.clone()) }
+priv fn parse(s: str, ty: bloodsql.value.SqlType) -> bloodsql.value.Value fails { bloodsql.value.Error } {
+    if s == "NULL" { return .Null }
+    bloodsql.value.Value.parse(s, ty)?
+}
+priv fn dec(s: str) -> bloodsql.value.Value fails { bloodsql.value.Error } { parse(s, EXACT_RESULT)? }
+priv fn dec_type(p: u64, s: u64) -> bloodsql.value.SqlType fails { bloodsql.value.Error } {
+    .Decimal(bloodsql.value.DecimalSpec.new(p, s)?)
+}
+priv fn col(name: str, ty: bloodsql.value.SqlType) -> bloodsql.value.Column {
+    bloodsql.value.Column { name: name.clone(), ty }
+}
+
+priv fn filled(f: Func, ty: bloodsql.value.SqlType, vs: [bloodsql.value.Value]) -> Accumulator fails { Error } {
+    let a = Accumulator.new(f, ty, STRICT)?
+    for v in vs { a.add(v)? }
+    a
+}
+
+priv fn agg_of(f: Func, ty: bloodsql.value.SqlType, vs: [bloodsql.value.Value]) -> str fails { Error } {
+    "${filled(f, ty, vs)?.finish()?}"
+}
+
+priv fn show_all(vs: [bloodsql.value.Value]) -> str {
+    std.text.join(["$v" for v in vs], ",")
+}
+
+priv fn show_rows(rows: [bloodsql.value.Row]) -> str {
+    std.text.join([show_all(r.values) for r in rows], ";")
+}
+
+/// Rows written as `1,a;2,NULL`.
+priv fn table(columns: [bloodsql.value.Column], text: str) -> Vec<bloodsql.value.Row> fails { bloodsql.value.Error } {
+    let rows: Vec<bloodsql.value.Row> = []
+    if text.is_empty() { return rows }
+    for line in text.split(";") {
+        let cells = line.split(",")
+        let values: Vec<bloodsql.value.Value> = []
+        for i in 0..cells.len() { values.push(parse(cells[i], columns[i].ty)?) }
+        rows.push(bloodsql.value.Row { values })
+    }
+    rows
+}
+
+priv fn overflow_of(kind: bloodsql.value.Kind) -> Option<Error> { .Some(overflow(kind)) }
