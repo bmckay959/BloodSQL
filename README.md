@@ -72,13 +72,13 @@ blood build --release -o ./bloodsql
 ### Run a Live 3-Node Cluster Locally
 ```bash
 # Terminal 1 — Primary Seed (Node 1; default PG wire port is 12080 — 120/80!)
-./bloodsql start --data ./n1 --pg-port 12080 --peer-port 7401
+./bloodsql start --data ./n1 --blood-port 12080 --peer-port 7401
 
 # Terminal 2 — Read-Only Replica (Node 2, auto-snapshots + background WAL tailing)
-./bloodsql start --data ./n2 --pg-port 12081 --peer-port 7402 --follow 127.0.0.1:7401
+./bloodsql start --data ./n2 --blood-port 12081 --peer-port 7402 --follow 127.0.0.1:7401
 
 # Terminal 3 — Writable Sharded Peer (Node 3)
-./bloodsql start --data ./n3 --pg-port 12082 --peer-port 7403 --join 127.0.0.1:7401
+./bloodsql start --data ./n3 --blood-port 12082 --peer-port 7403 --join 127.0.0.1:7401
 
 # Terminal 4 — Connect via psql (or ./bloodsql sql)
 psql -h 127.0.0.1 -p 12080
@@ -100,7 +100,7 @@ SHOW RAFT;
 
 You can also run single-machine multi-shard parallel mode (up to 8 independent local shards & WALs):
 ```bash
-./bloodsql start --data ./node1 --pg-port 12080 --shards 8
+./bloodsql start --data ./node1 --blood-port 12080 --shards 8
 ```
 
 ---
@@ -122,14 +122,14 @@ BloodSQL supports compressed, analytics-optimized columnar tables alongside oper
 ### Enabling Cloudflare R2 (Default) or S3-Compatible Storage
 ```bash
 # Cloudflare R2 (defaults to region=auto and https://<account_id>.r2.cloudflarestorage.com)
-./bloodsql start --data ./node1 --pg-port 12080 \
+./bloodsql start --data ./node1 --blood-port 12080 \
   --r2-account-id <YOUR_CF_ACCOUNT_ID> \
   --s3-bucket my-analytics \
   --s3-access-key <R2_ACCESS_KEY> \
   --s3-secret-key <R2_SECRET_KEY>
 
 # Any S3-compatible endpoint (AWS S3, MinIO, Tigris)
-./bloodsql start --data ./node1 --pg-port 12080 \
+./bloodsql start --data ./node1 --blood-port 12080 \
   --s3-endpoint https://s3.us-east-1.amazonaws.com \
   --s3-region us-east-1 \
   --s3-bucket my-analytics \
@@ -229,7 +229,7 @@ All benchmarks were run on the **same machine** (**Apple M6, 12 cores, 16 GB RAM
 | [columnar.blood](columnar.blood) | `ENGINE = COLUMNAR`: Delta/Dict/RLE+Zstd `.bcol` parts, zone maps, `.del` bitmaps, `UPDATE`/`DELETE`/`COMPACT`, `col_manifest.bin` + R2/S3 mirroring, durable `buf.wal`, 4-way lock-striped lock-free snapshot reads, partial aggregation codecs/merger |
 | [tx.blood](tx.blood) | ACID multi-statement transactions (`BEGIN`/`COMMIT`/`ROLLBACK`), MVCC snapshot isolation, Read-Your-Own-Writes overlay, First-Committer-Wins `WriteConflict`, durable CRC32C `tx_2pc.wal` Two-Phase Commit & boot recovery |
 | [raft.blood](raft.blood) | Multi-node Raft consensus on `CatalogState` + schemas (`RequestVote`, `AppendEntries`, log compaction + `InstallSnapshot`, persistent `raft_state.bin`, quorum commit, stale-leader fencing) |
-| [pg_ext.blood](pg_ext.blood) | PostgreSQL v3.0 Extended Query Protocol (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Flush`/`Sync`), `$1..$N` param binding, typed OIDs, wire `NULL` (`-1`), `information_schema` / `pg_catalog` shims |
+| [blood_ext.blood](blood_ext.blood) | PostgreSQL v3.0 Extended Query Protocol (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Flush`/`Sync`), `$1..$N` param binding, typed OIDs, wire `NULL` (`-1`), `information_schema` / `pg_catalog` shims |
 | [auth.blood](auth.blood) | Password authentication, RBAC (`CREATE ROLE`/`USER`/`GRANT`/`REVOKE`/`SHOW ROLES`/`SHOW GRANTS`, atomic `rbac.bin`), and typed-effect `PeerAuth` (`--cluster-secret`) MAC verification |
 | [query_exec.blood](query_exec.blood) | Rich SQL execution: `BOOL`/`FLOAT64`/`TIMESTAMP`/`UUID`/`JSONB`, `NULL`, `IS NULL`/`IN`/`BETWEEN`/`LIKE`/`!=`/`OR`, `ORDER BY`/`LIMIT`/`OFFSET`/`DISTINCT`, explicit projections, multi-col `GROUP BY` + `HAVING`, secondary indexes, and cross-engine Row×Columnar Hash `JOIN`s |
 | [obs.blood](obs.blood) | Prometheus `/metrics` & `/healthz` HTTP server (`--metrics-port`), `EXPLAIN <sql>`, `SHOW METRICS`, PITR R2/S3 WAL backup/restore (`BACKUP PITR`, `bloodsql restore`), and linearizability chaos tests |
@@ -239,7 +239,7 @@ All benchmarks were run on the **same machine** (**Apple M6, 12 cores, 16 GB RAM
 | [net_peer.blood](net_peer.blood) | Length-prefixed TCP peer RPC (`PullWal`, `GetSnapshot`, `ExecSql`, `Shutdown`) with `PeerAuth` & 2s connect timeouts |
 | [cluster_rpc.blood](cluster_rpc.blood) | Multi-node RPC codecs (`JoinCluster`, `SyncClusterState`, `InstallShard`, `ApplyKv`, `ColPartialAgg`, `ColSync`) + `schemas.bin` R2/S3 persistence |
 | [live_node.blood](live_node.blood) | Concurrent multi-process `LiveNode` (8 peer RPC workers + 16 PG workers), hot-standby WAL & columnar replication, Raft heartbeat/election/failover/compaction, follower DDL forwarding, live `SPLIT TABLE` (Row + Columnar migration), `REMOVE NODE`, `SHOW RAFT`/`METRICS` |
-| [pgwire.blood](pgwire.blood) | PostgreSQL v3.0 wire protocol server (Simple + Extended Query + `COPY FROM STDIN`, auth & RBAC) + 16-worker `ParallelNode` |
+| [bloodwire.blood](bloodwire.blood) | PostgreSQL v3.0 wire protocol server (Simple + Extended Query + `COPY FROM STDIN`, auth & RBAC) + 16-worker `ParallelNode` |
 | [verify_model.blood](verify_model.blood) | Exhaustive `verify.spec` finite-state safety proof + fault-injection tests |
 | [main.blood](main.blood) | CLI entrypoint (`demo`, `start` with `--auth-*`/`--cluster-secret`/`--metrics-port`/`--auto-split-mb`/`--r2-account-id`/`--s3-*`, `restore`, `sql`, `stop`) |
 | [Dockerfile](Dockerfile), [k8s/statefulset.yaml](k8s/statefulset.yaml), [.github/workflows/ci.yml](.github/workflows/ci.yml) | Container image, 3-node Kubernetes StatefulSet with `/healthz` & Prometheus scrape annotations, and CI workflow |

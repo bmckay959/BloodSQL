@@ -4,11 +4,11 @@ namespace bloodsql
 // Allows `psql` and standard Postgres drivers to run CREATE TABLE ... SHARD BY,
 // INSERT, SELECT, DELETE, SELECT version(), and SHOW TOPOLOGY over TCP.
 
-priv fn pg_ssl_request_code() -> u32 { 80877103 }
-priv fn pg_v3_protocol_code() -> u32 { 196608 } // 3.0 = (3 << 16)
-priv fn pg_oid_text() -> u32 { 25 }
+priv fn blood_ssl_request_code() -> u32 { 80877103 }
+priv fn blood_v3_protocol_code() -> u32 { 196608 } // 3.0 = (3 << 16)
+priv fn blood_oid_text() -> u32 { 25 }
 
-priv fn pg_frame(tag: u8, body: [u8]) -> Vec<u8> {
+priv fn blood_frame(tag: u8, body: [u8]) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(5 + body.len())
     b.push_byte(tag)
     b.push_u32_be((body.len() + 4).to_u32())
@@ -16,47 +16,47 @@ priv fn pg_frame(tag: u8, body: [u8]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-priv fn pg_auth_ok() -> Vec<u8> {
+priv fn blood_auth_ok() -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(4)
     b.push_u32_be(0)
-    pg_frame(82, b.view_of()) // 'R'
+    blood_frame(82, b.view_of()) // 'R'
 }
 
-priv fn pg_param_status(k: str, v: str) -> Vec<u8> {
+priv fn blood_param_status(k: str, v: str) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     b.push_str(k)
     b.push_byte(0)
     b.push_str(v)
     b.push_byte(0)
-    pg_frame(83, b.view_of()) // 'S'
+    blood_frame(83, b.view_of()) // 'S'
 }
 
-priv fn pg_backend_key_data(pid: u32, secret: u32) -> Vec<u8> {
+priv fn blood_backend_key_data(pid: u32, secret: u32) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(8)
     b.push_u32_be(pid)
     b.push_u32_be(secret)
-    pg_frame(75, b.view_of()) // 'K'
+    blood_frame(75, b.view_of()) // 'K'
 }
 
-priv fn pg_ready_for_query_state(in_tx: bool) -> Vec<u8> {
+priv fn blood_ready_for_query_state(in_tx: bool) -> Vec<u8> {
     let st: u8 = if in_tx { 84 } else { 73 } // 'T' (in transaction) vs 'I' (idle)
     let body: [u8; 1] = [st]
-    pg_frame(90, body) // 'Z'
+    blood_frame(90, body) // 'Z'
 }
 
-priv fn pg_ready_for_query() -> Vec<u8> {
-    pg_ready_for_query_state(false)
+priv fn blood_ready_for_query() -> Vec<u8> {
+    blood_ready_for_query_state(false)
 }
 
 /// P1.2: Postgres v3 CopyInResponse ('G', 71) frame for `COPY tbl FROM STDIN`.
-pub fn pg_copy_in_response(num_cols: u64) -> Vec<u8> {
+pub fn blood_copy_in_response(num_cols: u64) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(3 + num_cols * 2)
     b.push_byte(0) // text/CSV overall format
     b.push_u16_be(num_cols.to_u16())
     for _i in 0..num_cols {
         b.push_u16_be(0) // text format per column
     }
-    pg_frame(71, b.view_of()) // 'G'
+    blood_frame(71, b.view_of()) // 'G'
 }
 
 pub struct CopyInSpec {
@@ -195,19 +195,19 @@ pub fn finish_copy_carry(
     batch_out.push(parse_copy_line(line, delimiter))
 }
 
-priv fn pg_command_complete(tag_text: str) -> Vec<u8> {
+priv fn blood_command_complete(tag_text: str) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     b.push_str(tag_text)
     b.push_byte(0)
-    pg_frame(67, b.view_of()) // 'C'
+    blood_frame(67, b.view_of()) // 'C'
 }
 
-priv fn pg_empty_query() -> Vec<u8> {
+priv fn blood_empty_query() -> Vec<u8> {
     let empty: [u8; 0] = []
-    pg_frame(73, empty) // 'I'
+    blood_frame(73, empty) // 'I'
 }
 
-priv fn pg_error_response(msg: str) -> Vec<u8> {
+priv fn blood_error_response(msg: str) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     b.push_byte(83) // 'S' Severity
     b.push_str("ERROR")
@@ -219,10 +219,10 @@ priv fn pg_error_response(msg: str) -> Vec<u8> {
     b.push_str(msg)
     b.push_byte(0)
     b.push_byte(0)  // Terminator
-    pg_frame(69, b.view_of()) // 'E'
+    blood_frame(69, b.view_of()) // 'E'
 }
 
-priv fn pg_row_description(columns: Vec<str>) -> Vec<u8> {
+priv fn blood_row_description(columns: Vec<str>) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     b.push_u16_be(columns.len().to_u16())
     for i in 0..columns.len() {
@@ -230,16 +230,16 @@ priv fn pg_row_description(columns: Vec<str>) -> Vec<u8> {
         b.push_byte(0)
         b.push_u32_be(0)               // table OID
         b.push_u16_be((i + 1).to_u16()) // column attr num
-        b.push_u32_be(pg_oid_text())   // type OID = TEXT (25)
+        b.push_u32_be(blood_oid_text())   // type OID = TEXT (25)
         b.push_u16_be(65535)           // type size = -1 (varlen)
         b.push_u32_be(4294967295)      // type mod = -1
         b.push_u16_be(0)               // format = text (0)
     }
-    pg_frame(84, b.view_of()) // 'T'
+    blood_frame(84, b.view_of()) // 'T'
 }
 
-priv fn pg_data_row(values: Vec<str>) -> Vec<u8> {
-    pg_data_row_nullable(values)
+priv fn blood_data_row(values: Vec<str>) -> Vec<u8> {
+    blood_data_row_nullable(values)
 }
 
 priv fn send_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { DbError } {
@@ -247,20 +247,20 @@ priv fn send_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { DbErro
 }
 
 /// Zero-alloc direct PG wire writers into a reusable per-connection `std.bytes.Bytes` buffer!
-pub fn pg_push_ready_for_query_into(mut out: std.bytes.Bytes, in_tx: bool) {
+pub fn blood_push_ready_for_query_into(mut out: std.bytes.Bytes, in_tx: bool) {
     out.push_byte(90) // 'Z'
     out.push_u32_be(5)
     out.push_byte(if in_tx { 84 } else { 73 }) // 'T' vs 'I'
 }
 
-pub fn pg_push_cmd_complete_into(mut out: std.bytes.Bytes, tag_text: str) {
+pub fn blood_push_cmd_complete_into(mut out: std.bytes.Bytes, tag_text: str) {
     out.push_byte(67) // 'C'
     out.push_u32_be((tag_text.len() + 5).to_u32())
     out.push_str(tag_text)
     out.push_byte(0)
 }
 
-pub fn pg_push_error_into(mut out: std.bytes.Bytes, msg: str) {
+pub fn blood_push_error_into(mut out: std.bytes.Bytes, msg: str) {
     // 'S' + "ERROR\0" (7) + 'C' + "42601\0" (7) + 'M' + msg + '\0' (2 + msg.len) + '\0' (1) = 17 + msg.len
     out.push_byte(69) // 'E'
     out.push_u32_be((21 + msg.len()).to_u32())
@@ -276,7 +276,7 @@ pub fn pg_push_error_into(mut out: std.bytes.Bytes, msg: str) {
     out.push_byte(0)
 }
 
-pub fn pg_push_row_description_into(mut out: std.bytes.Bytes, columns: Vec<str>) {
+pub fn blood_push_row_description_into(mut out: std.bytes.Bytes, columns: Vec<str>) {
     let body_len: u64 = 2
     for i in 0..columns.len() {
         body_len += columns[i].len() + 19 // name + '\0' + 4 + 2 + 4 + 2 + 4 + 2
@@ -289,14 +289,14 @@ pub fn pg_push_row_description_into(mut out: std.bytes.Bytes, columns: Vec<str>)
         out.push_byte(0)
         out.push_u32_be(0)               // table OID
         out.push_u16_be((i + 1).to_u16()) // column attr num
-        out.push_u32_be(pg_oid_text())   // type OID = TEXT (25)
+        out.push_u32_be(blood_oid_text())   // type OID = TEXT (25)
         out.push_u16_be(65535)           // type size = -1 (varlen)
         out.push_u32_be(4294967295)      // type mod = -1
         out.push_u16_be(0)               // format = text (0)
     }
 }
 
-pub fn pg_push_data_row_into(mut out: std.bytes.Bytes, values: Vec<str>) {
+pub fn blood_push_data_row_into(mut out: std.bytes.Bytes, values: Vec<str>) {
     let body_len: u64 = 2
     for i in 0..values.len() {
         let v = values[i]
@@ -319,41 +319,41 @@ pub fn pg_push_data_row_into(mut out: std.bytes.Bytes, values: Vec<str>) {
     }
 }
 
-pub fn pg_send_cmd_and_ready_buf(fd: std.os.Fd, mut out: std.bytes.Bytes, tag_text: str, in_tx: bool)
+pub fn blood_send_cmd_and_ready_buf(fd: std.os.Fd, mut out: std.bytes.Bytes, tag_text: str, in_tx: bool)
     needs { std.sys.Net }
     fails { DbError }
 {
     out.clear()
-    pg_push_cmd_complete_into(mut out, tag_text)
-    pg_push_ready_for_query_into(mut out, in_tx)
+    blood_push_cmd_complete_into(mut out, tag_text)
+    blood_push_ready_for_query_into(mut out, in_tx)
     let res = try send_all(fd, out.view_of())
     out.clear()
     if res is .Err(e) { fail e }
 }
 
-pub fn pg_send_err_and_ready_buf(fd: std.os.Fd, mut out: std.bytes.Bytes, msg: str, in_tx: bool)
+pub fn blood_send_err_and_ready_buf(fd: std.os.Fd, mut out: std.bytes.Bytes, msg: str, in_tx: bool)
     needs { std.sys.Net }
     fails { DbError }
 {
     out.clear()
-    pg_push_error_into(mut out, msg)
-    pg_push_ready_for_query_into(mut out, in_tx)
+    blood_push_error_into(mut out, msg)
+    blood_push_ready_for_query_into(mut out, in_tx)
     let res = try send_all(fd, out.view_of())
     out.clear()
     if res is .Err(e) { fail e }
 }
 
-pub fn pg_send_rows_and_ready_buf(fd: std.os.Fd, mut out: std.bytes.Bytes, columns: Vec<str>, rows: Vec<SqlRow>, in_tx: bool)
+pub fn blood_send_rows_and_ready_buf(fd: std.os.Fd, mut out: std.bytes.Bytes, columns: Vec<str>, rows: Vec<SqlRow>, in_tx: bool)
     needs { std.sys.Net }
     fails { DbError }
 {
     out.clear()
-    pg_push_row_description_into(mut out, columns)
+    blood_push_row_description_into(mut out, columns)
     for i in 0..rows.len() {
-        pg_push_data_row_into(mut out, rows[i].values)
+        blood_push_data_row_into(mut out, rows[i].values)
     }
-    pg_push_cmd_complete_into(mut out, "SELECT ${rows.len()}")
-    pg_push_ready_for_query_into(mut out, in_tx)
+    blood_push_cmd_complete_into(mut out, "SELECT ${rows.len()}")
+    blood_push_ready_for_query_into(mut out, in_tx)
     let res = try send_all(fd, out.view_of())
     out.clear()
     if res is .Err(e) { fail e }
@@ -365,7 +365,7 @@ priv fn send_rows_and_ready_tx(fd: std.os.Fd, columns: Vec<str>, rows: Vec<SqlRo
     fails { DbError }
 {
     let out = std.bytes.Bytes.with_capacity(128 + rows.len() * 48)
-    pg_send_rows_and_ready_buf(fd, mut out, columns, rows, in_tx)?
+    blood_send_rows_and_ready_buf(fd, mut out, columns, rows, in_tx)?
 }
 
 priv fn send_rows_and_ready(fd: std.os.Fd, columns: Vec<str>, rows: Vec<SqlRow>)
@@ -382,7 +382,7 @@ priv fn send_frame_and_ready_tx(fd: std.os.Fd, frame: [u8], in_tx: bool)
 {
     let out = std.bytes.Bytes.with_capacity(frame.len() + 6)
     out.push_bytes(frame)
-    let rq = pg_ready_for_query_state(in_tx)
+    let rq = blood_ready_for_query_state(in_tx)
     out.push_bytes(rq.view_of())
     send_all(fd, out.view_of())?
 }
@@ -419,16 +419,16 @@ priv fn topology_rows(cat: CatalogState) -> Vec<SqlRow> {
 }
 
 /// Buffered TCP reader for Postgres v3 connections: grabs full messages in 1 recv syscall.
-pub struct PgRxBuf {
+pub struct BloodRxBuf {
     pub buf: std.bytes.Bytes,
     pub pos: u64,
 }
 
-pub fn PgRxBuf.new() -> PgRxBuf {
-    PgRxBuf { buf: std.bytes.Bytes.with_capacity(4096), pos: 0 }
+pub fn BloodRxBuf.new() -> BloodRxBuf {
+    BloodRxBuf { buf: std.bytes.Bytes.with_capacity(4096), pos: 0 }
 }
 
-pub fn PgRxBuf.ensure(mut rx: PgRxBuf, fd: std.os.Fd, need: u64)
+pub fn BloodRxBuf.ensure(mut rx: BloodRxBuf, fd: std.os.Fd, need: u64)
     needs { std.sys.Net }
     fails { DbError }
 {
@@ -453,7 +453,7 @@ pub fn PgRxBuf.ensure(mut rx: PgRxBuf, fd: std.os.Fd, need: u64)
     }
 }
 
-pub fn PgRxBuf.read_u32_be(mut rx: PgRxBuf, fd: std.os.Fd) -> u32
+pub fn BloodRxBuf.read_u32_be(mut rx: BloodRxBuf, fd: std.os.Fd) -> u32
     needs { std.sys.Net }
     fails { DbError }
 {
@@ -463,7 +463,7 @@ pub fn PgRxBuf.read_u32_be(mut rx: PgRxBuf, fd: std.os.Fd) -> u32
     v
 }
 
-pub fn PgRxBuf.read_bytes(mut rx: PgRxBuf, fd: std.os.Fd, n: u64) -> Vec<u8>
+pub fn BloodRxBuf.read_bytes(mut rx: BloodRxBuf, fd: std.os.Fd, n: u64) -> Vec<u8>
     needs { std.sys.Net }
     fails { DbError }
 {
@@ -507,7 +507,7 @@ pub fn contains_ci(haystack: str, needle: str) -> bool {
 
 /// Handles one PostgreSQL v3 client connection from startup handshake until Terminate ('X').
 /// If `follow_primary` is `.Some(addr)`, write queries can be forwarded over TCP.
-priv fn handle_pg_connection(
+priv fn handle_blood_connection(
     fd: std.os.Fd,
     state: std.sync.Mutex<BloodSql>,
     follow_primary: Option<std.sys.SocketAddr>
@@ -515,8 +515,8 @@ priv fn handle_pg_connection(
     needs { std.sys.Net, std.sys.Fs, WalSink, ObjectStore, PeerAuth, PeerPool }
     fails { DbError }
 {
-    let rx = PgRxBuf.new()
-    let ext = PgExtSession.new()
+    let rx = BloodRxBuf.new()
+    let ext = BloodExtSession.new()
 
     // 1. Startup handshake (supports optional SSLRequest -> 'N' negotiation)
     let handshake_done = false
@@ -527,10 +527,10 @@ priv fn handle_pg_connection(
         }
         let body = rx.read_bytes(fd, total_len - 4)?
         let code = std.bytes.load_u32_be(body.view_of(), 0)
-        if code == pg_ssl_request_code() {
+        if code == blood_ssl_request_code() {
             let no_ssl: [u8; 1] = [78] // 'N'
             send_all(fd, no_ssl)?
-        } else if code == pg_v3_protocol_code() {
+        } else if code == blood_v3_protocol_code() {
             handshake_done = true
         } else {
             fail .MalformedSql { msg: "unsupported pg protocol version $code" }
@@ -539,11 +539,11 @@ priv fn handle_pg_connection(
 
     // Coalesce entire startup response into 1 TCP send
     let startup_out = std.bytes.Bytes.with_capacity(128)
-    startup_out.push_bytes(pg_auth_ok().view_of())
-    startup_out.push_bytes(pg_param_status("server_version", "16.0 (BloodSQL 0.1.0)").view_of())
-    startup_out.push_bytes(pg_param_status("client_encoding", "UTF8").view_of())
-    startup_out.push_bytes(pg_backend_key_data(1, 42).view_of())
-    startup_out.push_bytes(pg_ready_for_query().view_of())
+    startup_out.push_bytes(blood_auth_ok().view_of())
+    startup_out.push_bytes(blood_param_status("server_version", "16.0 (BloodSQL 0.1.0)").view_of())
+    startup_out.push_bytes(blood_param_status("client_encoding", "UTF8").view_of())
+    startup_out.push_bytes(blood_backend_key_data(1, 42).view_of())
+    startup_out.push_bytes(blood_ready_for_query().view_of())
     send_all(fd, startup_out.view_of())?
 
     // 2. Main Simple Query message loop (1 recv + 1 send per query!)
@@ -569,20 +569,20 @@ priv fn handle_pg_connection(
             let pstart = rx.pos
             rx.pos += payload_len
             let schemas_snap = state.with { db => db.tables.clone() }
-            let cr = try pg_ext_handle_control(mut ext, tag, rx.buf.view_range(pstart, pstart + payload_len), schemas_snap)
+            let cr = try blood_ext_handle_control(mut ext, tag, rx.buf.view_range(pstart, pstart + payload_len), schemas_snap)
             match cr {
                 .Ok(.Some(flushed)) => if flushed.len() > 0 { send_all(fd, flushed.view_of())? }
                 .Ok(.None) => ()
-                .Err(e) => ext.out_buf.push_bytes(pg_error_response(std.text.show(e)).view_of())
+                .Err(e) => ext.out_buf.push_bytes(blood_error_response(std.text.show(e)).view_of())
             }
             continue
         }
         if tag == 69 { // 'E' Execute
             let pstart = rx.pos
             rx.pos += payload_len
-            let er = try decode_pg_execute(rx.buf.view_range(pstart, pstart + payload_len))
+            let er = try decode_blood_execute(rx.buf.view_range(pstart, pstart + payload_len))
             match er {
-                .Err(e) => ext.out_buf.push_bytes(pg_error_response(std.text.show(e)).view_of())
+                .Err(e) => ext.out_buf.push_bytes(blood_error_response(std.text.show(e)).view_of())
                 .Ok((portal_name, _max_rows)) => {
                     if ext.portals.lookup(portal_name) is .Some(portal) {
                         let bsql = portal.bound_sql.trim()
@@ -590,17 +590,17 @@ priv fn handle_pg_connection(
                         let already_desc = portal.described_cols.is_some()
                         let schemas_snap = state.with { db => db.tables.clone() }
                         if handle_pg_compat_sql(bclean, schemas_snap) is .Some((cols, rows, is_set)) {
-                            if is_set { pg_ext_push_cmd_complete(mut ext, "SET") }
-                            else { pg_ext_push_rows(mut ext, cols, rows, already_desc) }
+                            if is_set { blood_ext_push_cmd_complete(mut ext, "SET") }
+                            else { blood_ext_push_rows(mut ext, cols, rows, already_desc) }
                         } else {
                             let qres = state.with { mut db => try db.exec(bclean, 1000) }
                             match qres {
-                                .Ok(qr) => pg_ext_push_query_result(mut ext, qr, already_desc)
-                                .Err(e) => ext.out_buf.push_bytes(pg_error_response(std.text.show(e)).view_of())
+                                .Ok(qr) => blood_ext_push_query_result(mut ext, qr, already_desc)
+                                .Err(e) => ext.out_buf.push_bytes(blood_error_response(std.text.show(e)).view_of())
                             }
                         }
                     } else {
-                        ext.out_buf.push_bytes(pg_error_response("portal '$portal_name' not found").view_of())
+                        ext.out_buf.push_bytes(blood_error_response("portal '$portal_name' not found").view_of())
                     }
                 }
             }
@@ -609,14 +609,14 @@ priv fn handle_pg_connection(
         if tag == 83 { // 'S' Sync
             rx.pos += payload_len
             let in_tx_s = state.with { db => db.tx.active }
-            ext.out_buf.push_bytes(pg_ready_for_query_state(in_tx_s).view_of())
+            ext.out_buf.push_bytes(blood_ready_for_query_state(in_tx_s).view_of())
             send_all(fd, ext.out_buf.view_of())?
             ext.out_buf.clear()
             continue
         }
         if tag != 81 { // Anything other than 'Q' Simple Query
             rx.pos += payload_len
-            send_frame_and_ready(fd, pg_error_response("unsupported postgres message tag $tag").view_of())?
+            send_frame_and_ready(fd, blood_error_response("unsupported postgres message tag $tag").view_of())?
             continue
         }
 
@@ -635,7 +635,7 @@ priv fn handle_pg_connection(
         }
 
         if sql_clean.is_empty() {
-            send_frame_and_ready(fd, pg_empty_query().view_of())?
+            send_frame_and_ready(fd, blood_empty_query().view_of())?
             continue
         }
 
@@ -654,7 +654,7 @@ priv fn handle_pg_connection(
                         }
                     }
                 }
-                send_frame_and_ready(fd, pg_command_complete("SET").view_of())?
+                send_frame_and_ready(fd, blood_command_complete("SET").view_of())?
                 continue
             }
         } else if starts_with_ci(sql_clean, "show ") {
@@ -679,10 +679,10 @@ priv fn handle_pg_connection(
                 } else { Option.None }
             }
             let .Some(schema) = schema_opt else {
-                send_frame_and_ready(fd, pg_error_response("table not found: ${cspec.table}").view_of())?
+                send_frame_and_ready(fd, blood_error_response("table not found: ${cspec.table}").view_of())?
                 continue
             }
-            send_all(fd, pg_copy_in_response(schema.columns.len()).view_of())?
+            send_all(fd, blood_copy_in_response(schema.columns.len()).view_of())?
             let carry = std.bytes.Bytes.with_capacity(8192)
             let skip_hdr = cspec.has_header
             let batch: Vec<Vec<str>> = []
@@ -765,8 +765,8 @@ priv fn handle_pg_connection(
                 }
             }
             match copy_err {
-                .Some(emsg) => send_frame_and_ready(fd, pg_error_response(emsg).view_of())?
-                .None => send_frame_and_ready(fd, pg_command_complete("COPY $total_rows").view_of())?
+                .Some(emsg) => send_frame_and_ready(fd, blood_error_response(emsg).view_of())?
+                .None => send_frame_and_ready(fd, blood_command_complete("COPY $total_rows").view_of())?
             }
             continue
         }
@@ -774,7 +774,7 @@ priv fn handle_pg_connection(
         let compat_schemas = state.with { db => db.tables.clone() }
         if handle_pg_compat_sql(sql_clean, compat_schemas) is .Some((ccols, crows, is_set)) {
             if is_set {
-                send_frame_and_ready(fd, pg_command_complete("SET").view_of())?
+                send_frame_and_ready(fd, blood_command_complete("SET").view_of())?
             } else {
                 send_rows_and_ready(fd, ccols, crows)?
             }
@@ -798,12 +798,12 @@ priv fn handle_pg_connection(
                         }
                     }
                     if sync_res is .Err(e) {
-                        send_frame_and_ready(fd, pg_error_response("replica sync failed: ${std.text.show(e)}").view_of())?
+                        send_frame_and_ready(fd, blood_error_response("replica sync failed: ${std.text.show(e)}").view_of())?
                     } else {
-                        send_frame_and_ready(fd, pg_command_complete(remote.message).view_of())?
+                        send_frame_and_ready(fd, blood_command_complete(remote.message).view_of())?
                     }
                 } else {
-                    send_frame_and_ready(fd, pg_error_response(remote.message).view_of())?
+                    send_frame_and_ready(fd, blood_error_response(remote.message).view_of())?
                 }
                 continue
             }
@@ -815,39 +815,39 @@ priv fn handle_pg_connection(
         }
         match exec_res {
             .Ok(qr) => match qr {
-                .Created { .. } => send_frame_and_ready_tx(fd, pg_command_complete("CREATE TABLE").view_of(), in_tx)?
-                .Altered { table, summary } => send_frame_and_ready_tx(fd, pg_command_complete("ALTER TABLE $table ($summary)").view_of(), in_tx)?
-                .Inserted { .. } => send_frame_and_ready_tx(fd, pg_command_complete("INSERT 0 1").view_of(), in_tx)?
-                .BatchInserted { count } => send_frame_and_ready_tx(fd, pg_command_complete("INSERT 0 $count").view_of(), in_tx)?
-                .Updated { .. } => send_frame_and_ready_tx(fd, pg_command_complete("UPDATE 1").view_of(), in_tx)?
-                .ColUpdated { count } => send_frame_and_ready_tx(fd, pg_command_complete("UPDATE $count").view_of(), in_tx)?
-                .Deleted { .. } => send_frame_and_ready_tx(fd, pg_command_complete("DELETE 1").view_of(), in_tx)?
-                .ColDeleted { count } => send_frame_and_ready_tx(fd, pg_command_complete("DELETE $count").view_of(), in_tx)?
-                .Flushed { table, parts, disk_bytes, raw_bytes } => send_frame_and_ready_tx(fd, pg_command_complete("FLUSH $table parts=$parts disk=$disk_bytes raw=$raw_bytes").view_of(), in_tx)?
-                .Compacted { table, live_rows, parts, disk_bytes } => send_frame_and_ready_tx(fd, pg_command_complete("COMPACT $table live=$live_rows parts=$parts disk=$disk_bytes").view_of(), in_tx)?
-                .Optimized { table, groups_merged, parts_in, parts_out, rows_rewritten } => send_frame_and_ready_tx(fd, pg_command_complete("OPTIMIZE $table groups=$groups_merged in=$parts_in out=$parts_out rows=$rows_rewritten").view_of(), in_tx)?
-                .Warmed { table, warmed_parts, pinned_parts } => send_frame_and_ready_tx(fd, pg_command_complete("WARM $table warmed=$warmed_parts pinned=$pinned_parts").view_of(), in_tx)?
-                .Unpinned { table, unpinned_parts } => send_frame_and_ready_tx(fd, pg_command_complete("UNPIN $table unpinned=$unpinned_parts").view_of(), in_tx)?
-                .Deduplicated { table, parts_cleaned, rows_deleted } => send_frame_and_ready_tx(fd, pg_command_complete("DEDUPLICATE $table parts=$parts_cleaned deleted=$rows_deleted").view_of(), in_tx)?
-                .PurgedSoftDeletes { table, rows_purged } => send_frame_and_ready_tx(fd, pg_command_complete("PURGE SOFT DELETES $table purged=$rows_purged").view_of(), in_tx)?
+                .Created { .. } => send_frame_and_ready_tx(fd, blood_command_complete("CREATE TABLE").view_of(), in_tx)?
+                .Altered { table, summary } => send_frame_and_ready_tx(fd, blood_command_complete("ALTER TABLE $table ($summary)").view_of(), in_tx)?
+                .Inserted { .. } => send_frame_and_ready_tx(fd, blood_command_complete("INSERT 0 1").view_of(), in_tx)?
+                .BatchInserted { count } => send_frame_and_ready_tx(fd, blood_command_complete("INSERT 0 $count").view_of(), in_tx)?
+                .Updated { .. } => send_frame_and_ready_tx(fd, blood_command_complete("UPDATE 1").view_of(), in_tx)?
+                .ColUpdated { count } => send_frame_and_ready_tx(fd, blood_command_complete("UPDATE $count").view_of(), in_tx)?
+                .Deleted { .. } => send_frame_and_ready_tx(fd, blood_command_complete("DELETE 1").view_of(), in_tx)?
+                .ColDeleted { count } => send_frame_and_ready_tx(fd, blood_command_complete("DELETE $count").view_of(), in_tx)?
+                .Flushed { table, parts, disk_bytes, raw_bytes } => send_frame_and_ready_tx(fd, blood_command_complete("FLUSH $table parts=$parts disk=$disk_bytes raw=$raw_bytes").view_of(), in_tx)?
+                .Compacted { table, live_rows, parts, disk_bytes } => send_frame_and_ready_tx(fd, blood_command_complete("COMPACT $table live=$live_rows parts=$parts disk=$disk_bytes").view_of(), in_tx)?
+                .Optimized { table, groups_merged, parts_in, parts_out, rows_rewritten } => send_frame_and_ready_tx(fd, blood_command_complete("OPTIMIZE $table groups=$groups_merged in=$parts_in out=$parts_out rows=$rows_rewritten").view_of(), in_tx)?
+                .Warmed { table, warmed_parts, pinned_parts } => send_frame_and_ready_tx(fd, blood_command_complete("WARM $table warmed=$warmed_parts pinned=$pinned_parts").view_of(), in_tx)?
+                .Unpinned { table, unpinned_parts } => send_frame_and_ready_tx(fd, blood_command_complete("UNPIN $table unpinned=$unpinned_parts").view_of(), in_tx)?
+                .Deduplicated { table, parts_cleaned, rows_deleted } => send_frame_and_ready_tx(fd, blood_command_complete("DEDUPLICATE $table parts=$parts_cleaned deleted=$rows_deleted").view_of(), in_tx)?
+                .PurgedSoftDeletes { table, rows_purged } => send_frame_and_ready_tx(fd, blood_command_complete("PURGE SOFT DELETES $table purged=$rows_purged").view_of(), in_tx)?
                 .Rows { columns, rows, .. } => send_rows_and_ready_tx(fd, columns, rows, in_tx)?
-                .TxBegun => send_frame_and_ready_tx(fd, pg_command_complete("BEGIN").view_of(), in_tx)?
-                .TxCommitted { .. } => send_frame_and_ready_tx(fd, pg_command_complete("COMMIT").view_of(), in_tx)?
-                .TxRolledBack => send_frame_and_ready_tx(fd, pg_command_complete("ROLLBACK").view_of(), in_tx)?
-                .Dropped { .. } => send_frame_and_ready_tx(fd, pg_command_complete("DROP TABLE").view_of(), in_tx)?
-                .Truncated { .. } => send_frame_and_ready_tx(fd, pg_command_complete("TRUNCATE TABLE").view_of(), in_tx)?
-                .IndexCreated { .. } => send_frame_and_ready_tx(fd, pg_command_complete("CREATE INDEX").view_of(), in_tx)?
-                .Presplit { table, shards } => send_frame_and_ready_tx(fd, pg_command_complete("PRESPLIT $table ($shards shards)").view_of(), in_tx)?
+                .TxBegun => send_frame_and_ready_tx(fd, blood_command_complete("BEGIN").view_of(), in_tx)?
+                .TxCommitted { .. } => send_frame_and_ready_tx(fd, blood_command_complete("COMMIT").view_of(), in_tx)?
+                .TxRolledBack => send_frame_and_ready_tx(fd, blood_command_complete("ROLLBACK").view_of(), in_tx)?
+                .Dropped { .. } => send_frame_and_ready_tx(fd, blood_command_complete("DROP TABLE").view_of(), in_tx)?
+                .Truncated { .. } => send_frame_and_ready_tx(fd, blood_command_complete("TRUNCATE TABLE").view_of(), in_tx)?
+                .IndexCreated { .. } => send_frame_and_ready_tx(fd, blood_command_complete("CREATE INDEX").view_of(), in_tx)?
+                .Presplit { table, shards } => send_frame_and_ready_tx(fd, blood_command_complete("PRESPLIT $table ($shards shards)").view_of(), in_tx)?
             }
             .Err(e) => {
-                send_frame_and_ready_tx(fd, pg_error_response(std.text.show(e)).view_of(), in_tx)?
+                send_frame_and_ready_tx(fd, blood_error_response(std.text.show(e)).view_of(), in_tx)?
             }
         }
     }
 }
 
 /// Accepts Postgres v3 connections on `listener` (stopping after `max_conns` if > 0, or forever if 0).
-priv fn serve_pg_listener(
+priv fn serve_blood_listener(
     listener: std.os.Fd,
     state: std.sync.Mutex<BloodSql>,
     follow_primary: Option<std.sys.SocketAddr>,
@@ -859,7 +859,7 @@ priv fn serve_pg_listener(
     let handled: u64 = 0
     while max_conns == 0 || handled < max_conns {
         let conn = std.sys.Net.accept(listener) catch { e => fail io_err(e) }
-        let conn_res = try handle_pg_connection(conn, state, follow_primary)
+        let conn_res = try handle_blood_connection(conn, state, follow_primary)
         std.sys.Net.close_quiet(move conn)
         if conn_res is .Err(_) {
             // Keep listener alive even if one client disconnects abruptly

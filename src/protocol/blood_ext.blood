@@ -10,7 +10,7 @@ pub fn is_sql_null(s: str) -> bool {
     s == sql_null_sentinel()
 }
 
-pub fn pg_oid_for_col_type(ct: ColType) -> u32 {
+pub fn blood_oid_for_col_type(ct: ColType) -> u32 {
     match ct {
         .Int64 => 20      // INT8
         .Text => 25       // TEXT
@@ -34,7 +34,7 @@ pub fn col_type_sql_name(ct: ColType) -> str {
     }
 }
 
-pub fn pg_ext_frame(tag: u8, body: [u8]) -> Vec<u8> {
+pub fn blood_ext_frame(tag: u8, body: [u8]) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(5 + body.len())
     b.push_byte(tag)
     b.push_u32_be((body.len() + 4).to_u32())
@@ -42,36 +42,36 @@ pub fn pg_ext_frame(tag: u8, body: [u8]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-pub fn pg_parse_complete() -> Vec<u8> {
+pub fn blood_parse_complete() -> Vec<u8> {
     let empty: [u8; 0] = []
-    pg_ext_frame(49, empty) // '1'
+    blood_ext_frame(49, empty) // '1'
 }
 
-pub fn pg_bind_complete() -> Vec<u8> {
+pub fn blood_bind_complete() -> Vec<u8> {
     let empty: [u8; 0] = []
-    pg_ext_frame(50, empty) // '2'
+    blood_ext_frame(50, empty) // '2'
 }
 
-pub fn pg_close_complete() -> Vec<u8> {
+pub fn blood_close_complete() -> Vec<u8> {
     let empty: [u8; 0] = []
-    pg_ext_frame(51, empty) // '3'
+    blood_ext_frame(51, empty) // '3'
 }
 
-pub fn pg_no_data() -> Vec<u8> {
+pub fn blood_no_data() -> Vec<u8> {
     let empty: [u8; 0] = []
-    pg_ext_frame(110, empty) // 'n'
+    blood_ext_frame(110, empty) // 'n'
 }
 
-pub fn pg_param_description(oids: Vec<u32>) -> Vec<u8> {
+pub fn blood_param_description(oids: Vec<u32>) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(2 + oids.len() * 4)
     b.push_u16_be(oids.len().to_u16())
     for i in 0..oids.len() {
         b.push_u32_be(oids[i])
     }
-    pg_ext_frame(116, b.view_of()) // 't'
+    blood_ext_frame(116, b.view_of()) // 't'
 }
 
-pub fn pg_row_description_oids(columns: Vec<str>, oids: Vec<u32>) -> Vec<u8> {
+pub fn blood_row_description_oids(columns: Vec<str>, oids: Vec<u32>) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     b.push_u16_be(columns.len().to_u16())
     for i in 0..columns.len() {
@@ -86,11 +86,11 @@ pub fn pg_row_description_oids(columns: Vec<str>, oids: Vec<u32>) -> Vec<u8> {
         b.push_u32_be(4294967295)       // type mod = -1
         b.push_u16_be(0)                // format = text
     }
-    pg_ext_frame(84, b.view_of()) // 'T'
+    blood_ext_frame(84, b.view_of()) // 'T'
 }
 
 /// DataRow ('D') supporting SQL NULL wire encoding (length = -1 / 0xFFFFFFFF).
-pub fn pg_data_row_nullable(values: Vec<str>) -> Vec<u8> {
+pub fn blood_data_row_nullable(values: Vec<str>) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     b.push_u16_be(values.len().to_u16())
     for i in 0..values.len() {
@@ -102,30 +102,30 @@ pub fn pg_data_row_nullable(values: Vec<str>) -> Vec<u8> {
             b.push_str(v)
         }
     }
-    pg_ext_frame(68, b.view_of()) // 'D'
+    blood_ext_frame(68, b.view_of()) // 'D'
 }
 
-pub struct PgPreparedStmt {
+pub struct BloodPreparedStmt {
     pub name: str,
     pub sql: str,
     pub param_oids: Vec<u32>,
 }
 
-pub struct PgPortal {
+pub struct BloodPortal {
     pub name: str,
     pub stmt_name: str,
     pub bound_sql: str,
     pub described_cols: Option<Vec<str>>,
 }
 
-pub struct PgExtSession {
-    pub stmts: Map<str, PgPreparedStmt>,
-    pub portals: Map<str, PgPortal>,
+pub struct BloodExtSession {
+    pub stmts: Map<str, BloodPreparedStmt>,
+    pub portals: Map<str, BloodPortal>,
     pub out_buf: std.bytes.Bytes,
 }
 
-pub fn PgExtSession.new() -> PgExtSession {
-    PgExtSession {
+pub fn BloodExtSession.new() -> BloodExtSession {
+    BloodExtSession {
         stmts: Map.new(),
         portals: Map.new(),
         out_buf: std.bytes.Bytes.with_capacity(1024),
@@ -148,13 +148,13 @@ priv fn read_cstr(mut r: std.bytes.Reader) -> str fails { DbError } {
     }
 }
 
-pub struct PgParseReq {
+pub struct BloodParseReq {
     pub stmt_name: str,
     pub sql: str,
     pub param_oids: Vec<u32>,
 }
 
-pub fn decode_pg_parse(payload: [u8]) -> PgParseReq fails { DbError } {
+pub fn decode_blood_parse(payload: [u8]) -> BloodParseReq fails { DbError } {
     let r = std.bytes.Reader.new(payload)
     let stmt_name = read_cstr(mut r)?
     let sql = read_cstr(mut r)?
@@ -164,16 +164,16 @@ pub fn decode_pg_parse(payload: [u8]) -> PgParseReq fails { DbError } {
         let .Some(oid) = r.u32_be() else { fail .MalformedSql { msg: "truncated Parse param OIDs" } }
         oids.push(oid)
     }
-    PgParseReq { stmt_name: stmt_name, sql: sql, param_oids: oids }
+    BloodParseReq { stmt_name: stmt_name, sql: sql, param_oids: oids }
 }
 
-pub struct PgBindReq {
+pub struct BloodBindReq {
     pub portal_name: str,
     pub stmt_name: str,
     pub params: Vec<Option<str>>,
 }
 
-pub fn decode_pg_bind(payload: [u8]) -> PgBindReq fails { DbError } {
+pub fn decode_blood_bind(payload: [u8]) -> BloodBindReq fails { DbError } {
     let r = std.bytes.Reader.new(payload)
     let portal_name = read_cstr(mut r)?
     let stmt_name = read_cstr(mut r)?
@@ -193,17 +193,17 @@ pub fn decode_pg_bind(payload: [u8]) -> PgBindReq fails { DbError } {
             params.push(.Some(s))
         }
     }
-    PgBindReq { portal_name: portal_name, stmt_name: stmt_name, params: params }
+    BloodBindReq { portal_name: portal_name, stmt_name: stmt_name, params: params }
 }
 
-pub fn decode_pg_describe_or_close(payload: [u8]) -> (u8, str) fails { DbError } {
+pub fn decode_blood_describe_or_close(payload: [u8]) -> (u8, str) fails { DbError } {
     let r = std.bytes.Reader.new(payload)
     let .Some(kind) = r.u8() else { fail .MalformedSql { msg: "truncated Describe/Close" } }
     let name = read_cstr(mut r)?
     (kind, name)
 }
 
-pub fn decode_pg_execute(payload: [u8]) -> (str, u32) fails { DbError } {
+pub fn decode_blood_execute(payload: [u8]) -> (str, u32) fails { DbError } {
     let r = std.bytes.Reader.new(payload)
     let portal = read_cstr(mut r)?
     let max_rows = r.u32_be() ?? 0
@@ -400,7 +400,7 @@ priv fn infer_describe_cols(sql_raw: str, schemas: Vec<TableSchema>) -> Option<(
                 let oids: Vec<u32> = []
                 for ci in 0..schemas[i].columns.len() {
                     let oid = if ci < schemas[i].col_types.len() {
-                        pg_oid_for_col_type(schemas[i].col_types[ci])
+                        blood_oid_for_col_type(schemas[i].col_types[ci])
                     } else { 25u32 }
                     oids.push(oid)
                 }
@@ -413,81 +413,81 @@ priv fn infer_describe_cols(sql_raw: str, schemas: Vec<TableSchema>) -> Option<(
 
 /// Handles Extended Query control messages (`'P'` Parse, `'B'` Bind, `'D'` Describe, `'C'` Close, `'H'` Flush).
 /// Buffers frames into `ext.out_buf`; returns `.Some(bytes)` only when an immediate flush (`'H'`) is requested.
-pub fn pg_ext_handle_control(
-    mut ext: PgExtSession,
+pub fn blood_ext_handle_control(
+    mut ext: BloodExtSession,
     tag: u8,
     payload: [u8],
     schemas: Vec<TableSchema>
 ) -> Option<Vec<u8>> fails { DbError } {
     if tag == 80 { // 'P' Parse
-        let req = decode_pg_parse(payload)?
+        let req = decode_blood_parse(payload)?
         let pcnt = count_sql_params(req.sql)
         let oids = req.param_oids.clone()
         if oids.len() < pcnt {
             oids.reserve(pcnt - oids.len())
             while oids.len() < pcnt { oids.push(25) }
         }
-        ext.stmts.insert(req.stmt_name.clone(), PgPreparedStmt {
+        ext.stmts.insert(req.stmt_name.clone(), BloodPreparedStmt {
             name: req.stmt_name,
             sql: req.sql,
             param_oids: oids,
         })
-        ext.out_buf.push_bytes(pg_parse_complete().view_of())
+        ext.out_buf.push_bytes(blood_parse_complete().view_of())
         return .None
     }
     if tag == 66 { // 'B' Bind
-        let req = decode_pg_bind(payload)?
+        let req = decode_blood_bind(payload)?
         let .Some(stmt) = ext.stmts.lookup(req.stmt_name) else {
             fail .MalformedSql { msg: "prepared statement '${req.stmt_name}' not found" }
         }
         let bound = bind_sql_params(stmt.sql, req.params)?
-        ext.portals.insert(req.portal_name.clone(), PgPortal {
+        ext.portals.insert(req.portal_name.clone(), BloodPortal {
             name: req.portal_name,
             stmt_name: req.stmt_name,
             bound_sql: bound,
             described_cols: .None,
         })
-        ext.out_buf.push_bytes(pg_bind_complete().view_of())
+        ext.out_buf.push_bytes(blood_bind_complete().view_of())
         return .None
     }
     if tag == 68 { // 'D' Describe
-        let (kind, name) = decode_pg_describe_or_close(payload)?
+        let (kind, name) = decode_blood_describe_or_close(payload)?
         if kind == 83 { // 'S' Statement
             if ext.stmts.lookup(name) is .Some(st) {
-                ext.out_buf.push_bytes(pg_param_description(st.param_oids).view_of())
+                ext.out_buf.push_bytes(blood_param_description(st.param_oids).view_of())
                 match infer_describe_cols(st.sql, schemas) {
-                    .Some((cols, oids)) => ext.out_buf.push_bytes(pg_row_description_oids(cols, oids).view_of())
-                    .None => ext.out_buf.push_bytes(pg_no_data().view_of())
+                    .Some((cols, oids)) => ext.out_buf.push_bytes(blood_row_description_oids(cols, oids).view_of())
+                    .None => ext.out_buf.push_bytes(blood_no_data().view_of())
                 }
             } else {
-                ext.out_buf.push_bytes(pg_param_description([]).view_of())
-                ext.out_buf.push_bytes(pg_no_data().view_of())
+                ext.out_buf.push_bytes(blood_param_description([]).view_of())
+                ext.out_buf.push_bytes(blood_no_data().view_of())
             }
         } else { // 'P' Portal
             if ext.portals.lookup(name) is .Some(portal) {
                 let p_upd = portal.clone()
                 match infer_describe_cols(p_upd.bound_sql, schemas) {
                     .Some((cols, oids)) => {
-                        ext.out_buf.push_bytes(pg_row_description_oids(cols, oids).view_of())
+                        ext.out_buf.push_bytes(blood_row_description_oids(cols, oids).view_of())
                         p_upd.described_cols = .Some(cols)
                         ext.portals.insert(name.clone(), p_upd)
                     }
-                    .None => ext.out_buf.push_bytes(pg_no_data().view_of())
+                    .None => ext.out_buf.push_bytes(blood_no_data().view_of())
                 }
             } else {
-                ext.out_buf.push_bytes(pg_no_data().view_of())
+                ext.out_buf.push_bytes(blood_no_data().view_of())
             }
         }
         return .None
     }
     if tag == 67 { // 'C' Close
-        let (kind, name) = decode_pg_describe_or_close(payload)?
+        let (kind, name) = decode_blood_describe_or_close(payload)?
         if kind == 83 {
             let _ = ext.stmts.remove(name)
         } else {
             let _ = ext.portals.remove(name)
         }
-        ext.out_buf.push_bytes(pg_close_complete().view_of())
+        ext.out_buf.push_bytes(blood_close_complete().view_of())
         return .None
     }
     if tag == 72 { // 'H' Flush
@@ -499,53 +499,53 @@ pub fn pg_ext_handle_control(
 }
 
 /// Appends rows + CommandComplete into `ext.out_buf` for Extended Query `Execute` ('E').
-pub fn pg_ext_push_rows(mut ext: PgExtSession, cols: Vec<str>, rows: Vec<SqlRow>, already_described: bool) {
+pub fn blood_ext_push_rows(mut ext: BloodExtSession, cols: Vec<str>, rows: Vec<SqlRow>, already_described: bool) {
     if !already_described {
         let oids: Vec<u32> = []
         for _i in 0..cols.len() { oids.push(25) }
-        ext.out_buf.push_bytes(pg_row_description_oids(cols, oids).view_of())
+        ext.out_buf.push_bytes(blood_row_description_oids(cols, oids).view_of())
     }
     for i in 0..rows.len() {
-        ext.out_buf.push_bytes(pg_data_row_nullable(rows[i].values).view_of())
+        ext.out_buf.push_bytes(blood_data_row_nullable(rows[i].values).view_of())
     }
     let cc = std.bytes.Bytes.new()
     cc.push_str("SELECT ${rows.len()}")
     cc.push_byte(0)
-    ext.out_buf.push_bytes(pg_ext_frame(67, cc.view_of()).view_of())
+    ext.out_buf.push_bytes(blood_ext_frame(67, cc.view_of()).view_of())
 }
 
-pub fn pg_ext_push_cmd_complete(mut ext: PgExtSession, tag_text: str) {
+pub fn blood_ext_push_cmd_complete(mut ext: BloodExtSession, tag_text: str) {
     let b = std.bytes.Bytes.new()
     b.push_str(tag_text)
     b.push_byte(0)
-    ext.out_buf.push_bytes(pg_ext_frame(67, b.view_of()).view_of())
+    ext.out_buf.push_bytes(blood_ext_frame(67, b.view_of()).view_of())
 }
 
-pub fn pg_ext_push_query_result(mut ext: PgExtSession, qr: QueryResult, already_described: bool) {
+pub fn blood_ext_push_query_result(mut ext: BloodExtSession, qr: QueryResult, already_described: bool) {
     match qr {
-        .Created { .. } => pg_ext_push_cmd_complete(mut ext, "CREATE TABLE")
-        .Altered { table, summary } => pg_ext_push_cmd_complete(mut ext, "ALTER TABLE $table ($summary)")
-        .Inserted { .. } => pg_ext_push_cmd_complete(mut ext, "INSERT 0 1")
-        .BatchInserted { count } => pg_ext_push_cmd_complete(mut ext, "INSERT 0 $count")
-        .Updated { .. } => pg_ext_push_cmd_complete(mut ext, "UPDATE 1")
-        .ColUpdated { count } => pg_ext_push_cmd_complete(mut ext, "UPDATE $count")
-        .Deleted { .. } => pg_ext_push_cmd_complete(mut ext, "DELETE 1")
-        .ColDeleted { count } => pg_ext_push_cmd_complete(mut ext, "DELETE $count")
-        .Flushed { table, parts, disk_bytes, raw_bytes } => pg_ext_push_cmd_complete(mut ext, "FLUSH $table parts=$parts disk=$disk_bytes raw=$raw_bytes")
-        .Compacted { table, live_rows, parts, disk_bytes } => pg_ext_push_cmd_complete(mut ext, "COMPACT $table live=$live_rows parts=$parts disk=$disk_bytes")
-        .Optimized { table, groups_merged, parts_in, parts_out, rows_rewritten } => pg_ext_push_cmd_complete(mut ext, "OPTIMIZE $table groups=$groups_merged in=$parts_in out=$parts_out rows=$rows_rewritten")
-        .Rows { columns, rows, .. } => pg_ext_push_rows(mut ext, columns, rows, already_described)
-        .TxBegun => pg_ext_push_cmd_complete(mut ext, "BEGIN")
-        .TxCommitted { .. } => pg_ext_push_cmd_complete(mut ext, "COMMIT")
-        .TxRolledBack => pg_ext_push_cmd_complete(mut ext, "ROLLBACK")
-        .Dropped { .. } => pg_ext_push_cmd_complete(mut ext, "DROP TABLE")
-        .Truncated { .. } => pg_ext_push_cmd_complete(mut ext, "TRUNCATE TABLE")
-        .IndexCreated { .. } => pg_ext_push_cmd_complete(mut ext, "CREATE INDEX")
-        .Presplit { table, shards } => pg_ext_push_cmd_complete(mut ext, "PRESPLIT $table ($shards shards)")
-        .Warmed { table, warmed_parts, pinned_parts } => pg_ext_push_cmd_complete(mut ext, "WARM $table warmed=$warmed_parts pinned=$pinned_parts")
-        .Unpinned { table, unpinned_parts } => pg_ext_push_cmd_complete(mut ext, "UNPIN $table unpinned=$unpinned_parts")
-        .Deduplicated { table, parts_cleaned, rows_deleted } => pg_ext_push_cmd_complete(mut ext, "DEDUPLICATE $table parts=$parts_cleaned deleted=$rows_deleted")
-        .PurgedSoftDeletes { table, rows_purged } => pg_ext_push_cmd_complete(mut ext, "PURGE SOFT DELETES $table purged=$rows_purged")
+        .Created { .. } => blood_ext_push_cmd_complete(mut ext, "CREATE TABLE")
+        .Altered { table, summary } => blood_ext_push_cmd_complete(mut ext, "ALTER TABLE $table ($summary)")
+        .Inserted { .. } => blood_ext_push_cmd_complete(mut ext, "INSERT 0 1")
+        .BatchInserted { count } => blood_ext_push_cmd_complete(mut ext, "INSERT 0 $count")
+        .Updated { .. } => blood_ext_push_cmd_complete(mut ext, "UPDATE 1")
+        .ColUpdated { count } => blood_ext_push_cmd_complete(mut ext, "UPDATE $count")
+        .Deleted { .. } => blood_ext_push_cmd_complete(mut ext, "DELETE 1")
+        .ColDeleted { count } => blood_ext_push_cmd_complete(mut ext, "DELETE $count")
+        .Flushed { table, parts, disk_bytes, raw_bytes } => blood_ext_push_cmd_complete(mut ext, "FLUSH $table parts=$parts disk=$disk_bytes raw=$raw_bytes")
+        .Compacted { table, live_rows, parts, disk_bytes } => blood_ext_push_cmd_complete(mut ext, "COMPACT $table live=$live_rows parts=$parts disk=$disk_bytes")
+        .Optimized { table, groups_merged, parts_in, parts_out, rows_rewritten } => blood_ext_push_cmd_complete(mut ext, "OPTIMIZE $table groups=$groups_merged in=$parts_in out=$parts_out rows=$rows_rewritten")
+        .Rows { columns, rows, .. } => blood_ext_push_rows(mut ext, columns, rows, already_described)
+        .TxBegun => blood_ext_push_cmd_complete(mut ext, "BEGIN")
+        .TxCommitted { .. } => blood_ext_push_cmd_complete(mut ext, "COMMIT")
+        .TxRolledBack => blood_ext_push_cmd_complete(mut ext, "ROLLBACK")
+        .Dropped { .. } => blood_ext_push_cmd_complete(mut ext, "DROP TABLE")
+        .Truncated { .. } => blood_ext_push_cmd_complete(mut ext, "TRUNCATE TABLE")
+        .IndexCreated { .. } => blood_ext_push_cmd_complete(mut ext, "CREATE INDEX")
+        .Presplit { table, shards } => blood_ext_push_cmd_complete(mut ext, "PRESPLIT $table ($shards shards)")
+        .Warmed { table, warmed_parts, pinned_parts } => blood_ext_push_cmd_complete(mut ext, "WARM $table warmed=$warmed_parts pinned=$pinned_parts")
+        .Unpinned { table, unpinned_parts } => blood_ext_push_cmd_complete(mut ext, "UNPIN $table unpinned=$unpinned_parts")
+        .Deduplicated { table, parts_cleaned, rows_deleted } => blood_ext_push_cmd_complete(mut ext, "DEDUPLICATE $table parts=$parts_cleaned deleted=$rows_deleted")
+        .PurgedSoftDeletes { table, rows_purged } => blood_ext_push_cmd_complete(mut ext, "PURGE SOFT DELETES $table purged=$rows_purged")
     }
 }
 
@@ -558,7 +558,7 @@ test "P2.1 Extended Query Protocol codecs, $1/$2 param binding, NULL wire encodi
     assert count_sql_params("SELECT * FROM users WHERE id = $1 AND tenant = $2") == 2
 
     // NULL sentinel encodes as -1 (0xFFFFFFFF) in DataRow wire frame
-    let dr = pg_data_row_nullable(["1", sql_null_sentinel(), "ok"])
+    let dr = blood_data_row_nullable(["1", sql_null_sentinel(), "ok"])
     assert dr[0] == 68 // 'D'
     // 5-byte hdr + 2-byte ncols + 4-byte len(1) + 1-byte '1' = offset 12 -> next 4 bytes are 0xFFFFFFFF!
     assert std.bytes.load_u32_be(dr.view_of(), 12) == 4294967295

@@ -162,7 +162,7 @@ priv fn run_server(args: Vec<str>)
         .Some(v) => .Some(v)
         .None => env_opt("BLOODSQL_ADVERTISE_ADDR")
     }
-    let pg_port_str = flag_value(args, "--pg-port") ?? "12080"
+    let blood_port_str = flag_value(args, "--blood-port") ?? "12080"
     let peer_port_str = flag_value(args, "--peer-port") ?? "7401"
     let shards_str = flag_value(args, "--shards") ?? "1"
     let metrics_port_str = flag_value(args, "--metrics-port") ?? "0"
@@ -207,9 +207,9 @@ priv fn run_server(args: Vec<str>)
         }
         write_line("  TLS note         : cert/key validated (Blood v0.0.29 tls.awslc is client-only; terminate client TLS at Envoy/nginx/Cloudflare proxy)")?
     }
-    let pg_port = parse_port(pg_port_str)?
+    let blood_port = parse_port(blood_port_str)?
     let peer_port = parse_port(peer_port_str)?
-    let pg_bind_addr = parse_bind_socket_addr(bind_host, pg_port)?
+    let blood_bind_addr = parse_bind_socket_addr(bind_host, blood_port)?
     let peer_bind_addr = parse_bind_socket_addr(bind_host, peer_port)?
     let display_host = if is_wildcard_bind(bind_host) { default_advertise_host(bind_host) } else { bind_host.clone() }
     let num_shards = std.num.parse_u64(shards_str) catch { _ => fail .MalformedSql { msg: "invalid --shards: $shards_str" } }
@@ -242,14 +242,14 @@ priv fn run_server(args: Vec<str>)
             save_rbac_file(data_dir, init_rbac)?
         }
         let node = ParallelNode.open(data_dir, num_shards)?
-        let pg_listener = std.sys.Net.listen(pg_bind_addr, std.sys.ListenOptions {}) catch {
+        let blood_listener = std.sys.Net.listen(blood_bind_addr, std.sys.ListenOptions {}) catch {
             e => {
                 node.close()
                 fail io_err(e)
             }
         }
-        defer { std.sys.Net.close_quiet(move pg_listener) }
-        let actual_pg = std.sys.Net.local_port(pg_listener) catch {
+        defer { std.sys.Net.close_quiet(move blood_listener) }
+        let actual_blood = std.sys.Net.local_port(blood_listener) catch {
             e => {
                 node.close()
                 fail io_err(e)
@@ -261,7 +261,7 @@ priv fn run_server(args: Vec<str>)
                 fail e
             }
         }
-        write_line("  Postgres v3 wire : $bind_host:$actual_pg  (connect via: psql -h $display_host -p $actual_pg)") catch {
+        write_line("  Postgres v3 wire : $bind_host:$actual_blood  (connect via: psql -h $display_host -p $actual_blood)") catch {
             e => {
                 node.close()
                 fail e
@@ -273,22 +273,22 @@ priv fn run_server(args: Vec<str>)
                 fail e
             }
         }
-        serve_pg_parallel(pg_listener, move node, 0)?
+        serve_blood_parallel(blood_listener, move node, 0)?
         return
     }
 
     // Unified Multi-Process Live Cluster Mode (Seed Primary, --follow Read-Only Replica, or --join Peer)
-    let pg_listener = std.sys.Net.listen(pg_bind_addr, std.sys.ListenOptions {}) catch {
+    let blood_listener = std.sys.Net.listen(blood_bind_addr, std.sys.ListenOptions {}) catch {
         e => fail io_err(e)
     }
-    defer { std.sys.Net.close_quiet(move pg_listener) }
+    defer { std.sys.Net.close_quiet(move blood_listener) }
 
     let peer_listener = std.sys.Net.listen(peer_bind_addr, std.sys.ListenOptions {}) catch {
         e => fail io_err(e)
     }
     defer { std.sys.Net.close_quiet(move peer_listener) }
 
-    let actual_pg = std.sys.Net.local_port(pg_listener) catch { e => fail io_err(e) }
+    let actual_blood = std.sys.Net.local_port(blood_listener) catch { e => fail io_err(e) }
     let actual_peer = std.sys.Net.local_port(peer_listener) catch { e => fail io_err(e) }
     let self_peer_addr = resolve_advertise_addr(advertise_opt, bind_host, actual_peer)
 
@@ -322,7 +322,7 @@ priv fn run_server(args: Vec<str>)
             fail e
         }
     }
-    write_line("  Postgres v3 wire : $bind_host:$actual_pg  (connect via: psql -h $display_host -p $actual_pg)") catch {
+    write_line("  Postgres v3 wire : $bind_host:$actual_blood  (connect via: psql -h $display_host -p $actual_blood)") catch {
         e => {
             live_node.close()
             fail e
@@ -349,7 +349,7 @@ priv fn run_server(args: Vec<str>)
         }
     }
 
-    serve_live_node(pg_listener, peer_listener, move live_node, 16)
+    serve_live_node(blood_listener, peer_listener, move live_node, 16)
 }
 
 priv fn run_stop_cli(args: Vec<str>)
@@ -390,7 +390,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("BloodSQL — First-Principles Sharded Primary/Read-Only SQL Database")?
     write_line("Usage:")?
     write_line("  bloodsql demo                                        Run in-memory 1-node -> RO replica -> 2-shard demo")?
-    write_line("  bloodsql start [--data DIR] [--bind 127.0.0.1] [--advertise-addr HOST[:PORT]] [--pg-port 12080] [--peer-port 7401] [--metrics-port 9100]")?
+    write_line("  bloodsql start [--data DIR] [--bind 127.0.0.1] [--advertise-addr HOST[:PORT]] [--blood-port 12080] [--peer-port 7401] [--metrics-port 9100]")?
     write_line("                 [--auto-split-mb N] [--max-local-disk-pct 70] [--shards 1..8] [--join HOST:PORT | --follow HOST:PORT]")?
     write_line("                 [--auth-user USER] [--auth-password PASS] [--cluster-secret SECRET] [--tls-cert FILE --tls-key FILE]")?
     write_line("                 [--r2-account-id ID | --s3-endpoint URL] [--s3-bucket NAME] [--s3-region auto] [--s3-access-key K] [--s3-secret-key S]")?

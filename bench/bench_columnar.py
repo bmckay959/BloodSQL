@@ -28,7 +28,7 @@ KINDS = ["pageview", "click", "api_call", "purchase"]
 STATUSES = ["ok", "ok", "ok", "ok", "ok", "ok", "ok", "ok", "retry", "error"]
 
 
-class PgWireClient:
+class BloodWireClient:
     def __init__(self, host: str, port: int, user: str = "postgres", db: str = "postgres"):
         self.sock = socket.create_connection((host, port), timeout=30.0)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -142,7 +142,7 @@ def dir_size_bytes(path: str, suffix: str = "") -> int:
     return total
 
 
-def bench_queries(client: PgWireClient, queries):
+def bench_queries(client: BloodWireClient, queries):
     results = {}
     for name, sql in queries:
         for _ in range(WARMUP):
@@ -216,7 +216,7 @@ def main():
             [
                 BLOODSQL_BIN, "start",
                 "--data", bs_dir,
-                "--pg-port", str(bs_port),
+                "--blood-port", str(bs_port),
                 "--peer-port", str(bs_peer),
             ],
             stdout=subprocess.DEVNULL,
@@ -225,7 +225,7 @@ def main():
         wait_port(bs_port)
 
         # 3. Load PostgreSQL 17.12
-        pg = PgWireClient("127.0.0.1", pg_port)
+        pg = BloodWireClient("127.0.0.1", pg_port)
         pg.query(
             "CREATE TABLE events ("
             "id BIGINT, tenant TEXT, region TEXT, kind TEXT, status TEXT, "
@@ -241,7 +241,7 @@ def main():
         print(f"PostgreSQL 17.12 loaded {NUM_ROWS:,} rows in {pg_load_s:.2f}s | table_size={pg_table_bytes:,} B ({pg_table_bytes/1024/1024:.2f} MB)")
 
         # 4. Load BloodSQL ENGINE = COLUMNAR
-        bs = PgWireClient("127.0.0.1", bs_port)
+        bs = BloodWireClient("127.0.0.1", bs_port)
         bs.query(
             "CREATE TABLE events ("
             "id BIGINT, tenant TEXT, region TEXT, kind TEXT, status TEXT, "

@@ -14,11 +14,11 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(__file__))
-from bench_pg_vs_bloodsql import PgV3Client, percentile
+from bench_pg_vs_bloodsql import BloodV3Client, percentile
 
 
 def read_worker(worker_id: int, port: int, user: str, n_rows: int, n_reads: int, barrier, out_q) -> None:
-    cli = PgV3Client("127.0.0.1", port, user=user, database="postgres")
+    cli = BloodV3Client("127.0.0.1", port, user=user, database="postgres")
     try:
         barrier.wait()
         lats = []
@@ -40,7 +40,7 @@ def read_worker(worker_id: int, port: int, user: str, n_rows: int, n_reads: int,
 def sharded_worker(worker_id: int, port: int, user: str, sync_sql: str,
                    n_insert: int, n_select: int, n_delete: int,
                    b_ins, b_sel, b_del, out_q) -> None:
-    cli = PgV3Client("127.0.0.1", port, user=user, database="postgres")
+    cli = BloodV3Client("127.0.0.1", port, user=user, database="postgres")
     try:
         cli.query(sync_sql)
         tenant = f"tenant_{worker_id}"
@@ -84,7 +84,7 @@ def run_read_scaleout(label: str, ports: list, user: str, is_bloodsql: bool,
                       clients: int = 12, seed_rows: int = 600, reads_per_client: int = 4000) -> None:
     # Seed rows on Primary (ports[0]) if needed
     if not is_bloodsql:
-        setup = PgV3Client("127.0.0.1", ports[0], user=user, database="postgres")
+        setup = BloodV3Client("127.0.0.1", ports[0], user=user, database="postgres")
         try:
             setup.query("DROP TABLE IF EXISTS users;")
             setup.query("SET synchronous_commit = off;")
@@ -117,7 +117,7 @@ def run_read_scaleout(label: str, ports: list, user: str, is_bloodsql: bool,
 
 def run_2node_sharded(label: str, port_left: int, port_right: int, sync_sql: str,
                       n_insert: int, n_select: int, n_delete: int) -> None:
-    setup = PgV3Client("127.0.0.1", port_left, user="postgres", database="postgres")
+    setup = BloodV3Client("127.0.0.1", port_left, user="postgres", database="postgres")
     try:
         setup.query("CREATE TABLE users (id TEXT, tenant TEXT, name TEXT) SHARD BY tenant;")
         setup.query("SPLIT TABLE users AT 'tenant_4' TO node2;")
@@ -160,7 +160,7 @@ def run_2node_sharded(label: str, port_left: int, port_right: int, sync_sql: str
 
 
 def seed_bloodsql_primary(port: int, seed_rows: int = 600) -> None:
-    cli = PgV3Client("127.0.0.1", port, user="postgres", database="postgres")
+    cli = BloodV3Client("127.0.0.1", port, user="postgres", database="postgres")
     try:
         cli.query("SET synchronous_commit = off;")
         cli.query("CREATE TABLE users (id TEXT, tenant TEXT, name TEXT) SHARD BY tenant;")
