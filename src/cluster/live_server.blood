@@ -625,6 +625,193 @@ priv fn gather_live_columns_rows(
     merge_column_stat_rows(all_rows)
 }
 
+priv fn idx_key_tuple_bytes(key: Vec<u8>, prefix_len: u64) -> Vec<u8> {
+    if key.len() <= prefix_len { return [] }
+    let seps_found: u64 = 0
+    let end_pos: u64 = key.len()
+    let pos: u64 = key.len()
+    while pos > prefix_len {
+        pos -= 1
+        if key[pos] == 31u8 {
+            seps_found += 1
+            if seps_found == 2 {
+                end_pos = pos
+                break
+            }
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(if end_pos > prefix_len { end_pos - prefix_len } else { 0 })
+    for i in prefix_len..end_pos {
+        out.push(key[i])
+    }
+    out
+}
+
+priv fn gather_local_indexes_rows(
+    self_id: NodeId,
+    cat: CatalogState,
+    schemas: Vec<TableSchema>,
+    filter_table: Option<str>,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>
+) -> Vec<SqlRow>
+    needs { std.sys.Fs }
+{
+    let want_opt: Option<str> = match filter_table {
+        .Some(t) => .Some(std.text.ascii_lower_str(t.trim()))
+        .None => .None
+    }
+    let eff_schemas = schemas.clone()
+    if want_opt is .Some(w) {
+        if find_builtin_sys_schema(w) is .Some(ssc) {
+            eff_schemas.push(ssc)
+        }
+    }
+    let out: Vec<SqlRow> = []
+    for i in 0..eff_schemas.len() {
+        let sc = eff_schemas[i]
+        if want_opt is .Some(w) && std.text.ascii_lower_str(sc.name) != w { continue }
+        if sc.engine is .Columnar {
+            let irows = col_stripes_index_rows(c0, c1, c2, c3, sc.name)
+            for ii in 0..irows.len() { out.push(irows[ii].clone()) }
+        } else {
+            // 1. Primary Key (clustered row-store KV under `t/<table>/`)
+            let tp = encode_table_prefix(sc.name)
+            let pk_entries: u64 = 0
+            let pk_shards: u64 = 0
+            let pk_key_b: u64 = 0
+            let pk_val_b: u64 = 0
+            for si in 0..cat.shards.len() {
+                let r = cat.shards[si]
+                if r.primary == self_id && row_has_shard(rmeta, r.id) {
+                    let kvs_res = try live_shard_scan(rmeta, rstripes, r.id, tp.view_of())
+                    if kvs_res is .Ok(kvs) {
+                        if kvs.len() > 0 { pk_shards += 1 }
+                        pk_entries += kvs.len()
+                        for k in 0..kvs.len() {
+                            pk_key_b += kvs[k].key.len()
+                            pk_val_b += kvs[k].val.len()
+                        }
+                    }
+                }
+            }
+            let pk_tot = pk_key_b + pk_val_b
+            let pk_avg = if pk_entries > 0 { pk_tot / pk_entries } else { 0 }
+            let pk_col = if sc.pk_idx < sc.columns.len() { sc.columns[sc.pk_idx].clone() } else { "id" }
+            out.push(SqlRow {
+                values: [
+                    sc.name.clone(),
+                    "PRIMARY",
+                    "PRIMARY",
+                    pk_col,
+                    "LSM clustered PK",
+                    "$pk_entries",
+                    "$pk_shards",
+                    "$pk_key_b",
+                    "$pk_val_b",
+                    "$pk_tot",
+                    "$pk_avg",
+                    "$pk_entries",
+                ],
+            })
+            // 2. Secondary indexes (`i/<table>/<idx_name>/`)
+            for ii in 0..sc.indexes.len() {
+                let idx = sc.indexes[ii]
+                let ip = encode_idx_prefix_for(sc.name, idx.name, [])
+                let ip_len = ip.len()
+                let entries: u64 = 0
+                let idx_shards: u64 = 0
+                let key_b: u64 = 0
+                let val_b: u64 = 0
+                let distinct_cnt: u64 = 0
+                let has_prev = false
+                let prev_tup: Vec<u8> = []
+                for si in 0..cat.shards.len() {
+                    let r = cat.shards[si]
+                    if r.primary == self_id && row_has_shard(rmeta, r.id) {
+                        let kvs_res = try live_shard_scan(rmeta, rstripes, r.id, ip.view_of())
+                        if kvs_res is .Ok(kvs) {
+                            if kvs.len() > 0 { idx_shards += 1 }
+                            entries += kvs.len()
+                            for k in 0..kvs.len() {
+                                key_b += kvs[k].key.len()
+                                val_b += kvs[k].val.len()
+                                let cur_tup = idx_key_tuple_bytes(kvs[k].key, ip_len)
+                                if !has_prev || !(std.bytes.cmp(cur_tup.view_of(), prev_tup.view_of()) is .Equal) {
+                                    distinct_cnt += 1
+                                    prev_tup = cur_tup
+                                    has_prev = true
+                                }
+                            }
+                        }
+                    }
+                }
+                let tot_b = key_b + val_b
+                let avg_b = if entries > 0 { tot_b / entries } else { 0 }
+                let col_names: Vec<str> = []
+                for ci in 0..idx.col_idxs.len() {
+                    let c = idx.col_idxs[ci]
+                    if c < sc.columns.len() { col_names.push(sc.columns[c].clone()) }
+                }
+                out.push(SqlRow {
+                    values: [
+                        sc.name.clone(),
+                        idx.name.clone(),
+                        "SECONDARY",
+                        std.text.join(col_names, ", "),
+                        "LSM secondary KV",
+                        "$entries",
+                        "$idx_shards",
+                        "$key_b",
+                        "$val_b",
+                        "$tot_b",
+                        "$avg_b",
+                        "$distinct_cnt",
+                    ],
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn gather_live_indexes_rows(
+    meta_lock: std.sync.Mutex<LiveMeta>,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    sql_clean: str,
+    filter_table: Option<str>,
+    local_only: bool
+) -> Vec<SqlRow>
+    needs { std.sys.Fs, std.sys.Net, PeerAuth, PeerPool }
+{
+    let (self_id, self_role, cat, schemas) = meta_lock.with { m => (m.node_id, m.role, m.catalog.clone(), m.schemas.clone()) }
+    let all_rows = gather_local_indexes_rows(self_id, cat, schemas, filter_table, c0, c1, c2, c3, rmeta, rstripes)
+    if local_only || (self_role is .ReadOnly) {
+        return all_rows
+    }
+    for ni in 0..cat.nodes.len() {
+        let n = cat.nodes[ni]
+        if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
+        let paddr_res = try resolve_peer_addr(n.addr)
+        if paddr_res is .Ok(paddr) {
+            let rep_res = try peer_exec_sql(paddr, "LOCAL $sql_clean")
+            if rep_res is .Ok(rep) && rep.ok {
+                for ri in 0..rep.rows.len() { all_rows.push(rep.rows[ri].clone()) }
+            }
+        }
+    }
+    merge_index_stat_rows(all_rows)
+}
+
 priv fn broadcast_rbac_to_peers(meta_lock: std.sync.Mutex<LiveMeta>, rbac: RbacState)
     needs { std.sys.Net, PeerAuth, PeerPool }
 {
@@ -1517,6 +1704,16 @@ priv fn handle_live_peer_req(
                     columns: ["table", "column", "type", "codec", "segments", "raw_bytes", "comp_bytes", "ratio", "savings_pct", "distinct_est", "min_val", "max_val"],
                     rows: rows,
                 }), false)
+            } else if lshow == "show indexes" || lshow.starts_with("show indexes ") || lshow == "show index" || lshow.starts_with("show index ") {
+                let pfx_len: u64 = if lshow.starts_with("show indexes") { 12 } else { 10 }
+                let ft = parse_show_target_table(sql_clean, pfx_len)
+                let rows = gather_live_indexes_rows(meta_lock, c0, c1, c2, c3, rmeta, rstripes, sql_clean, ft, local_only)
+                return (encode_sql_reply(RemoteSqlReply {
+                    ok: true,
+                    message: "SELECT ${rows.len()}",
+                    columns: ["table", "index", "kind", "columns", "storage", "entries", "shards_or_segs", "key_bytes", "val_bytes", "total_bytes", "avg_entry_bytes", "distinct_est"],
+                    rows: rows,
+                }), false)
             } else if lshow == "show pipes" {
                 let rows = gather_live_pipes_rows(meta_lock, local_only)
                 return (encode_sql_reply(RemoteSqlReply {
@@ -2021,6 +2218,12 @@ priv fn live_blood_conn(
                 let ft = parse_show_target_table(sql_clean, 12)
                 let rows = gather_live_columns_rows(meta_lock, c0, c1, c2, c3, rmeta, rstripes, sql_clean, ft, false)
                 send_rows_and_ready(fd, ["table", "column", "type", "codec", "segments", "raw_bytes", "comp_bytes", "ratio", "savings_pct", "distinct_est", "min_val", "max_val"], rows)?
+                continue
+            } else if lower_show == "show indexes" || lower_show.starts_with("show indexes ") || lower_show == "show index" || lower_show.starts_with("show index ") {
+                let pfx_len: u64 = if lower_show.starts_with("show indexes") { 12 } else { 10 }
+                let ft = parse_show_target_table(sql_clean, pfx_len)
+                let rows = gather_live_indexes_rows(meta_lock, c0, c1, c2, c3, rmeta, rstripes, sql_clean, ft, false)
+                send_rows_and_ready(fd, ["table", "index", "kind", "columns", "storage", "entries", "shards_or_segs", "key_bytes", "val_bytes", "total_bytes", "avg_entry_bytes", "distinct_est"], rows)?
                 continue
             } else if lower_show == "show pipes" {
                 let rows = gather_live_pipes_rows(meta_lock, false)
