@@ -889,7 +889,7 @@ priv fn exec_sql_parallel(
                     fail .MalformedSql { msg: "row not found for UPDATE" }
                 }
                 let existing = decode_stored_row(schema, raw.view_of())?
-                let updated = upd.apply(existing)?
+                let .Some(updated) = upd.apply(existing)? else { return QueryResult.ColUpdated { count: 0 } }
                 tx.stage_write(TxWrite { table: schema.name, key: key, val: encode_stored_row(updated), is_delete: false })
                 return QueryResult.Updated { shard: ShardId { raw: slot }, primary: NodeId { raw: 1 }, lsn: Lsn { raw: 0 } }
             }
@@ -897,7 +897,7 @@ priv fn exec_sql_parallel(
                 fail .MalformedSql { msg: "row not found for UPDATE" }
             }
             let existing = decode_stored_row(schema, raw.view_of())?
-            let updated = upd.apply(existing)?
+            let .Some(updated) = upd.apply(existing)? else { return QueryResult.ColUpdated { count: 0 } }
             let lsn = slot_put(s0, s1, s2, s3, s4, s5, s6, s7, slot, key, encode_stored_row(updated))?
             for ii in 0..schema.indexes.len() {
                 let idx = schema.indexes[ii]
@@ -934,14 +934,14 @@ priv fn exec_sql_parallel(
                         .Some(ov) => ov
                         .None => slot_get_at(s0, s1, s2, s3, s4, s5, s6, s7, slot, key.view_of(), tx.snapshot_lsns.lookup(ShardId { raw: slot }))?
                     }
-                    if prev is .Some(raw) { let _ = decode_deleted_row(schema, filter, raw.view_of())? }
+                    if decode_deleted_row(schema, filter, prev)?.is_none() { return QueryResult.ColDeleted { count: 0 } }
                 }
                 tx.stage_write(TxWrite { table: schema.name, key: key, val: [], is_delete: true })
                 return QueryResult.Deleted { shard: ShardId { raw: slot }, primary: NodeId { raw: 1 }, lsn: Lsn { raw: 0 } }
             }
             if delete_needs_row(schema, filter) {
-                if slot_get(s0, s1, s2, s3, s4, s5, s6, s7, slot, key.view_of())? is .Some(raw) {
-                    let existing = decode_deleted_row(schema, filter, raw.view_of())?
+                let .Some(existing) = decode_deleted_row(schema, filter, slot_get(s0, s1, s2, s3, s4, s5, s6, s7, slot, key.view_of())?)? else { return QueryResult.ColDeleted { count: 0 } }
+                    {
                     for ii in 0..schema.indexes.len() {
                         if encode_idx_key_opt(schema, schema.indexes[ii], existing) is .Some(old_ik) {
                             let _ = slot_delete(s0, s1, s2, s3, s4, s5, s6, s7, slot, old_ik)?

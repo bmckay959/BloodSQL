@@ -24,11 +24,11 @@ pub fn delete_needs_row(sc: TableSchema, filter: RowFilter) -> bool {
     !sc.indexes.is_empty() || filter.has_residual(sc)
 }
 
-/// Decodes the row a point `DELETE` targets and checks the rest of its condition.
-pub fn decode_deleted_row(sc: TableSchema, filter: RowFilter, raw: [u8]) -> value.Row fails { DbError } {
-    let row = decode_stored_row(sc, raw)?
-    if !filter.matches(row.values)? { fail .MalformedSql { msg: "row not found for DELETE" } }
-    row
+/// The row a point `DELETE` removes, or `.None` when it is absent or fails the condition.
+pub fn decode_deleted_row(sc: TableSchema, filter: RowFilter, raw: Option<Vec<u8>>) -> Option<value.Row> fails { DbError } {
+    let .Some(bytes) = raw else { return .None }
+    let row = decode_stored_row(sc, bytes.view_of())?
+    if filter.matches(row.values)? { .Some(row) } else { .None }
 }
 
 /// Appends the typed form of `cells` to `out` when `filter` accepts it.
@@ -135,9 +135,10 @@ pub fn RowUpdate.touches_index(u: RowUpdate, sc: TableSchema) -> bool {
     false
 }
 
-/// The updated row. Every right side reads the row as it was before the update.
-pub fn RowUpdate.apply(u: RowUpdate, existing: value.Row) -> value.Row fails { DbError } {
-    if !u.filter.matches(existing.values)? { fail .MalformedSql { msg: "row not found for UPDATE" } }
+/// The updated row, or `.None` when `existing` fails the condition. Every right side reads the
+/// row as it was before the update.
+pub fn RowUpdate.apply(u: RowUpdate, existing: value.Row) -> Option<value.Row> fails { DbError } {
+    if !u.filter.matches(existing.values)? { return .None }
     let updated = existing.clone()
     for a in u.sets {
         let v = match a.source {
@@ -147,5 +148,5 @@ pub fn RowUpdate.apply(u: RowUpdate, existing: value.Row) -> value.Row fails { D
         require_present(u.cols[a.col], v)?
         updated.values[a.col] = v
     }
-    updated
+    .Some(updated)
 }

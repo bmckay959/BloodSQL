@@ -1741,19 +1741,19 @@ pub fn exec_sql_live_cached(
                     let .Some(existing) = existing_opt else {
                         fail .MalformedSql { msg: "row not found for UPDATE" }
                     }
-                    let updated = upd.apply(existing)?
+                    let .Some(updated) = upd.apply(existing)? else { return QueryResult.ColUpdated { count: 0 } }
                     tx.stage_write(TxWrite { table: schema.name, key: key, val: encode_stored_row(updated), is_delete: false })
                     return QueryResult.Updated { shard: sid0, primary: self_id, lsn: Lsn { raw: 0 } }
                 }
                 if !upd.touches_index(schema) {
-                    let lsn = row_rmw_update_meta(ratm, rstripes, sm, fast, schema, key, upd)?
+                    let .Some(lsn) = row_rmw_update_meta(ratm, rstripes, sm, fast, schema, key, upd)? else { return QueryResult.ColUpdated { count: 0 } }
                     return QueryResult.Updated { shard: sid0, primary: self_id, lsn: lsn }
                 }
                 let .Some(raw) = row_get_at_meta(rstripes, sm, key.view_of(), .None) else {
                     fail .MalformedSql { msg: "row not found for UPDATE" }
                 }
                 let existing = decode_stored_row(schema, raw.view_of())?
-                let updated = upd.apply(existing)?
+                let .Some(updated) = upd.apply(existing)? else { return QueryResult.ColUpdated { count: 0 } }
                 let enc_new = encode_stored_row(updated)
                 let batch: Vec<TxWrite> = [TxWrite { table: schema.name.clone(), key: key.clone(), val: enc_new, is_delete: false }]
                 for ii in 0..schema.indexes.len() {
@@ -1800,21 +1800,21 @@ pub fn exec_sql_live_cached(
                 let .Some(existing) = existing_opt else {
                     fail .MalformedSql { msg: "row not found for UPDATE" }
                 }
-                let updated = upd.apply(existing)?
+                let .Some(updated) = upd.apply(existing)? else { return QueryResult.ColUpdated { count: 0 } }
                 tx.stage_write(TxWrite { table: schema.name, key: key, val: encode_stored_row(updated), is_delete: false })
                 return QueryResult.Updated { shard: route.id, primary: route.primary, lsn: Lsn { raw: 0 } }
             }
             if route.primary == self_id && !(self_role is .ReadOnly) {
                 let .Some(sm) = cache.get_shard_meta(route.id) else { fail .ShardNotFound { shard_id: route.id.raw } }
                 if !upd.touches_index(schema) {
-                    let lsn = row_rmw_update_meta(ratm, rstripes, sm, fast, schema, key, upd)?
+                    let .Some(lsn) = row_rmw_update_meta(ratm, rstripes, sm, fast, schema, key, upd)? else { return QueryResult.ColUpdated { count: 0 } }
                     return QueryResult.Updated { shard: route.id, primary: self_id, lsn: lsn }
                 }
                 let .Some(raw) = row_get_at_meta(rstripes, sm, key.view_of(), .None) else {
                     fail .MalformedSql { msg: "row not found for UPDATE" }
                 }
                 let existing = decode_stored_row(schema, raw.view_of())?
-                let updated = upd.apply(existing)?
+                let .Some(updated) = upd.apply(existing)? else { return QueryResult.ColUpdated { count: 0 } }
                 let enc_new = encode_stored_row(updated)
                 let same_shard_writes: Vec<TxWrite> = [TxWrite { table: schema.name.clone(), key: key.clone(), val: enc_new, is_delete: false }]
                 let other_sids: Vec<ShardId> = []
@@ -1891,6 +1891,7 @@ pub fn exec_sql_live_cached(
             if self_role is .ReadOnly {
                 let _ = sync_one_replica_shard(paddr, fast, rmeta, ratm, rstripes, route.id)
             }
+            if rep.message == "UPDATE 0" { return QueryResult.ColUpdated { count: 0 } }
             QueryResult.Updated { shard: route.id, primary: route.primary, lsn: Lsn { raw: 0 } }
         }
         .Delete { table, filters } => {
@@ -1937,15 +1938,15 @@ pub fn exec_sql_live_cached(
                             .None
                         }
                     }
-                    if prev is .Some(raw) { let _ = decode_deleted_row(schema, filter, raw.view_of())? }
+                    if decode_deleted_row(schema, filter, prev)?.is_none() { return QueryResult.ColDeleted { count: 0 } }
                 }
                 tx.stage_write(TxWrite { table: schema.name, key: key, val: [], is_delete: true })
                 return QueryResult.Deleted { shard: route.id, primary: route.primary, lsn: Lsn { raw: 0 } }
             }
             if route.primary == self_id && !(self_role is .ReadOnly) {
                 if delete_needs_row(schema, filter) {
-                    if live_shard_get(rmeta, rstripes, route.id, key.view_of())? is .Some(raw) {
-                        let existing = decode_deleted_row(schema, filter, raw.view_of())?
+                    let .Some(existing) = decode_deleted_row(schema, filter, live_shard_get(rmeta, rstripes, route.id, key.view_of())?)? else { return QueryResult.ColDeleted { count: 0 } }
+                        {
                         for ii in 0..schema.indexes.len() {
                             if encode_idx_key_opt(schema, schema.indexes[ii], existing) is .Some(old_ik) {
                                 let oroute = cat.locate(old_ik.view_of())?
@@ -1972,6 +1973,7 @@ pub fn exec_sql_live_cached(
             if self_role is .ReadOnly {
                 let _ = sync_one_replica_shard(paddr, fast, rmeta, ratm, rstripes, route.id)
             }
+            if rep.message == "DELETE 0" { return QueryResult.ColDeleted { count: 0 } }
             QueryResult.Deleted { shard: route.id, primary: route.primary, lsn: Lsn { raw: 0 } }
         }
         .Select { table, proj_cols, distinct, filters, order_by, limit, offset, include_soft_deletes } => {

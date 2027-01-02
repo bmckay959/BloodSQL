@@ -97,11 +97,21 @@ pub fn RowFilter.eq_value(f: RowFilter, col: u64) -> Option<value.Value> {
     .None
 }
 
-/// Whether the clause has conditions beyond equality on the shard and primary key columns.
+/// Whether the clause has conditions beyond one equality each on the shard and primary key
+/// columns. A repeated equality counts, since `id = 1 AND id = 2` matches nothing.
 pub fn RowFilter.has_residual(f: RowFilter, sc: TableSchema) -> bool {
     if !f.exact { return true }
+    let shard_seen = false
+    let pk_seen = false
     for c in f.filters {
-        if !(c.op is .Eq) || (c.column != sc.shard_idx && c.column != sc.pk_idx) { return true }
+        if !(c.op is .Eq) { return true }
+        if c.column == sc.shard_idx && !shard_seen {
+            shard_seen = true
+        } else if c.column == sc.pk_idx && c.column != sc.shard_idx && !pk_seen {
+            pk_seen = true
+        } else {
+            return true
+        }
     }
     false
 }

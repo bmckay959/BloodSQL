@@ -101,9 +101,9 @@ test "typed updates, deletes, and index scans on row tables" {
         assert typed_rows(mut db, "SELECT id FROM r WHERE n = 5")? == ["10"]
         assert typed_rows(mut db, "SELECT id FROM r WHERE n > 1 AND f > 50")? == ["10"]
         let _ = db.exec("UPDATE r SET n = n + 1, s = 'q' WHERE id = 2", 1000)?
-        let _ = try db.exec("UPDATE r SET s = 'no' WHERE id = 2 AND n = 100", 1000)
+        assert (db.exec("UPDATE r SET s = 'no' WHERE id = 2 AND n = 100", 1000)?) is .ColUpdated { count: 0, .. }
         assert typed_rows(mut db, "SELECT n, s FROM r WHERE n = 21.25")? == ["21.25|q"]
-        let _ = try db.exec("DELETE FROM r WHERE id = 3 AND f > 5", 1000)
+        assert (db.exec("DELETE FROM r WHERE id = 3 AND f > 5", 1000)?) is .ColDeleted { count: 0, .. }
         assert typed_rows(mut db, "SELECT id FROM r WHERE id = 3")? == ["3"]
         let _ = db.exec("DELETE FROM r WHERE id = 3 AND f < 5", 1000)?
         assert typed_rows(mut db, "SELECT id FROM r WHERE id = 3")?.is_empty()
@@ -202,5 +202,27 @@ test "automatic presplit points fit every range-sharded type" {
             if i > 0 { assert std.bytes.cmp(points[i - 1].token(), points[i].token()) is .Less }
             assert table_split_point(sc, split_point_literal(points[i]))?.token() == points[i].token()
         }
+    }
+}
+
+test "point writes that match nothing change no rows" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Disabled } {
+        let db = BloodSql.single_node("typed_noop", "127.0.0.1:7996", 1000)?
+        let _ = db.exec("CREATE TABLE t (id BIGINT, v BIGINT)", 1000)?
+        let _ = db.exec("INSERT INTO t VALUES (1, 10)", 1000)?
+        for in_tx in [false, true] {
+            if in_tx { let _ = db.exec("BEGIN", 1000)? }
+            for cond in ["id = 1 AND id = 2", "id = 1 AND v = 11", "id = 9 AND v = 10"] {
+                assert (db.exec("DELETE FROM t WHERE $cond", 1000)?) is .ColDeleted { count: 0, .. }
+            }
+            for cond in ["id = 1 AND id = 2", "id = 1 AND v = 11"] {
+                assert (db.exec("UPDATE t SET v = 0 WHERE $cond", 1000)?) is .ColUpdated { count: 0, .. }
+            }
+            if in_tx { let _ = db.exec("COMMIT", 1000)? }
+            assert typed_rows(mut db, "SELECT v FROM t")? == ["10"]
+        }
+        let sc = TableSchema.from_cols("t", [typed_col("id", "bigint")?])
+        assert !RowFilter.bind("id = 1", sc.cols)?.has_residual(sc)
+        assert RowFilter.bind("id = 1 AND id = 2", sc.cols)?.has_residual(sc)
     }
 }
