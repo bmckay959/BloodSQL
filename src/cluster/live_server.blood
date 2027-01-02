@@ -1108,6 +1108,15 @@ priv fn handle_live_peer_req(
                     columns: ["scope", "key", "value"],
                     rows: rows,
                 }), false)
+            } else if lshow == "show advisor dismissed" {
+                let ddir = meta_lock.with { m => m.data_dir.clone() }
+                let rows = advisor_dismissed_rows(ddir)
+                return (encode_sql_reply(RemoteSqlReply {
+                    ok: true,
+                    message: "SELECT ${rows.len()}",
+                    columns: ["target", "category"],
+                    rows: rows,
+                }), false)
             } else if lshow == "show advisor" || lshow.starts_with("show advisor ") {
                 let ft = parse_show_target_table(sql_clean, 12)
                 let rows = gather_live_advisor_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, ft, local_only)
@@ -1160,6 +1169,14 @@ priv fn handle_live_peer_req(
                     rows: rows,
                 }), false)
             }
+        }
+        if starts_with_ci(sql_clean, "dismiss advisor ") || starts_with_ci(sql_clean, "undismiss advisor ") {
+            let dres = try exec_advisor_dismiss_sql(meta_lock, sql_clean, local_only)
+            let rep = match dres {
+                .Ok(msg) => RemoteSqlReply { ok: true, message: msg, columns: [], rows: [] }
+                .Err(e) => RemoteSqlReply { ok: false, message: std.text.show(e), columns: [], rows: [] }
+            }
+            return (encode_sql_reply(rep), false)
         }
         if starts_with_ci(sql_clean, "set max_local_disk_pct") {
             let sres = try exec_set_max_disk_pct(meta_lock, c0, c1, c2, c3, sql_clean, local_only)
@@ -1494,6 +1511,11 @@ priv fn live_pg_conn(
                 let rows = meta_lock.with { m => config_status_rows(m, ft, ObjectStore.is_configured(), snc, stc, sqc) }
                 send_rows_and_ready(fd, ["scope", "key", "value"], rows)?
                 continue
+            } else if lower_show == "show advisor dismissed" {
+                let ddir = meta_lock.with { m => m.data_dir.clone() }
+                let rows = advisor_dismissed_rows(ddir)
+                send_rows_and_ready(fd, ["target", "category"], rows)?
+                continue
             } else if lower_show == "show advisor" || lower_show.starts_with("show advisor ") {
                 let ft = parse_show_target_table(sql_clean, 12)
                 let rows = gather_live_advisor_rows(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, ft, false)
@@ -1522,6 +1544,13 @@ priv fn live_pg_conn(
                 send_rows_and_ready(fd, ["ran_at_ms", "name", "node", "object_key", "etag", "status", "rows", "bytes", "duration_ms", "rows_per_sec", "mb_per_sec", "error"], rows)?
                 continue
             }
+        } else if starts_with_ci(sql_clean, "dismiss advisor ") || starts_with_ci(sql_clean, "undismiss advisor ") {
+            let dres = try exec_advisor_dismiss_sql(meta_lock, sql_clean, false)
+            match dres {
+                .Ok(msg) => send_frame_and_ready(fd, pg_command_complete(msg).view_of())?
+                .Err(e) => send_frame_and_ready(fd, pg_error_response(std.text.show(e)).view_of())?
+            }
+            continue
         } else if starts_with_ci(sql_clean, "create pipe ")
             || starts_with_ci(sql_clean, "run pipe ")
             || starts_with_ci(sql_clean, "pause pipe ")
