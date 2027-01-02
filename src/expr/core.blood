@@ -1,0 +1,67 @@
+namespace bloodsql.expr
+
+// Value-core operations that report failures as `Error`.
+
+priv fn core_compare(a: bloodsql.value.Value, op: bloodsql.value.CompareOp, b: bloodsql.value.Value, sem: bloodsql.value.Semantics) -> bloodsql.value.Truth fails { Error } {
+    bloodsql.value.compare(a, op, b, sem) catch { e => fail .Value(e) }
+}
+
+priv fn core_order(a: bloodsql.value.Value, b: bloodsql.value.Value, sem: bloodsql.value.Semantics) -> Option<Ordering> fails { Error } {
+    bloodsql.value.compare_order(a, b, sem) catch { e => fail .Value(e) }
+}
+
+priv fn core_in_list(v: bloodsql.value.Value, list: [bloodsql.value.Value], sem: bloodsql.value.Semantics) -> bloodsql.value.Truth fails { Error } {
+    bloodsql.value.in_list(v, list, sem) catch { e => fail .Value(e) }
+}
+
+priv fn core_between(v: bloodsql.value.Value, lo: bloodsql.value.Value, hi: bloodsql.value.Value, sem: bloodsql.value.Semantics) -> bloodsql.value.Truth fails { Error } {
+    bloodsql.value.between(v, lo, hi, sem) catch { e => fail .Value(e) }
+}
+
+priv fn core_not_distinct(a: bloodsql.value.Value, b: bloodsql.value.Value, sem: bloodsql.value.Semantics) -> bool fails { Error } {
+    bloodsql.value.is_not_distinct(a, b, sem) catch { e => fail .Value(e) }
+}
+
+priv fn core_truth(v: bloodsql.value.Value) -> bloodsql.value.Truth fails { Error } {
+    bloodsql.value.Truth.from_value(v) catch { e => fail .Value(e) }
+}
+
+priv fn core_arith(op: bloodsql.value.ArithOp, a: bloodsql.value.Value, b: bloodsql.value.Value, sem: bloodsql.value.Semantics) -> bloodsql.value.Value fails { Error } {
+    bloodsql.value.arith(op, a, b, sem) catch { e => fail .Value(e) }
+}
+
+priv fn core_arith_type(op: bloodsql.value.ArithOp, a: bloodsql.value.SqlType, b: bloodsql.value.SqlType, sem: bloodsql.value.Semantics) -> bloodsql.value.SqlType fails { Error } {
+    bloodsql.value.arith_type(op, a, b, sem) catch { e => fail .Value(e) }
+}
+
+priv fn core_negate(v: bloodsql.value.Value) -> bloodsql.value.Value fails { Error } {
+    bloodsql.value.negate(v) catch { e => fail .Value(e) }
+}
+
+priv fn core_cast(v: bloodsql.value.Value, to: bloodsql.value.SqlType, sem: bloodsql.value.Semantics) -> bloodsql.value.Value fails { Error } {
+    v.cast(to, sem) catch { e => fail .Value(e) }
+}
+
+priv fn core_assign(v: bloodsql.value.Value, to: bloodsql.value.SqlType, sem: bloodsql.value.Semantics) -> bloodsql.value.Value fails { Error } {
+    v.assign(to, sem) catch { e => fail .Value(e) }
+}
+
+priv fn core_parse(text: str, ty: bloodsql.value.SqlType, sem: bloodsql.value.Semantics) -> bloodsql.value.Value fails { Error } {
+    bloodsql.value.Value.parse(text, ty, sem) catch { e => fail .Value(e) }
+}
+
+priv fn core_number(text: str) -> bloodsql.value.Value fails { Error } {
+    bloodsql.value.Value.parse_number(text) catch { e => fail .Value(e) }
+}
+
+/// Fits a computed number to the width its type declares.
+priv fn narrow(move v: bloodsql.value.Value, ty: bloodsql.value.SqlType) -> bloodsql.value.Value fails { Error } {
+    if ty is .Int(w) && !(w is .I64) {
+        if v is .Int(x) && (x < w.min() || x > w.max()) { fail overflow(.Int) }
+    } else if ty is .Float(.F32) {
+        if v is .Float(x) { return .Float(lift(try bloodsql.value.check_float(x, .F32))?) }
+    }
+    v
+}
+
+priv fn decimal_type() -> bloodsql.value.SqlType { .Decimal(bloodsql.value.DecimalSpec.UNCONSTRAINED) }

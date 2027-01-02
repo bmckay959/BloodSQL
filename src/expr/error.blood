@@ -1,0 +1,88 @@
+namespace bloodsql.expr
+
+/// Every failure raised while parsing, binding, or evaluating an expression.
+@derive(Eq, Show)
+pub enum Error {
+    /// Text that is not a valid expression. `at` is a byte offset into it.
+    Syntax { message: str, at: u64 },
+    /// Nesting deeper than the parser accepts.
+    TooDeep,
+    UnknownColumn { name: str },
+    AmbiguousColumn { name: str },
+    /// A column index past the end of the column list.
+    ColumnOutOfRange { index: u64 },
+    UnknownFunction { name: str },
+    /// An aggregate call with no precomputed column of that name.
+    AggregateNotAllowed { name: str },
+    WrongArity { name: str, got: u64 },
+    /// No type can be inferred for the operands of `context`.
+    AmbiguousType { context: str },
+    /// Evaluation was given no value for parameter `$index`.
+    MissingParam { index: u64 },
+    /// An argument outside what `context` accepts, such as an unknown `DATE_TRUNC` unit.
+    InvalidArgument { context: str, message: str },
+    /// A failure from the value core.
+    Value(bloodsql.value.Error),
+}
+
+/// A one-line description for clients and logs.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Syntax { message, at } => "syntax error at offset $at: $message",
+        .TooDeep => "expression is nested too deeply",
+        .UnknownColumn { name } => "column \"$name\" does not exist",
+        .AmbiguousColumn { name } => "column reference \"$name\" is ambiguous",
+        .ColumnOutOfRange { index } => "column index $index is out of range",
+        .UnknownFunction { name } => "function $name does not exist",
+        .AggregateNotAllowed { name } => "aggregate function $name is not allowed here",
+        .WrongArity { name, got } => "function $name does not accept $got argument(s)",
+        .AmbiguousType { context } => "could not determine the type of operands to $context",
+        .MissingParam { index } => "there is no parameter $$${index}",
+        .InvalidArgument { context, message } => "$context: $message",
+        .Value(v) => value_message(v),
+    }
+}
+
+priv fn value_message(e: bloodsql.value.Error) -> str {
+    match e {
+        .InvalidInput { kind, input } => "invalid input syntax for type ${kind.widest()}: \"$input\"",
+        .InvalidType { message } => own(message),
+        .TypeMismatch { expected, got } => "expected type ${expected.widest()} but got ${got.widest()}",
+        .CannotCast { from, to } => "cannot cast type ${from.widest()} to ${to.widest()}",
+        .Incompatible { left, right } => "types ${left.widest()} and ${right.widest()} cannot be matched",
+        .Overflow { kind } => "${kind.widest()} out of range",
+        .DivByZero => "division by zero",
+        .NotNull { column } => "null value in column \"$column\" violates not-null constraint",
+    }
+}
+
+/// An independent copy that carries no borrow, so it is safe for views.
+priv fn own(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    out.push(s)
+    out
+}
+
+priv fn syntax(message: str, at: u64) -> Error { .Syntax { message: own(message), at } }
+
+priv fn invalid(context: str, message: str) -> Error {
+    .InvalidArgument { context: own(context), message: own(message) }
+}
+
+priv fn mismatch(expected: bloodsql.value.Kind, got: bloodsql.value.Kind) -> Error {
+    .Value(.TypeMismatch { expected, got })
+}
+
+priv fn incompatible(left: bloodsql.value.Kind, right: bloodsql.value.Kind) -> Error {
+    .Value(.Incompatible { left, right })
+}
+
+priv fn overflow(kind: bloodsql.value.Kind) -> Error { .Value(.Overflow { kind }) }
+
+/// Raises a value-core failure as an `Error`.
+priv fn lift<T>(move r: Result<T, bloodsql.value.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(v) => v,
+        .Err(e) => fail .Value(e),
+    }
+}

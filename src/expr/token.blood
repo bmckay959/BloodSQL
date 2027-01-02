@@ -1,0 +1,69 @@
+namespace bloodsql.expr
+
+@derive(Copy, Eq, Show)
+priv enum Tok {
+    /// An unquoted word, lowercased.
+    Word,
+    /// A double-quoted identifier, unescaped.
+    Quoted,
+    /// A single-quoted string, unescaped.
+    Str,
+    Num,
+    /// `$n`; the text holds the digits.
+    Param,
+    LParen,
+    RParen,
+    Comma,
+    Dot,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Concat,
+    Cast,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    End,
+}
+
+@derive(Eq, Show)
+priv struct Token {
+    kind: Tok,
+    text: str = "",
+    start: u64,
+    end: u64,
+}
+
+priv fn is_word(t: Token, w: str) -> bool { t.kind is .Word && t.text == w }
+
+priv fn describe(t: Token) -> str {
+    match t.kind {
+        .Word | .Num => t.text.clone(),
+        .Quoted => "\"${t.text}\"",
+        .Str => "'${t.text}'",
+        .Param => "$$${t.text}",
+        .LParen => "(",
+        .RParen => ")",
+        .Comma => ",",
+        .Dot => ".",
+        .Plus => "+",
+        .Minus => "-",
+        .Star => "*",
+        .Slash => "/",
+        .Percent => "%",
+        .Concat => "||",
+        .Cast => "::",
+        .Eq => "=",
+        .Ne => "<>",
+        .Lt => "<",
+        .Le => "<=",
+        .Gt => ">",
+        .Ge => ">=",
+        .End => "end of input",
+    }
+}

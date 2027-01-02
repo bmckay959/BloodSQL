@@ -1,0 +1,124 @@
+namespace bloodsql.expr
+
+// Inference of `$n` parameter types across binding passes.
+
+priv fn is_pinned(b: Binder, i: u64) -> bool {
+    (i < b.opts.params.len() && b.opts.params[i].is_some()) || b.pinned.contains(i)
+}
+
+/// The parameter an operand reads directly.
+priv fn operand_param(o: Operand) -> Option<u64> {
+    match o {
+        .Param(i) => .Some(i),
+        .Typed(n) => if n.op is .Param(i) { .Some(i) } else { .None },
+        .Quoted(_) | .Null => .None,
+    }
+}
+
+/// Records that two unresolved parameters share a type.
+priv fn link_params(mut b: Binder, x: Operand, y: Operand) {
+    if b.settle { return }
+    if x is .Param(i) && y is .Param(j) && i != j { b.links.push((i, j)) }
+}
+
+priv fn link_all(mut b: Binder, ops: [Operand]) {
+    let first: Option<u64> = .None
+    for o in ops {
+        if o is .Param(i) {
+            if first is .Some(f) { link_params(mut b, .Param(f), o) } else { first = .Some(i) }
+        }
+    }
+}
+
+/// Gives every unresolved parameter the type of a resolved one linked to it.
+priv fn spread_links(mut b: Binder) {
+    if b.links.is_empty() { return }
+    let adj: Map<u64, Vec<u64>> = Map.with_capacity(b.links.len())
+    for (i, j) in b.links {
+        adj.push_entry(i, j)
+        adj.push_entry(j, i)
+    }
+    b.links.clear()
+    let queue: Vec<u64> = []
+    for i in 0..b.params.len() {
+        if b.params[i].is_some() && adj.contains(i) { queue.push(i) }
+    }
+    while queue.try_pop() is .Some(i) {
+        let .Some(t) = b.params[i] else { continue }
+        let next: Vec<u64> = adj.lookup(i) ?? []
+        for j in next {
+            if b.params[j].is_none() {
+                b.params[j] = .Some(context_type(t))
+                queue.push(j)
+            }
+        }
+    }
+}
+
+/// Widens an inferred parameter to hold values of `other` too, so the order of its uses does
+/// not decide between, say, an integer and a decimal.
+priv fn widen_param(mut b: Binder, o: Operand, other: bloodsql.value.SqlType) {
+    if b.settle { return }
+    let .Some(i) = operand_param(o) else { return }
+    let .Some(known) = b.params[i] else { return }
+    if known == other || is_pinned(b, i) { return }
+    let .Some(wide) = bloodsql.value.common_type(known, context_type(other)) else { return }
+    if wide != known {
+        b.params[i] = .Some(wide)
+        b.guessed = true
+    }
+}
+
+/// Widens every inferred parameter in `ops` to the group's shared type.
+priv fn widen_all(mut b: Binder, ops: [Operand]) {
+    if b.settle || b.params.is_empty() { return }
+    let acc: Option<bloodsql.value.SqlType> = .None
+    for o in ops {
+        if is_tentative(o) { continue }
+        let .Some(t) = operand_type(b, o) else { continue }
+        if acc is .Some(a) {
+            let .Some(c) = bloodsql.value.common_type(a, t) else { return }
+            acc = .Some(c)
+        } else {
+            acc = .Some(t)
+        }
+    }
+    let .Some(t) = acc else { return }
+    for o in ops { widen_param(mut b, o, t) }
+}
+
+/// Types an unresolved parameter exactly, as an explicit cast or assignment does.
+priv fn pin_param(mut b: Binder, o: Operand, ty: bloodsql.value.SqlType) {
+    if o is .Param(i) && b.params[i].is_none() {
+        b.params[i] = .Some(ty)
+        let _ = b.pinned.insert(i)
+    }
+}
+
+priv fn guess(mut b: Binder, move n: Node) -> Node {
+    b.guessed = true
+    b.guesses += 1
+    n.tentative = !b.trust_guesses
+    n
+}
+
+priv fn is_tentative(o: Operand) -> bool { o is .Typed(n) && n.tentative }
+
+/// Whether every known type in `ops` is tentative.
+priv fn all_tentative(b: Binder, ops: [Operand]) -> bool {
+    let seen = false
+    for o in ops {
+        if is_tentative(o) {
+            seen = true
+        } else if operand_type(b, o).is_some() {
+            return false
+        }
+    }
+    seen
+}
+
+/// `adopt_operand` that leaves a parameter open when its context is only a guess.
+priv fn adopt_beside(mut b: Binder, move o: Operand, ty: bloodsql.value.SqlType, tentative: bool) -> Node fails { Error } {
+    if tentative && o is .Param(_) { return adopt_default(mut b, move o, context_type(ty))? }
+    adopt_operand(mut b, move o, ty)?
+}

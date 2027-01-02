@@ -1,0 +1,99 @@
+namespace bloodsql.expr
+
+/// Reads a type name after `::` or `AS` in normalized form: lowercase words joined by single
+/// spaces, then any arguments, as in `timestamp with time zone` or `numeric(10,2)`.
+priv fn p_type_name(mut p: Parser) -> str fails { Error } {
+    let first = p_ident(mut p)?
+    let name = first.name
+    // Drop a schema qualifier.
+    while p_eat(mut p, .Dot) {
+        let part = p_ident(mut p)?
+        name = part.name
+    }
+    if (name == "double" && p_is(p, "precision")) || ((name == "character" || name == "char") && p_is(p, "varying")) {
+        name.push(" ")
+        name.push(p.toks[p.pos].text)
+        p_next(mut p)
+    }
+    let args = ""
+    if p_eat(mut p, .LParen) {
+        args.push("(")
+        while true {
+            if !(p_kind(p) is .Num) { fail p_unexpected(p) }
+            args.push(p.toks[p.pos].text)
+            p_next(mut p)
+            if !p_eat(mut p, .Comma) { break }
+            args.push(",")
+        }
+        p_expect(mut p, .RParen)?
+        args.push(")")
+    }
+    name.push(args)
+    if (p_is(p, "with") || p_is(p, "without")) && p_is_at(p, 1, "time") && p_is_at(p, 2, "zone") {
+        name.push(" ")
+        name.push(p.toks[p.pos].text)
+        name.push(" time zone")
+        p.pos += 3
+    }
+    name
+}
+
+/// The built-in mapping used when `Options.parse_type` is unset. Accepts the neutral names
+/// `SqlType` prints and the common SQL spellings.
+priv fn default_type(name: str) -> bloodsql.value.SqlType fails { Error } {
+    let base = name.clone()
+    let args: Vec<u64> = []
+    let open: Option<u64> = try name.find("(")
+    if open is .Some(o) {
+        let close = name.find_from(")", o) ?? name.len()
+        let inner = own(name[o + 1..close])
+        for a in inner.split(",") {
+            let n = std.num.parse_u64(a) catch { _ => fail bad_type("invalid type modifier in '$name'") }
+            args.push(n)
+        }
+        base = name[..o].clone()
+        if close < name.len() { base.push(name[close + 1..]) }
+    }
+    let ty: bloodsql.value.SqlType = match base {
+        "bool" | "boolean" => .Bool,
+        "smallint" | "int2" | "int16" => bloodsql.value.SqlType.INT16,
+        "int" | "integer" | "int4" | "int32" => bloodsql.value.SqlType.INT32,
+        "bigint" | "int8" | "int64" => bloodsql.value.SqlType.INT64,
+        "real" | "float4" | "float32" => bloodsql.value.SqlType.FLOAT32,
+        "float" | "float8" | "float64" | "double" | "double precision" => {
+            if base == "float" && args.len() == 1 {
+                if args[0] < 1 || args[0] > 53 { fail bad_type("precision for type float must be between 1 and 53 bits") }
+                return if args[0] <= 24 { bloodsql.value.SqlType.FLOAT32 } else { bloodsql.value.SqlType.FLOAT64 }
+            }
+            bloodsql.value.SqlType.FLOAT64
+        },
+        "numeric" | "decimal" | "dec" => {
+            if args.is_empty() { return decimal_type() }
+            if args.len() > 2 { fail bad_type("invalid numeric type modifier") }
+            let scale = if args.len() == 2 { args[1] } else { 0 }
+            return .Decimal(lift(try bloodsql.value.DecimalSpec.new(args[0], scale))?)
+        },
+        "text" | "string" => .Text,
+        "varchar" | "character varying" | "char varying" => {
+            if args.len() > 1 { fail bad_type("invalid type modifier for '$base'") }
+            return .Text
+        },
+        "bytea" | "bytes" | "blob" => .Bytes,
+        "date" => .Date,
+        "timestamp" | "timestamp without time zone" | "datetime" => {
+            if args.len() > 1 { fail bad_type("invalid type modifier for '$base'") }
+            return .Timestamp
+        },
+        "timestamptz" | "timestamp with time zone" | "instant" => {
+            if args.len() > 1 { fail bad_type("invalid type modifier for '$base'") }
+            return .Instant
+        },
+        "uuid" => .Uuid,
+        "json" | "jsonb" => .Json,
+        _ => fail bad_type("type \"$name\" does not exist"),
+    }
+    if !args.is_empty() { fail bad_type("type modifier is not allowed for type \"$base\"") }
+    ty
+}
+
+priv fn bad_type(message: str) -> Error { .Value(.InvalidType { message: message.clone() }) }

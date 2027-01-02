@@ -1,0 +1,32 @@
+namespace bloodsql.expr
+
+priv fn filt(column: u64, op: bloodsql.value.CompareOp, move operand: bloodsql.value.Value) -> ColumnFilter {
+    ColumnFilter { column, op, operand }
+}
+
+test "inspecting bound expressions" {
+    assert bound("name")?.column_index() == Option.Some(1)
+    assert bound("id + 1")?.column_index().is_none()
+    assert bound("1 + 2")?.constant() == Option.Some(bloodsql.value.Value.Int(3))
+    assert bound("id")?.constant().is_none()
+    assert bound("qty + id * qty")?.referenced_columns() == [0, 9]
+    let wide = "CASE WHEN -id > 0 AND NOT active OR id IN (qty) OR id IN (1,2) OR price BETWEEN 1 AND 2 THEN lower(name) ELSE COALESCE(missing::text, NULLIF(ts, 1)::text, GREATEST(score, 1)::text, date_trunc('d', born)::text, (seen IS NULL)::text, (at IS DISTINCT FROM at)::text, (active IS TRUE)::text, (raw IS NULL OR 'a' LIKE 'b' || name)::text) END"
+    assert bound(wide)?.referenced_columns() == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13]
+}
+
+test "column filters" {
+    let e = bound("id = $1 AND 5 > qty AND ts BETWEEN 1 AND 9 AND active")?
+    let ps: Vec<bloodsql.value.Value> = [.Int(7)]
+    assert e.column_filters(ps)? == [
+        filt(0, .Eq, .Int(7)), filt(9, .Lt, .Int(5)), filt(8, .Ge, .Int(1)), filt(8, .Le, .Int(9)), filt(4, .Eq, .Bool(true)),
+    ]
+    assert e.is_exact_filter(ps)?
+    assert bound("5 <= id")?.column_filters([])?[0].op is .Ge
+    assert bound("5 < id")?.column_filters([])?[0].op is .Gt
+    assert bound("5 >= id")?.column_filters([])?[0].op is .Le
+    assert !bound("id = 1 AND name LIKE 'a%'")?.is_exact_filter([])?
+    assert !bound("id = 1 OR id = 2")?.is_exact_filter([])?
+    assert bound("id = 1.5")?.column_filters([])?.is_empty()
+    assert bound("id")?.column_filters([])?.is_empty()
+    assert bind("name = 'a'", schema(), nocase())?.column_filters([])?.is_empty()
+}

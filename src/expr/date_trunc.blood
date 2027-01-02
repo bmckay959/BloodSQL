@@ -1,0 +1,120 @@
+namespace bloodsql.expr
+
+@derive(Copy, Eq, Show)
+priv enum TruncUnit {
+    Microsecond,
+    Millisecond,
+    Second,
+    Minute,
+    FiveMinutes,
+    FifteenMinutes,
+    Hour,
+    Day,
+    Week,
+    Month,
+    Quarter,
+    Year,
+    Decade,
+    Century,
+    Millennium,
+}
+
+priv fn parse_trunc_unit(raw: str) -> TruncUnit fails { Error } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "microseconds" | "microsecond" | "us" | "usec" | "usecs" => .Microsecond,
+        "milliseconds" | "millisecond" | "ms" | "msec" | "msecs" => .Millisecond,
+        "second" | "seconds" | "sec" | "secs" | "s" => .Second,
+        "minute" | "minutes" | "min" | "mins" | "m" => .Minute,
+        "5min" => .FiveMinutes,
+        "15min" => .FifteenMinutes,
+        "hour" | "hours" | "hr" | "hrs" | "h" => .Hour,
+        "day" | "days" | "d" => .Day,
+        "week" | "weeks" | "w" => .Week,
+        "month" | "months" | "mon" | "mons" => .Month,
+        "quarter" | "quarters" | "qtr" => .Quarter,
+        "year" | "years" | "yr" | "yrs" | "y" => .Year,
+        "decade" | "decades" => .Decade,
+        "century" | "centuries" => .Century,
+        "millennium" | "millennia" | "millenniums" => .Millennium,
+        _ => fail invalid("date_trunc", "unit \"$raw\" not recognized"),
+    }
+}
+
+/// Length in microseconds of the units that divide a day evenly.
+priv fn fixed_step(u: TruncUnit) -> Option<i64> {
+    match u {
+        .Microsecond => .Some(1),
+        .Millisecond => .Some(1000),
+        .Second => .Some(1_000_000),
+        .Minute => .Some(60_000_000),
+        .FiveMinutes => .Some(300_000_000),
+        .FifteenMinutes => .Some(900_000_000),
+        .Hour => .Some(3_600_000_000),
+        .Day => .Some(86_400_000_000),
+        .Week | .Month | .Quarter | .Year | .Decade | .Century | .Millennium => .None,
+    }
+}
+
+/// The first day of the calendar period holding `days` (since 1970-01-01). Weeks start on Monday.
+priv fn trunc_days(u: TruncUnit, days: i64) -> i64 {
+    // 1970-01-01 was a Thursday.
+    if u is .Week { return days - (days + 3).rem_floor(7) }
+    let c = std.time.civil_from_days(days)
+    let year = c.year.to_i64()
+    let month = c.month.to_i64()
+    let (y, m): (i64, i64) = match u {
+        .Month => (year, month),
+        .Quarter => (year, (month - 1) / 3 * 3 + 1),
+        .Year => (year, 1),
+        .Decade => (year.div_floor(10) * 10, 1),
+        .Century => ((year - 1).div_floor(100) * 100 + 1, 1),
+        .Millennium => ((year - 1).div_floor(1000) * 1000 + 1, 1),
+        _ => return days,
+    }
+    days_from_ymd(y, m)
+}
+
+/// Days since 1970-01-01 of the first day of month `m` in year `y`.
+priv fn days_from_ymd(y: i64, m: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = yy.div_floor(400)
+    let yoe = yy - era * 400
+    let mp = (m + 9) % 12
+    let doy = (153 * mp + 2) / 5
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn trunc_micros(u: TruncUnit, micros: i64) -> i64 {
+    if fixed_step(u) is .Some(step) { return micros - micros.rem_floor(step) }
+    let day = bloodsql.value.MICROS_PER_DAY
+    trunc_days(u, micros.div_floor(day)) * day
+}
+
+priv fn trunc_epoch_seconds(u: TruncUnit, secs: i64) -> i64 fails { Error } {
+    if fixed_step(u) is .Some(step) {
+        if step <= 1_000_000 { return secs }
+        let s = step / 1_000_000
+        return secs.checked_sub(secs.rem_floor(s)) catch { _ => fail overflow(.Int) }
+    }
+    let days = secs.div_floor(86400)
+    if u is .Week {
+        let start = trunc_days(u, days)
+        return start.checked_mul(86400) catch { _ => fail overflow(.Int) }
+    }
+    // Calendar units need a representable date.
+    let d = lift(try bloodsql.value.Date.from_days(days))?
+    trunc_days(u, d.days().to_i64()) * 86400
+}
+
+/// `DATE_TRUNC(unit, v)`. Integers are Unix epoch seconds; dates become timestamps.
+priv fn date_trunc(u: TruncUnit, v: bloodsql.value.Value) -> bloodsql.value.Value fails { Error } {
+    match v {
+        .Null => .Null,
+        .Int(s) => .Int(trunc_epoch_seconds(u, s)?),
+        .Date(d) => .Timestamp(lift(try bloodsql.value.Timestamp.from_micros(trunc_micros(u, d.to_timestamp().micros())))?),
+        .Timestamp(t) => .Timestamp(lift(try bloodsql.value.Timestamp.from_micros(trunc_micros(u, t.micros())))?),
+        .Instant(i) => .Instant(lift(try bloodsql.value.Instant.from_micros(trunc_micros(u, i.micros())))?),
+        _ => fail mismatch(.Timestamp, v.kind() ?? .Timestamp),
+    }
+}

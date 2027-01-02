@@ -1,0 +1,156 @@
+namespace bloodsql.expr
+
+test "arithmetic" {
+    assert check_all([
+        ("id + 1", "8"),
+        ("id - qty", "4"),
+        ("id * 2 + 1", "15"),
+        ("(id + 1) * 2", "16"),
+        ("id / 2", "3"),
+        ("id % 4", "3"),
+        ("-id", "-7"),
+        ("+id", "7"),
+        ("price + 0.01", "20.00"),
+        ("score * 2", "5"),
+        ("id + '2'", "9"),
+        ("missing + 1", "NULL"),
+        ("NULL + NULL", "NULL"),
+        ("-NULL", "NULL"),
+        ("born + 1", "2024-03-01"),
+        ("1 + born", "2024-03-01"),
+        ("born - '1'", "2024-02-28"),
+        ("born - DATE '2024-02-01'", "28"),
+    ]) == ""
+    assert ev_with("id / 2", bloodsql.value.Semantics { int_division: .Exact })? == "3.5"
+}
+
+test "arithmetic failures" {
+    assert err("id / 0") == Option.Some(Error.Value(.DivByZero))
+    assert err("1 / 0") == Option.Some(Error.Value(.DivByZero))
+    assert err("qty + 2147483647") == Option.Some(overflow(.Int))
+    assert err("id + 9223372036854775807") == Option.Some(overflow(.Int))
+    assert err("-(-2147483647 - 1)") == Option.Some(overflow(.Int))
+    assert err("name + 1").is_some()
+    assert err("1 + 2 = 3 AND name * 2 = 1").is_some()
+    assert err("'1' + '2'") is .Some(.AmbiguousType { .. })
+    assert err("-'1'") is .Some(.AmbiguousType { .. })
+    assert err("-name") is .Some(.Value(.TypeMismatch { .. }))
+    assert err("'2024-01-01' - born").is_some()
+    // A failing constant only matters when reached.
+    assert ev("CASE WHEN active THEN 1 ELSE 1 / 0 END")? == "1"
+    assert ev("COALESCE(id, 1 / 0)")? == "7"
+}
+
+test "comparisons" {
+    assert check_all([
+        ("id = 7", "true"),
+        ("id = '7'", "true"),
+        ("'7' = id", "true"),
+        ("id <> 7", "false"),
+        ("id != 8", "true"),
+        ("id < 8 AND id <= 7 AND id > 6 AND id >= 7", "true"),
+        ("id > qty", "true"),
+        ("price > 19", "true"),
+        ("price = '19.990'", "true"),
+        ("price < '19.991'", "true"),
+        ("qty < '9999999999'", "true"),
+        ("score = 2.5", "true"),
+        ("active = 't'", "true"),
+        ("born >= '2024-01-01'", "true"),
+        ("born < seen", "true"),
+        ("at = '2026-01-15 15:37:22+01'", "true"),
+        ("uid = '123E4567E89B12D3A456426614174000'", "true"),
+        (r#"doc = '{ "a": 1.0 }'"#, "true"),
+        ("raw = '0xCAFE'", "true"),
+        ("'a' < 'b'", "true"),
+        ("missing = 1", "NULL"),
+        ("id = NULL", "NULL"),
+    ]) == ""
+    assert err("id = name") == Option.Some(incompatible(.Int, .Text))
+    assert err("id = 'abc'") is .Some(.Value(.InvalidInput { .. }))
+}
+
+test "three-valued logic" {
+    assert check_all([
+        ("NOT active", "false"),
+        ("NOT (missing = 1)", "NULL"),
+        ("missing = 1 AND false", "false"),
+        ("false AND id / 0 = 1", "false"),
+        ("missing = 1 AND true", "NULL"),
+        ("missing = 1 OR true", "true"),
+        ("true OR id / 0 = 1", "true"),
+        ("missing = 1 OR false", "NULL"),
+        ("missing IS NULL", "true"),
+        ("id IS NOT NULL", "true"),
+        ("NULL IS NULL", "true"),
+        ("active IS TRUE", "true"),
+        ("missing = 1 IS NOT TRUE", "true"),
+        ("missing = 1 IS UNKNOWN", "true"),
+        ("id = 1 IS FALSE", "true"),
+        ("missing IS NOT DISTINCT FROM NULL", "true"),
+        ("id IS DISTINCT FROM NULL", "true"),
+        ("active AND 'yes'", "true"),
+    ]) == ""
+    assert err("id AND active") == Option.Some(mismatch(.Bool, .Int))
+}
+
+test "matches accepts only true" {
+    let r = sample()?
+    assert bound("id = 7")?.matches(r, [])?
+    assert !bound("missing = 7")?.matches(r, [])?
+    assert !bound("id = 7")?.matches([], [])?
+    assert bound("id")?.eval([], [])? == bloodsql.value.Value.Null
+    assert (try bound("id")?.matches(r, [])).err() == Option.Some(mismatch(.Bool, .Int))
+}
+
+test "concatenation" {
+    assert check_all([
+        ("name || '!'", "Alice!"),
+        ("'id=' || id", "id=7"),
+        ("id || ''", "7"),
+        ("name || NULL", "NULL"),
+        ("'a' || 'b' || 'c'", "abc"),
+        ("raw || '0x01'", "0xcafe01"),
+        ("raw || raw", "0xcafecafe"),
+    ]) == ""
+    assert err("id || qty") == Option.Some(incompatible(.Int, .Int))
+}
+
+test "casts" {
+    assert check_all([
+        ("id::text", "7"),
+        ("CAST('42' AS integer) + 1", "43"),
+        ("score::int", "2"),
+        ("1.555::numeric(5,2)", "1.56"),
+        ("seen::date", "2026-01-15"),
+        ("born::timestamp", "2024-02-29 00:00:00"),
+        ("NULL::int", "NULL"),
+        ("TIMESTAMP '2026-01-01 10:00'", "2026-01-01 10:00:00"),
+        ("id::bigint", "7"),
+    ]) == ""
+    assert err("name::int") is .Some(.Value(.InvalidInput { .. }))
+    assert err("born::int") is .Some(.Value(.CannotCast { .. }))
+    assert err("id::nope") is .Some(.Value(.InvalidType { .. }))
+    assert err("ts::smallint") == Option.Some(overflow(.Int))
+}
+
+test "loose coercion converts text" {
+    let cols = [col("n", .Int(.I64)), col("t", .Text), col("f", .Text)]
+    let r: Vec<bloodsql.value.Value> = [.Int(5), .Text("5"), .Text("true")]
+    for (text, want) in [
+        ("n = t", "true"), ("t + 1", "6"), ("1 + t", "6"), ("t * t", "25"), ("-t", "-5"),
+        ("'2' * '3'", "6"), ("f AND true", "true"), ("COALESCE(n, t)", "5"), ("5 || 6", "56"),
+        ("abs(t)", "5"), ("substr('abcdef', t)", "ef"),
+    ] {
+        assert "${bind(text, cols, loose())?.eval(r, [])?}" == want
+    }
+}
+
+test "failing constant conversions wait for evaluation" {
+    assert check_all([
+        ("CASE WHEN active THEN 1 ELSE 100000::smallint END", "1"),
+        ("COALESCE(id, 100000::smallint)", "7"),
+    ]) == ""
+    assert err("100000::smallint") == Option.Some(overflow(.Int))
+    assert ev_with("CASE WHEN active THEN 1 ELSE COALESCE(id, 'x'::text) END", loose())? == "1"
+}

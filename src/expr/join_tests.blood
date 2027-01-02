@@ -1,0 +1,67 @@
+namespace bloodsql.expr
+
+priv fn k0() -> Vec<JoinKey> { [JoinKey { left: 0, right: 0 }] }
+
+priv fn joined(kind: JoinKind) -> str fails { Error } {
+    let l = [r2(1, 10), r2(2, 20), row([.Null, .Int(30)])]
+    let r = [r2(2, 200), r2(2, 201), r2(3, 300), row([.Null, .Int(400)])]
+    show_rows(hash_join(ab(), l, ab(), r, k0(), kind, sem())?)
+}
+
+test "hash join kinds" {
+    assert joined(.Inner)? == "2,20,2,200;2,20,2,201"
+    assert joined(.Left)? == "1,10,NULL,NULL;2,20,2,200;2,20,2,201;NULL,30,NULL,NULL"
+    assert joined(.Right)? == "2,20,2,200;2,20,2,201;NULL,NULL,3,300;NULL,NULL,NULL,400"
+    assert joined(.Full)? == "1,10,NULL,NULL;2,20,2,200;2,20,2,201;NULL,30,NULL,NULL;NULL,NULL,3,300;NULL,NULL,NULL,400"
+}
+
+test "composite and empty keys" {
+    let l = [r2(1, 1), r2(1, 2)]
+    let r = [r2(2, 1), r2(3, 1)]
+    let keys = [JoinKey { left: 0, right: 1 }, JoinKey { left: 1, right: 0 }]
+    let pairs = hash_join_pairs(ab(), l, ab(), r, keys, .Inner, sem())?
+    assert pairs == [JoinPair { left: .Some(1), right: .Some(0) }]
+    assert hash_join_pairs(ab(), l, ab(), r, [], .Inner, sem())?.len() == 4
+    let idx = JoinIndex.build(ab(), ab(), r, keys, sem())?
+    assert idx.probe([.Int(1), .Int(3)])? == [1]
+    assert idx.probe([.Int(1), .Null])?.is_empty()
+    assert (try JoinIndex.build(ab(), ab(), r, [JoinKey { left: 5, right: 0 }], sem())).err() == Option.Some(Error.ColumnOutOfRange { index: 5 })
+    assert (try JoinIndex.build(ab(), ab(), r, [JoinKey { left: 0, right: 6 }], sem())).err() == Option.Some(Error.ColumnOutOfRange { index: 6 })
+}
+
+test "join with residual condition" {
+    let l = [r2(1, 10), r2(2, 20)]
+    let r = [r2(1, 5), r2(2, 50)]
+    let cols = join_columns("l", ab(), "r", ab(), .Left)
+    let cond = bind("r.a = l.a AND r.b > $1", cols, sem())?
+    let keys = cond.join_keys(2)
+    assert keys == k0()
+    let out = hash_join(ab(), l, ab(), r, keys, .Left, sem(), .Some(cond), [.Int(15)])?
+    assert show_rows(out) == "1,10,NULL,NULL;2,20,2,50"
+}
+
+test "mixed join key types" {
+    let ints = [col("a", .Int(.I32))]
+    let decs = [col("a", dec_ty(10, 2)?)]
+    let texts = [col("a", .Text)]
+    let l = [row([.Int(4)])]
+    let r = [row([lit("4.00", decimal_type())?])]
+    assert show_rows(hash_join(ints, l, decs, r, k0(), .Inner, sem())?) == "4,4.00"
+    assert (try join_key_type(.Int(.I32), .Text, sem())).err() == Option.Some(incompatible(.Int, .Text))
+    assert join_key_type(.Text, .Int(.I32), loose())? == bloodsql.value.SqlType.INT64
+    assert join_key_type(.Int(.I32), .Text, loose())? == bloodsql.value.SqlType.INT64
+    let t = [row([.Text("4")])]
+    assert show_rows(hash_join(ints, l, texts, t, k0(), .Inner, loose())?) == "4,4"
+    let u = [row([.Text("Ab")])]
+    let v = [row([.Text("aB")])]
+    assert hash_join(texts, u, texts, v, k0(), .Inner, sem())?.is_empty()
+    assert hash_join(texts, u, texts, v, k0(), .Inner, nocase())?.len() == 1
+}
+
+test "join_columns works" {
+    let c = [bloodsql.value.Column { name: "id", ty: .Int(.I64), nullable: false }]
+    let out = join_columns("x", c, "y", c, .Left)
+    assert out[0].name == "x.id" && !out[0].nullable
+    assert out[1].name == "y.id" && out[1].nullable
+    assert join_columns("x", c, "y", c, .Right)[0].nullable
+}

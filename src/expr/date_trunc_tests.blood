@@ -1,0 +1,62 @@
+namespace bloodsql.expr
+
+test "DATE_TRUNC on timestamps" {
+    assert check_all([
+        ("date_trunc('microseconds', seen)", "2026-01-15 14:37:22.5"),
+        ("date_trunc('second', seen)", "2026-01-15 14:37:22"),
+        ("date_trunc('minute', seen)", "2026-01-15 14:37:00"),
+        ("date_trunc('5min', seen)", "2026-01-15 14:35:00"),
+        ("date_trunc('15min', seen)", "2026-01-15 14:30:00"),
+        ("date_trunc('HOUR', seen)", "2026-01-15 14:00:00"),
+        ("date_trunc('day', seen)", "2026-01-15 00:00:00"),
+        ("date_trunc('week', seen)", "2026-01-12 00:00:00"),
+        ("date_trunc('month', seen)", "2026-01-01 00:00:00"),
+        ("date_trunc('quarter', born)", "2024-01-01 00:00:00"),
+        ("date_trunc('year', born)", "2024-01-01 00:00:00"),
+        ("date_trunc('decade', born)", "2020-01-01 00:00:00"),
+        ("date_trunc('century', born)", "2001-01-01 00:00:00"),
+        ("date_trunc('millennium', born)", "2001-01-01 00:00:00"),
+        ("date_trunc('hour', at)", "2026-01-15 14:00:00Z"),
+        ("date_trunc('week', '1969-12-31 10:00')", "1969-12-29 00:00:00"),
+        ("date_trunc('hour', '1969-12-31 10:30')", "1969-12-31 10:00:00"),
+        ("date_trunc('quarter', '2025-08-20')", "2025-07-01 00:00:00"),
+        ("date_trunc('da' || 'y', seen)", "2026-01-15 00:00:00"),
+        ("date_trunc(lower('DAY'), seen)", "2026-01-15 00:00:00"),
+        ("date_trunc('day', missing)", "NULL"),
+    ]) == ""
+    assert check_types([
+        ("date_trunc('day', born)", "timestamp"),
+        ("date_trunc('day', at)", "instant"),
+        ("date_trunc('day', qty)", "int64"),
+    ]) == ""
+    assert err("date_trunc('fortnight', seen)") is .Some(.InvalidArgument { .. })
+    assert err("date_trunc(name, seen)") is .Some(.InvalidArgument { .. })
+    assert err("date_trunc('day', name)") == Option.Some(mismatch(.Timestamp, .Text))
+    assert err("date_trunc('decade', DATE '0005-01-01')") == Option.Some(overflow(.Timestamp))
+}
+
+test "DATE_TRUNC on epoch seconds" {
+    // 1700000100 is 2023-11-14 22:15:00 UTC, a Tuesday.
+    assert check_all([
+        ("date_trunc('second', ts)", "1700000100"),
+        ("date_trunc('minute', ts + 59)", "1700000100"),
+        ("date_trunc('hour', ts)", "1699999200"),
+        ("date_trunc('day', ts)", "1699920000"),
+        ("date_trunc('week', ts)", "1699833600"),
+        ("date_trunc('month', ts)", "1698796800"),
+        ("date_trunc('year', ts)", "1672531200"),
+        ("date_trunc('hour', -1)", "-3600"),
+    ]) == ""
+    assert err("date_trunc('hour', -9223372036854775808)") == Option.Some(overflow(.Int))
+    assert err("date_trunc('year', 9223372036854775807)") == Option.Some(overflow(.Date))
+}
+
+test "calendar truncation matches the value core" {
+    let d: i64 = -700000
+    while d < 2900000 {
+        let c = std.time.civil_from_days(d)
+        let first = lift(try bloodsql.value.Date.from_ymd(c.year.to_i64(), c.month.to_i64(), 1))?
+        assert trunc_days(.Month, d) == first.days().to_i64()
+        d += 997
+    }
+}

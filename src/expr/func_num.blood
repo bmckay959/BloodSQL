@@ -1,0 +1,46 @@
+namespace bloodsql.expr
+
+priv fn dec(move r: Result<decimal.Decimal, std.Overflow>) -> bloodsql.value.Value fails { Error } {
+    match r {
+        .Ok(d) => .Decimal(d),
+        .Err(_) => fail overflow(.Decimal),
+    }
+}
+
+priv fn func_floor_ceil(v: bloodsql.value.Value, up: bool) -> bloodsql.value.Value fails { Error } {
+    match v {
+        .Int(x) => .Int(x),
+        .Float(x) => .Float(if up { x.ceil() } else { x.floor() }),
+        .Decimal(x) => if up { dec(try x.ceil())? } else { dec(try x.floor())? },
+        _ => fail mismatch(.Decimal, v.kind() ?? .Decimal),
+    }
+}
+
+/// `ROUND(x)` keeps the input kind. `ROUND(x, digits)` works on decimals.
+priv fn func_round(v: bloodsql.value.Value, digits: Option<i64>, sem: bloodsql.value.Semantics) -> bloodsql.value.Value fails { Error } {
+    match v {
+        .Int(x) => .Int(x),
+        .Float(x) => .Float(match sem.float_rounding {
+            .HalfAwayFromZero => x.round(),
+            .HalfEven => x.round_ties_even(),
+            .TowardZero => x.trunc(),
+        }),
+        .Decimal(x) => round_decimal(x, digits ?? 0, sem.decimal_rounding.to_decimal())?,
+        _ => fail mismatch(.Decimal, v.kind() ?? .Decimal),
+    }
+}
+
+priv fn round_decimal(x: decimal.Decimal, digits: i64, mode: decimal.Rounding) -> bloodsql.value.Value fails { Error } {
+    if digits >= 0 {
+        if digits >= x.scale().to_i64() { return .Decimal(x) }
+        return dec(try x.round_dp(digits.to_u8(), mode))?
+    }
+    // Round to tens, hundreds, and so on by shifting the decimal point.
+    if digits < -28 { return .Decimal(decimal.Decimal.ZERO) }
+    let factor = decimal.Decimal.ONE
+    for _ in 0..(-digits).to_u64() {
+        factor = factor.checked_mul(decimal.Decimal.TEN) catch { _ => fail overflow(.Decimal) }
+    }
+    let shifted = x.div_rounded(factor, 0, mode) catch { _ => fail overflow(.Decimal) }
+    dec(try shifted.checked_mul(factor))?
+}

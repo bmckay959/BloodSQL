@@ -1,0 +1,47 @@
+namespace bloodsql.expr
+
+test "result types" {
+    assert check_types([
+        ("1", "int32"),
+        ("3000000000", "int64"),
+        ("1.5", "decimal"),
+        ("'x'", "text"),
+        ("NULL", "text"),
+        ("qty + 1", "int32"),
+        ("qty + id", "int64"),
+        ("price * 2", "decimal"),
+        ("score + 1", "float64"),
+        ("born - born", "int32"),
+        ("id = 1", "bool"),
+        ("COALESCE(price, NULL)", "decimal(10,2)"),
+        ("COALESCE(qty, id)", "int64"),
+        ("COALESCE(born, seen)", "timestamp"),
+        ("CASE WHEN active THEN 1 ELSE 1.5 END", "decimal"),
+        ("NULLIF(qty, 1.5)", "int32"),
+        ("length(name)", "int32"),
+        ("round(id, 2)", "decimal"),
+        ("round('1.5')", "float64"),
+    ]) == ""
+}
+
+test "predicates and assignments" {
+    let r = sample()?
+    assert bind_predicate("  ", schema(), sem())?.matches(r, [])?
+    assert bind_predicate("-- nothing", schema(), sem())?.matches(r, [])?
+    assert bind_predicate("'true'", schema(), sem())?.matches(r, [])?
+    assert bind_predicate("$1", schema(), sem())?.param_types() == [bloodsql.value.SqlType.Bool]
+    assert (try bind_predicate("id", schema(), sem())).err() == Option.Some(mismatch(.Bool, .Int))
+    assert (try bind_predicate("id = 1 x", schema(), sem())).err() is .Some(.Syntax { .. })
+
+    let money = dec_ty(10, 2)?
+    let e = bind_assignment("price / 3", schema(), money, sem())?
+    assert e.result_type() == money
+    assert "${e.eval(r, [])?}" == "6.66"
+    assert "${bind_assignment("'1.005'", schema(), money, sem())?.eval(r, [])?}" == "1.01"
+    assert bind_assignment("id", schema(), .Text, sem())?.eval(r, [])? == bloodsql.value.Value.Text("7")
+    assert bind_assignment("NULL", schema(), .Date, sem())?.eval(r, [])? == bloodsql.value.Value.Null
+    let p = bind_assignment("$1", schema(), .Int(.I16), sem())?
+    assert p.eval(r, [.Int(5)])? == bloodsql.value.Value.Int(5)
+    assert (try p.eval(r, [.Int(70000)])).err() == Option.Some(overflow(.Int))
+    assert (try bind_assignment("name", schema(), .Int(.I64), sem())).err() is .Some(.Value(.CannotCast { .. }))
+}

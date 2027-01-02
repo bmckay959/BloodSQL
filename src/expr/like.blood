@@ -1,0 +1,101 @@
+namespace bloodsql.expr
+
+@derive(Copy, Eq, Show)
+priv enum Fold { Exact, Ascii, Unicode }
+
+@derive(Copy, Eq, Show)
+priv enum PatItem {
+    Char(u32),
+    /// `_`
+    One,
+    /// `%`
+    Any,
+}
+
+/// A compiled `LIKE` pattern.
+priv struct Pattern {
+    items: Vec<PatItem>,
+    fold: Fold,
+}
+
+priv fn fold_char(c: std.text.Char, fold: Fold) -> u32 {
+    let u: u32 = c
+    match fold {
+        .Exact => u,
+        .Ascii => if u >= 'A' && u <= 'Z' { u + 32 } else { u },
+        .Unicode => if u < 128 { if u >= 'A' && u <= 'Z' { u + 32 } else { u } } else { std.text.fold_char(c) },
+    }
+}
+
+/// The escape character named by an `ESCAPE` clause. Empty text disables escaping.
+priv fn like_escape(text: str) -> Option<u32> fails { Error } {
+    if text.is_empty() { return .None }
+    let d = std.text.decode_char(text, 0)
+    if d.len != text.len() { fail invalid("LIKE", "invalid escape string") }
+    let u: u32 = d.c
+    .Some(u)
+}
+
+priv fn compile_like(pattern: str, escape: Option<u32>, fold: Fold) -> Pattern fails { Error } {
+    let items: Vec<PatItem> = Vec.with_capacity(pattern.len())
+    let escaped = false
+    for c in pattern.chars() {
+        let u: u32 = c
+        if escaped {
+            items.push(.Char(fold_char(c, fold)))
+            escaped = false
+        } else if escape is .Some(e) && e == u {
+            escaped = true
+        } else if u == '%' {
+            if items.is_empty() || !(items[items.len() - 1] is .Any) { items.push(.Any) }
+        } else if u == '_' {
+            items.push(.One)
+        } else {
+            items.push(.Char(fold_char(c, fold)))
+        }
+    }
+    if escaped { fail invalid("LIKE", "LIKE pattern must not end with escape character") }
+    Pattern { items, fold }
+}
+
+/// Matches with backtracking to the latest `%`, in at most `O(n * m)` steps.
+priv fn like_match(pat: Pattern, text: str) -> bool {
+    let items = pat.items
+    let m = items.len()
+    let n = text.len()
+    let ti: u64 = 0
+    let pi: u64 = 0
+    let star: Option<u64> = .None
+    let resume: u64 = 0
+    while ti < n {
+        if pi < m && items[pi] is .Any {
+            pi += 1
+            if pi == m { return true }
+            star = .Some(pi)
+            resume = ti
+            continue
+        }
+        let d = std.text.decode_char(text, ti)
+        let hit = if pi < m {
+            match items[pi] {
+                .One => true,
+                .Char(c) => c == fold_char(d.c, pat.fold),
+                .Any => false,
+            }
+        } else {
+            false
+        }
+        if hit {
+            ti += d.len
+            pi += 1
+        } else if star is .Some(s) {
+            resume += std.text.scalar_len(text.byte(resume))
+            ti = resume
+            pi = s
+        } else {
+            return false
+        }
+    }
+    while pi < m && items[pi] is .Any { pi += 1 }
+    pi == m
+}

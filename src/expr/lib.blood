@@ -1,0 +1,60 @@
+namespace bloodsql.expr
+
+/// A bound and typed SQL expression, ready to evaluate per row.
+pub struct Expr {
+    priv root: Node,
+    priv params: Vec<bloodsql.value.SqlType>,
+    priv inferred: Vec<Option<bloodsql.value.SqlType>>,
+    priv sem: bloodsql.value.Semantics,
+}
+
+/// Parses `text` and binds it against `columns`.
+///
+/// A column named after a call, such as `SUM(price)`, stands for that call's precomputed
+/// result, which lets `HAVING` and `ORDER BY` refer to aggregates.
+pub fn bind(text: str, columns: [bloodsql.value.Column], sem: bloodsql.value.Semantics) -> Expr fails { Error } {
+    bind_root(parse_ast(text)?, columns, sem, Options {})?
+}
+
+/// `bind` with a target type, known parameter types, or dialect hooks.
+pub fn bind_with(text: str, columns: [bloodsql.value.Column], sem: bloodsql.value.Semantics, opts: Options) -> Expr fails { Error } {
+    if opts.target is .Predicate {
+        let toks = tokenize(text)?
+        if toks.len() == 1 { return bind_root(.Bool(true), columns, sem, opts)? }
+        let p = Parser { toks }
+        let ast = p_expr(mut p)?
+        p_end(p)?
+        return bind_root(ast, columns, sem, opts)?
+    }
+    bind_root(parse_ast(text)?, columns, sem, opts)?
+}
+
+/// Binds a `WHERE` or `HAVING` condition. Empty text matches every row.
+pub fn bind_predicate(text: str, columns: [bloodsql.value.Column], sem: bloodsql.value.Semantics) -> Expr fails { Error } {
+    bind_with(text, columns, sem, Options { target: .Predicate })?
+}
+
+/// Binds the right side of an assignment to a column of type `ty`.
+pub fn bind_assignment(text: str, columns: [bloodsql.value.Column], ty: bloodsql.value.SqlType, sem: bloodsql.value.Semantics) -> Expr fails { Error } {
+    bind_with(text, columns, sem, Options { target: .Assign(ty) })?
+}
+
+pub fn Expr.result_type(e: Expr) -> bloodsql.value.SqlType { e.root.ty }
+
+/// Evaluates the expression. `params[0]` is `$1`. Cells past the end of `row` read as NULL.
+pub fn Expr.eval(e: Expr, row: [bloodsql.value.Value], params: [bloodsql.value.Value]) -> bloodsql.value.Value fails { Error } {
+    eval_node(e.root, row, params, e.sem)?
+}
+
+/// Whether the expression is true for `row`, as `WHERE` requires. NULL does not match.
+pub fn Expr.matches(e: Expr, row: [bloodsql.value.Value], params: [bloodsql.value.Value]) -> bool fails { Error } {
+    if !(e.root.ty is .Bool) { fail mismatch(.Bool, e.root.ty.kind()) }
+    eval_truth(e.root, row, params, e.sem)?.is_true()
+}
+
+/// The type of each parameter, `$1` first. Parameters with no context are `Text`.
+pub fn Expr.param_types(e: Expr) -> Vec<bloodsql.value.SqlType> { e.params.clone() }
+
+/// Like `param_types`, with `.None` where this expression gave no context. Pass the result in
+/// `Options.params` to share inference across a statement.
+pub fn Expr.inferred_params(e: Expr) -> Vec<Option<bloodsql.value.SqlType>> { e.inferred.clone() }

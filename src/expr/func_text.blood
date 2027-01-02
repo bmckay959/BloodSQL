@@ -1,0 +1,57 @@
+namespace bloodsql.expr
+
+priv fn in_cut(cut: str, c: std.text.Char) -> bool {
+    for k in cut.chars() {
+        if k == c { return true }
+    }
+    false
+}
+
+priv fn trim_chars(s: str, cut: str, left: bool, right: bool) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    if left {
+        while start < end {
+            let d = std.text.decode_char(s, start)
+            if !in_cut(cut, d.c) { break }
+            start += d.len
+        }
+    }
+    if right {
+        while end > start {
+            let prev = std.text.char_start_before(s, end)
+            if !in_cut(cut, std.text.decode_char(s, prev).c) { break }
+            end = prev
+        }
+    }
+    own(s[start..end])
+}
+
+/// `SUBSTR(s, from[, count])` with one-based character positions. Positions before 1 consume
+/// part of `count`.
+priv fn substring(s: str, from: i64, count: Option<i64>) -> str fails { Error } {
+    let stop = std.i64.MAX
+    if count is .Some(c) {
+        if c < 0 { fail invalid("substr", "negative substring length not allowed") }
+        stop = from.saturating_add(c)
+    }
+    let first = if from < 1 { 1 } else { from }
+    if stop <= first { return "" }
+    let pos: i64 = 1
+    let i: u64 = 0
+    while i < s.len() && pos < first {
+        i += std.text.scalar_len(s.byte(i))
+        pos += 1
+    }
+    let start = i
+    while i < s.len() && pos < stop {
+        i += std.text.scalar_len(s.byte(i))
+        pos += 1
+    }
+    own(s[start..i])
+}
+
+priv fn replace_all(s: str, from: str, to: str) -> str {
+    if from.is_empty() { return own(s) }
+    own(s.replace(from, to))
+}

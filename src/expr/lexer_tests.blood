@@ -1,0 +1,29 @@
+namespace bloodsql.expr
+
+priv fn kinds(s: str) -> Vec<Tok> fails { Error } { [t.kind for t in tokenize(s)?] }
+
+test "lexer reads operators and literals" {
+    assert kinds("a <> 1 != 2 <= >= < > = || :: ( ) , . + - * / %")? == [
+        Tok.Word, .Ne, .Num, .Ne, .Num, .Le, .Ge, .Lt, .Gt, .Eq, .Concat, .Cast,
+        .LParen, .RParen, .Comma, .Dot, .Plus, .Minus, .Star, .Slash, .Percent, .End,
+    ]
+    let toks = tokenize("Foo \"Bar\"\"x\" 'it''s' $12 1.5e-3 .5")?
+    assert toks[0].text == "foo"
+    assert toks[1].text == "Bar\"x"
+    assert toks[2].text == "it's"
+    assert toks[3].kind is .Param && toks[3].text == "12"
+    assert toks[4].text == "1.5e-3"
+    assert toks[5].text == ".5"
+}
+
+test "lexer skips comments and decodes escapes" {
+    assert kinds("1 -- note\n /* a /* nested */ b */ + 2")? == [Tok.Num, .Plus, .Num, .End]
+    assert tokenize(r"E'a\n\t\\\'\x41\u00e9\101'")?[0].text == "a\n\t\\'AéA"
+}
+
+test "lexer rejects malformed input" {
+    for bad in ["'abc", "\"abc", "\"\"", "/* open", "$", "$1x", "12abc", "1e", "#", "|", "!", "E'\\x00'", "E'\\u12'"] {
+        assert (try tokenize(bad)).err() is .Some(.Syntax { .. })
+    }
+    assert (try tokenize("a # b")).err() == Option.Some(syntax("unexpected character '#'", 2))
+}

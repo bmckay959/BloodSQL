@@ -1,0 +1,35 @@
+namespace bloodsql.expr
+
+test "split_list works" {
+    assert split_list(" a , f(1, 2), 'x,y' , \"p,q\" -- c")? == ["a", "f(1, 2)", "'x,y'", "\"p,q\""]
+    assert split_list("")?.is_empty()
+    for bad in ["a,", ",a", "(a", "a)", "a,,b"] {
+        assert (try split_list(bad)).err() is .Some(.Syntax { .. })
+    }
+}
+
+test "parse_item works" {
+    assert parse_item("price * 2 AS Total")? == Item { expr: "price * 2", alias: .Some("total"), label: "total" }
+    assert parse_item("id \"Key\"")? == Item { expr: "id", alias: .Some("Key"), label: "Key" }
+    assert parse_item("t.id")? == Item { expr: "t.id", label: "id" }
+    assert parse_item("lower(name)")?.label == "lower"
+    assert parse_item("id::text")?.label == "id"
+    assert parse_item("'1'::int")?.label == "int"
+    assert parse_item("CASE WHEN a THEN 1 END")?.label == "case"
+    assert parse_item("a + 1")?.label == "a + 1"
+    assert (try parse_item("a b c")).err().is_some()
+    assert is_column_ref("t.id") && !is_column_ref("id + 1") && !is_column_ref("(")
+}
+
+test "order by" {
+    let t = parse_order_term("a + 1 DESC NULLS LAST")?
+    assert t.expr == "a + 1" && t.order == bloodsql.value.SortOrder { direction: .Desc, nulls: .Some(.Last) }
+    assert parse_order_term("a asc nulls first")?.order.nulls == Option.Some(bloodsql.value.NullOrder.First)
+    assert (try parse_order_term("a nulls up")).err().is_some()
+    let keys = bind_order_by("2 DESC, a + b", ab(), sem())?
+    assert keys[0].expr.column_index() == Option.Some(1) && keys[0].order.direction is .Desc
+    assert keys[1].expr.referenced_columns() == [0, 1]
+    for bad in ["0", "3", "-1"] {
+        assert (try bind_order_by(bad, ab(), sem())).err() is .Some(.InvalidArgument { .. })
+    }
+}

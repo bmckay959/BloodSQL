@@ -1,0 +1,54 @@
+namespace bloodsql.expr
+
+priv fn num(s: str) -> Ast { .Num(own(s)) }
+
+test "parser applies precedence" {
+    assert parse_ast("1 + 2 * 3")? == Ast.Arith { op: .Add, left: num("1"), right: .Arith { op: .Mul, left: num("2"), right: num("3") } }
+    assert parse_ast("1 - 2 - 3")? == Ast.Arith { op: .Sub, left: .Arith { op: .Sub, left: num("1"), right: num("2") }, right: num("3") }
+    assert parse_ast("-5")? == num("-5")
+    assert parse_ast("- -5")? == num("5")
+    assert parse_ast("a OR b AND NOT c")? is .Or(_)
+    assert parse_ast("a AND b AND c")? is .And(xs) && xs.len() == 3
+    assert parse_ast("a BETWEEN 1 AND 2 AND b")? is .And(xs) && xs.len() == 2
+    assert parse_ast("a NOT IN (1, 2)")? is .In { negated: true, .. }
+    assert parse_ast("a || b || c")? is .Concat(.Concat(_, _), _)
+    assert parse_ast("-a::int")? is .Neg(.Cast { .. })
+    assert parse_ast("DATE '2026-01-01'")? is .Cast { arg: .Str(_), .. }
+    assert parse_ast("CASE WHEN a THEN end ELSE end END")? is .Case { .. }
+    assert parse_ast("count( * )")? is .Call { key, star: true, .. } && key == "count(*)"
+}
+
+test "parser reads multiword type names" {
+    assert parse_ast("x::DOUBLE  PRECISION")? is .Cast { target, .. } && target == "double precision"
+    assert parse_ast("CAST(x AS numeric(10, 2))")? is .Cast { target, .. } && target == "numeric(10,2)"
+    assert parse_ast("x::timestamp(3) with time zone")? is .Cast { target, .. } && target == "timestamp(3) with time zone"
+    assert parse_ast("x::cat.int4")? is .Cast { target, .. } && target == "int4"
+}
+
+test "parser rejects malformed expressions" {
+    for bad in [
+        "", "1 +", "(1", "1)", "1 2", "a = b = c", "a IN ()", "a IN (SELECT 1)", "(SELECT 1)",
+        "CASE END", "CASE WHEN a THEN 1", "a IS", "a BETWEEN 1", "$0", "$70000", "and", "f(1,)",
+    ] {
+        assert (try parse_ast(bad)).err() is .Some(.Syntax { .. })
+    }
+}
+
+test "parser limits nesting" {
+    let deep = "${std.text.repeat("(", 500)}1${std.text.repeat(")", 500)}"
+    assert (try parse_ast(deep)).err() == Option.Some(Error.TooDeep)
+    let chain = "1${std.text.repeat(" + 1", 500)}"
+    assert (try parse_ast(chain)).err() == Option.Some(Error.TooDeep)
+    let wide = "a = 1${std.text.repeat(" OR a = 1", 2000)}"
+    assert parse_ast(wide)? is .Or(xs) && xs.len() == 2001
+    let nested = "1"
+    for _ in 0..10 { nested = "($nested${std.text.repeat(" + 1", 50)})" }
+    assert (try parse_ast(nested)).err() == Option.Some(Error.TooDeep)
+    assert (try parse_ast("${std.text.repeat("NOT ", 500)}a")).err() == Option.Some(Error.TooDeep)
+}
+
+test "deep expressions evaluate" {
+    assert ev("id${std.text.repeat(" + 1", 190)}")? == "197"
+    assert ev("${std.text.repeat("abs(", 190)}id${std.text.repeat(")", 190)}")? == "7"
+    assert ev("${std.text.repeat("NOT ", 190)}active")? == "true"
+}

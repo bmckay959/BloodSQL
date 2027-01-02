@@ -1,0 +1,40 @@
+namespace bloodsql.expr
+
+test "inference follows long parameter chains" {
+    let text = ""
+    for i in 1..40 { text.push("$$${i} = $$${i + 1} AND ") }
+    text.push("$$40 = id")
+    let types = bound(text)?.param_types()
+    assert types.len() == 40
+    for t in types { assert t == bloodsql.value.SqlType.INT64 }
+    let deep = ""
+    for i in 1..12 { deep.push("abs($$${i + 1}) = $$${i} AND ") }
+    deep.push("$$12 = id")
+    for t in bound(deep)?.param_types() { assert t == bloodsql.value.SqlType.INT64 }
+}
+
+test "inference ignores operand order" {
+    for (text, want) in [
+        ("$1 || 'x' = name AND $1 = id", "int64"),
+        ("$1 = id AND $1 || 'x' = name", "int64"),
+        ("$1 || 'x'", "text"),
+        ("$1 || 5", "text"),
+        ("concat($1, 'x') = name AND $1 = id", "int64"),
+        ("length($1) > 0 AND $1 = raw", "bytes"),
+        ("date_trunc('day', $1) > 0 AND $1 = ts", "int64"),
+        ("substr(name, $1) = 'x' AND $1 = id", "int64"),
+        ("$1 + 1 > 0 AND $1 = score", "float64"),
+        ("$1 = score AND $1 + 1 > 0", "float64"),
+        ("$1 = 1 AND $1 IN (id, 2)", "int64"),
+        ("$1 = 1 AND COALESCE($1, price) > 0", "decimal"),
+        ("$1 = 1 AND $1 = $2 AND $2 = score", "float64,float64"),
+        ("date_trunc('day', $1) = $2 AND $1 = ts", "int64,int64"),
+        ("abs($1) = $2", "decimal,decimal"),
+        ("$1::int = id", "int32"),
+    ] {
+        let got = ptypes(text) catch { e => "error: ${e.message()}" }
+        assert "$text: $got" == "$text: $want"
+    }
+    let opts = Options { params: [.Some(bloodsql.value.SqlType.INT32)] }
+    assert bind_with("$1 = score", schema(), sem(), opts)?.param_types() == [bloodsql.value.SqlType.INT32]
+}

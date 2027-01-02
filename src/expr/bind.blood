@@ -1,0 +1,192 @@
+namespace bloodsql.expr
+
+priv fn bind_root(ast: Ast, columns: [bloodsql.value.Column], sem: bloodsql.value.Semantics, opts: Options) -> Expr fails { Error } {
+    let count = std.num.max(max_param(ast), opts.params.len())
+    let params: Vec<Option<bloodsql.value.SqlType>> = Vec.filled(count, .None)
+    for i in 0..opts.params.len() { params[i] = opts.params[i] }
+    let b = Binder {
+        columns: columns.to_vec(),
+        computed: computed_columns(columns),
+        sem,
+        opts: opts.clone(),
+        params,
+        settle: count == 0,
+    }
+    // A parameter may get its type from a later use, so infer until nothing new is learned.
+    // Each further pass resolves or widens some parameter, so this ends.
+    while !b.settle {
+        let before = b.params.clone()
+        b.guessed = false
+        b.guesses = 0
+        let attempt = try bind_target(mut b, ast)
+        spread_links(mut b)
+        if !b.guessed {
+            if move attempt is .Ok(root) { return finish(b, move root, b.params.clone()) }
+            break
+        }
+        if b.params == before {
+            if b.trust_guesses || b.guesses == 0 { break }
+            b.trust_guesses = true
+        }
+    }
+    b.settle = true
+    let inferred = b.params.clone()
+    let root = bind_target(mut b, ast)?
+    finish(b, move root, move inferred)
+}
+
+priv fn finish(b: Binder, move root: Node, move inferred: Vec<Option<bloodsql.value.SqlType>>) -> Expr {
+    let params = [p ?? bloodsql.value.SqlType.Text for p in b.params]
+    Expr { root, params, inferred, sem: b.sem }
+}
+
+priv fn bind_target(mut b: Binder, ast: Ast) -> Node fails { Error } {
+    let o = bind_operand(mut b, ast)?
+    match b.opts.target {
+        .Any => adopt_default(mut b, move o, .Text)?,
+        .Predicate => require_bool(mut b, move o)?,
+        .Assign(ty) => {
+            pin_param(mut b, o, ty)
+            let n = adopt(mut b, move o, ty)?
+            // Parameters pass through unchecked, so enforce the column's range here.
+            if n.op is .Param(_) && (ty is .Int(_) | .Float(_) | .Decimal(_)) { return node(ty, .Assign(n)) }
+            convert_to(b, move n, ty)?
+        },
+    }
+}
+
+priv fn number_node(digits: str) -> Node fails { Error } {
+    let v = core_number(digits)?
+    let ty: bloodsql.value.SqlType = match v {
+        .Int(x) => if x >= -2147483648 && x <= 2147483647 { .Int(.I32) } else { .Int(.I64) },
+        _ => v.inferred_type() ?? .Int(.I64),
+    }
+    const_node(ty, move v)
+}
+
+priv fn column_node(b: Binder, i: u64) -> Node { node(b.columns[i].ty, .Col(i)) }
+
+priv fn bind_list(mut b: Binder, items: [Ast]) -> Vec<Operand> fails { Error } {
+    let out: Vec<Operand> = Vec.with_capacity(items.len())
+    for item in items {
+        let o = bind_operand(mut b, item)?
+        out.push(o)
+    }
+    out
+}
+
+priv fn bind_bool(mut b: Binder, ast: Ast) -> Node fails { Error } {
+    let o = bind_operand(mut b, ast)?
+    require_bool(mut b, move o)?
+}
+
+priv fn bind_bools(mut b: Binder, items: [Ast]) -> Vec<Node> fails { Error } {
+    let out: Vec<Node> = Vec.with_capacity(items.len())
+    for item in items {
+        if b.settle {
+            let n = bind_bool(mut b, item)?
+            out.push(n)
+            continue
+        }
+        // A guess can fail here; keep looking for context in the remaining conditions.
+        let before = b.guesses
+        let n = bind_bool(mut b, item) catch {
+            e => if b.guesses > before { bool_node(.Const(.Null)) } else { fail e },
+        }
+        out.push(n)
+    }
+    out
+}
+
+priv fn bind_pair(mut b: Binder, left: Ast, right: Ast) -> (Node, Node) fails { Error } {
+    let l = bind_operand(mut b, left)?
+    let r = bind_operand(mut b, right)?
+    compare_pair(mut b, move l, move r)?
+}
+
+priv fn bind_operand(mut b: Binder, ast: Ast) -> Operand fails { Error } {
+    let before = b.guesses
+    let n: Node = match ast {
+        .Null => return .Null,
+        .Str(s) => return .Quoted(s.clone()),
+        .Param(k) => {
+            let i = k - 1
+            let .Some(ty) = b.params[i] else { return .Param(i) }
+            node(ty, .Param(i))
+        },
+        .Bool(x) => const_node(.Bool, .Bool(x)),
+        .Num(digits) => number_node(digits)?,
+        .Col(parts) => column_node(b, resolve_column(b.columns, parts, b.opts.table)?),
+        .Neg(inner) => bind_sign(mut b, inner, true)?,
+        .Plus(inner) => bind_sign(mut b, inner, false)?,
+        .Not(inner) => bool_node(.Not(bind_bool(mut b, inner)?)),
+        .And(items) => bool_node(.And(bind_bools(mut b, items)?)),
+        .Or(items) => bool_node(.Or(bind_bools(mut b, items)?)),
+        .Arith { op, left, right } => bind_arith(mut b, op, left, right)?,
+        .Concat(left, right) => bind_concat(mut b, left, right)?,
+        .Cmp { op, left, right } => {
+            let (l, r) = bind_pair(mut b, left, right)?
+            bool_node(.Cmp { op, left: l, right: r })
+        },
+        .Distinct { left, right, negated } => {
+            let (l, r) = bind_pair(mut b, left, right)?
+            bool_node(.Distinct { left: l, right: r, negated })
+        },
+        .IsNull { arg, negated } => {
+            let o = bind_operand(mut b, arg)?
+            // `IS NULL` says nothing about the type, so leave an open parameter unresolved.
+            let inner = match move o {
+                .Param(i) => {
+                    b.guessed = true
+                    node(.Text, .Param(i))
+                },
+                other => adopt(mut b, move other, .Text)?,
+            }
+            bool_node(.IsNull { arg: inner, negated })
+        },
+        .IsBool { arg, want, negated } => {
+            let truth: bloodsql.value.Truth = match want {
+                .True => .True,
+                .False => .False,
+                .Unknown => .Unknown,
+            }
+            bool_node(.IsBool { arg: bind_bool(mut b, arg)?, want: truth, negated })
+        },
+        .Between { arg, lo, hi, negated, symmetric } => bind_between(mut b, arg, lo, hi, negated, symmetric)?,
+        .In { arg, list, negated } => bind_in(mut b, arg, list, negated)?,
+        .Like { arg, pattern, escape, ci, negated } => bind_like(mut b, arg, pattern, escape, ci, negated)?,
+        .Cast { arg, target } => bind_cast(mut b, arg, target)?,
+        .Case { operand, whens, otherwise } => bind_case(mut b, operand, whens, otherwise)?,
+        .Call { name, args, key, star, distinct } => {
+            if find_computed(b.computed, key) is .Some(i) {
+                column_node(b, i)
+            } else {
+                if is_aggregate(name) { fail .AggregateNotAllowed { name: name.clone() } }
+                if star || distinct { fail .UnknownFunction { name: name.clone() } }
+                bind_call(mut b, name, args)?
+            }
+        },
+    }
+    if b.guesses > before && !b.trust_guesses && !(n.ty is .Bool) {
+        n.tentative = true
+        return .Typed(n)
+    }
+    .Typed(fold_const(b, move n))
+}
+
+/// Evaluates constant subtrees once. A subtree that fails stays in place so the failure
+/// surfaces only if evaluation reaches it.
+priv fn fold_const(b: Binder, move n: Node) -> Node {
+    let foldable = match n.op {
+        .Neg(a) | .Not(a) | .Cast(a) | .Assign(a) => a.op is .Const(_),
+        .Arith { left, right, .. } | .Cmp { left, right, .. } => left.op is .Const(_) && right.op is .Const(_),
+        .Concat(x, y) => x.op is .Const(_) && y.op is .Const(_),
+        _ => false,
+    }
+    if !foldable { return n }
+    let folded: Option<bloodsql.value.Value> = try eval_node(n, [], [], b.sem)
+    match move folded {
+        .Some(v) => const_node(n.ty, move v),
+        .None => n,
+    }
+}

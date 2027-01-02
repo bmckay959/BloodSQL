@@ -1,0 +1,118 @@
+namespace bloodsql.expr
+
+priv fn col(name: str, ty: bloodsql.value.SqlType) -> bloodsql.value.Column {
+    bloodsql.value.Column { name: own(name), ty }
+}
+
+priv fn lit(text: str, ty: bloodsql.value.SqlType) -> bloodsql.value.Value fails { Error } {
+    core_parse(text, ty, bloodsql.value.Semantics {})?
+}
+
+priv fn dec_ty(p: u64, s: u64) -> bloodsql.value.SqlType fails { Error } {
+    .Decimal(lift(try bloodsql.value.DecimalSpec.new(p, s))?)
+}
+
+priv fn schema() -> Vec<bloodsql.value.Column> {
+    let money: bloodsql.value.SqlType = dec_ty(10, 2) ?? .Text
+    [
+        col("id", .Int(.I64)),
+        col("name", .Text),
+        col("price", money),
+        col("score", .Float(.F64)),
+        col("active", .Bool),
+        col("born", .Date),
+        col("seen", .Timestamp),
+        col("at", .Instant),
+        col("ts", .Int(.I64)),
+        col("qty", .Int(.I32)),
+        col("missing", .Int(.I64)),
+        col("uid", .Uuid),
+        col("doc", .Json),
+        col("raw", .Bytes),
+    ]
+}
+
+priv fn sample() -> Vec<bloodsql.value.Value> fails { Error } {
+    [
+        .Int(7),
+        .Text("Alice"),
+        lit("19.99", decimal_type())?,
+        .Float(2.5),
+        .Bool(true),
+        lit("2024-02-29", .Date)?,
+        lit("2026-01-15 14:37:22.5", .Timestamp)?,
+        lit("2026-01-15 14:37:22Z", .Instant)?,
+        .Int(1700000100),
+        .Int(3),
+        .Null,
+        lit("123e4567-e89b-12d3-a456-426614174000", .Uuid)?,
+        lit(r#"{"a":1}"#, .Json)?,
+        lit("0xcafe", .Bytes)?,
+    ]
+}
+
+priv fn bound(text: str) -> Expr fails { Error } { bind(text, schema(), bloodsql.value.Semantics {})? }
+
+/// The result of `text` over the sample row, as text.
+priv fn ev(text: str) -> str fails { Error } { "${bound(text)?.eval(sample()?, [])?}" }
+
+priv fn ty(text: str) -> str fails { Error } { "${bound(text)?.result_type()}" }
+
+priv fn err(text: str) -> Option<Error> {
+    let r = try {
+        let e = bound(text)?
+        e.eval(sample()?, [])?
+    }
+    r.err()
+}
+
+priv fn ev_with(text: str, sem: bloodsql.value.Semantics) -> str fails { Error } {
+    "${bind(text, schema(), sem)?.eval(sample()?, [])?}"
+}
+
+priv fn row(move values: Vec<bloodsql.value.Value>) -> bloodsql.value.Row { bloodsql.value.Row { values } }
+
+priv fn show_rows(rows: [bloodsql.value.Row]) -> str {
+    let lines: Vec<str> = []
+    for r in rows {
+        let cells = ["$v" for v in r.values]
+        lines.push(std.text.join(cells, ","))
+    }
+    std.text.join(lines, ";")
+}
+
+/// Evaluates each `(text, want)` pair and lists the mismatches.
+priv fn check_all(cases: [(str, str)]) -> str {
+    let bad = ""
+    for (text, want) in cases {
+        let got = ev(text) catch { e => "error: ${e.message()}" }
+        if got != want { bad.push("[$text => $got, want $want] ") }
+    }
+    bad
+}
+
+/// Lists the type mismatches for `(text, want)` pairs.
+priv fn check_types(cases: [(str, str)]) -> str {
+    let bad = ""
+    for (text, want) in cases {
+        let got = ty(text) catch { e => "error: ${e.message()}" }
+        if got != want { bad.push("[$text => $got, want $want] ") }
+    }
+    bad
+}
+
+priv fn err_text(text: str) -> str {
+    if err(text) is .Some(e) { e.message() } else { "ok" }
+}
+
+priv fn sem() -> bloodsql.value.Semantics { bloodsql.value.Semantics {} }
+
+priv fn loose() -> bloodsql.value.Semantics { bloodsql.value.Semantics { coercion: .Loose } }
+
+priv fn nocase() -> bloodsql.value.Semantics { bloodsql.value.Semantics { text_match: .IgnoreAsciiCase } }
+
+priv fn ab() -> Vec<bloodsql.value.Column> { [col("a", .Int(.I64)), col("b", .Int(.I64))] }
+
+priv fn ab_expr(text: str) -> Expr fails { Error } { bind(text, ab(), sem())? }
+
+priv fn r2(a: i64, b: i64) -> bloodsql.value.Row { row([.Int(a), .Int(b)]) }

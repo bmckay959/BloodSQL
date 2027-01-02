@@ -1,0 +1,223 @@
+namespace bloodsql.expr
+
+priv struct Binder {
+    columns: Vec<bloodsql.value.Column>,
+    computed: Vec<Computed>,
+    sem: bloodsql.value.Semantics,
+    opts: Options,
+    /// Known or inferred parameter types, by zero-based index.
+    params: Vec<Option<bloodsql.value.SqlType>>,
+    /// Parameters typed by an explicit cast or assignment, which inference does not widen.
+    pinned: Set<u64> = Set.new(),
+    /// Pairs of unresolved parameters that share a type.
+    links: Vec<(u64, u64)> = [],
+    /// Whether some parameter lacked context or changed type in this pass.
+    guessed: bool = false,
+    /// Guesses made so far in this pass.
+    guesses: u64 = 0,
+    /// Whether tentative types may decide parameter types.
+    trust_guesses: bool = false,
+    /// Whether this pass may fall back to default types.
+    settle: bool = false,
+}
+
+/// A bound operand. Quoted literals, NULL, and unresolved parameters take their type from context.
+priv enum Operand {
+    Typed(Node),
+    Quoted(str),
+    Null,
+    Param(u64),
+}
+
+priv fn operand_type(b: Binder, o: Operand) -> Option<bloodsql.value.SqlType> {
+    match o {
+        .Typed(n) => .Some(n.ty),
+        .Param(i) => b.params[i],
+        .Quoted(_) | .Null => .None,
+    }
+}
+
+priv fn is_loose(b: Binder) -> bool { b.sem.coercion is .Loose }
+
+priv fn read_literal(b: Binder, text: str, ty: bloodsql.value.SqlType) -> bloodsql.value.Value fails { Error } {
+    if ty is .Text { return .Text(own(text)) }
+    if b.opts.parse_input is .Some(hook) {
+        let parse = hook
+        let v = lift(parse(move own(text), move ty))?
+        if v.kind() is .Some(k) && k != ty.kind() { fail mismatch(ty.kind(), k) }
+        return v
+    }
+    core_parse(text, ty, b.sem)?
+}
+
+priv fn resolve_type(b: Binder, name: str) -> bloodsql.value.SqlType fails { Error } {
+    if b.opts.parse_type is .Some(hook) {
+        let parse = hook
+        return lift(parse(move own(name)))?
+    }
+    default_type(name)?
+}
+
+/// The type an untyped operand takes beside one of type `ty`: wide enough that the operand is
+/// neither rounded nor rejected for exceeding a column's declared range.
+priv fn context_type(ty: bloodsql.value.SqlType) -> bloodsql.value.SqlType {
+    match ty {
+        .Decimal(_) => decimal_type(),
+        _ => ty,
+    }
+}
+
+/// Gives an untyped operand the type `ty`.
+priv fn adopt(mut b: Binder, move o: Operand, ty: bloodsql.value.SqlType) -> Node fails { Error } {
+    match move o {
+        .Typed(n) => n,
+        .Null => const_node(ty, .Null),
+        .Quoted(s) => const_node(ty, read_literal(b, s, ty)?),
+        .Param(i) => {
+            if b.params[i].is_none() { b.params[i] = .Some(ty) }
+            let known = b.params[i] ?? ty
+            convert_to(b, node(known, .Param(i)), ty)?
+        },
+    }
+}
+
+/// Like `adopt`, for a comparison operand: quoted literals parse without width limits.
+priv fn adopt_operand(mut b: Binder, move o: Operand, ty: bloodsql.value.SqlType) -> Node fails { Error } {
+    match move o {
+        .Quoted(s) => {
+            let wide = match ty {
+                .Int(_) | .Decimal(_) => ty.kind().widest(),
+                _ => ty,
+            }
+            const_node(wide, read_literal(b, s, wide)?)
+        },
+        other => adopt(mut b, move other, context_type(ty))?,
+    }
+}
+
+/// Gives an untyped operand a fallback type when context offers none.
+priv fn adopt_default(mut b: Binder, move o: Operand, ty: bloodsql.value.SqlType) -> Node fails { Error } {
+    if !b.settle && o is .Param(i) && b.params[i].is_none() { return guess(mut b, node(ty, .Param(i))) }
+    adopt(mut b, move o, ty)?
+}
+
+priv fn convert_to(b: Binder, move n: Node, ty: bloodsql.value.SqlType) -> Node fails { Error } {
+    if n.ty == ty { return n }
+    let same_kind = n.ty.kind() == ty.kind()
+    if same_kind {
+        match (n.ty, ty) {
+            (.Int(x), .Int(y)) if x <= y => return node(ty, n.op),
+            (.Float(_), .Float(.F64)) => return node(ty, n.op),
+            (.Decimal(_), .Decimal(d)) if d.is_unconstrained() => return node(ty, n.op),
+            _ => (),
+        }
+    }
+    if !bloodsql.value.can_assign(n.ty, ty, b.sem) {
+        fail .Value(.CannotCast { from: n.ty.kind(), to: ty.kind() })
+    }
+    if n.op is .Const(v) {
+        // A failing conversion waits for evaluation, which may never reach it.
+        let folded: Option<bloodsql.value.Value> = try core_assign(v, ty, b.sem)
+        if move folded is .Some(c) { return const_node(ty, move c) }
+    }
+    node(ty, .Assign(n))
+}
+
+priv fn require_bool(mut b: Binder, move o: Operand) -> Node fails { Error } {
+    let n = adopt(mut b, move o, .Bool)?
+    require_kind(b, move n, .Bool)?
+}
+
+/// Requires `kind`, converting text under loose coercion.
+priv fn require_kind(b: Binder, move n: Node, kind: bloodsql.value.Kind) -> Node fails { Error } {
+    let got = n.ty.kind()
+    if got == kind { return n }
+    if got is .Text && is_loose(b) { return convert_to(b, move n, kind.widest())? }
+    fail mismatch(kind, got)
+}
+
+priv fn expect(mut b: Binder, ast: Ast, kind: bloodsql.value.Kind) -> Node fails { Error } {
+    let o = bind_operand(mut b, ast)?
+    let n = adopt(mut b, move o, kind.widest())?
+    require_kind(b, move n, kind)?
+}
+
+priv fn check_comparable(b: Binder, x: bloodsql.value.SqlType, y: bloodsql.value.SqlType) fails { Error } {
+    if bloodsql.value.common_type(x, y).is_some() { return }
+    if is_loose(b) && (x is .Text || y is .Text) { return }
+    fail incompatible(x.kind(), y.kind())
+}
+
+/// Types two operands of a comparison.
+priv fn compare_pair(mut b: Binder, move l: Operand, move r: Operand) -> (Node, Node) fails { Error } {
+    match (operand_type(b, l), operand_type(b, r)) {
+        (.Some(x), .Some(y)) => {
+            check_comparable(b, x, y)?
+            if !is_tentative(r) { widen_param(mut b, l, y) }
+            if !is_tentative(l) { widen_param(mut b, r, x) }
+            let ln = adopt(mut b, move l, x)?
+            let rn = adopt(mut b, move r, y)?
+            (ln, rn)
+        },
+        (.Some(x), .None) => {
+            let ln = adopt(mut b, move l, x)?
+            let rn = adopt_beside(mut b, move r, x, ln.tentative)?
+            (ln, rn)
+        },
+        (.None, .Some(y)) => {
+            let ln = adopt_beside(mut b, move l, y, is_tentative(r))?
+            let rn = adopt(mut b, move r, y)?
+            (ln, rn)
+        },
+        (.None, .None) => {
+            link_params(mut b, l, r)
+            let ln = adopt_default(mut b, move l, .Text)?
+            let rn = adopt_default(mut b, move r, .Text)?
+            (ln, rn)
+        },
+    }
+}
+
+/// The common type of the typed operands in `ops`.
+priv fn shared_type(b: Binder, ops: [Operand]) -> Option<bloodsql.value.SqlType> fails { Error } {
+    let acc: Option<bloodsql.value.SqlType> = .None
+    for o in ops {
+        let .Some(t) = operand_type(b, o) else { continue }
+        match acc {
+            .None => acc = .Some(t),
+            .Some(a) => acc = .Some(unify(b, a, t)?),
+        }
+    }
+    acc
+}
+
+priv fn unify(b: Binder, x: bloodsql.value.SqlType, y: bloodsql.value.SqlType) -> bloodsql.value.SqlType fails { Error } {
+    if bloodsql.value.common_type(x, y) is .Some(t) { return t }
+    if is_loose(b) {
+        if x is .Text { return y.kind().widest() }
+        if y is .Text { return x.kind().widest() }
+    }
+    fail incompatible(x.kind(), y.kind())
+}
+
+/// Converts every operand to one shared type, as `CASE` and `COALESCE` need.
+priv fn unify_all(mut b: Binder, move ops: Vec<Operand>) -> (bloodsql.value.SqlType, Vec<Node>) fails { Error } {
+    let shared = shared_type(b, ops)?
+    let unsure = all_tentative(b, ops)
+    if shared.is_some() { widen_all(mut b, ops) } else { link_all(mut b, ops) }
+    let ty = shared ?? .Text
+    if shared.is_some() {
+        let open = for o in ops {
+            if operand_type(b, o).is_none() && !(o is .Null) { break true }
+        } else {
+            false
+        }
+        if open { ty = context_type(ty) }
+    }
+    let out: Vec<Node> = Vec.with_capacity(ops.len())
+    for o in move ops {
+        let n = if shared.is_some() && !unsure { adopt(mut b, move o, ty)? } else { adopt_default(mut b, move o, ty)? }
+        out.push(convert_to(b, move n, ty)?)
+    }
+    (ty, out)
+}

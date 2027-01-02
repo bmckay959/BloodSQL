@@ -1,0 +1,99 @@
+namespace bloodsql.expr
+
+priv fn ident_matches(id: Ident, name: str) -> bool {
+    if id.quoted { id.name == name } else { std.text.eq_ignore_ascii_case(id.name, name) }
+}
+
+priv fn join_idents(parts: [Ident]) -> str {
+    let names = [p.name.clone() for p in parts]
+    std.text.join(names, ".")
+}
+
+/// Splits a stored `table.column` name at its last dot.
+priv fn split_name(name: str) -> Option<(str, str)> {
+    let dot: Option<u64> = try name.rfind(".")
+    let .Some(d) = dot else { return .None }
+    .Some((name[..d].clone(), name[d + 1..].clone()))
+}
+
+priv fn qualifier_matches(parts: [Ident], stored: str) -> bool {
+    let q = join_idents(parts[..parts.len() - 1])
+    let quoted = for i in 0..parts.len() - 1 {
+        if parts[i].quoted { break true }
+    } else {
+        false
+    }
+    if quoted { q == stored } else { std.text.eq_ignore_ascii_case(q, stored) }
+}
+
+priv fn pick(found: [u64], parts: [Ident]) -> Option<u64> fails { Error } {
+    if found.is_empty() { return .None }
+    if found.len() > 1 { fail .AmbiguousColumn { name: join_idents(parts) } }
+    .Some(found[0])
+}
+
+/// Finds the column a reference names. Columns may be stored as `col` or `table.col`.
+/// A qualified reference also matches a plain `col` when `table` is empty or names that table.
+priv fn resolve_column(columns: [bloodsql.value.Column], parts: [Ident], table: str) -> u64 fails { Error } {
+    let last = parts[parts.len() - 1]
+    let found: Vec<u64> = []
+    if parts.len() == 1 {
+        for i in 0..columns.len() {
+            if ident_matches(last, columns[i].name) { found.push(i) }
+        }
+        if pick(found, parts)? is .Some(i) { return i }
+        for i in 0..columns.len() {
+            if split_name(columns[i].name) is .Some((_, short)) && ident_matches(last, short) { found.push(i) }
+        }
+    } else {
+        for i in 0..columns.len() {
+            if split_name(columns[i].name) is .Some((q, short)) && ident_matches(last, short) && qualifier_matches(parts, q) {
+                found.push(i)
+            }
+        }
+        if pick(found, parts)? is .Some(i) { return i }
+        let allowed = table.is_empty() || qualifier_matches(parts, table) || qualifier_matches(parts[parts.len() - 2..], table)
+        if allowed {
+            for i in 0..columns.len() {
+                if ident_matches(last, columns[i].name) { found.push(i) }
+            }
+        }
+    }
+    pick(found, parts)? ?? fail .UnknownColumn { name: join_idents(parts) }
+}
+
+/// The index of the column `name` refers to, using the same rules as `bind`.
+pub fn find_column(columns: [bloodsql.value.Column], name: str) -> u64 fails { Error } {
+    let ast = parse_ast(name)?
+    match ast {
+        .Col(parts) => resolve_column(columns, parts, "")?,
+        .Call { key, .. } => find_computed(computed_columns(columns), key) ?? fail .UnknownColumn { name: name.clone() },
+        _ => fail .UnknownColumn { name: name.clone() },
+    }
+}
+
+priv struct Computed {
+    key: str,
+    index: u64,
+}
+
+/// Columns named after a call, such as `SUM(price)`, which hold precomputed results.
+priv fn computed_columns(columns: [bloodsql.value.Column]) -> Vec<Computed> {
+    let out: Vec<Computed> = []
+    for i in 0..columns.len() {
+        let name = columns[i].name
+        if !name.contains("(") { continue }
+        let toks: Option<Vec<Token>> = try tokenize(name)
+        if toks is .Some(ts) && ts.len() > 3 && ts[0].kind is .Word && ts[1].kind is .LParen && ts[ts.len() - 2].kind is .RParen {
+            out.push(Computed { key: token_key(ts[..ts.len() - 1]), index: i })
+        }
+    }
+    out
+}
+
+priv fn find_computed(computed: [Computed], key: str) -> Option<u64> {
+    for c in computed {
+        if c.key == key { return .Some(c.index) }
+    }
+    .None
+}

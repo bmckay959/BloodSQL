@@ -1,0 +1,131 @@
+namespace bloodsql.expr
+
+priv fn op_symbol(op: bloodsql.value.ArithOp) -> str {
+    match op {
+        .Add => "+",
+        .Sub => "-",
+        .Mul => "*",
+        .Div => "/",
+        .Rem => "%",
+    }
+}
+
+/// Requires a numeric operand, converting text under loose coercion.
+priv fn require_number(b: Binder, move n: Node) -> Node fails { Error } {
+    if n.ty.is_numeric() { return n }
+    if n.ty is .Text && is_loose(b) { return convert_to(b, move n, decimal_type())? }
+    fail mismatch(.Int, n.ty.kind())
+}
+
+priv fn bind_sign(mut b: Binder, inner: Ast, negate: bool) -> Node fails { Error } {
+    let o = bind_operand(mut b, inner)?
+    if operand_type(b, o).is_none() && !(o is .Null) && !is_loose(b) {
+        if !b.settle && o is .Param(_) {
+            return guess(mut b, const_node(.Int(.I64), .Null))
+        }
+        fail .AmbiguousType { context: if negate { "unary -" } else { "unary +" } }
+    }
+    let fallback: bloodsql.value.SqlType = if is_loose(b) { decimal_type() } else { .Int(.I64) }
+    let n = require_number(b, adopt(mut b, move o, fallback)?)?
+    let ty = n.ty
+    if negate { node(ty, .Neg(n)) } else { n }
+}
+
+/// The type an untyped operand takes in arithmetic beside `other`.
+priv fn arith_context(op: bloodsql.value.ArithOp, other: bloodsql.value.SqlType, untyped_left: bool) -> bloodsql.value.SqlType fails { Error } {
+    match other {
+        .Date => {
+            if op is .Add || (op is .Sub && !untyped_left) { return .Int(.I32) }
+            fail incompatible(.Date, .Date)
+        },
+        _ if other.is_numeric() => context_type(other),
+        _ => fail mismatch(.Int, other.kind()),
+    }
+}
+
+priv fn loosen(b: Binder, move n: Node, other: Option<bloodsql.value.SqlType>) -> Node fails { Error } {
+    if !(n.ty is .Text) || !is_loose(b) { return n }
+    let ty = match other {
+        .Some(t) if t.is_numeric() => context_type(t),
+        .Some(.Date) => bloodsql.value.SqlType.INT32,
+        _ => decimal_type(),
+    }
+    convert_to(b, move n, ty)?
+}
+
+priv fn bind_arith(mut b: Binder, op: bloodsql.value.ArithOp, left: Ast, right: Ast) -> Node fails { Error } {
+    let l = bind_operand(mut b, left)?
+    let r = bind_operand(mut b, right)?
+    let lt = operand_type(b, l)
+    let rt = operand_type(b, r)
+    let (ln, rn) = match (lt, rt) {
+        (.Some(x), .Some(y)) => {
+            if x.is_numeric() && y.is_numeric() && !is_tentative(l) && !is_tentative(r) {
+                widen_param(mut b, l, y)
+                widen_param(mut b, r, x)
+            }
+            let a = loosen(b, adopt(mut b, move l, x)?, .Some(y))?
+            let c = loosen(b, adopt(mut b, move r, y)?, .Some(a.ty))?
+            (a, c)
+        },
+        (.Some(x), .None) => {
+            let a = loosen(b, adopt(mut b, move l, x)?, .None)?
+            let c = adopt_beside(mut b, move r, arith_context(op, a.ty, false)?, a.tentative)?
+            (a, c)
+        },
+        (.None, .Some(y)) => {
+            let c = loosen(b, adopt(mut b, move r, y)?, .None)?
+            let a = adopt_beside(mut b, move l, arith_context(op, c.ty, true)?, c.tentative)?
+            (a, c)
+        },
+        (.None, .None) => {
+            link_params(mut b, l, r)
+            if is_loose(b) {
+                let a = adopt_default(mut b, move l, decimal_type())?
+                let c = adopt_default(mut b, move r, decimal_type())?
+                (a, c)
+            } else if l is .Null && r is .Null {
+                return const_node(.Int(.I32), .Null)
+            } else {
+                if !b.settle && (l is .Param(_) || r is .Param(_)) {
+                    return guess(mut b, const_node(.Int(.I64), .Null))
+                }
+                fail .AmbiguousType { context: "operator ${op_symbol(op)}" }
+            }
+        },
+    }
+    let ty = core_arith_type(op, ln.ty, rn.ty, b.sem)?
+    node(ty, .Arith { op, left: ln, right: rn })
+}
+
+priv fn bind_concat(mut b: Binder, left: Ast, right: Ast) -> Node fails { Error } {
+    let l = bind_operand(mut b, left)?
+    let r = bind_operand(mut b, right)?
+    let lt = operand_type(b, l)
+    let rt = operand_type(b, r)
+    let lk = if lt is .Some(t) { t.kind() } else { bloodsql.value.Kind.Text }
+    let rk = if rt is .Some(t) { t.kind() } else { bloodsql.value.Kind.Text }
+    if lk is .Bytes && (rk is .Bytes || rt.is_none()) || rk is .Bytes && lt.is_none() {
+        let a = adopt(mut b, move l, .Bytes)?
+        let c = adopt(mut b, move r, .Bytes)?
+        return node(.Bytes, .Concat(a, c))
+    }
+    if !(lk is .Text) && !(rk is .Text) && !is_loose(b) { fail incompatible(lk, rk) }
+    // Beside text any kind will do, so leave an open parameter for other context to type.
+    let a = if rk is .Text { adopt_default(mut b, move l, .Text)? } else { adopt(mut b, move l, .Text)? }
+    let c = if lk is .Text { adopt_default(mut b, move r, .Text)? } else { adopt(mut b, move r, .Text)? }
+    node(.Text, .Concat(a, c))
+}
+
+priv fn bind_cast(mut b: Binder, arg: Ast, target: str) -> Node fails { Error } {
+    let ty = resolve_type(b, target)?
+    let o = bind_operand(mut b, arg)?
+    if operand_type(b, o).is_none() {
+        pin_param(mut b, o, ty)
+        return adopt(mut b, move o, ty)?
+    }
+    let n = adopt(mut b, move o, ty)?
+    if n.ty == ty { return n }
+    if !bloodsql.value.can_cast(n.ty, ty) { fail .Value(.CannotCast { from: n.ty.kind(), to: ty.kind() }) }
+    node(ty, .Cast(n))
+}
