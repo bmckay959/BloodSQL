@@ -55,17 +55,31 @@ pub fn tcp_write_frame(fd: std.os.Fd, payload: [u8])
     std.sys.Net.send(fd, hdr.view_of()) catch { e => fail io_err(e) }
 }
 
-/// Reads one length-prefixed RPC frame (`[len: u32_be][payload...]`).
+/// Reads one length-prefixed RPC frame (`[len: u32_be][payload...]`) in 1 recv syscall for typical frames.
 pub fn tcp_read_frame(fd: std.os.Fd) -> Vec<u8>
     needs { std.sys.Net }
     fails { DbError }
 {
-    let hdr = tcp_read_exact(fd, 4)?
-    let body_len = std.bytes.load_u32_be(hdr.view_of(), 0).to_u64()
+    let buf = std.bytes.Bytes.with_capacity(256)
+    while buf.len() < 4 {
+        let got = std.sys.Net.recv_upto(fd, mut buf, 4096) catch { e => fail io_err(e) }
+        if got == 0 {
+            fail .Io { msg: "unexpected EOF on TCP socket" }
+        }
+    }
+    let body_len = std.bytes.load_u32_be(buf.view_of(), 0).to_u64()
     if body_len == 0 {
         return []
     }
-    tcp_read_exact(fd, body_len)?
+    let total = 4 + body_len
+    while buf.len() < total {
+        let rem = total - buf.len()
+        let got = std.sys.Net.recv_upto(fd, mut buf, rem) catch { e => fail io_err(e) }
+        if got == 0 {
+            fail .Io { msg: "unexpected EOF on TCP socket" }
+        }
+    }
+    buf.view_range(4, total).to_vec()
 }
 
 priv fn encode_pull_wal_req(shard: ShardId, after_lsn: Lsn) -> Vec<u8> {
@@ -400,13 +414,30 @@ priv fn serve_peer_listener(
     }
 }
 
-priv fn peer_roundtrip(addr: std.sys.SocketAddr, payload: [u8]) -> Vec<u8>
-    needs { std.sys.Net, PeerAuth }
+/// Linear handle owning one persistently open keep-alive TCP peer socket.
+pub linear struct OpenPeerFd {
+    pub addr_key: str,
+    pub fd: std.os.Fd,
+}
+
+priv fn close_open_peer(move item: OpenPeerFd) needs { std.sys.Net } {
+    let OpenPeerFd { fd, .. } = move item
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn close_peer_bucket(move bucket: std.sync.Mutex<Vec<OpenPeerFd>>) needs { std.sys.Net } {
+    let entries = std.sync.Mutex.into_inner(move bucket)
+    std.Vec.drain_with(move entries) { move item =>
+        close_open_peer(move item)
+    }
+}
+
+priv fn peer_roundtrip_wire_direct(addr: std.sys.SocketAddr, wire: [u8]) -> Vec<u8>
+    needs { std.sys.Net }
     fails { DbError }
 {
     let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { e => fail io_err(e) }
-    let wire = peer_wrap_auth(PeerAuth.secret(), payload)
-    let write_res = try tcp_write_frame(fd, wire.view_of())
+    let write_res = try tcp_write_frame(fd, wire)
     if write_res is .Err(e) {
         std.sys.Net.close_quiet(move fd)
         fail e
@@ -419,9 +450,202 @@ priv fn peer_roundtrip(addr: std.sys.SocketAddr, payload: [u8]) -> Vec<u8>
     }
 }
 
+priv fn peer_roundtrip_direct(addr: std.sys.SocketAddr, payload: [u8]) -> Vec<u8>
+    needs { std.sys.Net, PeerAuth }
+    fails { DbError }
+{
+    let wire = peer_wrap_auth(PeerAuth.secret(), payload)
+    peer_roundtrip_wire_direct(addr, wire.view_of())?
+}
+
+priv fn peer_pool_take(
+    bucket: std.sync.Mutex<Vec<OpenPeerFd>>,
+    addr_key: str
+) -> Option<std.os.Fd>
+    needs { std.sys.Net }
+{
+    bucket.with { mut list =>
+        let skipped = std.Vec.new_linear<OpenPeerFd>()
+        let n = list.len()
+        let found: Option<std.os.Fd> = for _step in 0..n {
+            if (try std.Vec.pop_linear(mut list)) is .Ok(item) {
+                if item.addr_key == addr_key {
+                    let OpenPeerFd { fd, .. } = move item
+                    break .Some(move fd)
+                } else {
+                    std.Vec.push_linear(mut skipped, move item)
+                }
+            } else {
+                break .None
+            }
+        } else {
+            .None
+        }
+        while skipped.len() > 0 {
+            if (try std.Vec.pop_linear(mut skipped)) is .Ok(item) {
+                std.Vec.push_linear(mut list, move item)
+            } else {
+                break
+            }
+        }
+        std.Vec.drain_with(move skipped) { move item =>
+            close_open_peer(move item)
+        }
+        move found
+    }
+}
+
+priv fn peer_pool_put(
+    bucket: std.sync.Mutex<Vec<OpenPeerFd>>,
+    addr_key: str,
+    move fd: std.os.Fd
+)
+    needs { std.sys.Net }
+{
+    let excess: Option<std.os.Fd> = bucket.with { mut list =>
+        if list.len() < 4 {
+            std.Vec.push_linear(mut list, move OpenPeerFd { addr_key: addr_key.clone(), fd: move fd })
+            .None
+        } else {
+            .Some(move fd)
+        }
+    }
+    match move excess {
+        .Some(drop_fd) => std.sys.Net.close_quiet(move drop_fd)
+        .None => ()
+    }
+}
+
+priv fn peer_pool_take_any(
+    b0: std.sync.Mutex<Vec<OpenPeerFd>>,
+    b1: std.sync.Mutex<Vec<OpenPeerFd>>,
+    b2: std.sync.Mutex<Vec<OpenPeerFd>>,
+    b3: std.sync.Mutex<Vec<OpenPeerFd>>,
+    start_slot: u64,
+    addr_key: str
+) -> Option<std.os.Fd>
+    needs { std.sys.Net }
+{
+    for step in 0..4u64 {
+        let s = (start_slot + step) & 3
+        let got = if s == 0 {
+            peer_pool_take(b0, addr_key)
+        } else if s == 1 {
+            peer_pool_take(b1, addr_key)
+        } else if s == 2 {
+            peer_pool_take(b2, addr_key)
+        } else {
+            peer_pool_take(b3, addr_key)
+        }
+        match move got {
+            .Some(fd) => return .Some(move fd)
+            .None => ()
+        }
+    }
+    .None
+}
+
+priv fn peer_pool_put_slot(
+    b0: std.sync.Mutex<Vec<OpenPeerFd>>,
+    b1: std.sync.Mutex<Vec<OpenPeerFd>>,
+    b2: std.sync.Mutex<Vec<OpenPeerFd>>,
+    b3: std.sync.Mutex<Vec<OpenPeerFd>>,
+    slot: u64,
+    addr_key: str,
+    move fd: std.os.Fd
+)
+    needs { std.sys.Net }
+{
+    if slot == 0 {
+        peer_pool_put(b0, addr_key, move fd)
+    } else if slot == 1 {
+        peer_pool_put(b1, addr_key, move fd)
+    } else if slot == 2 {
+        peer_pool_put(b2, addr_key, move fd)
+    } else {
+        peer_pool_put(b3, addr_key, move fd)
+    }
+}
+
+/// Pluggable peer RPC transport service:
+///   - `PeerPool.Direct` (default): one-shot connect/send/recv/close (unit tests & CLI)
+///   - `PeerPool.Pooled`: 4-way lock-striped persistent keep-alive TCP socket pool with scan-before-connect
+///     (1 socket for sequential callers, scales to active concurrency up to 16 idle sockets/peer) and stale-socket retry!
+pub shareable service PeerPool default PeerPool.Direct {
+    fn roundtrip(addr: std.sys.SocketAddr, wire: [u8]) -> Vec<u8> fails { DbError };
+}
+
+pub layer PeerPool.Direct: PeerPool needs { std.sys.Net } {
+    fn roundtrip(addr: std.sys.SocketAddr, wire: [u8]) -> Vec<u8> fails { DbError } {
+        peer_roundtrip_wire_direct(addr, wire)?
+    }
+}
+
+pub layer PeerPool.Pooled: PeerPool needs { std.sys.Net } {
+    let rr: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let b0: std.sync.Mutex<Vec<OpenPeerFd>> = std.sync.Mutex.new(std.Vec.new_linear<OpenPeerFd>())
+    let b1: std.sync.Mutex<Vec<OpenPeerFd>> = std.sync.Mutex.new(std.Vec.new_linear<OpenPeerFd>())
+    let b2: std.sync.Mutex<Vec<OpenPeerFd>> = std.sync.Mutex.new(std.Vec.new_linear<OpenPeerFd>())
+    let b3: std.sync.Mutex<Vec<OpenPeerFd>> = std.sync.Mutex.new(std.Vec.new_linear<OpenPeerFd>())
+    defer close_peer_bucket(move b0)
+    defer close_peer_bucket(move b1)
+    defer close_peer_bucket(move b2)
+    defer close_peer_bucket(move b3)
+
+    fn roundtrip(addr: std.sys.SocketAddr, wire: [u8]) -> Vec<u8> fails { DbError } {
+        let slot = rr.fetch_add(1u64, std.sync.Ordering.Relaxed) & 3
+        let addr_key = addr.text()
+
+        // Fast path: reuse an idle keep-alive socket from the pool (transparent 1-retry on stale EOF/reset!)
+        match peer_pool_take_any(b0, b1, b2, b3, slot, addr_key) {
+            .Some(pooled_fd) => {
+                let io_res = try {
+                    tcp_write_frame(pooled_fd, wire)?
+                    tcp_read_frame(pooled_fd)?
+                }
+                match io_res {
+                    .Ok(resp) => {
+                        peer_pool_put_slot(b0, b1, b2, b3, slot, addr_key, move pooled_fd)
+                        return resp
+                    }
+                    .Err(_) => {
+                        std.sys.Net.close_quiet(move pooled_fd)
+                    }
+                }
+            }
+            .None => ()
+        }
+
+        // Fresh TCP connect -> exchange frame -> return live keep-alive socket to the pool!
+        let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { e => fail io_err(e) }
+        let io_res = try {
+            tcp_write_frame(fd, wire)?
+            tcp_read_frame(fd)?
+        }
+        match io_res {
+            .Ok(resp) => {
+                peer_pool_put_slot(b0, b1, b2, b3, slot, addr_key, move fd)
+                resp
+            }
+            .Err(e) => {
+                std.sys.Net.close_quiet(move fd)
+                fail e
+            }
+        }
+    }
+}
+
+priv fn peer_roundtrip(addr: std.sys.SocketAddr, payload: [u8]) -> Vec<u8>
+    needs { PeerAuth, PeerPool }
+    fails { DbError }
+{
+    let wire = peer_wrap_auth(PeerAuth.secret(), payload)
+    PeerPool.roundtrip(addr, wire.view_of())?
+}
+
 /// Client helper: pulls pending raw WAL frames for `shard` strictly after `after_lsn` over TCP.
 pub fn peer_pull_wal(addr: std.sys.SocketAddr, shard: ShardId, after_lsn: Lsn) -> Vec<Vec<u8>>
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
     fails { DbError }
 {
     let req = encode_pull_wal_req(shard, after_lsn)
@@ -431,7 +655,7 @@ pub fn peer_pull_wal(addr: std.sys.SocketAddr, shard: ShardId, after_lsn: Lsn) -
 
 /// Client helper: fetches a full MVCC snapshot for `shard` over TCP to bootstrap a new replica.
 pub fn peer_get_snapshot(addr: std.sys.SocketAddr, shard: ShardId) -> SnapshotPacket
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
     fails { DbError }
 {
     let b = std.bytes.Bytes.new()
@@ -444,7 +668,7 @@ pub fn peer_get_snapshot(addr: std.sys.SocketAddr, shard: ShardId) -> SnapshotPa
 
 /// Client helper: executes a SQL statement on a remote BloodSQL node over TCP.
 pub fn peer_exec_sql(addr: std.sys.SocketAddr, sql: str) -> RemoteSqlReply
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
     fails { DbError }
 {
     let b = std.bytes.Bytes.new()
@@ -456,13 +680,13 @@ pub fn peer_exec_sql(addr: std.sys.SocketAddr, sql: str) -> RemoteSqlReply
     decode_sql_reply(resp.view_of())?
 }
 
-/// Client helper: cleanly shuts down a running peer listener.
+/// Client helper: cleanly shuts down a running peer listener (direct one-shot socket, never pooled).
 pub fn peer_shutdown(addr: std.sys.SocketAddr)
     needs { std.sys.Net, PeerAuth }
     fails { DbError }
 {
     let req: Vec<u8> = [rpc_shutdown()]
-    let _ = peer_roundtrip(addr, req.view_of())?
+    let _ = peer_roundtrip_direct(addr, req.view_of())?
 }
 
 /// Pulls new WAL frames from a remote Primary over TCP and applies them to a local Read-Only shard.
@@ -470,7 +694,7 @@ priv fn sync_replica_from_primary_tcp(
     primary_addr: std.sys.SocketAddr,
     mut replica_shard: ShardEngine
 ) -> u64
-    needs { std.sys.Net, std.sys.Fs, WalSink, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, WalSink, PeerAuth, PeerPool }
     fails { DbError }
 {
     let frames = peer_pull_wal(primary_addr, replica_shard.id, replica_shard.applied_lsn)?
@@ -483,7 +707,7 @@ priv fn sync_replica_from_primary_tcp(
 }
 
 test "tcp peer transport: real socket SQL writes + WAL replication to read-only replica" {
-    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Pooled, ObjectStore.Disabled, PeerAuth.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Pooled, ObjectStore.Disabled, PeerAuth.Open, PeerPool.Direct } {
         let tmp = std.r#test.TempDir.with_prefix("bloodsql_tcp_")?
         defer { let _ = try tmp.close() }
         let primary_dir = std.path.join(tmp.path(), "primary")

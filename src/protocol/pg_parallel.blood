@@ -1590,7 +1590,7 @@ priv fn pg_client_read_until_ready(fd: std.os.Fd) -> (Vec<Vec<str>>, str)
 }
 
 test "postgres v3 wire protocol: SSL negotiation, startup, CREATE/INSERT/SELECT/SHOW TOPOLOGY" {
-    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Pooled, ObjectStore.Disabled, PeerAuth.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Pooled, ObjectStore.Disabled, PeerAuth.Open, PeerPool.Direct } {
         let tmp = std.r#test.TempDir.with_prefix("bloodsql_pg_")?
         defer { let _ = try tmp.close() }
         let data_dir = std.path.join(tmp.path(), "db")
@@ -1716,7 +1716,7 @@ test "postgres v3 wire protocol: SSL negotiation, startup, CREATE/INSERT/SELECT/
 }
 
 test "ParallelNode (--shards 4): multi-client TCP, auth/RBAC, COPY, secondary index cleanup & WriteConflict" {
-    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Pooled, ObjectStore.Disabled, PeerAuth.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, WalSink.Pooled, ObjectStore.Disabled, PeerAuth.Open, PeerPool.Direct } {
         let tmp = std.r#test.TempDir.with_prefix("bloodsql_par_")?
         defer { let _ = try tmp.close() }
         let data_dir = std.path.join(tmp.path(), "par4")

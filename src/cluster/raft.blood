@@ -645,7 +645,7 @@ pub fn decode_raft_install_snapshot(raw: [u8]) -> InstallSnapshotReq fails { DbE
 }
 
 pub fn rpc_raft_install_snapshot(peer_addr: std.sys.SocketAddr, req: InstallSnapshotReq) -> AppendEntriesResp
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
     fails { DbError }
 {
     let b = std.bytes.Bytes.new()
@@ -687,7 +687,7 @@ pub fn encode_raft_vote_resp(resp: RequestVoteResp) -> Vec<u8> {
 }
 
 pub fn rpc_raft_vote(peer_addr: std.sys.SocketAddr, req: RequestVoteReq) -> RequestVoteResp
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
     fails { DbError }
 {
     let b = std.bytes.Bytes.with_capacity(33)
@@ -740,7 +740,7 @@ pub fn encode_raft_append_resp(resp: AppendEntriesResp) -> Vec<u8> {
 }
 
 pub fn rpc_raft_append(peer_addr: std.sys.SocketAddr, req: AppendEntriesReq) -> AppendEntriesResp
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
     fails { DbError }
 {
     let b = std.bytes.Bytes.new()

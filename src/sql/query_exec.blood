@@ -402,6 +402,51 @@ pub fn apply_select_post(
 ) -> (Vec<str>, Vec<SqlRow>)
     fails { DbError }
 {
+    // Fast path 1: plain `SELECT *` with no DISTINCT / ORDER BY / OFFSET / LIMIT -> 0 extra clones!
+    if proj_cols_in.len() == 0 && !distinct && order_by.len() == 0 && offset == 0 && limit.is_none() {
+        return (cols_in.clone(), rows_in.clone())
+    }
+
+    // Fast path 2: plain `SELECT c1, c2, ...` with no DISTINCT / ORDER BY / OFFSET (optional LIMIT)
+    if proj_cols_in.len() > 0 && !distinct && order_by.len() == 0 && offset == 0 {
+        let all_plain = true
+        let pcols: Vec<str> = Vec.with_capacity(proj_cols_in.len())
+        let pidxs: Vec<u64> = Vec.with_capacity(proj_cols_in.len())
+        for pi in 0..proj_cols_in.len() {
+            let pitem = proj_cols_in[pi]
+            let (body, alias_opt) = split_expr_alias(pitem)
+            if is_plain_col_expr(body) {
+                if find_col_in_list(cols_in, body) is .Some(ci) {
+                    pidxs.push(ci)
+                    pcols.push(alias_opt ?? cols_in[ci].clone())
+                } else {
+                    all_plain = false
+                    break
+                }
+            } else {
+                all_plain = false
+                break
+            }
+        }
+        if all_plain {
+            let take_n = match limit {
+                .Some(lim) => if lim < rows_in.len() { lim } else { rows_in.len() }
+                .None => rows_in.len()
+            }
+            let prows: Vec<SqlRow> = Vec.with_capacity(take_n)
+            for ri in 0..take_n {
+                let rv = rows_in[ri].values
+                let pvals: Vec<str> = Vec.with_capacity(pidxs.len())
+                for pi in 0..pidxs.len() {
+                    let ci = pidxs[pi]
+                    pvals.push(if ci < rv.len() { rv[ci].clone() } else { "" })
+                }
+                prows.push(SqlRow { values: pvals })
+            }
+            return (pcols, prows)
+        }
+    }
+
     let (cols, col_types, rows, proj_cols) = if has_any_window_proj(proj_cols_in) {
         materialize_window_columns(cols_in, col_types_in, rows_in, proj_cols_in)?
     } else {

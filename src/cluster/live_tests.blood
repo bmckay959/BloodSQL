@@ -15,6 +15,7 @@ test "3-node live cluster over TCP: primary + read-only replica + live split to 
         WalSink.Pooled,
         ObjectStore.Disabled,
         PeerAuth.Open,
+        PeerPool.Direct,
     } {
         let tmp = std.r#test.TempDir.with_prefix("bloodsql_live3_")?
         defer { let _ = try tmp.close() }
@@ -228,6 +229,7 @@ test "P0.5 3-node Raft consensus & automatic primary failover over TCP: kill Nod
         WalSink.Pooled,
         ObjectStore.Disabled,
         PeerAuth.Open,
+        PeerPool.Direct,
     } {
         let tmp = std.r#test.TempDir.with_prefix("bloodsql_raft3_")?
         defer { let _ = try tmp.close() }

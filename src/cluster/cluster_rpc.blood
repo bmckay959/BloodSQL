@@ -409,22 +409,11 @@ pub fn decode_install_shard_req(raw: [u8]) -> InstallShardPacket fails { DbError
 }
 
 priv fn cluster_rpc_call(addr: std.sys.SocketAddr, payload: [u8]) -> Vec<u8>
-    needs { std.sys.Net, PeerAuth }
+    needs { PeerAuth, PeerPool }
     fails { DbError }
 {
-    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { e => fail io_err(e) }
     let wire = peer_wrap_auth(PeerAuth.secret(), payload)
-    let w_res = try tcp_write_frame(fd, wire.view_of())
-    if w_res is .Err(e) {
-        std.sys.Net.close_quiet(move fd)
-        fail e
-    }
-    let r_res = try tcp_read_frame(fd)
-    std.sys.Net.close_quiet(move fd)
-    match r_res {
-        .Ok(resp) => resp
-        .Err(e) => fail e
-    }
+    PeerPool.roundtrip(addr, wire.view_of())?
 }
 
 /// Client RPC: joins a running BloodSQL seed node as `PrimaryCapable` or `ReadOnly`.
@@ -433,7 +422,7 @@ pub fn rpc_join_cluster(
     self_peer_addr: str,
     role: NodeRole
 ) -> JoinClusterReply
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
     fails { DbError }
 {
     let b = std.bytes.Bytes.new()
@@ -447,7 +436,7 @@ pub fn rpc_join_cluster(
 
 /// Client RPC: fetches the latest `CatalogState` + `TableSchema`s from a peer node.
 pub fn rpc_get_cluster_state(peer_addr: std.sys.SocketAddr) -> ClusterMetaPacket
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
     fails { DbError }
 {
     let req: [u8; 1] = [rpc_tag_get_cluster_state()]
@@ -457,7 +446,7 @@ pub fn rpc_get_cluster_state(peer_addr: std.sys.SocketAddr) -> ClusterMetaPacket
 
 /// Client RPC: pushes updated `CatalogState` + `TableSchema`s to a peer node.
 pub fn rpc_sync_cluster_state(peer_addr: std.sys.SocketAddr, meta: ClusterMetaPacket)
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
     fails { DbError }
 {
     let b = std.bytes.Bytes.new()
@@ -528,7 +517,7 @@ pub fn load_schemas_file(data_dir: str) -> Vec<TableSchema>
 
 /// Client RPC: installs a live-rebalanced shard snapshot on a target primary node over TCP.
 pub fn rpc_install_shard(target_addr: std.sys.SocketAddr, pkt: InstallShardPacket)
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
     fails { DbError }
 {
     let req = encode_install_shard_req(pkt)
@@ -566,7 +555,7 @@ pub fn decode_apply_kv_req(raw: [u8]) -> ApplyKvReq fails { DbError } {
 
 /// Client RPC: applies a single committed 2PC KV put or delete to a remote shard primary.
 pub fn rpc_apply_kv(target_addr: std.sys.SocketAddr, req: ApplyKvReq)
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
     fails { DbError }
 {
     let b = std.bytes.Bytes.new()
@@ -592,6 +581,7 @@ pub fn rpc_tag_tx_prepare_key() -> u8 { 28 }
 pub fn rpc_tag_tx_unprepare_key() -> u8 { 29 }
 pub fn rpc_tag_apply_kv_batch() -> u8 { 30 }
 pub fn rpc_tag_get_kv_batch() -> u8 { 31 }
+pub fn rpc_tag_get_kv_multi() -> u8 { 32 }
 
 pub struct ApplyKvBatchReq {
     pub shard_id: ShardId,
@@ -616,7 +606,7 @@ pub fn decode_apply_kv_batch_req(raw: [u8]) -> ApplyKvBatchReq fails { DbError }
 
 /// Client RPC: applies a full batch of KV puts to a remote shard primary in 1 TCP round-trip + 1 WAL append!
 pub fn rpc_apply_kv_batch(target_addr: std.sys.SocketAddr, shard_id: ShardId, pairs: Vec<(Vec<u8>, Vec<u8>)>)
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
     fails { DbError }
 {
     if pairs.len() == 0 { return }
@@ -676,7 +666,7 @@ pub fn encode_get_kv_batch_resp(vals: Vec<Option<Vec<u8>>>) -> Vec<u8> {
 
 /// Client RPC: fetches a batch of primary row values from a remote shard primary in 1 TCP round-trip.
 pub fn rpc_get_kv_batch(target_addr: std.sys.SocketAddr, shard_id: ShardId, keys: Vec<Vec<u8>>) -> Vec<Option<Vec<u8>>>
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
     fails { DbError }
 {
     if keys.len() == 0 { return [] }
@@ -700,6 +690,65 @@ pub fn rpc_get_kv_batch(target_addr: std.sys.SocketAddr, shard_id: ShardId, keys
             out.push(.Some(vb.to_vec()))
         } else {
             out.push(.None)
+        }
+    }
+    out
+}
+
+pub struct GetKvMultiItem {
+    pub shard_id: ShardId,
+    pub keys: Vec<Vec<u8>>,
+}
+
+pub fn decode_get_kv_multi_req(raw: [u8]) -> Vec<GetKvMultiItem> fails { DbError } {
+    let r = std.bytes.Reader.new(raw)
+    let _ = r.skip(1)
+    let .Some(scnt) = r.u32_be() else { fail .CorruptWal { at: 1 } }
+    let out: Vec<GetKvMultiItem> = Vec.with_capacity(scnt.to_u64())
+    for _si in 0..scnt.to_u64() {
+        let .Some(sid) = r.u64_be() else { fail .CorruptWal { at: 5 } }
+        let .Some(kcnt) = r.u32_be() else { fail .CorruptWal { at: 13 } }
+        let keys: Vec<Vec<u8>> = Vec.with_capacity(kcnt.to_u64())
+        for _ki in 0..kcnt.to_u64() {
+            let .Some(klen) = r.u32_be() else { fail .CorruptWal { at: 17 } }
+            let .Some(kb) = r.take(klen.to_u64()) else { fail .CorruptWal { at: 21 } }
+            keys.push(kb.to_vec())
+        }
+        out.push(GetKvMultiItem { shard_id: ShardId { raw: sid }, keys: keys })
+    }
+    out
+}
+
+/// Client RPC: fetches primary rows across MULTIPLE shards on the same remote node in 1 pooled TCP round-trip!
+pub fn rpc_get_kv_multi(target_addr: std.sys.SocketAddr, items: Vec<GetKvMultiItem>) -> Vec<Vec<u8>>
+    needs { std.sys.Net, PeerAuth, PeerPool }
+    fails { DbError }
+{
+    if items.len() == 0 { return [] }
+    let total_k: u64 = 0
+    for i in 0..items.len() { total_k += items[i].keys.len() }
+    let b = std.bytes.Bytes.with_capacity(16 + items.len() * 12 + total_k * 40)
+    b.push_byte(rpc_tag_get_kv_multi())
+    b.push_u32_be(items.len().to_u32())
+    for i in 0..items.len() {
+        let it = items[i]
+        b.push_u64_be(it.shard_id.raw)
+        b.push_u32_be(it.keys.len().to_u32())
+        for ki in 0..it.keys.len() {
+            b.push_u32_be(it.keys[ki].len().to_u32())
+            b.push_bytes(it.keys[ki].view_of())
+        }
+    }
+    let resp = cluster_rpc_call(target_addr, b.view_of())?
+    let r = std.bytes.Reader.new(resp.view_of())
+    let .Some(cnt) = r.u32_be() else { return [] }
+    let out: Vec<Vec<u8>> = Vec.with_capacity(cnt.to_u64())
+    for _i in 0..cnt.to_u64() {
+        let .Some(present) = r.u8() else { break }
+        if present != 0 {
+            let .Some(vlen) = r.u32_be() else { break }
+            let .Some(vb) = r.take(vlen.to_u64()) else { break }
+            out.push(vb.to_vec())
         }
     }
     out
@@ -742,7 +791,7 @@ pub fn encode_snapshot_lsns_resp(pairs: Vec<(ShardId, Lsn)>) -> Vec<u8> {
 
 /// Client RPC: fetches `(ShardId, applied_lsn)` for all local shards hosted on a remote Primary.
 pub fn rpc_snapshot_lsns(target_addr: std.sys.SocketAddr) -> Vec<(ShardId, Lsn)>
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
     fails { DbError }
 {
     let req: [u8; 1] = [rpc_tag_snapshot_lsns()]
@@ -766,7 +815,7 @@ pub fn rpc_tx_prepare_key(
     snap_lsn: Option<Lsn>,
     key: [u8]
 ) -> bool
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
     fails { DbError }
 {
     let b = std.bytes.Bytes.with_capacity(30 + key.len())
@@ -790,7 +839,7 @@ pub fn rpc_tx_unprepare_key(
     tx_id: u64,
     key: [u8]
 )
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
 {
     let b = std.bytes.Bytes.with_capacity(30 + key.len())
     b.push_byte(rpc_tag_tx_unprepare_key())
@@ -806,7 +855,7 @@ pub fn rpc_tx_unprepare_key(
 
 /// Client RPC: pushes updated RBAC state (users, roles, grants) to a peer node immediately.
 pub fn rpc_sync_rbac(target_addr: std.sys.SocketAddr, rbac: RbacState)
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
 {
     let payload = encode_rbac_bytes(rbac)
     let b = std.bytes.Bytes.with_capacity(1 + payload.len())
@@ -818,7 +867,7 @@ pub fn rpc_sync_rbac(target_addr: std.sys.SocketAddr, rbac: RbacState)
 
 /// Client RPC: pushes updated Pipe definitions to a peer Primary node immediately.
 pub fn rpc_sync_pipes(target_addr: std.sys.SocketAddr, specs: Vec<PipeSpec>)
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
 {
     let payload = encode_pipes_bytes(specs)
     let b = std.bytes.Bytes.with_capacity(1 + payload.len())
@@ -831,7 +880,7 @@ pub fn rpc_sync_pipes(target_addr: std.sys.SocketAddr, specs: Vec<PipeSpec>)
 /// Client RPC: runs a columnar partial aggregate (`COUNT`/`SUM`/`MIN`/`MAX`/`AVG`/`GROUP BY`)
 /// on a remote shard Primary and returns raw mergeable `PartialAggResult`.
 pub fn rpc_col_partial_agg(target_addr: std.sys.SocketAddr, sql_clean: str) -> PartialAggResult
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
     fails { DbError }
 {
     let b = std.bytes.Bytes.new()
@@ -867,7 +916,7 @@ pub fn encode_col_sync_rows(rev: u64, rows: Vec<SqlRow>) -> Vec<u8> {
 
 /// Client RPC: checks if a primary's columnar table revision changed; if so, streams its live rows.
 pub fn rpc_col_sync(target_addr: std.sys.SocketAddr, table_name: str, known_rev: u64) -> ColSyncReply
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
     fails { DbError }
 {
     let b = std.bytes.Bytes.new()

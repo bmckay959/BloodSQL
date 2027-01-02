@@ -23,7 +23,7 @@ priv fn gather_live_nodes_rows(
     c3: std.sync.Mutex<Vec<ColumnTable>>,
     local_only: bool
 ) -> Vec<SqlRow>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Process, ObjectStore, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, ObjectStore, PeerAuth, PeerPool }
 {
     let (self_id, cat, ddir, m_snap) = meta_lock.with { m =>
         let snap = LiveMeta {
@@ -78,7 +78,7 @@ priv fn gather_live_segment_rows(
     filter_table: Option<str>,
     local_only: bool
 ) -> Vec<SqlRow>
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
 {
     let (self_id, self_role, cat) = meta_lock.with { m => (m.node_id, m.role, m.catalog.clone()) }
     let rows = col_stripes_segment_rows(c0, c1, c2, c3, "node${self_id.raw}", filter_table)
@@ -184,7 +184,7 @@ priv fn gather_live_explain_tiers(
     c3: std.sync.Mutex<Vec<ColumnTable>>,
     inner_sql: str
 ) -> Vec<(str, ExplainTierStats)>
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
 {
     let (self_id, self_role, cat, schemas) = meta_lock.with { m =>
         (m.node_id, m.role, m.catalog.clone(), m.schemas.clone())
@@ -434,7 +434,7 @@ priv fn gather_live_tables_rows(
     rstripes: Vec<std.sync.Mutex<RowStripe>>,
     local_only: bool
 ) -> Vec<SqlRow>
-    needs { std.sys.Fs, std.sys.Net, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, PeerAuth, PeerPool }
 {
     let (self_id, self_role, cat, schemas) = meta_lock.with { m => (m.node_id, m.role, m.catalog.clone(), m.schemas.clone()) }
     let all_rows = gather_local_tables_rows(self_id, cat, schemas, c0, c1, c2, c3, rmeta, rstripes)
@@ -465,7 +465,7 @@ priv fn gather_live_system_tables_rows(
     rstripes: Vec<std.sync.Mutex<RowStripe>>,
     local_only: bool
 ) -> Vec<SqlRow>
-    needs { std.sys.Fs, std.sys.Net, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, PeerAuth, PeerPool }
 {
     let (self_id, self_role, cat) = meta_lock.with { m => (m.node_id, m.role, m.catalog.clone()) }
     let sys_schemas = builtin_sys_schemas()
@@ -603,7 +603,7 @@ priv fn gather_live_columns_rows(
     filter_table: Option<str>,
     local_only: bool
 ) -> Vec<SqlRow>
-    needs { std.sys.Fs, std.sys.Net, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, PeerAuth, PeerPool }
 {
     let (self_id, self_role, cat, schemas) = meta_lock.with { m => (m.node_id, m.role, m.catalog.clone(), m.schemas.clone()) }
     let all_rows = gather_local_columns_rows(self_id, cat, schemas, filter_table, c0, c1, c2, c3, rmeta, rstripes)
@@ -625,7 +625,7 @@ priv fn gather_live_columns_rows(
 }
 
 priv fn broadcast_rbac_to_peers(meta_lock: std.sync.Mutex<LiveMeta>, rbac: RbacState)
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
 {
     let (self_id, cat) = meta_lock.with { m => (m.node_id, m.catalog.clone()) }
     for ni in 0..cat.nodes.len() {
@@ -639,7 +639,7 @@ priv fn broadcast_rbac_to_peers(meta_lock: std.sync.Mutex<LiveMeta>, rbac: RbacS
 }
 
 priv fn broadcast_pipes_to_peers(meta_lock: std.sync.Mutex<LiveMeta>, specs: Vec<PipeSpec>)
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
 {
     let (self_id, cat) = meta_lock.with { m => (m.node_id, m.catalog.clone()) }
     for ni in 0..cat.nodes.len() {
@@ -653,7 +653,7 @@ priv fn broadcast_pipes_to_peers(meta_lock: std.sync.Mutex<LiveMeta>, specs: Vec
 }
 
 priv fn gather_live_pipes_rows(meta_lock: std.sync.Mutex<LiveMeta>, local_only: bool) -> Vec<SqlRow>
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
 {
     let (self_id, cat, local_rows) = meta_lock.with { m =>
         (m.node_id, m.catalog.clone(), local_pipes_rows(m.pipes))
@@ -680,7 +680,7 @@ priv fn gather_live_pipe_batches_rows(
     filter_name: Option<str>,
     local_only: bool
 ) -> Vec<SqlRow>
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
 {
     let (self_id, cat, local_rows) = meta_lock.with { m =>
         (m.node_id, m.catalog.clone(), local_pipe_batches_rows(m.pipes, filter_name))
@@ -710,7 +710,7 @@ priv fn exec_set_max_disk_pct(
     sql_clean: str,
     local_only: bool
 ) -> str
-    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, ObjectStore, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, ObjectStore, PeerAuth, PeerPool }
     fails { DbError }
 {
     let eq_pos = sql_clean.find("=") catch { _ => fail .MalformedSql { msg: "usage: SET max_local_disk_pct = <0..100>" } }
@@ -754,7 +754,7 @@ priv fn exec_set_bg_config(
     sql_clean: str,
     local_only: bool
 ) -> str
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, ObjectStore, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, ObjectStore, PeerAuth, PeerPool }
     fails { DbError }
 {
     let low = std.text.ascii_lower_str(sql_clean.trim())
@@ -816,7 +816,7 @@ priv fn exec_pipe_sql(
     sql_clean: str,
     local_only: bool
 ) -> str
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth, PeerPool }
     fails { DbError }
 {
     let low = std.text.ascii_lower_str(sql_clean.trim())
@@ -938,6 +938,7 @@ priv fn exec_pipe_sql(
 priv fn handle_live_peer_req(
     meta_lock: std.sync.Mutex<LiveMeta>,
     fast: FastMeta,
+    mut peer_cache: ConnMetaCache,
     c0: std.sync.Mutex<Vec<ColumnTable>>,
     c1: std.sync.Mutex<Vec<ColumnTable>>,
     c2: std.sync.Mutex<Vec<ColumnTable>>,
@@ -947,7 +948,7 @@ priv fn handle_live_peer_req(
     rstripes: Vec<std.sync.Mutex<RowStripe>>,
     raw_req: [u8]
 ) -> (Vec<u8>, bool)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth, PeerPool }
 {
     let .Some(req_vec) = peer_unwrap_auth(PeerAuth.secret(), raw_req) else {
         return ([0u8], false)
@@ -1120,7 +1121,11 @@ priv fn handle_live_peer_req(
     if tag == rpc_tag_apply_kv() {
         let dec = try decode_apply_kv_req(req)
         let .Ok(kv) = dec else { return ([0u8], false) }
-        let res = try row_commit_write(rmeta, ratm, rstripes, fast, kv.shard_id, kv.key, kv.val, kv.is_delete, 0)
+        peer_cache.refresh_if_needed(fast, meta_lock, rmeta)
+        let res = match peer_cache.get_shard_meta(kv.shard_id) {
+            .Some(sm) => try row_commit_write_meta(ratm, rstripes, sm, fast, kv.key, kv.val, kv.is_delete, 0)
+            .None => try row_commit_write(rmeta, ratm, rstripes, fast, kv.shard_id, kv.key, kv.val, kv.is_delete, 0)
+        }
         return match res {
             .Ok(_) => ([1u8], false)
             .Err(_) => ([0u8], false)
@@ -1128,12 +1133,14 @@ priv fn handle_live_peer_req(
     }
 
     if tag == rpc_tag_snapshot_lsns() {
-        let (self_id, cat) = meta_lock.with { m => (m.node_id, m.catalog.clone()) }
+        peer_cache.refresh_if_needed(fast, meta_lock, rmeta)
         let pairs: Vec<(ShardId, Lsn)> = []
-        for i in 0..cat.shards.len() {
-            if cat.shards[i].primary != self_id { continue }
-            let sid = cat.shards[i].id
-            if row_applied_lsn(rmeta, ratm, sid) is .Some(lsn) {
+        for i in 0..peer_cache.catalog.shards.len() {
+            if peer_cache.catalog.shards[i].primary != peer_cache.node_id { continue }
+            let sid = peer_cache.catalog.shards[i].id
+            if peer_cache.get_shard_meta(sid).is_some() {
+                pairs.push((sid, row_applied_lsn_fast(ratm, sid)))
+            } else if row_applied_lsn(rmeta, ratm, sid) is .Some(lsn) {
                 pairs.push((sid, lsn))
             }
         }
@@ -1143,7 +1150,12 @@ priv fn handle_live_peer_req(
     if tag == rpc_tag_tx_prepare_key() {
         let dec = try decode_tx_prepare_key_req(req)
         let .Ok(pq) = dec else { return ([0u8], false) }
-        let ok = row_try_prepare_key(rmeta, rstripes, pq.shard_id, pq.key.view_of(), pq.snap_lsn, pq.tx_id)
+        peer_cache.refresh_if_needed(fast, meta_lock, rmeta)
+        let ok = if peer_cache.get_shard_meta(pq.shard_id).is_some() {
+            row_try_prepare_key_meta(rstripes, pq.shard_id, pq.key.view_of(), pq.snap_lsn, pq.tx_id)
+        } else {
+            row_try_prepare_key(rmeta, rstripes, pq.shard_id, pq.key.view_of(), pq.snap_lsn, pq.tx_id)
+        }
         return (if ok { [1u8] } else { [0u8] }, false)
     }
 
@@ -1168,8 +1180,30 @@ priv fn handle_live_peer_req(
     if tag == rpc_tag_get_kv_batch() {
         let dec = try decode_get_kv_batch_req(req)
         let .Ok(gq) = dec else { return (encode_get_kv_batch_resp([]), false) }
-        let vals = row_get_batch(rmeta, rstripes, gq.shard_id, gq.keys)
+        peer_cache.refresh_if_needed(fast, meta_lock, rmeta)
+        let vals = match peer_cache.get_shard_meta(gq.shard_id) {
+            .Some(sm) => row_get_batch_meta(rstripes, sm, gq.keys)
+            .None => row_get_batch(rmeta, rstripes, gq.shard_id, gq.keys)
+        }
         return (encode_get_kv_batch_resp(vals), false)
+    }
+
+    if tag == rpc_tag_get_kv_multi() {
+        let dec = try decode_get_kv_multi_req(req)
+        let .Ok(items) = dec else { return (encode_get_kv_batch_resp([]), false) }
+        peer_cache.refresh_if_needed(fast, meta_lock, rmeta)
+        let all_vals: Vec<Option<Vec<u8>>> = []
+        for i in 0..items.len() {
+            let it = items[i]
+            let vals = match peer_cache.get_shard_meta(it.shard_id) {
+                .Some(sm) => row_get_batch_meta(rstripes, sm, it.keys)
+                .None => row_get_batch(rmeta, rstripes, it.shard_id, it.keys)
+            }
+            for vi in 0..vals.len() {
+                all_vals.push(vals[vi].clone())
+            }
+        }
+        return (encode_get_kv_batch_resp(all_vals), false)
     }
 
     if tag == rpc_tag_col_partial_agg() {
@@ -1311,7 +1345,11 @@ priv fn handle_live_peer_req(
         } else {
             (false, trimmed)
         }
-        if starts_with_ci(sql_clean, "split table ") {
+        let fast_oltp_rpc = starts_with_ci(sql_clean, "select ")
+            || starts_with_ci(sql_clean, "update ")
+            || starts_with_ci(sql_clean, "insert ")
+            || starts_with_ci(sql_clean, "delete ")
+        if !fast_oltp_rpc && starts_with_ci(sql_clean, "split table ") {
             let sp = try exec_live_split_sql(meta_lock, fast, c0, c1, c2, c3, rmeta, ratm, rstripes, sql_clean)
             let rep = match sp {
                 .Ok(msg) => RemoteSqlReply { ok: true, message: msg, columns: [], rows: [] }
@@ -1319,7 +1357,7 @@ priv fn handle_live_peer_req(
             }
             return (encode_sql_reply(rep), false)
         }
-        if starts_with_ci(sql_clean, "remove node ") {
+        if !fast_oltp_rpc && starts_with_ci(sql_clean, "remove node ") {
             if !local_only {
                 if find_raft_leader_addr(meta_lock) is .Some(leader_addr) {
                     let rep = peer_exec_sql(leader_addr, sql_clean) catch {
@@ -1335,7 +1373,7 @@ priv fn handle_live_peer_req(
             }
             return (encode_sql_reply(rep), false)
         }
-        if starts_with_ci(sql_clean, "show ") {
+        if !fast_oltp_rpc && starts_with_ci(sql_clean, "show ") {
             let lshow = std.text.ascii_lower_str(sql_clean)
             if lshow == "show raft" {
                 let rows = meta_lock.with { m => raft_status_rows(m) }
@@ -1445,7 +1483,7 @@ priv fn handle_live_peer_req(
                 }), false)
             }
         }
-        if starts_with_ci(sql_clean, "dismiss advisor ") || starts_with_ci(sql_clean, "undismiss advisor ") {
+        if !fast_oltp_rpc && (starts_with_ci(sql_clean, "dismiss advisor ") || starts_with_ci(sql_clean, "undismiss advisor ")) {
             let dres = try exec_advisor_dismiss_sql(meta_lock, sql_clean, local_only)
             let rep = match dres {
                 .Ok(msg) => RemoteSqlReply { ok: true, message: msg, columns: [], rows: [] }
@@ -1453,7 +1491,7 @@ priv fn handle_live_peer_req(
             }
             return (encode_sql_reply(rep), false)
         }
-        if starts_with_ci(sql_clean, "set max_local_disk_pct") {
+        if !fast_oltp_rpc && starts_with_ci(sql_clean, "set max_local_disk_pct") {
             let sres = try exec_set_max_disk_pct(meta_lock, c0, c1, c2, c3, sql_clean, local_only)
             let rep = match sres {
                 .Ok(msg) => RemoteSqlReply { ok: true, message: msg, columns: [], rows: [] }
@@ -1461,9 +1499,9 @@ priv fn handle_live_peer_req(
             }
             return (encode_sql_reply(rep), false)
         }
-        if starts_with_ci(sql_clean, "set bg_max_cpus")
+        if !fast_oltp_rpc && (starts_with_ci(sql_clean, "set bg_max_cpus")
             || starts_with_ci(sql_clean, "set bg_burst_cpus")
-            || starts_with_ci(sql_clean, "set bg_cpu_idle_max_pct")
+            || starts_with_ci(sql_clean, "set bg_cpu_idle_max_pct"))
         {
             let sres = try exec_set_bg_config(meta_lock, c0, c1, c2, c3, sql_clean, local_only)
             let rep = match sres {
@@ -1472,11 +1510,11 @@ priv fn handle_live_peer_req(
             }
             return (encode_sql_reply(rep), false)
         }
-        if starts_with_ci(sql_clean, "create pipe ")
+        if !fast_oltp_rpc && (starts_with_ci(sql_clean, "create pipe ")
             || starts_with_ci(sql_clean, "run pipe ")
             || starts_with_ci(sql_clean, "pause pipe ")
             || starts_with_ci(sql_clean, "resume pipe ")
-            || starts_with_ci(sql_clean, "drop pipe ")
+            || starts_with_ci(sql_clean, "drop pipe "))
         {
             let tres = try exec_pipe_sql(meta_lock, fast, c0, c1, c2, c3, rmeta, ratm, rstripes, sql_clean, local_only)
             let rep = match tres {
@@ -1485,7 +1523,7 @@ priv fn handle_live_peer_req(
             }
             return (encode_sql_reply(rep), false)
         }
-        if starts_with_ci(sql_clean, "explain_tiers ") {
+        if !fast_oltp_rpc && starts_with_ci(sql_clean, "explain_tiers ") {
             let inner_t = sql_clean[14..sql_clean.len()].trim()
             let (self_id, schemas_t) = meta_lock.with { m => (m.node_id, m.schemas.clone()) }
             let trows: Vec<SqlRow> = []
@@ -1493,10 +1531,10 @@ priv fn handle_live_peer_req(
             let rep = RemoteSqlReply { ok: true, message: "EXPLAIN_TIERS", columns: [], rows: trows }
             return (encode_sql_reply(rep), false)
         }
-        if starts_with_ci(sql_clean, "create role ")
+        if !fast_oltp_rpc && (starts_with_ci(sql_clean, "create role ")
             || starts_with_ci(sql_clean, "create user ")
             || starts_with_ci(sql_clean, "grant ")
-            || starts_with_ci(sql_clean, "revoke ")
+            || starts_with_ci(sql_clean, "revoke "))
         {
             let rres: Result<(str, str, RbacState), DbError> = meta_lock.with { mut m =>
                 try {
@@ -1521,7 +1559,7 @@ priv fn handle_live_peer_req(
             return (encode_sql_reply(rep), false)
         }
         let rpc_tx = TxSession.idle()
-        let qres = try exec_sql_live(meta_lock, fast, c0, c1, c2, c3, rmeta, ratm, rstripes, mut rpc_tx, sql_clean, local_only)
+        let qres = try exec_sql_live_cached(meta_lock, fast, mut peer_cache, c0, c1, c2, c3, rmeta, ratm, rstripes, mut rpc_tx, sql_clean, local_only)
         let rep = match qres {
             .Ok(qr) => match qr {
                 .Created { table, shard_col } => RemoteSqlReply { ok: true, message: "CREATE TABLE $table SHARD BY $shard_col", columns: [], rows: [] }
@@ -1561,14 +1599,15 @@ priv fn sql_maybe_pg_compat(sql_clean: str) -> bool {
         return true
     }
     if starts_with_ci(sql_clean, "select ") {
-        let low = std.text.ascii_lower_str(sql_clean)
-        if low == "select 1" || low == "select 1 as ok"
-            || low == "select current_database()"
-            || low == "select current_schema()"
-            || low == "select current_schema"
-            || (try low.find("information_schema.")).is_ok()
-            || (try low.find("pg_catalog.")).is_ok()
-            || (try low.find("pg_tables")).is_ok()
+        let n = sql_clean.len()
+        if (n == 8 && starts_with_ci(sql_clean, "select 1"))
+            || (n == 14 && starts_with_ci(sql_clean, "select 1 as ok"))
+            || (n == 25 && starts_with_ci(sql_clean, "select current_database()"))
+            || (n == 23 && starts_with_ci(sql_clean, "select current_schema()"))
+            || (n == 21 && starts_with_ci(sql_clean, "select current_schema"))
+            || contains_ci(sql_clean, "information_schema.")
+            || contains_ci(sql_clean, "pg_catalog.")
+            || contains_ci(sql_clean, "pg_tables")
         {
             return true
         }
@@ -1611,10 +1650,11 @@ priv fn live_pg_conn(
     ratm: RowAtomics,
     rstripes: Vec<std.sync.Mutex<RowStripe>>
 )
-    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth, PeerPool }
     fails { DbError }
 {
     let rx = PgRxBuf.new()
+    let tx_out = std.bytes.Bytes.with_capacity(4096)
     let tx = TxSession.idle()
     let ext = PgExtSession.new()
     let conn_cache = ConnMetaCache.empty()
@@ -1730,73 +1770,90 @@ priv fn live_pg_conn(
             continue
         }
 
-        let is_rbac_mut = starts_with_ci(sql_clean, "create role ")
-            || starts_with_ci(sql_clean, "create user ")
-            || starts_with_ci(sql_clean, "grant ")
-            || starts_with_ci(sql_clean, "revoke ")
-        let is_rbac_sql = is_rbac_mut
-            || starts_with_ci(sql_clean, "show roles")
-            || starts_with_ci(sql_clean, "show grants")
-            || starts_with_ci(sql_clean, "drop user ")
-            || starts_with_ci(sql_clean, "drop role ")
-        if is_rbac_mut {
-            if find_raft_leader_addr(meta_lock) is .Some(leader_addr) {
-                let auth_ok: Result<(), DbError> = meta_lock.with { m => try m.rbac.authorize_sql(conn_user, sql_clean) }
-                if auth_ok is .Err(e) {
-                    send_frame_and_ready_tx(fd, pg_error_response(std.text.show(e)).view_of(), tx.active)?
+        // O(1) first-byte hot-path fast-lane for OLTP (`SELECT`, `UPDATE`, `INSERT`, `BEGIN`, `COMMIT`, `ROLLBACK`):
+        // skips RBAC/SHOW/SET/PIPE/EXPLAIN/BACKUP/SPLIT/COPY checks and eliminates all `ascii_lower_str` allocs!
+        let b0 = std.bytes.of_str(sql_clean)[0]
+        let is_oltp_fast = if b0 == 85 || b0 == 117 || b0 == 73 || b0 == 105 { // 'U'/'u' UPDATE, 'I'/'i' INSERT
+            true
+        } else if (b0 == 66 || b0 == 98) && sql_clean.len() != 11 { // 'B'/'b' BEGIN (not 'backup pitr')
+            true
+        } else if (b0 == 67 || b0 == 99) && sql_clean.len() == 6 && starts_with_ci(sql_clean, "commit") {
+            true
+        } else if (b0 == 83 || b0 == 115) && starts_with_ci(sql_clean, "select ") {
+            !starts_with_ci(sql_clean, "select version()") && !sql_maybe_pg_compat(sql_clean)
+        } else {
+            false
+        }
+
+        if !is_oltp_fast {
+            let is_rbac_mut = starts_with_ci(sql_clean, "create role ")
+                || starts_with_ci(sql_clean, "create user ")
+                || starts_with_ci(sql_clean, "grant ")
+                || starts_with_ci(sql_clean, "revoke ")
+            let is_rbac_sql = is_rbac_mut
+                || starts_with_ci(sql_clean, "show roles")
+                || starts_with_ci(sql_clean, "show grants")
+                || starts_with_ci(sql_clean, "drop user ")
+                || starts_with_ci(sql_clean, "drop role ")
+            if is_rbac_mut {
+                if find_raft_leader_addr(meta_lock) is .Some(leader_addr) {
+                    let auth_ok: Result<(), DbError> = meta_lock.with { m => try m.rbac.authorize_sql(conn_user, sql_clean) }
+                    if auth_ok is .Err(e) {
+                        pg_send_err_and_ready_buf(fd, mut tx_out, std.text.show(e), tx.active)?
+                        continue
+                    }
+                    let fwd = try peer_exec_sql(leader_addr, sql_clean)
+                    match fwd {
+                        .Ok(rep) => if rep.ok {
+                            pg_send_cmd_and_ready_buf(fd, mut tx_out, rep.message, tx.active)?
+                        } else {
+                            pg_send_err_and_ready_buf(fd, mut tx_out, rep.message, tx.active)?
+                        }
+                        .Err(e) => pg_send_err_and_ready_buf(fd, mut tx_out, std.text.show(e), tx.active)?
+                    }
                     continue
                 }
-                let fwd = try peer_exec_sql(leader_addr, sql_clean)
-                match fwd {
-                    .Ok(rep) => if rep.ok {
-                        send_frame_and_ready_tx(fd, pg_command_complete(rep.message).view_of(), tx.active)?
-                    } else {
-                        send_frame_and_ready_tx(fd, pg_error_response(rep.message).view_of(), tx.active)?
+            }
+            if is_rbac_sql {
+                let rbac_res: Result<Option<(bool, Vec<str>, Vec<SqlRow>, str, str, RbacState)>, DbError> = meta_lock.with { mut m =>
+                    try {
+                        match m.rbac.try_exec_sql(conn_user, sql_clean)? {
+                            .Some((is_rows, cols, rows, tag_s)) => .Some((is_rows, cols, rows, tag_s, m.data_dir.clone(), m.rbac.clone()))
+                            .None => .None
+                        }
                     }
-                    .Err(e) => send_frame_and_ready_tx(fd, pg_error_response(std.text.show(e)).view_of(), tx.active)?
                 }
-                continue
+                match rbac_res {
+                    .Err(e) => {
+                        pg_send_err_and_ready_buf(fd, mut tx_out, std.text.show(e), tx.active)?
+                        continue
+                    }
+                    .Ok(.Some((is_rows, rcols, rrows, rtag, rdir, rsnap))) => {
+                        if !is_rows {
+                            let sr = try save_rbac_file(rdir, rsnap.clone())
+                            if sr is .Err(e) { let _ = e }
+                            fast.auth_req.store(rsnap.auth_required, std.sync.Ordering.Release)
+                            FastMeta.bump(fast)
+                            broadcast_rbac_to_peers(meta_lock, rsnap)
+                            pg_send_cmd_and_ready_buf(fd, mut tx_out, rtag, tx.active)?
+                        } else {
+                            pg_send_rows_and_ready_buf(fd, mut tx_out, rcols, rrows, tx.active)?
+                        }
+                        continue
+                    }
+                    .Ok(.None) => ()
+                }
             }
         }
-        if is_rbac_sql {
-            let rbac_res: Result<Option<(bool, Vec<str>, Vec<SqlRow>, str, str, RbacState)>, DbError> = meta_lock.with { mut m =>
-                try {
-                    match m.rbac.try_exec_sql(conn_user, sql_clean)? {
-                        .Some((is_rows, cols, rows, tag_s)) => .Some((is_rows, cols, rows, tag_s, m.data_dir.clone(), m.rbac.clone()))
-                        .None => .None
-                    }
-                }
-            }
-            match rbac_res {
-                .Err(e) => {
-                    send_frame_and_ready_tx(fd, pg_error_response(std.text.show(e)).view_of(), tx.active)?
-                    continue
-                }
-                .Ok(.Some((is_rows, rcols, rrows, rtag, rdir, rsnap))) => {
-                    if !is_rows {
-                        let sr = try save_rbac_file(rdir, rsnap.clone())
-                        if sr is .Err(e) { let _ = e }
-                        fast.auth_req.store(rsnap.auth_required, std.sync.Ordering.Release)
-                        FastMeta.bump(fast)
-                        broadcast_rbac_to_peers(meta_lock, rsnap)
-                        send_frame_and_ready_tx(fd, pg_command_complete(rtag).view_of(), tx.active)?
-                    } else {
-                        send_rows_and_ready_tx(fd, rcols, rrows, tx.active)?
-                    }
-                    continue
-                }
-                .Ok(.None) => ()
-            }
-        }
-        if !is_tx_ctrl_sql(sql_clean) && fast.auth_req.load(std.sync.Ordering.Acquire) {
+        if fast.auth_req.load(std.sync.Ordering.Acquire) && !is_tx_ctrl_sql(sql_clean) {
             let auth_check: Result<(), DbError> = meta_lock.with { m => try m.rbac.authorize_sql(conn_user, sql_clean) }
             if auth_check is .Err(e) {
-                send_frame_and_ready_tx(fd, pg_error_response(std.text.show(e)).view_of(), tx.active)?
+                pg_send_err_and_ready_buf(fd, mut tx_out, std.text.show(e), tx.active)?
                 continue
             }
         }
 
-        if starts_with_ci(sql_clean, "set ") {
+        if !is_oltp_fast && starts_with_ci(sql_clean, "set ") {
             let lower = std.text.ascii_lower_str(sql_clean)
             if lower == "set synchronous_commit = off"
                 || lower == "set synchronous_commit = on"
@@ -1830,7 +1887,7 @@ priv fn live_pg_conn(
                 }
                 continue
             }
-        } else if starts_with_ci(sql_clean, "show ") {
+        } else if !is_oltp_fast && starts_with_ci(sql_clean, "show ") {
             let lower_show = std.text.ascii_lower_str(sql_clean)
             if lower_show == "show topology" {
                 let rows = meta_lock.with { m => topology_rows(m.catalog) }
@@ -1901,18 +1958,18 @@ priv fn live_pg_conn(
                 send_rows_and_ready(fd, ["ran_at_ms", "name", "node", "object_key", "etag", "status", "rows", "bytes", "duration_ms", "rows_per_sec", "mb_per_sec", "error"], rows)?
                 continue
             }
-        } else if starts_with_ci(sql_clean, "dismiss advisor ") || starts_with_ci(sql_clean, "undismiss advisor ") {
+        } else if !is_oltp_fast && (starts_with_ci(sql_clean, "dismiss advisor ") || starts_with_ci(sql_clean, "undismiss advisor ")) {
             let dres = try exec_advisor_dismiss_sql(meta_lock, sql_clean, false)
             match dres {
                 .Ok(msg) => send_frame_and_ready(fd, pg_command_complete(msg).view_of())?
                 .Err(e) => send_frame_and_ready(fd, pg_error_response(std.text.show(e)).view_of())?
             }
             continue
-        } else if starts_with_ci(sql_clean, "create pipe ")
+        } else if !is_oltp_fast && (starts_with_ci(sql_clean, "create pipe ")
             || starts_with_ci(sql_clean, "run pipe ")
             || starts_with_ci(sql_clean, "pause pipe ")
             || starts_with_ci(sql_clean, "resume pipe ")
-            || starts_with_ci(sql_clean, "drop pipe ")
+            || starts_with_ci(sql_clean, "drop pipe "))
         {
             let tres = try exec_pipe_sql(meta_lock, fast, c0, c1, c2, c3, rmeta, ratm, rstripes, sql_clean, false)
             match tres {
@@ -1920,7 +1977,7 @@ priv fn live_pg_conn(
                 .Err(e) => send_frame_and_ready(fd, pg_error_response(std.text.show(e)).view_of())?
             }
             continue
-        } else if starts_with_ci(sql_clean, "explain ") {
+        } else if !is_oltp_fast && starts_with_ci(sql_clean, "explain ") {
             let after_exp = sql_clean[8..sql_clean.len()].trim()
             let (is_analyze, inner_sql) = if starts_with_ci(after_exp, "analyze ") {
                 (true, after_exp[8..after_exp.len()].trim())
@@ -1969,26 +2026,26 @@ priv fn live_pg_conn(
                 .Err(e) => send_frame_and_ready_tx(fd, pg_error_response(std.text.show(e)).view_of(), tx.active)?
             }
             continue
-        } else if std.text.ascii_lower_str(sql_clean) == "backup pitr" {
+        } else if !is_oltp_fast && sql_clean.len() == 11 && starts_with_ci(sql_clean, "backup pitr") {
             let ddir = meta_lock.with { m => m.data_dir.clone() }
             match try backup_pitr_snapshot(ddir) {
                 .Ok(n) => send_frame_and_ready_tx(fd, pg_command_complete("BACKUP PITR ($n files)").view_of(), tx.active)?
                 .Err(e) => send_frame_and_ready_tx(fd, pg_error_response(std.text.show(e)).view_of(), tx.active)?
             }
             continue
-        } else if starts_with_ci(sql_clean, "select version()") {
+        } else if !is_oltp_fast && starts_with_ci(sql_clean, "select version()") {
             let (nid, role) = meta_lock.with { m => (m.node_id, m.role) }
             let rtag = if role is .ReadOnly { "ReadOnly" } else { "Primary" }
             send_rows_and_ready(fd, ["version"], [SqlRow { values: ["BloodSQL 0.1.0 (node${nid.raw} $rtag)"] }])?
             continue
-        } else if starts_with_ci(sql_clean, "split table ") {
+        } else if !is_oltp_fast && starts_with_ci(sql_clean, "split table ") {
             let sp_res = try exec_live_split_sql(meta_lock, fast, c0, c1, c2, c3, rmeta, ratm, rstripes, sql_clean)
             match sp_res {
                 .Ok(msg) => send_frame_and_ready(fd, pg_command_complete(msg).view_of())?
                 .Err(e) => send_frame_and_ready(fd, pg_error_response(std.text.show(e)).view_of())?
             }
             continue
-        } else if starts_with_ci(sql_clean, "remove node ") {
+        } else if !is_oltp_fast && starts_with_ci(sql_clean, "remove node ") {
             if find_raft_leader_addr(meta_lock) is .Some(leader_addr) {
                 let fwd = try peer_exec_sql(leader_addr, sql_clean)
                 match fwd {
@@ -2007,7 +2064,7 @@ priv fn live_pg_conn(
                 .Err(e) => send_frame_and_ready(fd, pg_error_response(std.text.show(e)).view_of())?
             }
             continue
-        } else if parse_copy_from_stdin(sql_clean) is .Some(cspec) {
+        } else if !is_oltp_fast && parse_copy_from_stdin(sql_clean) is .Some(cspec) {
             let (self_id, self_role, cat, schema_opt) = meta_lock.with { m =>
                 (m.node_id, m.role, m.catalog.clone(), find_live_schema(m.schemas, cspec.table))
             }
@@ -2180,13 +2237,13 @@ priv fn live_pg_conn(
             continue
         }
 
-        if sql_maybe_pg_compat(sql_clean) {
+        if !is_oltp_fast && sql_maybe_pg_compat(sql_clean) {
             let compat_schemas_l = meta_lock.with { m => m.schemas.clone() }
             if handle_pg_compat_sql(sql_clean, compat_schemas_l) is .Some((ccols, crows, is_set)) {
                 if is_set {
-                    send_frame_and_ready_tx(fd, pg_command_complete("SET").view_of(), tx.active)?
+                    pg_send_cmd_and_ready_buf(fd, mut tx_out, "SET", tx.active)?
                 } else {
-                    send_rows_and_ready_tx(fd, ccols, crows, tx.active)?
+                    pg_send_rows_and_ready_buf(fd, mut tx_out, ccols, crows, tx.active)?
                 }
                 continue
             }
@@ -2203,29 +2260,29 @@ priv fn live_pg_conn(
                     flush_conn_metrics(meta_lock, mut pend_q, mut pend_r, mut pend_w)
                 }
                 match qr {
-                    .Created { .. } => send_frame_and_ready_tx(fd, pg_command_complete("CREATE TABLE").view_of(), in_tx)?
-                    .Altered { table, summary } => send_frame_and_ready_tx(fd, pg_command_complete("ALTER TABLE $table ($summary)").view_of(), in_tx)?
-                    .Inserted { .. } => send_frame_and_ready_tx(fd, pg_command_complete("INSERT 0 1").view_of(), in_tx)?
-                    .BatchInserted { count } => send_frame_and_ready_tx(fd, pg_command_complete("INSERT 0 $count").view_of(), in_tx)?
-                    .Updated { .. } => send_frame_and_ready_tx(fd, pg_command_complete("UPDATE 1").view_of(), in_tx)?
-                    .ColUpdated { count } => send_frame_and_ready_tx(fd, pg_command_complete("UPDATE $count").view_of(), in_tx)?
-                    .Deleted { .. } => send_frame_and_ready_tx(fd, pg_command_complete("DELETE 1").view_of(), in_tx)?
-                    .ColDeleted { count } => send_frame_and_ready_tx(fd, pg_command_complete("DELETE $count").view_of(), in_tx)?
-                    .Flushed { table, parts, disk_bytes, raw_bytes } => send_frame_and_ready_tx(fd, pg_command_complete("FLUSH $table parts=$parts disk=$disk_bytes raw=$raw_bytes").view_of(), in_tx)?
-                    .Compacted { table, live_rows, parts, disk_bytes } => send_frame_and_ready_tx(fd, pg_command_complete("COMPACT $table live=$live_rows parts=$parts disk=$disk_bytes").view_of(), in_tx)?
-                    .Optimized { table, groups_merged, parts_in, parts_out, rows_rewritten } => send_frame_and_ready_tx(fd, pg_command_complete("OPTIMIZE $table groups=$groups_merged in=$parts_in out=$parts_out rows=$rows_rewritten").view_of(), in_tx)?
-                    .Deduplicated { table, parts_cleaned, rows_deleted } => send_frame_and_ready_tx(fd, pg_command_complete("DEDUPLICATE $table parts=$parts_cleaned deleted=$rows_deleted").view_of(), in_tx)?
-                    .PurgedSoftDeletes { table, rows_purged } => send_frame_and_ready_tx(fd, pg_command_complete("PURGE SOFT DELETES $table purged=$rows_purged").view_of(), in_tx)?
-                    .Rows { columns, rows, .. } => send_rows_and_ready_tx(fd, columns, rows, in_tx)?
-                    .TxBegun => send_frame_and_ready_tx(fd, pg_command_complete("BEGIN").view_of(), in_tx)?
-                    .TxCommitted { .. } => send_frame_and_ready_tx(fd, pg_command_complete("COMMIT").view_of(), in_tx)?
-                    .TxRolledBack => send_frame_and_ready_tx(fd, pg_command_complete("ROLLBACK").view_of(), in_tx)?
-                    .Dropped { .. } => send_frame_and_ready_tx(fd, pg_command_complete("DROP TABLE").view_of(), in_tx)?
-                    .Truncated { .. } => send_frame_and_ready_tx(fd, pg_command_complete("TRUNCATE TABLE").view_of(), in_tx)?
-                    .IndexCreated { .. } => send_frame_and_ready_tx(fd, pg_command_complete("CREATE INDEX").view_of(), in_tx)?
-                    .Presplit { table, shards } => send_frame_and_ready_tx(fd, pg_command_complete("PRESPLIT TABLE $table ($shards shards)").view_of(), in_tx)?
-                    .Warmed { table, warmed_parts, pinned_parts } => send_frame_and_ready_tx(fd, pg_command_complete("WARM $table warmed=$warmed_parts pinned=$pinned_parts").view_of(), in_tx)?
-                    .Unpinned { table, unpinned_parts } => send_frame_and_ready_tx(fd, pg_command_complete("UNPIN $table unpinned=$unpinned_parts").view_of(), in_tx)?
+                    .Created { .. } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "CREATE TABLE", in_tx)?
+                    .Altered { table, summary } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "ALTER TABLE $table ($summary)", in_tx)?
+                    .Inserted { .. } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "INSERT 0 1", in_tx)?
+                    .BatchInserted { count } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "INSERT 0 $count", in_tx)?
+                    .Updated { .. } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "UPDATE 1", in_tx)?
+                    .ColUpdated { count } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "UPDATE $count", in_tx)?
+                    .Deleted { .. } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "DELETE 1", in_tx)?
+                    .ColDeleted { count } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "DELETE $count", in_tx)?
+                    .Flushed { table, parts, disk_bytes, raw_bytes } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "FLUSH $table parts=$parts disk=$disk_bytes raw=$raw_bytes", in_tx)?
+                    .Compacted { table, live_rows, parts, disk_bytes } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "COMPACT $table live=$live_rows parts=$parts disk=$disk_bytes", in_tx)?
+                    .Optimized { table, groups_merged, parts_in, parts_out, rows_rewritten } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "OPTIMIZE $table groups=$groups_merged in=$parts_in out=$parts_out rows=$rows_rewritten", in_tx)?
+                    .Deduplicated { table, parts_cleaned, rows_deleted } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "DEDUPLICATE $table parts=$parts_cleaned deleted=$rows_deleted", in_tx)?
+                    .PurgedSoftDeletes { table, rows_purged } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "PURGE SOFT DELETES $table purged=$rows_purged", in_tx)?
+                    .Rows { columns, rows, .. } => pg_send_rows_and_ready_buf(fd, mut tx_out, columns, rows, in_tx)?
+                    .TxBegun => pg_send_cmd_and_ready_buf(fd, mut tx_out, "BEGIN", in_tx)?
+                    .TxCommitted { .. } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "COMMIT", in_tx)?
+                    .TxRolledBack => pg_send_cmd_and_ready_buf(fd, mut tx_out, "ROLLBACK", in_tx)?
+                    .Dropped { .. } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "DROP TABLE", in_tx)?
+                    .Truncated { .. } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "TRUNCATE TABLE", in_tx)?
+                    .IndexCreated { .. } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "CREATE INDEX", in_tx)?
+                    .Presplit { table, shards } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "PRESPLIT TABLE $table ($shards shards)", in_tx)?
+                    .Warmed { table, warmed_parts, pinned_parts } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "WARM $table warmed=$warmed_parts pinned=$pinned_parts", in_tx)?
+                    .Unpinned { table, unpinned_parts } => pg_send_cmd_and_ready_buf(fd, mut tx_out, "UNPIN $table unpinned=$unpinned_parts", in_tx)?
                 }
             }
             .Err(e) => {
@@ -2234,7 +2291,7 @@ priv fn live_pg_conn(
                     m.metrics.queries_total += 1
                     m.metrics.errors_total += 1
                 }
-                send_frame_and_ready_tx(fd, pg_error_response(std.text.show(e)).view_of(), in_tx)?
+                pg_send_err_and_ready_buf(fd, mut tx_out, std.text.show(e), in_tx)?
             }
         }
     }
@@ -2252,7 +2309,7 @@ priv fn live_pg_worker(
     ratm: RowAtomics,
     rstripes: Vec<std.sync.Mutex<RowStripe>>
 )
-    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth, PeerPool }
 {
     while true {
         let fd_res = try ch.recv()
@@ -2279,7 +2336,7 @@ priv fn live_wal_tailer(
     ratm: RowAtomics,
     rstripes: Vec<std.sync.Mutex<RowStripe>>
 )
-    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth, PeerPool }
 {
     let col_revs: Map<str, u64> = Map.new()
     let col_cache: Map<str, Vec<SqlRow>> = Map.new()
@@ -2573,7 +2630,7 @@ priv fn live_raft_ticker(
     rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
     ratm: RowAtomics
 )
-    needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, PeerAuth, PeerPool }
 {
     while !stop.load(std.sync.Ordering.Acquire) {
         let sleep_res = try std.tasks.sleep(std.time.millis(120))
@@ -2750,14 +2807,15 @@ priv fn run_peer_pool_and_wait(
     ratm: RowAtomics,
     rstripes: Vec<std.sync.Mutex<RowStripe>>
 )
-    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth, PeerPool }
 {
     scope {
         let peer_workers = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         defer {
+            stop_flag.store(true, std.sync.Ordering.Release)
             std.sync.Channel.close(peer_ch)
             std.Vec.drain_with(move peer_workers) { move t =>
-                std.tasks.Task.join_ok(move t)
+                std.tasks.Task.cancel(move t)
             }
         }
         for _pw in 0..num_peer_workers {
@@ -2791,6 +2849,40 @@ priv fn run_peer_pool_and_wait(
     }
 }
 
+priv fn serve_one_peer_conn(
+    move pconn: std.os.Fd,
+    stop_flag: std.sync.Atomic<bool>,
+    shutdown_ch: std.sync.Channel<u8>,
+    meta: std.sync.Mutex<LiveMeta>,
+    fast: FastMeta,
+    mut peer_cache: ConnMetaCache,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>
+)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth, PeerPool }
+{
+    defer { std.sys.Net.close_quiet(move pconn) }
+    while !stop_flag.load(std.sync.Ordering.Acquire) {
+        let req_res = try tcp_read_frame(pconn)
+        let .Ok(req) = req_res else { return }
+        let (resp, stop) = handle_live_peer_req(meta, fast, mut peer_cache, c0, c1, c2, c3, rmeta, ratm, rstripes, req.view_of())
+        let w_res = try tcp_write_frame(pconn, resp.view_of())
+        if stop {
+            stop_flag.store(true, std.sync.Ordering.Release)
+            let _ = shutdown_ch.send(1)
+            return
+        }
+        if w_res is .Err(_) {
+            return
+        }
+    }
+}
+
 priv fn live_peer_worker(
     peer_ch: std.sync.Channel<std.os.Fd>,
     stop_flag: std.sync.Atomic<bool>,
@@ -2805,29 +2897,20 @@ priv fn live_peer_worker(
     ratm: RowAtomics,
     rstripes: Vec<std.sync.Mutex<RowStripe>>
 )
-    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth, PeerPool }
 {
-    while true {
+    let peer_cache = ConnMetaCache.empty()
+    while !stop_flag.load(std.sync.Ordering.Acquire) {
         let fd_res = try peer_ch.recv()
         let .Ok(pconn) = fd_res else { return }
-        let req_res = try tcp_read_frame(pconn)
-        if req_res is .Ok(req) {
-            let (resp, stop) = handle_live_peer_req(meta, fast, c0, c1, c2, c3, rmeta, ratm, rstripes, req.view_of())
-            let w_res = try tcp_write_frame(pconn, resp.view_of())
-            if w_res is .Err(e) { let _ = e }
-            if stop {
-                stop_flag.store(true, std.sync.Ordering.Release)
-                let _ = shutdown_ch.send(1)
-            }
-        }
-        std.sys.Net.close_quiet(move pconn)
+        serve_one_peer_conn(move pconn, stop_flag, shutdown_ch, meta, fast, mut peer_cache, c0, c1, c2, c3, rmeta, ratm, rstripes)
     }
 }
 
 /// Runs a full LiveNode process:
-///   - Group-Commit WAL actor
+///   - Group-Commit WAL actor + 8-way lock-striped keep-alive PeerPool
 ///   - `pg_workers` concurrent Postgres v3 client workers
-///   - 32 concurrent Peer TCP RPC workers (JoinCluster, PullWal, GetSnapshot, InstallShard, Raft, ExecSql)
+///   - Up to 64 concurrent keep-alive Peer TCP RPC workers (JoinCluster, PullWal, GetSnapshot, InstallShard, Raft, ExecSql)
 ///   - Background WAL & Columnar tailer + Raft heartbeat/failover ticker
 pub fn serve_live_node(
     pg_listener: std.os.Fd,
@@ -2878,7 +2961,7 @@ pub fn serve_live_node(
 
     let stop_flag = std.sync.Atomic.new(false)
 
-    provide { WalSink.GroupCommit(gc_ch) } {
+    provide { WalSink.GroupCommit(gc_ch), PeerPool.Pooled } {
         scope {
             let gc_task = fork {
                 run_group_commit_actor(group_wal_path, gc_ch)
@@ -2935,7 +3018,7 @@ pub fn serve_live_node(
                 std.tasks.Task.cancel(move pg_accept_task)
             }
 
-            let num_peer_workers = if num_workers <= 2 { 4u64 } else { 32u64 }
+            let num_peer_workers = if num_workers <= 2 { 32u64 } else { 96u64 }
             run_peer_pool_and_wait(
                 num_peer_workers,
                 stop_flag,

@@ -720,7 +720,7 @@ pub fn run_pipe_local(
     spec: PipeSpec,
     respect_pause: bool
 ) -> (u64, u64)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth, PeerPool }
 {
     let (self_id, self_role, data_dir, cat, schema_opt) = meta_lock.with { m =>
         (m.node_id, m.role, m.data_dir.clone(), m.catalog.clone(), find_live_schema(m.schemas, spec.table))
@@ -1012,7 +1012,7 @@ pub fn tick_pipes_local(
     ratm: RowAtomics,
     rstripes: Vec<std.sync.Mutex<RowStripe>>
 )
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth, PeerPool }
 {
     let due: Vec<PipeSpec> = meta_lock.with { mut m =>
         if m.role is .ReadOnly { return [] }

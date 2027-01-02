@@ -420,7 +420,26 @@ priv fn parse_agg_item(item_raw: str) -> Option<AggExpr> fails { DbError } {
 ///   - `FLUSH TABLE name`
 /// Collapses unquoted newlines, tabs, and repeated whitespace into single spaces while preserving
 /// exact characters inside `'single-quoted'` string literals (enables clean multi-line SQL queries!).
+priv fn needs_ws_norm(input: str) -> bool {
+    let bs = std.bytes.of_str(input)
+    let prev_sp = false
+    for i in 0..bs.len() {
+        let ch = bs[i]
+        if ch == 9 || ch == 10 || ch == 13 { return true }
+        if ch == 32 {
+            if prev_sp { return true }
+            prev_sp = true
+        } else {
+            prev_sp = false
+        }
+    }
+    false
+}
+
 priv fn normalize_sql_whitespace(input: str) -> str {
+    if !needs_ws_norm(input) {
+        return input.clone()
+    }
     let bs = std.bytes.of_str(input)
     let out = std.bytes.Bytes.with_capacity(bs.len())
     let in_sq = false
@@ -447,6 +466,14 @@ priv fn normalize_sql_whitespace(input: str) -> str {
 }
 
 pub fn parse_sql(input: str) -> SqlStmt fails { DbError } {
+    // Ultra-fast zero-alloc path for single-word transaction commands (`BEGIN`, `COMMIT`, `ROLLBACK`)
+    let s0 = input.trim()
+    let c0 = if s0.ends_with(";") { s0[0..s0.len() - 1].trim() } else { s0 }
+    let n0 = c0.len()
+    if n0 == 5 && starts_with_ci(c0, "begin") { return SqlStmt.Begin }
+    if n0 == 6 && starts_with_ci(c0, "commit") { return SqlStmt.Commit }
+    if n0 == 8 && starts_with_ci(c0, "rollback") { return SqlStmt.Rollback }
+
     let norm = normalize_sql_whitespace(input)
     let s = norm.trim()
     let clean = if s.ends_with(";") { s[0..s.len() - 1].trim() } else { s }
@@ -794,8 +821,7 @@ pub fn parse_sql(input: str) -> SqlStmt fails { DbError } {
             fail .MalformedSql { msg: "missing FROM in SELECT" }
         }
         let proj_part_raw = clean[7..from_pos].trim()
-        let proj_low = std.text.ascii_lower_str(proj_part_raw)
-        let (distinct, proj_raw) = if proj_low.starts_with("distinct ") {
+        let (distinct, proj_raw) = if starts_with_ci(proj_part_raw, "distinct ") {
             (true, proj_part_raw[9..proj_part_raw.len()].trim())
         } else {
             (false, proj_part_raw)
@@ -867,31 +893,38 @@ pub fn parse_sql(input: str) -> SqlStmt fails { DbError } {
                 .None => (tail.trim().clone(), [], [])
             }
 
-        // Optional audit modifier: `SELECT ... FROM <table> WITH SOFT_DELETES` (or `WITH HISTORY`)
-        let fp_trim_low = std.text.ascii_lower_str(from_part_raw)
-        let (from_part, include_soft_deletes): (str, bool) = if fp_trim_low.ends_with(" with soft_deletes") {
-            (from_part_raw[0..from_part_raw.len() - 18].trim().clone(), true)
-        } else if fp_trim_low.ends_with(" with history") {
-            (from_part_raw[0..from_part_raw.len() - 13].trim().clone(), true)
+        // Fast path: plain single-word table name in FROM (no WITH SOFT_DELETES and no JOIN!)
+        let has_from_space = (try from_part_raw.find(" ")).is_ok()
+        let (from_part, include_soft_deletes): (str, bool) = if has_from_space {
+            let fp_trim_low = std.text.ascii_lower_str(from_part_raw)
+            if fp_trim_low.ends_with(" with soft_deletes") {
+                (from_part_raw[0..from_part_raw.len() - 18].trim().clone(), true)
+            } else if fp_trim_low.ends_with(" with history") {
+                (from_part_raw[0..from_part_raw.len() - 13].trim().clone(), true)
+            } else {
+                (from_part_raw, false)
+            }
         } else {
             (from_part_raw, false)
         }
 
         // Check for JOIN (`t1 [INNER | LEFT [OUTER]] JOIN t2 ON t1.c1 = t2.c2`)
-        let fp_low = std.text.ascii_lower_str(from_part)
-        let join_pos_opt: Option<(u64, u64, bool)> = match try fp_low.find(" left outer join ") {
-            .Ok(p) => .Some((p, 17, true))
-            .Err(_) => match try fp_low.find(" left join ") {
-                .Ok(p) => .Some((p, 11, true))
-                .Err(_) => match try fp_low.find(" inner join ") {
-                    .Ok(p) => .Some((p, 12, false))
-                    .Err(_) => match try fp_low.find(" join ") {
-                        .Ok(p) => .Some((p, 6, false))
-                        .Err(_) => .None
+        let join_pos_opt: Option<(u64, u64, bool)> = if has_from_space {
+            let fp_low = std.text.ascii_lower_str(from_part)
+            match try fp_low.find(" left outer join ") {
+                .Ok(p) => .Some((p, 17, true))
+                .Err(_) => match try fp_low.find(" left join ") {
+                    .Ok(p) => .Some((p, 11, true))
+                    .Err(_) => match try fp_low.find(" inner join ") {
+                        .Ok(p) => .Some((p, 12, false))
+                        .Err(_) => match try fp_low.find(" join ") {
+                            .Ok(p) => .Some((p, 6, false))
+                            .Err(_) => .None
+                        }
                     }
                 }
             }
-        }
+        } else { .None }
         if join_pos_opt is .Some((jpos, jlen, is_left)) {
             let left_table = from_part[0..jpos].trim().clone()
             let after_j = from_part[jpos + jlen..from_part.len()].trim()

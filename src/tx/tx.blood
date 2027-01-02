@@ -140,32 +140,37 @@ pub fn tx_2pc_log_path(data_dir: str) -> str {
     std.path.join(data_dir, "tx_2pc.wal")
 }
 
-priv fn append_2pc_frame(data_dir: str, payload: [u8], sync_mode: u8)
-    needs { std.sys.Fs }
+priv fn append_2pc_bytes(data_dir: str, bytes: [u8], sync_mode: u8)
+    needs { std.sys.Fs, WalSink }
     fails { DbError }
 {
+    let path = tx_2pc_log_path(data_dir)
+    let first_res = try WalSink.append_bytes(path, bytes, sync_mode)
+    if first_res is .Ok(_) {
+        return
+    }
     std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
+    WalSink.append_bytes(path, bytes, sync_mode)?
+}
+
+priv fn push_2pc_frame(mut out: std.bytes.Bytes, payload: [u8]) {
     let crc = std.hash.crc32c(payload)
-    let out = std.bytes.Bytes.with_capacity(8 + payload.len())
     out.push_u32_be(crc)
     out.push_u32_be(payload.len().to_u32())
     out.push_bytes(payload)
-    let fd = std.sys.Fs.open(tx_2pc_log_path(data_dir), std.sys.OpenHow.Append) catch { e => fail io_err(e) }
-    defer { std.sys.Fs.close_quiet(move fd) }
-    std.sys.Fs.write_all(fd, out.view_of()) catch { e => fail io_err(e) }
-    if sync_mode == 1 {
-        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered) catch { e => fail io_err(e) }
-    } else if sync_mode == 2 {
-        std.sys.Fs.sync(fd, std.os.SyncMode.Stable) catch { e => fail io_err(e) }
-    }
 }
 
-/// Phase 1: durably records `PREPARE(tx_id, writes)` in `tx_2pc.wal`.
-pub fn log_2pc_prepare(data_dir: str, tx_id: u64, writes: Vec<TxWrite>, sync_mode: u8)
-    needs { std.sys.Fs }
+priv fn append_2pc_frame(data_dir: str, payload: [u8], sync_mode: u8)
+    needs { std.sys.Fs, WalSink }
     fails { DbError }
 {
-    let b = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(8 + payload.len())
+    push_2pc_frame(mut out, payload)
+    append_2pc_bytes(data_dir, out.view_of(), sync_mode)?
+}
+
+priv fn encode_2pc_prepare_payload(tx_id: u64, writes: Vec<TxWrite>) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16 + writes.len() * 64)
     b.push_byte(tx_tag_prepare())
     b.push_u64_be(tx_id)
     b.push_u32_be(writes.len().to_u32())
@@ -179,12 +184,37 @@ pub fn log_2pc_prepare(data_dir: str, tx_id: u64, writes: Vec<TxWrite>, sync_mod
         b.push_u32_be(w.val.len().to_u32())
         b.push_bytes(w.val.view_of())
     }
-    append_2pc_frame(data_dir, b.view_of(), sync_mode)?
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Phase 1: durably records `PREPARE(tx_id, writes)` in `tx_2pc.wal`.
+pub fn log_2pc_prepare(data_dir: str, tx_id: u64, writes: Vec<TxWrite>, sync_mode: u8)
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    let p = encode_2pc_prepare_payload(tx_id, writes)
+    append_2pc_frame(data_dir, p.view_of(), sync_mode)?
+}
+
+/// Combined Phase 1+2 commit decision: appends `PREPARE(tx_id, writes)` + `COMMIT(tx_id)` in ONE
+/// pooled/group-committed WAL write with the exact same `tx_2pc.wal` frame format!
+pub fn log_2pc_prepare_and_commit(data_dir: str, tx_id: u64, writes: Vec<TxWrite>, sync_mode: u8)
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    let p = encode_2pc_prepare_payload(tx_id, writes)
+    let c = std.bytes.Bytes.with_capacity(9)
+    c.push_byte(tx_tag_commit())
+    c.push_u64_be(tx_id)
+    let out = std.bytes.Bytes.with_capacity(16 + p.len() + 9)
+    push_2pc_frame(mut out, p.view_of())
+    push_2pc_frame(mut out, c.view_of())
+    append_2pc_bytes(data_dir, out.view_of(), sync_mode)?
 }
 
 /// Phase 2: durably records `COMMIT(tx_id)` decision (point of no return).
 pub fn log_2pc_commit(data_dir: str, tx_id: u64, sync_mode: u8)
-    needs { std.sys.Fs }
+    needs { std.sys.Fs, WalSink }
     fails { DbError }
 {
     let b = std.bytes.Bytes.with_capacity(9)
@@ -195,7 +225,7 @@ pub fn log_2pc_commit(data_dir: str, tx_id: u64, sync_mode: u8)
 
 /// Records `ABORT(tx_id)` if Phase 1 fails before commit decision.
 pub fn log_2pc_abort(data_dir: str, tx_id: u64, sync_mode: u8)
-    needs { std.sys.Fs }
+    needs { std.sys.Fs, WalSink }
     fails { DbError }
 {
     let b = std.bytes.Bytes.with_capacity(9)
@@ -206,7 +236,7 @@ pub fn log_2pc_abort(data_dir: str, tx_id: u64, sync_mode: u8)
 
 /// Records `DONE(tx_id)` once all shards have applied the committed transaction.
 pub fn log_2pc_done(data_dir: str, tx_id: u64)
-    needs { std.sys.Fs }
+    needs { std.sys.Fs, WalSink }
     fails { DbError }
 {
     let b = std.bytes.Bytes.with_capacity(9)
@@ -296,7 +326,7 @@ pub fn recover_committed_2pc_txs(data_dir: str) -> Vec<Pending2pcTx>
 }
 
 test "2PC crash recovery: uncommitted PREPARE aborts, committed PREPARE+COMMIT replays, DONE skipped" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, WalSink.Direct } {
         let w1: Vec<TxWrite> = [TxWrite { table: "acct", key: std.bytes.of_str("t/acct/a/1"), val: std.bytes.of_str("100"), is_delete: false }]
         let w2: Vec<TxWrite> = [
             TxWrite { table: "acct", key: std.bytes.of_str("t/acct/a/1"), val: std.bytes.of_str("50"), is_delete: false },

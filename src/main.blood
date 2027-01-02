@@ -153,7 +153,7 @@ priv fn resolve_s3_config(args: Vec<str>) -> Option<S3Config> needs { std.sys.En
 }
 
 priv fn run_server(args: Vec<str>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client, crypto.Crypto, WalSink, ObjectStore, PeerAuth, PeerPool }
     fails { DbError, std.sys.IoError }
 {
     let data_dir = flag_value(args, "--data") ?? "./bloodsql_data"
@@ -344,7 +344,7 @@ priv fn run_server(args: Vec<str>)
 }
 
 priv fn run_stop_cli(args: Vec<str>)
-    needs { std.sys.Net, std.sys.Stdio, PeerAuth }
+    needs { std.sys.Net, std.sys.Stdio, PeerAuth, PeerPool }
     fails { DbError, std.sys.IoError }
 {
     let addr_str = flag_value(args, "--addr") ?? "127.0.0.1:7401"
@@ -356,7 +356,7 @@ priv fn run_stop_cli(args: Vec<str>)
 }
 
 priv fn run_sql_cli(args: Vec<str>)
-    needs { std.sys.Net, std.sys.Stdio, PeerAuth }
+    needs { std.sys.Net, std.sys.Stdio, PeerAuth, PeerPool }
     fails { DbError, std.sys.IoError }
 {
     let addr_str = flag_value(args, "--addr") ?? "127.0.0.1:7401"
@@ -419,6 +419,7 @@ pub fn main() fails { DbError, std.sys.IoError } {
                         WalSink.Pooled,
                         ObjectStore.S3(s3_cfg),
                         PeerAuth.Shared(peer_secret),
+                        PeerPool.Direct,
                     } {
                         run_server(args)?
                     }
@@ -434,6 +435,7 @@ pub fn main() fails { DbError, std.sys.IoError } {
                         WalSink.Pooled,
                         ObjectStore.Disabled,
                         PeerAuth.Shared(peer_secret),
+                        PeerPool.Direct,
                     } {
                         run_server(args)?
                     }
@@ -465,7 +467,7 @@ pub fn main() fails { DbError, std.sys.IoError } {
             return
         }
         if args[0] == "sql" {
-            provide { PeerAuth.Shared(peer_secret) } {
+            provide { PeerAuth.Shared(peer_secret), PeerPool.Direct } {
                 run_sql_cli(args)?
             }
             return
@@ -491,7 +493,7 @@ pub fn main() fails { DbError, std.sys.IoError } {
             return
         }
         if args[0] == "stop" {
-            provide { PeerAuth.Shared(peer_secret) } {
+            provide { PeerAuth.Shared(peer_secret), PeerPool.Direct } {
                 run_stop_cli(args)?
             }
             return

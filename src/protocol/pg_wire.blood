@@ -246,23 +246,120 @@ priv fn send_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { DbErro
     std.sys.Net.send(fd, data) catch { e => fail io_err(e) }
 }
 
+/// Zero-alloc direct PG wire writers into a reusable per-connection `std.bytes.Bytes` buffer!
+pub fn pg_push_ready_for_query_into(mut out: std.bytes.Bytes, in_tx: bool) {
+    out.push_byte(90) // 'Z'
+    out.push_u32_be(5)
+    out.push_byte(if in_tx { 84 } else { 73 }) // 'T' vs 'I'
+}
+
+pub fn pg_push_cmd_complete_into(mut out: std.bytes.Bytes, tag_text: str) {
+    out.push_byte(67) // 'C'
+    out.push_u32_be((tag_text.len() + 5).to_u32())
+    out.push_str(tag_text)
+    out.push_byte(0)
+}
+
+pub fn pg_push_error_into(mut out: std.bytes.Bytes, msg: str) {
+    // 'S' + "ERROR\0" (7) + 'C' + "42601\0" (7) + 'M' + msg + '\0' (2 + msg.len) + '\0' (1) = 17 + msg.len
+    out.push_byte(69) // 'E'
+    out.push_u32_be((21 + msg.len()).to_u32())
+    out.push_byte(83) // 'S'
+    out.push_str("ERROR")
+    out.push_byte(0)
+    out.push_byte(67) // 'C'
+    out.push_str("42601")
+    out.push_byte(0)
+    out.push_byte(77) // 'M'
+    out.push_str(msg)
+    out.push_byte(0)
+    out.push_byte(0)
+}
+
+pub fn pg_push_row_description_into(mut out: std.bytes.Bytes, columns: Vec<str>) {
+    let body_len: u64 = 2
+    for i in 0..columns.len() {
+        body_len += columns[i].len() + 19 // name + '\0' + 4 + 2 + 4 + 2 + 4 + 2
+    }
+    out.push_byte(84) // 'T'
+    out.push_u32_be((body_len + 4).to_u32())
+    out.push_u16_be(columns.len().to_u16())
+    for i in 0..columns.len() {
+        out.push_str(columns[i])
+        out.push_byte(0)
+        out.push_u32_be(0)               // table OID
+        out.push_u16_be((i + 1).to_u16()) // column attr num
+        out.push_u32_be(pg_oid_text())   // type OID = TEXT (25)
+        out.push_u16_be(65535)           // type size = -1 (varlen)
+        out.push_u32_be(4294967295)      // type mod = -1
+        out.push_u16_be(0)               // format = text (0)
+    }
+}
+
+pub fn pg_push_data_row_into(mut out: std.bytes.Bytes, values: Vec<str>) {
+    let body_len: u64 = 2
+    for i in 0..values.len() {
+        let v = values[i]
+        body_len += 4
+        if !is_sql_null(v) {
+            body_len += v.len()
+        }
+    }
+    out.push_byte(68) // 'D'
+    out.push_u32_be((body_len + 4).to_u32())
+    out.push_u16_be(values.len().to_u16())
+    for i in 0..values.len() {
+        let v = values[i]
+        if is_sql_null(v) {
+            out.push_u32_be(4294967295) // -1 = SQL NULL
+        } else {
+            out.push_u32_be(v.len().to_u32())
+            out.push_str(v)
+        }
+    }
+}
+
+pub fn pg_send_cmd_and_ready_buf(fd: std.os.Fd, mut out: std.bytes.Bytes, tag_text: str, in_tx: bool)
+    needs { std.sys.Net }
+    fails { DbError }
+{
+    out.clear()
+    pg_push_cmd_complete_into(mut out, tag_text)
+    pg_push_ready_for_query_into(mut out, in_tx)
+    send_all(fd, out.view_of())?
+}
+
+pub fn pg_send_err_and_ready_buf(fd: std.os.Fd, mut out: std.bytes.Bytes, msg: str, in_tx: bool)
+    needs { std.sys.Net }
+    fails { DbError }
+{
+    out.clear()
+    pg_push_error_into(mut out, msg)
+    pg_push_ready_for_query_into(mut out, in_tx)
+    send_all(fd, out.view_of())?
+}
+
+pub fn pg_send_rows_and_ready_buf(fd: std.os.Fd, mut out: std.bytes.Bytes, columns: Vec<str>, rows: Vec<SqlRow>, in_tx: bool)
+    needs { std.sys.Net }
+    fails { DbError }
+{
+    out.clear()
+    pg_push_row_description_into(mut out, columns)
+    for i in 0..rows.len() {
+        pg_push_data_row_into(mut out, rows[i].values)
+    }
+    pg_push_cmd_complete_into(mut out, "SELECT ${rows.len()}")
+    pg_push_ready_for_query_into(mut out, in_tx)
+    send_all(fd, out.view_of())?
+}
+
 /// Coalesces RowDescription + all DataRows + CommandComplete + ReadyForQuery into a single TCP send!
 priv fn send_rows_and_ready_tx(fd: std.os.Fd, columns: Vec<str>, rows: Vec<SqlRow>, in_tx: bool)
     needs { std.sys.Net }
     fails { DbError }
 {
     let out = std.bytes.Bytes.with_capacity(128 + rows.len() * 48)
-    let rd = pg_row_description(columns)
-    out.push_bytes(rd.view_of())
-    for i in 0..rows.len() {
-        let dr = pg_data_row(rows[i].values)
-        out.push_bytes(dr.view_of())
-    }
-    let cc = pg_command_complete("SELECT ${rows.len()}")
-    out.push_bytes(cc.view_of())
-    let rq = pg_ready_for_query_state(in_tx)
-    out.push_bytes(rq.view_of())
-    send_all(fd, out.view_of())?
+    pg_send_rows_and_ready_buf(fd, mut out, columns, rows, in_tx)?
 }
 
 priv fn send_rows_and_ready(fd: std.os.Fd, columns: Vec<str>, rows: Vec<SqlRow>)
@@ -380,6 +477,28 @@ pub fn starts_with_ci(s: str, lit: str) -> bool {
     std.bytes.eq_ignore_ascii_case(std.bytes.of_str(s).view_of(), 0, lit.len(), lit)
 }
 
+/// Zero-allocation case-insensitive substring check (`needle` must be lowercase ASCII).
+pub fn contains_ci(haystack: str, needle: str) -> bool {
+    let n = needle.len()
+    let h = haystack.len()
+    if n == 0 { return true }
+    if h < n { return false }
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle)
+    let n0 = nb[0]
+    let limit = h - n
+    for i in 0..(limit + 1) {
+        let b = hb[i]
+        let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if lb == n0 {
+            if std.bytes.eq_ignore_ascii_case(hb.view_of(), i, i + n, needle) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 /// Handles one PostgreSQL v3 client connection from startup handshake until Terminate ('X').
 /// If `follow_primary` is `.Some(addr)`, write queries can be forwarded over TCP.
 priv fn handle_pg_connection(
@@ -387,7 +506,7 @@ priv fn handle_pg_connection(
     state: std.sync.Mutex<BloodSql>,
     follow_primary: Option<std.sys.SocketAddr>
 )
-    needs { std.sys.Net, std.sys.Fs, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, WalSink, ObjectStore, PeerAuth, PeerPool }
     fails { DbError }
 {
     let rx = PgRxBuf.new()
@@ -728,7 +847,7 @@ priv fn serve_pg_listener(
     follow_primary: Option<std.sys.SocketAddr>,
     max_conns: u64
 )
-    needs { std.sys.Net, std.sys.Fs, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, WalSink, ObjectStore, PeerAuth, PeerPool }
     fails { DbError }
 {
     let handled: u64 = 0

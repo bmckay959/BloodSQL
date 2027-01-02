@@ -141,7 +141,7 @@ pub fn LiveNode.boot(
     seed_addr: Option<std.sys.SocketAddr>,
     role: NodeRole
 ) -> LiveNode
-    needs { std.sys.Fs, std.sys.Net, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, WalSink, ObjectStore, PeerAuth, PeerPool }
     fails { DbError }
 {
     std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
@@ -399,7 +399,7 @@ priv fn raft_status_rows(m: LiveMeta) -> Vec<SqlRow> {
 /// replicates via `AppendEntries` to all voter peers to advance quorum `commit_index`,
 /// and syncs non-voter Read-Only replicas.
 priv fn raft_replicate_meta(meta_lock: std.sync.Mutex<LiveMeta>, skip_id: NodeId)
-    needs { std.sys.Fs, std.sys.Net, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, PeerAuth, PeerPool }
 {
     let (self_id, is_leader, data_dir, cat, schemas, raft_snap) = meta_lock.with { mut m =>
         let lead = m.raft.role is .Leader

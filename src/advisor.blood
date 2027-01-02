@@ -686,7 +686,7 @@ pub fn exec_advisor_dismiss_sql(
     sql_clean: str,
     local_only: bool
 ) -> str
-    needs { std.sys.Fs, std.sys.Net, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, PeerAuth, PeerPool }
     fails { DbError }
 {
     let low = std.text.ascii_lower_str(sql_clean.trim())
@@ -755,7 +755,7 @@ pub fn gather_live_advisor_rows(
     filter_table: Option<str>,
     local_only: bool
 ) -> Vec<SqlRow>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, ObjectStore, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, ObjectStore, PeerAuth, PeerPool }
 {
     let (data_dir, schemas, bg_cpus, bg_idle, max_disk_lim) = meta_lock.with { m =>
         (m.data_dir.clone(), m.schemas.clone(), m.bg_max_cpus, m.bg_cpu_idle_max_pct, m.max_local_disk_pct)

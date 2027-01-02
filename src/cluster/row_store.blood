@@ -74,6 +74,7 @@ pub struct ConnMetaCache {
     pub initialized: bool,
     pub node_id: NodeId,
     pub role: NodeRole,
+    pub data_dir: str,
     pub single_local_sid: Option<ShardId>,
     pub single_is_primary: bool,
     pub single_node: bool,
@@ -88,6 +89,7 @@ pub fn ConnMetaCache.empty() -> ConnMetaCache {
         initialized: false,
         node_id: NodeId { raw: 0 },
         role: NodeRole.PrimaryCapable,
+        data_dir: "",
         single_local_sid: .None,
         single_is_primary: false,
         single_node: true,
@@ -107,8 +109,8 @@ pub fn ConnMetaCache.refresh_if_needed(
     if cache.initialized && cache.ver == cur_ver {
         return
     }
-    let (nid, role, cat, schema_list) = meta_lock.with { m =>
-        (m.node_id, m.role, m.catalog.clone(), m.schemas.clone())
+    let (nid, role, ddir, cat, schema_list) = meta_lock.with { m =>
+        (m.node_id, m.role, m.data_dir.clone(), m.catalog.clone(), m.schemas.clone())
     }
     let smap: Map<str, TableSchema> = Map.new()
     for i in 0..schema_list.len() {
@@ -135,6 +137,7 @@ pub fn ConnMetaCache.refresh_if_needed(
     cache.initialized = true
     cache.node_id = nid
     cache.role = role
+    cache.data_dir = ddir
     cache.single_local_sid = single_sid
     cache.single_is_primary = single_prim
     cache.single_node = cat.nodes.len() <= 1
@@ -1011,6 +1014,32 @@ pub fn row_delete_meta(
     lsn
 }
 
+pub fn row_commit_write_meta(
+    ratm: RowAtomics,
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    sm: LiveShardMeta,
+    fast: FastMeta,
+    key: Vec<u8>,
+    val: Vec<u8>,
+    is_delete: bool,
+    tx_id: u64
+) -> Lsn
+    needs { WalSink }
+    fails { DbError }
+{
+    if !key_in_bounds(key.view_of(), sm.start_key.view_of(), sm.end_key.view_of()) {
+        fail .KeyOutOfBounds
+    }
+    let st = row_stripe_for_key(key.view_of())
+    let rec_tail = fast.has_peers.load(std.sync.Ordering.Acquire)
+    let (lsn, enc) = rstripes[st].with { mut stripe =>
+        stripe_apply_single_write(mut stripe, ratm, sm.id, rec_tail, key, val, is_delete, .Some(tx_id))
+    }
+    let smode = ratm.sync_mode.load(std.sync.Ordering.Acquire).to_u8()
+    WalSink.append_bytes(stripe_wal_path(sm.wal_path, st), enc.view_of(), smode)?
+    lsn
+}
+
 pub fn row_commit_write(
     rmeta: std.sync.Mutex<Vec<LiveShardMeta>>,
     ratm: RowAtomics,
@@ -1028,17 +1057,21 @@ pub fn row_commit_write(
     let .Some(sm) = row_get_meta(rmeta, sid) else {
         fail .ShardNotFound { shard_id: sid.raw }
     }
-    if !key_in_bounds(key.view_of(), sm.start_key.view_of(), sm.end_key.view_of()) {
-        fail .KeyOutOfBounds
+    row_commit_write_meta(ratm, rstripes, sm, fast, key, val, is_delete, tx_id)?
+}
+
+pub fn row_try_prepare_key_meta(
+    rstripes: Vec<std.sync.Mutex<RowStripe>>,
+    sid: ShardId,
+    key: [u8],
+    snap_lsn: Option<Lsn>,
+    tx_id: u64
+) -> bool {
+    let st = row_stripe_for_key(key)
+    rstripes[st].with { mut stripe =>
+        let slot_i = stripe_ensure_slot(mut stripe, sid.raw)
+        stripe_try_prepare_in_data(mut stripe.slots[slot_i].data, key, snap_lsn, tx_id)
     }
-    let st = row_stripe_for_key(key.view_of())
-    let rec_tail = fast.has_peers.load(std.sync.Ordering.Acquire)
-    let (lsn, enc) = rstripes[st].with { mut stripe =>
-        stripe_apply_single_write(mut stripe, ratm, sid, rec_tail, key, val, is_delete, .Some(tx_id))
-    }
-    let smode = ratm.sync_mode.load(std.sync.Ordering.Acquire).to_u8()
-    WalSink.append_bytes(stripe_wal_path(sm.wal_path, st), enc.view_of(), smode)?
-    lsn
 }
 
 pub fn row_try_prepare_key(
@@ -1050,11 +1083,7 @@ pub fn row_try_prepare_key(
     tx_id: u64
 ) -> bool {
     if !row_has_shard(rmeta, sid) { return false }
-    let st = row_stripe_for_key(key)
-    rstripes[st].with { mut stripe =>
-        let slot_i = stripe_ensure_slot(mut stripe, sid.raw)
-        stripe_try_prepare_in_data(mut stripe.slots[slot_i].data, key, snap_lsn, tx_id)
-    }
+    row_try_prepare_key_meta(rstripes, sid, key, snap_lsn, tx_id)
 }
 
 pub fn row_unprepare_key(

@@ -16,7 +16,7 @@ priv fn exec_live_remove_node_sql(
     fast: FastMeta,
     sql_clean: str
 ) -> str
-    needs { std.sys.Fs, std.sys.Net, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, PeerAuth, PeerPool }
     fails { DbError }
 {
     let tok = sql_clean[12..sql_clean.len()].trim()
@@ -49,7 +49,7 @@ priv fn exec_live_split_sql(
     rstripes: Vec<std.sync.Mutex<RowStripe>>,
     sql_clean: str
 ) -> str
-    needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth, PeerPool }
     fails { DbError }
 {
     // Syntax: SPLIT TABLE users AT 'tenant_4' TO node2
@@ -331,12 +331,60 @@ priv fn fetch_one_remote_partial_agg(
     paddr: std.sys.SocketAddr,
     sql_clean: str
 ) -> Option<(NodeId, PartialAggResult)>
-    needs { std.sys.Net, PeerAuth }
+    needs { std.sys.Net, PeerAuth, PeerPool }
 {
     let remote_res = try rpc_col_partial_agg(paddr, sql_clean)
     match remote_res {
         .Ok(rp) => .Some((nid, rp))
         .Err(_) => .None
+    }
+}
+
+priv fn fanout_col_wave4(
+    n0: NodeId, a0: std.sys.SocketAddr,
+    n1: NodeId, a1: std.sys.SocketAddr,
+    n2: NodeId, a2: std.sys.SocketAddr,
+    n3: NodeId, a3: std.sys.SocketAddr,
+    sql_clean: str
+) -> (Option<(NodeId, PartialAggResult)>, Option<(NodeId, PartialAggResult)>, Option<(NodeId, PartialAggResult)>, Option<(NodeId, PartialAggResult)>)
+    needs { std.sys.Net, std.tasks.Tasks, PeerAuth, PeerPool }
+{
+    scope {
+        let t0 = fork { fetch_one_remote_partial_agg(n0, a0, sql_clean) }
+        let t1 = fork { fetch_one_remote_partial_agg(n1, a1, sql_clean) }
+        let t2 = fork { fetch_one_remote_partial_agg(n2, a2, sql_clean) }
+        let v3 = fetch_one_remote_partial_agg(n3, a3, sql_clean)
+        (std.tasks.Task.join_ok(move t0), std.tasks.Task.join_ok(move t1), std.tasks.Task.join_ok(move t2), v3)
+    }
+}
+
+priv fn fanout_col_wave3(
+    n0: NodeId, a0: std.sys.SocketAddr,
+    n1: NodeId, a1: std.sys.SocketAddr,
+    n2: NodeId, a2: std.sys.SocketAddr,
+    sql_clean: str
+) -> (Option<(NodeId, PartialAggResult)>, Option<(NodeId, PartialAggResult)>, Option<(NodeId, PartialAggResult)>)
+    needs { std.sys.Net, std.tasks.Tasks, PeerAuth, PeerPool }
+{
+    scope {
+        let t0 = fork { fetch_one_remote_partial_agg(n0, a0, sql_clean) }
+        let t1 = fork { fetch_one_remote_partial_agg(n1, a1, sql_clean) }
+        let v2 = fetch_one_remote_partial_agg(n2, a2, sql_clean)
+        (std.tasks.Task.join_ok(move t0), std.tasks.Task.join_ok(move t1), v2)
+    }
+}
+
+priv fn fanout_col_wave2(
+    n0: NodeId, a0: std.sys.SocketAddr,
+    n1: NodeId, a1: std.sys.SocketAddr,
+    sql_clean: str
+) -> (Option<(NodeId, PartialAggResult)>, Option<(NodeId, PartialAggResult)>)
+    needs { std.sys.Net, std.tasks.Tasks, PeerAuth, PeerPool }
+{
+    scope {
+        let t0 = fork { fetch_one_remote_partial_agg(n0, a0, sql_clean) }
+        let v1 = fetch_one_remote_partial_agg(n1, a1, sql_clean)
+        (std.tasks.Task.join_ok(move t0), v1)
     }
 }
 
@@ -346,7 +394,7 @@ priv fn fanout_col_partial_aggs(
     peers: Vec<(NodeId, std.sys.SocketAddr)>,
     sql_clean: str
 ) -> Vec<(NodeId, PartialAggResult)>
-    needs { std.sys.Net, std.tasks.Tasks, PeerAuth }
+    needs { std.sys.Net, std.tasks.Tasks, PeerAuth, PeerPool }
 {
     let out: Vec<(NodeId, PartialAggResult)> = []
     if peers.len() == 0 { return out }
@@ -365,13 +413,7 @@ priv fn fanout_col_partial_aggs(
             let (n1, a1) = peers[idx + 1]
             let (n2, a2) = peers[idx + 2]
             let (n3, a3) = peers[idx + 3]
-            let (r0, r1, r2, r3) = scope {
-                let t0 = fork { fetch_one_remote_partial_agg(n0, a0, sql_clean) }
-                let t1 = fork { fetch_one_remote_partial_agg(n1, a1, sql_clean) }
-                let t2 = fork { fetch_one_remote_partial_agg(n2, a2, sql_clean) }
-                let v3 = fetch_one_remote_partial_agg(n3, a3, sql_clean)
-                (std.tasks.Task.join_ok(move t0), std.tasks.Task.join_ok(move t1), std.tasks.Task.join_ok(move t2), v3)
-            }
+            let (r0, r1, r2, r3) = fanout_col_wave4(n0, a0, n1, a1, n2, a2, n3, a3, sql_clean)
             if r0 is .Some(v) { out.push(v) }
             if r1 is .Some(v) { out.push(v) }
             if r2 is .Some(v) { out.push(v) }
@@ -381,12 +423,7 @@ priv fn fanout_col_partial_aggs(
             let (n0, a0) = peers[idx]
             let (n1, a1) = peers[idx + 1]
             let (n2, a2) = peers[idx + 2]
-            let (r0, r1, r2) = scope {
-                let t0 = fork { fetch_one_remote_partial_agg(n0, a0, sql_clean) }
-                let t1 = fork { fetch_one_remote_partial_agg(n1, a1, sql_clean) }
-                let v2 = fetch_one_remote_partial_agg(n2, a2, sql_clean)
-                (std.tasks.Task.join_ok(move t0), std.tasks.Task.join_ok(move t1), v2)
-            }
+            let (r0, r1, r2) = fanout_col_wave3(n0, a0, n1, a1, n2, a2, sql_clean)
             if r0 is .Some(v) { out.push(v) }
             if r1 is .Some(v) { out.push(v) }
             if r2 is .Some(v) { out.push(v) }
@@ -394,11 +431,7 @@ priv fn fanout_col_partial_aggs(
         } else if rem == 2 {
             let (n0, a0) = peers[idx]
             let (n1, a1) = peers[idx + 1]
-            let (r0, r1) = scope {
-                let t0 = fork { fetch_one_remote_partial_agg(n0, a0, sql_clean) }
-                let v1 = fetch_one_remote_partial_agg(n1, a1, sql_clean)
-                (std.tasks.Task.join_ok(move t0), v1)
-            }
+            let (r0, r1) = fanout_col_wave2(n0, a0, n1, a1, sql_clean)
             if r0 is .Some(v) { out.push(v) }
             if r1 is .Some(v) { out.push(v) }
             idx += 2
@@ -419,7 +452,7 @@ priv fn sync_one_replica_shard(
     rstripes: Vec<std.sync.Mutex<RowStripe>>,
     sid: ShardId
 ) -> u64
-    needs { std.sys.Net, std.sys.Fs, WalSink, PeerAuth }
+    needs { std.sys.Net, std.sys.Fs, WalSink, PeerAuth, PeerPool }
 {
     let .Some(cur_lsn) = row_applied_lsn(rmeta, ratm, sid) else {
         return 0
@@ -432,6 +465,64 @@ priv fn sync_one_replica_shard(
         return 0
     }
     row_apply_wal_frames(rmeta, ratm, rstripes, fast, sid, frames)
+}
+
+priv fn fetch_one_remote_kv_multi(
+    paddr: std.sys.SocketAddr,
+    items: Vec<GetKvMultiItem>
+) -> Vec<Vec<u8>>
+    needs { std.sys.Net, PeerAuth, PeerPool }
+{
+    let res = try rpc_get_kv_multi(paddr, items)
+    match res {
+        .Ok(vs) => vs
+        .Err(_) => []
+    }
+}
+
+priv fn fanout_kv_wave2(
+    a0: std.sys.SocketAddr, b0: Vec<GetKvMultiItem>,
+    a1: std.sys.SocketAddr, b1: Vec<GetKvMultiItem>
+) -> (Vec<Vec<u8>>, Vec<Vec<u8>>)
+    needs { std.sys.Net, std.tasks.Tasks, PeerAuth, PeerPool }
+{
+    scope {
+        let t0 = fork { fetch_one_remote_kv_multi(a0, b0) }
+        let v1 = fetch_one_remote_kv_multi(a1, b1)
+        (std.tasks.Task.join_ok(move t0), v1)
+    }
+}
+
+/// Parallel cross-node scatter-gather for distributed secondary index PK lookups:
+/// groups all shards on each remote node into 1 `rpc_get_kv_multi` RPC, and fans out
+/// across multiple remote nodes concurrently via `scope { fork ... }`!
+priv fn fanout_get_kv_multi(
+    addrs: Vec<std.sys.SocketAddr>,
+    batches: Vec<Vec<GetKvMultiItem>>
+) -> Vec<Vec<u8>>
+    needs { std.sys.Net, std.tasks.Tasks, PeerAuth, PeerPool }
+{
+    let n = addrs.len()
+    if n == 0 { return [] }
+    if n == 1 {
+        return fetch_one_remote_kv_multi(addrs[0], batches[0])
+    }
+    let out: Vec<Vec<u8>> = []
+    let idx: u64 = 0
+    while idx < n {
+        let rem = n - idx
+        if rem >= 2 {
+            let (r0, r1) = fanout_kv_wave2(addrs[idx], batches[idx], addrs[idx + 1], batches[idx + 1])
+            for i in 0..r0.len() { out.push(r0[i].clone()) }
+            for i in 0..r1.len() { out.push(r1[i].clone()) }
+            idx += 2
+        } else {
+            let r0 = fetch_one_remote_kv_multi(addrs[idx], batches[idx])
+            for i in 0..r0.len() { out.push(r0[i].clone()) }
+            idx += 1
+        }
+    }
+    out
 }
 
 /// Executes a SQL statement against a LiveNode using a temporary `ConnMetaCache`.
@@ -449,7 +540,7 @@ pub fn exec_sql_live(
     sql_clean: str,
     local_only: bool
 ) -> QueryResult
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth, PeerPool }
     fails { DbError }
 {
     let tmp_cache = ConnMetaCache.empty()
@@ -473,7 +564,7 @@ pub fn exec_sql_live_cached(
     sql_clean: str,
     local_only: bool
 ) -> QueryResult
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth, PeerPool }
     fails { DbError }
 {
     cache.refresh_if_needed(fast, meta_lock, rmeta)
@@ -487,7 +578,12 @@ pub fn exec_sql_live_cached(
             if cache.single_is_primary && cache.single_node && cache.single_local_sid is .Some(sid0) {
                 snaps.insert(sid0, row_applied_lsn_fast(ratm, sid0))
             } else {
-                snaps = live_snapshot_lsns(cache.node_id, cache.catalog, rmeta, ratm)
+                for si in 0..cache.catalog.shards.len() {
+                    let sr = cache.catalog.shards[si]
+                    if (sr.primary == cache.node_id || (cache.role is .ReadOnly)) && cache.get_shard_meta(sr.id).is_some() {
+                        snaps.insert(sr.id, row_applied_lsn_fast(ratm, sr.id))
+                    }
+                }
                 for ni in 0..cache.catalog.nodes.len() {
                     let n = cache.catalog.nodes[ni]
                     if n.id == cache.node_id || !(n.role is .PrimaryCapable) { continue }
@@ -570,7 +666,8 @@ pub fn exec_sql_live_cached(
                     }
                 }
             }
-            let (data_dir, sync_mode) = meta_lock.with { m => (m.data_dir.clone(), m.sync_mode) }
+            let data_dir = cache.data_dir
+            let sync_mode = fast.sync_mode.load(std.sync.Ordering.Acquire).to_u8()
             for i in 1..order.len() {
                 let cur = order[i]
                 let j = i
@@ -597,7 +694,11 @@ pub fn exec_sql_live_cached(
                     let route = routes[wi]
                     let snap_opt = tx.snapshot_lsns.lookup(route.id)
                     let ok = if route.primary == self_id && !(self_role is .ReadOnly) {
-                        row_try_prepare_key(rmeta, rstripes, route.id, writes[wi].key.view_of(), snap_opt, tid)
+                        if cache.get_shard_meta(route.id).is_some() {
+                            row_try_prepare_key_meta(rstripes, route.id, writes[wi].key.view_of(), snap_opt, tid)
+                        } else {
+                            row_try_prepare_key(rmeta, rstripes, route.id, writes[wi].key.view_of(), snap_opt, tid)
+                        }
                     } else {
                         let .Some(pinfo) = cat.find_node(route.primary) else {
                             fail .NodeNotFound { node_id: route.primary.raw }
@@ -631,14 +732,17 @@ pub fn exec_sql_live_cached(
                 fail e
             }
             if writes.len() > 0 {
-                log_2pc_prepare(data_dir, tid, writes, sync_mode)?
-                log_2pc_commit(data_dir, tid, sync_mode)?
+                log_2pc_prepare_and_commit(data_dir, tid, writes, sync_mode)?
                 for oi in 0..order.len() {
                     let wi = order[oi]
                     let w = writes[wi]
                     let route = routes[wi]
                     if route.primary == self_id && !(self_role is .ReadOnly) {
-                        let _ = row_commit_write(rmeta, ratm, rstripes, fast, route.id, w.key, w.val, w.is_delete, tid)?
+                        if cache.get_shard_meta(route.id) is .Some(sm) {
+                            let _ = row_commit_write_meta(ratm, rstripes, sm, fast, w.key, w.val, w.is_delete, tid)?
+                        } else {
+                            let _ = row_commit_write(rmeta, ratm, rstripes, fast, route.id, w.key, w.val, w.is_delete, tid)?
+                        }
                     } else {
                         let .Some(pinfo) = cat.find_node(route.primary) else {
                             fail .NodeNotFound { node_id: route.primary.raw }
@@ -2012,42 +2116,71 @@ pub fn exec_sql_live_cached(
                                 iplan.range_hi, iplan.hi_inclusive, push_lim,
                             )
                             let resolved_raw: Vec<Vec<u8>> = []
-                            let rem_sids: Vec<ShardId> = []
-                            let rem_prims: Vec<NodeId> = []
-                            let rem_keys: Vec<Vec<Vec<u8>>> = []
+                            let loc_sids: Vec<ShardId> = []
+                            let loc_keys: Vec<Vec<Vec<u8>>> = []
+                            let rem_nids: Vec<NodeId> = []
+                            let rem_batches: Vec<Vec<GetKvMultiItem>> = []
                             for k in 0..pk_hits.len() {
                                 let (pk_b, local_v_opt) = pk_hits[k]
                                 if local_v_opt is .Some(rv) {
                                     resolved_raw.push(rv.clone())
                                 } else {
                                     let r = cat_i.locate(pk_b.view_of())?
-                                    if (r.primary == self_id || (self_role is .ReadOnly)) && cache.get_shard_meta(r.id) is .Some(rsm) {
-                                        if row_get_at_meta(rstripes, rsm, pk_b.view_of(), .None) is .Some(rv) {
-                                            resolved_raw.push(rv)
+                                    if (r.primary == self_id || (self_role is .ReadOnly)) && cache.get_shard_meta(r.id).is_some() {
+                                        let lslot: Option<u64> = for j in 0..loc_sids.len() {
+                                            if loc_sids[j] == r.id { break .Some(j) }
+                                        } else { .None }
+                                        match lslot {
+                                            .Some(j) => loc_keys[j].push(pk_b.clone())
+                                            .None => {
+                                                loc_sids.push(r.id)
+                                                loc_keys.push([pk_b.clone()])
+                                            }
                                         }
                                     } else {
-                                        let slot_opt: Option<u64> = for j in 0..rem_sids.len() {
-                                            if rem_sids[j] == r.id { break .Some(j) }
+                                        let nslot: Option<u64> = for j in 0..rem_nids.len() {
+                                            if rem_nids[j] == r.primary { break .Some(j) }
                                         } else { .None }
-                                        match slot_opt {
-                                            .Some(j) => rem_keys[j].push(pk_b.clone())
+                                        match nslot {
+                                            .Some(nj) => {
+                                                let sslot: Option<u64> = for sj in 0..rem_batches[nj].len() {
+                                                    if rem_batches[nj][sj].shard_id == r.id { break .Some(sj) }
+                                                } else { .None }
+                                                match sslot {
+                                                    .Some(sj) => rem_batches[nj][sj].keys.push(pk_b.clone())
+                                                    .None => rem_batches[nj].push(GetKvMultiItem { shard_id: r.id, keys: [pk_b.clone()] })
+                                                }
+                                            }
                                             .None => {
-                                                rem_sids.push(r.id)
-                                                rem_prims.push(r.primary)
-                                                rem_keys.push([pk_b.clone()])
+                                                rem_nids.push(r.primary)
+                                                rem_batches.push([GetKvMultiItem { shard_id: r.id, keys: [pk_b.clone()] }])
                                             }
                                         }
                                     }
                                 }
                             }
-                            for j in 0..rem_sids.len() {
-                                if cat_i.find_node(rem_prims[j]) is .Some(pinfo) {
-                                    if (try std.sys.SocketAddr.parse(pinfo.addr)) is .Ok(paddr) {
-                                        let vals = rpc_get_kv_batch(paddr, rem_sids[j], rem_keys[j])?
-                                        for vi in 0..vals.len() {
-                                            if vals[vi] is .Some(rv) { resolved_raw.push(rv.clone()) }
+                            for j in 0..loc_sids.len() {
+                                if cache.get_shard_meta(loc_sids[j]) is .Some(rsm) {
+                                    let lvals = row_get_batch_meta(rstripes, rsm, loc_keys[j])
+                                    for vi in 0..lvals.len() {
+                                        if lvals[vi] is .Some(rv) { resolved_raw.push(rv.clone()) }
+                                    }
+                                }
+                            }
+                            if rem_nids.len() > 0 {
+                                let raddrs: Vec<std.sys.SocketAddr> = []
+                                let ritems: Vec<Vec<GetKvMultiItem>> = []
+                                for j in 0..rem_nids.len() {
+                                    if cat_i.find_node(rem_nids[j]) is .Some(pinfo) {
+                                        if (try std.sys.SocketAddr.parse(pinfo.addr)) is .Ok(paddr) {
+                                            raddrs.push(paddr)
+                                            ritems.push(rem_batches[j].clone())
                                         }
                                     }
+                                }
+                                let rvals = fanout_get_kv_multi(raddrs, ritems)
+                                for vi in 0..rvals.len() {
+                                    resolved_raw.push(rvals[vi].clone())
                                 }
                             }
                             let rows: Vec<SqlRow> = []
