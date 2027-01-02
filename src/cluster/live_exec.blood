@@ -473,22 +473,33 @@ pub fn exec_sql_live(
     let stmt = parse_sql(sql_clean)?
     match stmt {
         .Begin => {
-            let (self_id, tid, cat) = meta_lock.with { mut m =>
+            let (self_id, tid, single_sid_opt, cat_opt): (NodeId, u64, Option<ShardId>, Option<CatalogState>) = meta_lock.with { mut m =>
                 let seq = m.next_tx_id
                 m.next_tx_id += 1
                 let id = (m.node_id.raw << 40) | seq
-                (m.node_id, id, m.catalog.clone())
+                if m.catalog.shards.len() == 1 && m.catalog.nodes.len() <= 1 && m.catalog.shards[0].primary == m.node_id {
+                    (m.node_id, id, .Some(m.catalog.shards[0].id), .None)
+                } else {
+                    (m.node_id, id, .None, .Some(m.catalog.clone()))
+                }
             }
-            let snaps = live_snapshot_lsns(self_id, cat, b0, b1, b2, b3)
-            for ni in 0..cat.nodes.len() {
-                let n = cat.nodes[ni]
-                if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
-                if (try std.sys.SocketAddr.parse(n.addr)) is .Ok(paddr) {
-                    if (try rpc_snapshot_lsns(paddr)) is .Ok(rpairs) {
-                        for ri in 0..rpairs.len() {
-                            let (sid, lsn) = rpairs[ri]
-                            if snaps.lookup(sid).is_none() {
-                                snaps.insert(sid, lsn)
+            let snaps: Map<ShardId, Lsn> = Map.new()
+            if single_sid_opt is .Some(sid0) {
+                if live_applied_lsn(b0, b1, b2, b3, sid0) is .Some(lsn) {
+                    snaps.insert(sid0, lsn)
+                }
+            } else if cat_opt is .Some(cat) {
+                snaps = live_snapshot_lsns(self_id, cat, b0, b1, b2, b3)
+                for ni in 0..cat.nodes.len() {
+                    let n = cat.nodes[ni]
+                    if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
+                    if (try std.sys.SocketAddr.parse(n.addr)) is .Ok(paddr) {
+                        if (try rpc_snapshot_lsns(paddr)) is .Ok(rpairs) {
+                            for ri in 0..rpairs.len() {
+                                let (sid, lsn) = rpairs[ri]
+                                if snaps.lookup(sid).is_none() {
+                                    snaps.insert(sid, lsn)
+                                }
                             }
                         }
                     }
@@ -508,9 +519,29 @@ pub fn exec_sql_live(
             let tid = tx.tx_id
             let writes = tx.writes.clone()
             let col_sqls = tx.col_sqls.clone()
-            let (self_id, self_role, data_dir, sync_mode, cat) = meta_lock.with { m =>
-                (m.node_id, m.role, m.data_dir.clone(), m.sync_mode, m.catalog.clone())
+            let (self_id, self_role, data_dir, sync_mode, single_local_sid, cat_opt): (NodeId, NodeRole, str, u8, Option<ShardId>, Option<CatalogState>) = meta_lock.with { m =>
+                if m.catalog.shards.len() == 1 && m.catalog.shards[0].primary == m.node_id && !(m.role is .ReadOnly) {
+                    (m.node_id, m.role, "", m.sync_mode, .Some(m.catalog.shards[0].id), .None)
+                } else {
+                    (m.node_id, m.role, m.data_dir.clone(), m.sync_mode, .None, .Some(m.catalog.clone()))
+                }
             }
+            // Ultra-fast single-node single-shard local COMMIT: ZERO CatalogState clone, 1 bucket lock, 1 WAL batch!
+            if single_local_sid is .Some(sid0) {
+                if writes.len() > 0 {
+                    let snap_opt = tx.snapshot_lsns.lookup(sid0)
+                    let batch_res = try live_shard_commit_batch_atomic(b0, b1, b2, b3, sid0, snap_opt, tid, writes)
+                    tx.reset()
+                    if batch_res is .Err(e) { fail e }
+                } else {
+                    tx.reset()
+                }
+                for ci in 0..col_sqls.len() {
+                    let _ = exec_sql_live(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, mut tx, col_sqls[ci], local_only)?
+                }
+                return QueryResult.TxCommitted { writes: writes.len() + col_sqls.len() }
+            }
+            let .Some(cat) = cat_opt else { fail .Io { msg: "missing catalog in COMMIT" } }
             // Canonical order of write indices by (shard_id, key) to guarantee deadlock-free 2PC lock acquisition!
             let order: Vec<u64> = []
             let routes: Vec<ShardRoute> = []
@@ -983,7 +1014,11 @@ pub fn exec_sql_live(
             }
             let (sc, new_idx, col_summary) = match idx_res { .Ok(v) => v, .Err(e) => fail e }
             if !(sc.engine is .Columnar) {
+                // Global secondary index backfill across ALL primary shards (local + remote) using batched WAL writes!
                 let tp = encode_table_prefix(sc.name)
+                let idx_sids: Vec<ShardId> = []
+                let idx_primaries: Vec<NodeId> = []
+                let idx_batches: Vec<Vec<(Vec<u8>, Vec<u8>)>> = []
                 for si in 0..updated_meta.catalog.shards.len() {
                     let r = updated_meta.catalog.shards[si]
                     if r.primary == updated_meta.node_id && live_has_shard(b0, b1, b2, b3, r.id) {
@@ -992,10 +1027,57 @@ pub fn exec_sql_live(
                             let vals = decode_row_values(kvs[k].val.view_of())?
                             if encode_idx_key_opt(sc, new_idx, vals) is .Some(ik) {
                                 let iroute = updated_meta.catalog.locate(ik.view_of())?
-                                if iroute.primary == updated_meta.node_id && live_has_shard(b0, b1, b2, b3, iroute.id) {
-                                    let _ = live_shard_put(b0, b1, b2, b3, iroute.id, ik, kvs[k].key.clone())?
+                                let slot_opt: Option<u64> = for j in 0..idx_sids.len() {
+                                    if idx_sids[j] == iroute.id { break .Some(j) }
+                                } else { .None }
+                                match slot_opt {
+                                    .Some(j) => idx_batches[j].push((ik, kvs[k].key.clone()))
+                                    .None => {
+                                        idx_sids.push(iroute.id)
+                                        idx_primaries.push(iroute.primary)
+                                        idx_batches.push([(ik, kvs[k].key.clone())])
+                                    }
                                 }
                             }
+                        }
+                    }
+                }
+                // Also backfill rows hosted on remote PrimaryCapable nodes so multi-shard indexes are 100% complete!
+                for ni in 0..updated_meta.catalog.nodes.len() {
+                    let nd = updated_meta.catalog.nodes[ni]
+                    if nd.id == updated_meta.node_id || !(nd.role is .PrimaryCapable) { continue }
+                    if (try std.sys.SocketAddr.parse(nd.addr)) is .Ok(paddr) {
+                        if (try peer_exec_sql(paddr, "LOCAL SELECT * FROM ${sc.name}")) is .Ok(rep) {
+                            if rep.ok {
+                                for ri in 0..rep.rows.len() {
+                                    let vals = rep.rows[ri].values
+                                    if vals.len() != sc.columns.len() { continue }
+                                    if encode_idx_key_opt(sc, new_idx, vals) is .Some(ik) {
+                                        let rk = encode_row_key(sc.name, shard_key_token(sc, vals[sc.shard_idx]), vals[sc.pk_idx])
+                                        let iroute = updated_meta.catalog.locate(ik.view_of())?
+                                        let slot_opt: Option<u64> = for j in 0..idx_sids.len() {
+                                            if idx_sids[j] == iroute.id { break .Some(j) }
+                                        } else { .None }
+                                        match slot_opt {
+                                            .Some(j) => idx_batches[j].push((ik, rk))
+                                            .None => {
+                                                idx_sids.push(iroute.id)
+                                                idx_primaries.push(iroute.primary)
+                                                idx_batches.push([(ik, rk)])
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for j in 0..idx_sids.len() {
+                    if idx_primaries[j] == updated_meta.node_id && live_has_shard(b0, b1, b2, b3, idx_sids[j]) {
+                        let _ = live_shard_put_batch(b0, b1, b2, b3, idx_sids[j], idx_batches[j])?
+                    } else if updated_meta.catalog.find_node(idx_primaries[j]) is .Some(pinfo) {
+                        if (try std.sys.SocketAddr.parse(pinfo.addr)) is .Ok(paddr) {
+                            rpc_apply_kv_batch(paddr, idx_sids[j], idx_batches[j])?
                         }
                     }
                 }
@@ -1051,6 +1133,10 @@ pub fn exec_sql_live(
                         let iroute = cat.locate(ik.view_of())?
                         if iroute.primary == self_id && live_has_shard(b0, b1, b2, b3, iroute.id) {
                             let _ = live_shard_put(b0, b1, b2, b3, iroute.id, ik, key)?
+                        } else if cat.find_node(iroute.primary) is .Some(ipinfo) {
+                            if (try std.sys.SocketAddr.parse(ipinfo.addr)) is .Ok(ipaddr) {
+                                rpc_apply_kv(ipaddr, ApplyKvReq { shard_id: iroute.id, key: ik, val: key.clone(), is_delete: false })?
+                            }
                         }
                     }
                 }
@@ -1464,11 +1550,18 @@ pub fn exec_sql_live(
             QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
         }
         .Update { table, sets, filters } => {
-            let (self_id, self_role, cat, schema_opt) = meta_lock.with { m =>
-                (m.node_id, m.role, m.catalog.clone(), find_live_schema(m.schemas, table))
+            let (self_id, self_role, schema_opt, single_shard_opt, cat_opt): (NodeId, NodeRole, Option<TableSchema>, Option<(ShardId, NodeId)>, Option<CatalogState>) = meta_lock.with { m =>
+                let sc = find_live_schema(m.schemas, table)
+                let is_col = match sc { .Some(s) => s.engine is .Columnar, .None => false }
+                if !is_col && m.catalog.shards.len() == 1 {
+                    (m.node_id, m.role, sc, .Some((m.catalog.shards[0].id, m.catalog.shards[0].primary)), .None)
+                } else {
+                    (m.node_id, m.role, sc, .None, .Some(m.catalog.clone()))
+                }
             }
             let .Some(schema) = schema_opt else { fail .TableNotFound { name: table } }
             if schema.engine is .Columnar {
+                let .Some(cat) = cat_opt else { fail .Io { msg: "missing catalog" } }
                 if tx.active {
                     tx.col_sqls.push(sql_clean.clone())
                     return QueryResult.ColUpdated { count: 0 }
@@ -1496,6 +1589,49 @@ pub fn exec_sql_live(
                 fail .MalformedSql { msg: "UPDATE must filter by primary key" }
             }
             let key = encode_row_key(schema.name, shard_key_token(schema, sv), pkv)
+            // Zero-catalog-clone single-shard local UPDATE fast path!
+            if single_shard_opt is .Some((sid0, prim0)) {
+                if tx.active {
+                    let existing_opt: Option<Vec<str>> = match tx.lookup_staged(key.view_of()) {
+                        .Some(.Some(v)) => .Some(decode_row_values(v.view_of())?)
+                        .Some(.None) => .None
+                        .None => match live_shard_get_at(b0, b1, b2, b3, sid0, key.view_of(), tx.snapshot_lsns.lookup(sid0))? {
+                            .Some(raw) => .Some(decode_row_values(raw.view_of())?)
+                            .None => .None
+                        }
+                    }
+                    let .Some(existing) = existing_opt else {
+                        fail .MalformedSql { msg: "row not found for UPDATE" }
+                    }
+                    let updated = apply_row_updates(schema, existing, sets)?
+                    tx.stage_write(TxWrite { table: schema.name, key: key, val: encode_row_values(updated), is_delete: false })
+                    return QueryResult.Updated { shard: sid0, primary: prim0, lsn: Lsn { raw: 0 } }
+                }
+                if prim0 == self_id && !(self_role is .ReadOnly) {
+                    let .Some(raw) = live_shard_get(b0, b1, b2, b3, sid0, key.view_of())? else {
+                        fail .MalformedSql { msg: "row not found for UPDATE" }
+                    }
+                    let existing = decode_row_values(raw.view_of())?
+                    let updated = apply_row_updates(schema, existing, sets)?
+                    let lsn = live_shard_put(b0, b1, b2, b3, sid0, key, encode_row_values(updated))?
+                    for ii in 0..schema.indexes.len() {
+                        let idx = schema.indexes[ii]
+                        if index_cols_changed(idx, existing, updated) {
+                            if encode_idx_key_opt(schema, idx, existing) is .Some(old_ik) {
+                                let _ = live_shard_delete(b0, b1, b2, b3, sid0, old_ik)?
+                            }
+                            if encode_idx_key_opt(schema, idx, updated) is .Some(new_ik) {
+                                let _ = live_shard_put(b0, b1, b2, b3, sid0, new_ik, key)?
+                            }
+                        }
+                    }
+                    return QueryResult.Updated { shard: sid0, primary: self_id, lsn: lsn }
+                }
+            }
+            let cat = match cat_opt {
+                .Some(c) => c
+                .None => meta_lock.with { m => m.catalog.clone() }
+            }
             let route = cat.locate(key.view_of())?
             if tx.active {
                 let existing_opt: Option<Vec<str>> = match tx.lookup_staged(key.view_of()) {
@@ -1538,12 +1674,20 @@ pub fn exec_sql_live(
                             let oroute = cat.locate(old_ik.view_of())?
                             if oroute.primary == self_id && live_has_shard(b0, b1, b2, b3, oroute.id) {
                                 let _ = live_shard_delete(b0, b1, b2, b3, oroute.id, old_ik)?
+                            } else if cat.find_node(oroute.primary) is .Some(opinfo) {
+                                if (try std.sys.SocketAddr.parse(opinfo.addr)) is .Ok(opaddr) {
+                                    rpc_apply_kv(opaddr, ApplyKvReq { shard_id: oroute.id, key: old_ik, val: [], is_delete: true })?
+                                }
                             }
                         }
                         if encode_idx_key_opt(schema, idx, updated) is .Some(new_ik) {
                             let nroute = cat.locate(new_ik.view_of())?
                             if nroute.primary == self_id && live_has_shard(b0, b1, b2, b3, nroute.id) {
                                 let _ = live_shard_put(b0, b1, b2, b3, nroute.id, new_ik, key)?
+                            } else if cat.find_node(nroute.primary) is .Some(npinfo) {
+                                if (try std.sys.SocketAddr.parse(npinfo.addr)) is .Ok(npaddr) {
+                                    rpc_apply_kv(npaddr, ApplyKvReq { shard_id: nroute.id, key: new_ik, val: key.clone(), is_delete: false })?
+                                }
                             }
                         }
                     }
@@ -1608,6 +1752,10 @@ pub fn exec_sql_live(
                                 let oroute = cat.locate(old_ik.view_of())?
                                 if oroute.primary == self_id && live_has_shard(b0, b1, b2, b3, oroute.id) {
                                     let _ = live_shard_delete(b0, b1, b2, b3, oroute.id, old_ik)?
+                                } else if cat.find_node(oroute.primary) is .Some(opinfo) {
+                                    if (try std.sys.SocketAddr.parse(opinfo.addr)) is .Ok(opaddr) {
+                                        rpc_apply_kv(opaddr, ApplyKvReq { shard_id: oroute.id, key: old_ik, val: [], is_delete: true })?
+                                    }
                                 }
                             }
                         }
@@ -1628,13 +1776,20 @@ pub fn exec_sql_live(
             QueryResult.Deleted { shard: route.id, primary: route.primary, lsn: Lsn { raw: 0 } }
         }
         .Select { table, proj_cols, distinct, filters, or_branches, order_by, limit, offset, include_soft_deletes } => {
-            let (self_id, self_role, cat, schema_opt) = meta_lock.with { m =>
-                (m.node_id, m.role, m.catalog.clone(), find_live_schema(m.schemas, table))
+            let (self_id, self_role, schema_opt, single_shard_opt, cat_opt): (NodeId, NodeRole, Option<TableSchema>, Option<(ShardId, NodeId)>, Option<CatalogState>) = meta_lock.with { m =>
+                let sc = find_live_schema(m.schemas, table)
+                let is_col = match sc { .Some(s) => s.engine is .Columnar, .None => false }
+                if !is_col && m.catalog.shards.len() == 1 {
+                    (m.node_id, m.role, sc, .Some((m.catalog.shards[0].id, m.catalog.shards[0].primary)), .None)
+                } else {
+                    (m.node_id, m.role, sc, .None, .Some(m.catalog.clone()))
+                }
             }
             let .Some(schema) = schema_opt else { fail .TableNotFound { name: table } }
             let needs_full_post = distinct || order_by.len() > 0 || offset > 0 || has_any_window_proj(proj_cols)
             let scan_limit: Option<u64> = if needs_full_post { .None } else { limit }
             if schema.engine is .Columnar {
+                let .Some(cat) = cat_opt else { fail .Io { msg: "missing catalog" } }
                 let qtimer = std.time.Timer.start()
                 let obj0 = ObjectStore.stats()
                 let local_rows = if or_branches.len() > 0 {
@@ -1720,10 +1875,9 @@ pub fn exec_sql_live(
             let sv_opt: Option<str> = if or_branches.len() == 0 { find_eq_pred_val(filters, schema.columns[schema.shard_idx]) } else { .None }
             let pkv_opt: Option<str> = if or_branches.len() == 0 { find_eq_pred_val(filters, schema.columns[schema.pk_idx]) } else { .None }
 
-            // Fast path: single-shard point lookup (served locally by Primary OR Read-Only Replica!)
+            // Fast path: single-shard point lookup (ZERO CatalogState clone when shards == 1!)
             if sv_opt is .Some(sv) && pkv_opt is .Some(pkv) {
                 let key = encode_row_key(schema.name, shard_key_token(schema, sv), pkv)
-                let route = cat.locate(key.view_of())?
                 if tx.active {
                     if tx.lookup_staged(key.view_of()) is .Some(ov) {
                         let rows: Vec<SqlRow> = []
@@ -1735,6 +1889,28 @@ pub fn exec_sql_live(
                         return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
                     }
                 }
+                if single_shard_opt is .Some((sid0, prim0)) {
+                    let can_local0 = (prim0 == self_id || (self_role is .ReadOnly)) && live_has_shard(b0, b1, b2, b3, sid0)
+                    if can_local0 {
+                        let raw_opt = if tx.active {
+                            live_shard_get_at(b0, b1, b2, b3, sid0, key.view_of(), tx.snapshot_lsns.lookup(sid0))?
+                        } else {
+                            live_shard_get(b0, b1, b2, b3, sid0, key.view_of())?
+                        }
+                        let rows: Vec<SqlRow> = []
+                        if raw_opt is .Some(raw) {
+                            let vals = decode_row_values(raw.view_of())?
+                            if row_matches_where(schema, vals, filters, or_branches) { rows.push(SqlRow { values: vals }) }
+                        }
+                        let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, rows, proj_cols, distinct, order_by, offset, limit)?
+                        return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
+                    }
+                }
+                let cat = match cat_opt {
+                    .Some(c) => c
+                    .None => meta_lock.with { m => m.catalog.clone() }
+                }
+                let route = cat.locate(key.view_of())?
                 let can_serve_local = (route.primary == self_id || (self_role is .ReadOnly))
                     && live_has_shard(b0, b1, b2, b3, route.id)
                 if can_serve_local {
@@ -1779,38 +1955,111 @@ pub fn exec_sql_live(
                 return QueryResult.Rows { columns: rep.columns, rows: rep.rows, served_by: [route.primary] }
             }
 
-            // Composite secondary index fast path when table has single local shard & matching index prefix/range
-            if or_branches.len() == 0 && !tx.active && cat.shards.len() == 1 {
+            // Composite secondary index fast path (works on BOTH single-shard AND multi-shard clusters!)
+            if or_branches.len() == 0 && !tx.active {
                 if find_best_index_plan(schema, filters) is .Some(iplan) {
-                    let r0 = cat.shards[0]
-                    if (r0.primary == self_id || (self_role is .ReadOnly)) && live_has_shard(b0, b1, b2, b3, r0.id) {
-                        let idx_pred_count = iplan.matched_cols.len() + (if iplan.is_range { 1u64 } else { 0u64 })
-                        let push_lim: u64 = match scan_limit {
-                            .Some(lim) => if filters.len() <= idx_pred_count { lim } else { 0u64 }
-                            .None => 0u64
+                    let idx_pred_count = iplan.matched_cols.len() + (if iplan.is_range { 1u64 } else { 0u64 })
+                    let push_lim: u64 = match scan_limit {
+                        .Some(lim) => if filters.len() <= idx_pred_count { lim } else { 0u64 }
+                        .None => 0u64
+                    }
+                    if single_shard_opt is .Some((sid0, prim0)) {
+                        if (prim0 == self_id || (self_role is .ReadOnly)) && live_has_shard(b0, b1, b2, b3, sid0) {
+                            let raw_rows = live_shard_index_scan_latest(
+                                b0, b1, b2, b3, sid0,
+                                iplan.prefix.view_of(), iplan.range_lo, iplan.lo_inclusive,
+                                iplan.range_hi, iplan.hi_inclusive, push_lim,
+                            )?
+                            let rows: Vec<SqlRow> = []
+                            for k in 0..raw_rows.len() {
+                                let vals = decode_row_values(raw_rows[k].view_of())?
+                                if filters.len() <= idx_pred_count || row_matches_preds(schema, vals, filters) {
+                                    rows.push(SqlRow { values: vals })
+                                    if scan_limit is .Some(lim) && rows.len() >= lim { break }
+                                }
+                            }
+                            let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, rows, proj_cols, distinct, order_by, offset, limit)?
+                            return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
                         }
-                        let raw_rows = live_shard_index_scan_latest(
-                            b0, b1, b2, b3,
-                            r0.id,
-                            iplan.prefix.view_of(),
-                            iplan.range_lo,
-                            iplan.lo_inclusive,
-                            iplan.range_hi,
-                            iplan.hi_inclusive,
-                            push_lim,
-                        )?
-                        let rows: Vec<SqlRow> = []
-                        for k in 0..raw_rows.len() {
-                            let vals = decode_row_values(raw_rows[k].view_of())?
-                            if filters.len() <= idx_pred_count || row_matches_preds(schema, vals, filters) {
-                                rows.push(SqlRow { values: vals })
-                                if scan_limit is .Some(lim) && rows.len() >= lim { break }
+                    } else {
+                        let cat_i = match cat_opt {
+                            .Some(c) => c.clone()
+                            .None => meta_lock.with { m => m.catalog.clone() }
+                        }
+                        let iroute = cat_i.locate(iplan.prefix.view_of())?
+                        if (iroute.primary == self_id || (self_role is .ReadOnly)) && live_has_shard(b0, b1, b2, b3, iroute.id) {
+                            let pk_hits = live_shard_index_pks_latest(
+                                b0, b1, b2, b3, iroute.id,
+                                iplan.prefix.view_of(), iplan.range_lo, iplan.lo_inclusive,
+                                iplan.range_hi, iplan.hi_inclusive, push_lim,
+                            )?
+                            // Resolve primary rows: inline hit -> local shard batch -> remote shard `rpc_get_kv_batch`!
+                            let resolved_raw: Vec<Vec<u8>> = []
+                            let rem_sids: Vec<ShardId> = []
+                            let rem_prims: Vec<NodeId> = []
+                            let rem_keys: Vec<Vec<Vec<u8>>> = []
+                            for k in 0..pk_hits.len() {
+                                let (pk_b, local_v_opt) = pk_hits[k]
+                                if local_v_opt is .Some(rv) {
+                                    resolved_raw.push(rv.clone())
+                                } else {
+                                    let r = cat_i.locate(pk_b.view_of())?
+                                    if (r.primary == self_id || (self_role is .ReadOnly)) && live_has_shard(b0, b1, b2, b3, r.id) {
+                                        if live_shard_get(b0, b1, b2, b3, r.id, pk_b.view_of())? is .Some(rv) {
+                                            resolved_raw.push(rv)
+                                        }
+                                    } else {
+                                        let slot_opt: Option<u64> = for j in 0..rem_sids.len() {
+                                            if rem_sids[j] == r.id { break .Some(j) }
+                                        } else { .None }
+                                        match slot_opt {
+                                            .Some(j) => rem_keys[j].push(pk_b.clone())
+                                            .None => {
+                                                rem_sids.push(r.id)
+                                                rem_prims.push(r.primary)
+                                                rem_keys.push([pk_b.clone()])
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            for j in 0..rem_sids.len() {
+                                if cat_i.find_node(rem_prims[j]) is .Some(pinfo) {
+                                    if (try std.sys.SocketAddr.parse(pinfo.addr)) is .Ok(paddr) {
+                                        let vals = rpc_get_kv_batch(paddr, rem_sids[j], rem_keys[j])?
+                                        for vi in 0..vals.len() {
+                                            if vals[vi] is .Some(rv) { resolved_raw.push(rv.clone()) }
+                                        }
+                                    }
+                                }
+                            }
+                            let rows: Vec<SqlRow> = []
+                            for k in 0..resolved_raw.len() {
+                                let vals = decode_row_values(resolved_raw[k].view_of())?
+                                if filters.len() <= idx_pred_count || row_matches_preds(schema, vals, filters) {
+                                    rows.push(SqlRow { values: vals })
+                                    if scan_limit is .Some(lim) && rows.len() >= lim { break }
+                                }
+                            }
+                            let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, rows, proj_cols, distinct, order_by, offset, limit)?
+                            return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
+                        } else if !local_only {
+                            if cat_i.find_node(iroute.primary) is .Some(pinfo) {
+                                if (try std.sys.SocketAddr.parse(pinfo.addr)) is .Ok(paddr) {
+                                    let rep = peer_exec_sql(paddr, sql_clean)?
+                                    if rep.ok {
+                                        return QueryResult.Rows { columns: rep.columns, rows: rep.rows, served_by: [iroute.primary] }
+                                    }
+                                }
                             }
                         }
-                        let (fcols, frows) = apply_select_post(schema.columns, schema.col_types, rows, proj_cols, distinct, order_by, offset, limit)?
-                        return QueryResult.Rows { columns: fcols, rows: frows, served_by: [self_id] }
                     }
                 }
+            }
+
+            let cat = match cat_opt {
+                .Some(c) => c
+                .None => meta_lock.with { m => m.catalog.clone() }
             }
 
             // Prefix scan (single-shard if shard_val given, scatter-gather across cluster otherwise)

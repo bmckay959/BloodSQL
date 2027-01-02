@@ -1159,6 +1159,26 @@ priv fn handle_live_peer_req(
         return ([1u8], false)
     }
 
+    if tag == rpc_tag_apply_kv_batch() {
+        let dec = try decode_apply_kv_batch_req(req)
+        let .Ok(bq) = dec else { return ([0u8], false) }
+        let res = try live_shard_put_batch(b0, b1, b2, b3, bq.shard_id, bq.pairs)
+        return match res {
+            .Ok(_) => ([1u8], false)
+            .Err(_) => ([0u8], false)
+        }
+    }
+
+    if tag == rpc_tag_get_kv_batch() {
+        let dec = try decode_get_kv_batch_req(req)
+        let .Ok(gq) = dec else { return (encode_get_kv_batch_resp([]), false) }
+        let res = try live_shard_get_batch(b0, b1, b2, b3, gq.shard_id, gq.keys)
+        return match res {
+            .Ok(vals) => (encode_get_kv_batch_resp(vals), false)
+            .Err(_) => (encode_get_kv_batch_resp([]), false)
+        }
+    }
+
     if tag == rpc_tag_col_partial_agg() {
         let r = std.bytes.Reader.new(req)
         let _ = r.skip(1)
@@ -1537,6 +1557,49 @@ priv fn handle_live_peer_req(
     ([0u8], false)
 }
 
+priv fn sql_maybe_pg_compat(sql_clean: str) -> bool {
+    if starts_with_ci(sql_clean, "set ") || starts_with_ci(sql_clean, "show ") {
+        return true
+    }
+    if starts_with_ci(sql_clean, "select ") {
+        let low = std.text.ascii_lower_str(sql_clean)
+        if low == "select 1" || low == "select 1 as ok"
+            || low == "select current_database()"
+            || low == "select current_schema()"
+            || low == "select current_schema"
+            || (try low.find("information_schema.")).is_ok()
+            || (try low.find("pg_catalog.")).is_ok()
+            || (try low.find("pg_tables")).is_ok()
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_tx_ctrl_sql(sql_clean: str) -> bool {
+    let n = sql_clean.len()
+    if n == 5 && starts_with_ci(sql_clean, "begin") { return true }
+    if n == 6 && starts_with_ci(sql_clean, "commit") { return true }
+    if n == 8 && starts_with_ci(sql_clean, "rollback") { return true }
+    false
+}
+
+priv fn flush_conn_metrics(meta_lock: std.sync.Mutex<LiveMeta>, mut pq: u64, mut pr: u64, mut pw: u64) {
+    if pq == 0 { return }
+    let dq = pq
+    let dr = pr
+    let dw = pw
+    pq = 0
+    pr = 0
+    pw = 0
+    meta_lock.with { mut m =>
+        m.metrics.queries_total += dq
+        m.metrics.reads_total += dr
+        m.metrics.writes_total += dw
+    }
+}
+
 priv fn live_pg_conn(
     fd: std.os.Fd,
     meta_lock: std.sync.Mutex<LiveMeta>,
@@ -1555,6 +1618,9 @@ priv fn live_pg_conn(
     let rx = PgRxBuf.new()
     let tx = TxSession.idle()
     let ext = PgExtSession.new()
+    let pend_q: u64 = 0
+    let pend_r: u64 = 0
+    let pend_w: u64 = 0
     let rbac_init = meta_lock.with { m => m.rbac.clone() }
     let conn_user = pg_perform_auth_handshake(fd, mut rx, rbac_init)?
 
@@ -1568,7 +1634,10 @@ priv fn live_pg_conn(
 
     while true {
         let ensure_res = try rx.ensure(fd, 5)
-        if ensure_res is .Err(_) { return }
+        if ensure_res is .Err(_) {
+            flush_conn_metrics(meta_lock, mut pend_q, mut pend_r, mut pend_w)
+            return
+        }
         let tag = rx.buf.byte(rx.pos)
         let msg_len = std.bytes.load_u32_be(rx.buf.view_of(), rx.pos + 1).to_u64()
         rx.pos += 5
@@ -1577,6 +1646,7 @@ priv fn live_pg_conn(
 
         if tag == 88 {
             rx.pos += payload_len
+            flush_conn_metrics(meta_lock, mut pend_q, mut pend_r, mut pend_w)
             return
         }
         if tag == 80 || tag == 66 || tag == 68 || tag == 67 || tag == 72 {
@@ -1664,6 +1734,11 @@ priv fn live_pg_conn(
             || starts_with_ci(sql_clean, "create user ")
             || starts_with_ci(sql_clean, "grant ")
             || starts_with_ci(sql_clean, "revoke ")
+        let is_rbac_sql = is_rbac_mut
+            || starts_with_ci(sql_clean, "show roles")
+            || starts_with_ci(sql_clean, "show grants")
+            || starts_with_ci(sql_clean, "drop user ")
+            || starts_with_ci(sql_clean, "drop role ")
         if is_rbac_mut {
             if find_raft_leader_addr(meta_lock) is .Some(leader_addr) {
                 let auth_ok: Result<(), DbError> = meta_lock.with { m => try m.rbac.authorize_sql(conn_user, sql_clean) }
@@ -1683,36 +1758,40 @@ priv fn live_pg_conn(
                 continue
             }
         }
-        let rbac_res: Result<Option<(bool, Vec<str>, Vec<SqlRow>, str, str, RbacState)>, DbError> = meta_lock.with { mut m =>
-            try {
-                match m.rbac.try_exec_sql(conn_user, sql_clean)? {
-                    .Some((is_rows, cols, rows, tag_s)) => .Some((is_rows, cols, rows, tag_s, m.data_dir.clone(), m.rbac.clone()))
-                    .None => .None
+        if is_rbac_sql {
+            let rbac_res: Result<Option<(bool, Vec<str>, Vec<SqlRow>, str, str, RbacState)>, DbError> = meta_lock.with { mut m =>
+                try {
+                    match m.rbac.try_exec_sql(conn_user, sql_clean)? {
+                        .Some((is_rows, cols, rows, tag_s)) => .Some((is_rows, cols, rows, tag_s, m.data_dir.clone(), m.rbac.clone()))
+                        .None => .None
+                    }
                 }
             }
+            match rbac_res {
+                .Err(e) => {
+                    send_frame_and_ready_tx(fd, pg_error_response(std.text.show(e)).view_of(), tx.active)?
+                    continue
+                }
+                .Ok(.Some((is_rows, rcols, rrows, rtag, rdir, rsnap))) => {
+                    if !is_rows {
+                        let sr = try save_rbac_file(rdir, rsnap.clone())
+                        if sr is .Err(e) { let _ = e }
+                        broadcast_rbac_to_peers(meta_lock, rsnap)
+                        send_frame_and_ready_tx(fd, pg_command_complete(rtag).view_of(), tx.active)?
+                    } else {
+                        send_rows_and_ready_tx(fd, rcols, rrows, tx.active)?
+                    }
+                    continue
+                }
+                .Ok(.None) => ()
+            }
         }
-        match rbac_res {
-            .Err(e) => {
+        if !is_tx_ctrl_sql(sql_clean) {
+            let auth_check: Result<(), DbError> = meta_lock.with { m => try m.rbac.authorize_sql(conn_user, sql_clean) }
+            if auth_check is .Err(e) {
                 send_frame_and_ready_tx(fd, pg_error_response(std.text.show(e)).view_of(), tx.active)?
                 continue
             }
-            .Ok(.Some((is_rows, rcols, rrows, rtag, rdir, rsnap))) => {
-                if !is_rows {
-                    let sr = try save_rbac_file(rdir, rsnap.clone())
-                    if sr is .Err(e) { let _ = e }
-                    broadcast_rbac_to_peers(meta_lock, rsnap)
-                    send_frame_and_ready_tx(fd, pg_command_complete(rtag).view_of(), tx.active)?
-                } else {
-                    send_rows_and_ready_tx(fd, rcols, rrows, tx.active)?
-                }
-                continue
-            }
-            .Ok(.None) => ()
-        }
-        let auth_check: Result<(), DbError> = meta_lock.with { m => try m.rbac.authorize_sql(conn_user, sql_clean) }
-        if auth_check is .Err(e) {
-            send_frame_and_ready_tx(fd, pg_error_response(std.text.show(e)).view_of(), tx.active)?
-            continue
         }
 
         if starts_with_ci(sql_clean, "set ") {
@@ -1762,6 +1841,7 @@ priv fn live_pg_conn(
                 send_rows_and_ready(fd, ["node", "role", "term", "leader", "commit_index", "log_len", "voters"], rows)?
                 continue
             } else if lower_show == "show metrics" {
+                flush_conn_metrics(meta_lock, mut pend_q, mut pend_r, mut pend_w)
                 let (met, rft) = meta_lock.with { m => (m.metrics, m.raft.clone()) }
                 let rows = metrics_status_rows(met, rft, ObjectStore.stats())
                 send_rows_and_ready(fd, ["metric", "value"], rows)?
@@ -2021,23 +2101,54 @@ priv fn live_pg_conn(
                             }
                         }
                     } else {
+                        // Batched row-store COPY: group all 8,192 rows by target shard -> 1 bucket mutex + 1 WAL append per local shard, 1 TCP RPC per remote shard!
                         let rr: Result<u64, DbError> = try {
-                            for ri in 0..batch.len() {
-                                let vs = batch[ri]
-                                let k = encode_row_key(schema.name, shard_key_token(schema, vs[schema.shard_idx]), vs[schema.pk_idx])
-                                let route = cat.locate(k.view_of())?
-                                let enc = encode_row_values(vs)
-                                if route.primary == self_id && !(self_role is .ReadOnly) {
-                                    let _ = live_shard_put(b0, b1, b2, b3, route.id, k, enc)?
-                                } else {
-                                    let .Some(pinfo) = cat.find_node(route.primary) else {
-                                        fail .NodeNotFound { node_id: route.primary.raw }
-                                    }
-                                    let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
-                                    rpc_apply_kv(paddr, ApplyKvReq { shard_id: route.id, key: k, val: enc, is_delete: false })?
+                            if single_primary && cat.shards.len() == 1 {
+                                let sid0 = cat.shards[0].id
+                                let pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec.with_capacity(batch.len())
+                                for ri in 0..batch.len() {
+                                    let vs = batch[ri]
+                                    let k = encode_row_key(schema.name, shard_key_token(schema, vs[schema.shard_idx]), vs[schema.pk_idx])
+                                    let enc = encode_row_values(vs)
+                                    pairs.push((k, enc))
                                 }
+                                live_shard_put_batch(b0, b1, b2, b3, sid0, pairs)?
+                            } else {
+                                let shard_ids: Vec<ShardId> = []
+                                let shard_primaries: Vec<NodeId> = []
+                                let shard_pairs: Vec<Vec<(Vec<u8>, Vec<u8>)>> = []
+                                for ri in 0..batch.len() {
+                                    let vs = batch[ri]
+                                    let k = encode_row_key(schema.name, shard_key_token(schema, vs[schema.shard_idx]), vs[schema.pk_idx])
+                                    let route = cat.locate(k.view_of())?
+                                    let enc = encode_row_values(vs)
+                                    let slot_opt: Option<u64> = for j in 0..shard_ids.len() {
+                                        if shard_ids[j] == route.id { break .Some(j) }
+                                    } else { .None }
+                                    match slot_opt {
+                                        .Some(j) => shard_pairs[j].push((k, enc))
+                                        .None => {
+                                            shard_ids.push(route.id)
+                                            shard_primaries.push(route.primary)
+                                            shard_pairs.push([(k, enc)])
+                                        }
+                                    }
+                                }
+                                let cnt: u64 = 0
+                                for j in 0..shard_ids.len() {
+                                    if shard_primaries[j] == self_id && !(self_role is .ReadOnly) {
+                                        cnt += live_shard_put_batch(b0, b1, b2, b3, shard_ids[j], shard_pairs[j])?
+                                    } else {
+                                        let .Some(pinfo) = cat.find_node(shard_primaries[j]) else {
+                                            fail .NodeNotFound { node_id: shard_primaries[j].raw }
+                                        }
+                                        let paddr = std.sys.SocketAddr.parse(pinfo.addr) catch { _ => fail .Io { msg: "bad primary addr" } }
+                                        rpc_apply_kv_batch(paddr, shard_ids[j], shard_pairs[j])?
+                                        cnt += shard_pairs[j].len()
+                                    }
+                                }
+                                cnt
                             }
-                            batch.len()
                         }
                         match rr {
                             .Ok(n) => total_rows += n
@@ -2065,14 +2176,16 @@ priv fn live_pg_conn(
             continue
         }
 
-        let compat_schemas_l = meta_lock.with { m => m.schemas.clone() }
-        if handle_pg_compat_sql(sql_clean, compat_schemas_l) is .Some((ccols, crows, is_set)) {
-            if is_set {
-                send_frame_and_ready_tx(fd, pg_command_complete("SET").view_of(), tx.active)?
-            } else {
-                send_rows_and_ready_tx(fd, ccols, crows, tx.active)?
+        if sql_maybe_pg_compat(sql_clean) {
+            let compat_schemas_l = meta_lock.with { m => m.schemas.clone() }
+            if handle_pg_compat_sql(sql_clean, compat_schemas_l) is .Some((ccols, crows, is_set)) {
+                if is_set {
+                    send_frame_and_ready_tx(fd, pg_command_complete("SET").view_of(), tx.active)?
+                } else {
+                    send_rows_and_ready_tx(fd, ccols, crows, tx.active)?
+                }
+                continue
             }
-            continue
         }
 
         let exec_res = try exec_sql_live(meta_lock, c0, c1, c2, c3, b0, b1, b2, b3, mut tx, sql_clean, false)
@@ -2080,9 +2193,10 @@ priv fn live_pg_conn(
         match exec_res {
             .Ok(qr) => {
                 let is_read = qr is .Rows { .. }
-                meta_lock.with { mut m =>
-                    m.metrics.queries_total += 1
-                    if is_read { m.metrics.reads_total += 1 } else { m.metrics.writes_total += 1 }
+                pend_q += 1
+                if is_read { pend_r += 1 } else { pend_w += 1 }
+                if pend_q >= 64 {
+                    flush_conn_metrics(meta_lock, mut pend_q, mut pend_r, mut pend_w)
                 }
                 match qr {
                     .Created { .. } => send_frame_and_ready_tx(fd, pg_command_complete("CREATE TABLE").view_of(), in_tx)?
@@ -2111,6 +2225,7 @@ priv fn live_pg_conn(
                 }
             }
             .Err(e) => {
+                flush_conn_metrics(meta_lock, mut pend_q, mut pend_r, mut pend_w)
                 meta_lock.with { mut m =>
                     m.metrics.queries_total += 1
                     m.metrics.errors_total += 1

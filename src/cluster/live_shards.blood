@@ -475,6 +475,171 @@ priv fn live_shard_commit_batch_atomic(
     }
 }
 
+priv fn live_put_batch_bucket(
+    bucket: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId,
+    pairs: Vec<(Vec<u8>, Vec<u8>)>
+) -> (str, Vec<u8>, u8, u64)
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let r: Result<(str, Vec<u8>, u8, u64), DbError> = bucket.with { mut list =>
+        try {
+            for i in 0..list.len() {
+                if list[i].id == sid {
+                    let wpath = list[i].wal.path.clone()
+                    let smode = list[i].wal.sync_mode
+                    let wal_buf = std.bytes.Bytes.with_capacity(pairs.len() * 96)
+                    for pi in 0..pairs.len() {
+                        let (k, v) = pairs[pi]
+                        let (_lsn, _wp, enc, _sm) = list[i].prepare_put(k, v)?
+                        wal_buf.push_bytes(enc.view_of())
+                    }
+                    break (wpath, std.bytes.Bytes.into_vec(move wal_buf), smode, pairs.len())
+                }
+            } else {
+                fail .ShardNotFound { shard_id: sid.raw }
+            }
+        }
+    }
+    match r {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+/// High-throughput batched shard put (used by row-store `COPY FROM STDIN` & `CREATE INDEX` backfill):
+/// acquires the bucket mutex ONCE, encodes all WAL frames into one contiguous buffer, and flushes ONCE outside the mutex!
+priv fn live_shard_put_batch(
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId,
+    pairs: Vec<(Vec<u8>, Vec<u8>)>
+) -> u64
+    needs { std.sys.Fs, WalSink }
+    fails { DbError }
+{
+    if pairs.len() == 0 { return 0 }
+    let slot = sid.raw % 4
+    let (wpath, wal_bytes, sync_mode, cnt) = if slot == 0 {
+        live_put_batch_bucket(b0, sid, pairs)?
+    } else if slot == 1 {
+        live_put_batch_bucket(b1, sid, pairs)?
+    } else if slot == 2 {
+        live_put_batch_bucket(b2, sid, pairs)?
+    } else {
+        live_put_batch_bucket(b3, sid, pairs)?
+    }
+    if wal_bytes.len() > 0 {
+        WalSink.append_bytes(wpath, wal_bytes.view_of(), sync_mode)?
+    }
+    cnt
+}
+
+priv fn live_get_batch_bucket(
+    bucket: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId,
+    keys: Vec<Vec<u8>>
+) -> Vec<Option<Vec<u8>>>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let r: Result<Vec<Option<Vec<u8>>>, DbError> = bucket.with { list =>
+        try {
+            for i in 0..list.len() {
+                if list[i].id == sid {
+                    let out: Vec<Option<Vec<u8>>> = Vec.with_capacity(keys.len())
+                    for ki in 0..keys.len() {
+                        out.push(list[i].get_at(keys[ki].view_of(), list[i].applied_lsn)?)
+                    }
+                    break out
+                }
+            } else {
+                let empty: Vec<Option<Vec<u8>>> = []
+                for _ki in 0..keys.len() { empty.push(.None) }
+                empty
+            }
+        }
+    }
+    match r {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+priv fn live_shard_get_batch(
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId,
+    keys: Vec<Vec<u8>>
+) -> Vec<Option<Vec<u8>>>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let slot = sid.raw % 4
+    if slot == 0 { live_get_batch_bucket(b0, sid, keys)? }
+    else if slot == 1 { live_get_batch_bucket(b1, sid, keys)? }
+    else if slot == 2 { live_get_batch_bucket(b2, sid, keys)? }
+    else { live_get_batch_bucket(b3, sid, keys)? }
+}
+
+priv fn live_index_pks_bucket(
+    bucket: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId,
+    prefix: [u8],
+    lo_opt: Option<Vec<u8>>,
+    lo_inc: bool,
+    hi_opt: Option<Vec<u8>>,
+    hi_inc: bool,
+    max_rows: u64
+) -> Vec<(Vec<u8>, Option<Vec<u8>>)>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let r: Result<Vec<(Vec<u8>, Option<Vec<u8>>)>, DbError> = bucket.with { mut list =>
+        try {
+            for i in 0..list.len() {
+                if list[i].id == sid {
+                    break list[i].scan_index_pks_latest(prefix, lo_opt, lo_inc, hi_opt, hi_inc, max_rows)?
+                }
+            } else {
+                []
+            }
+        }
+    }
+    match r {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+priv fn live_shard_index_pks_latest(
+    b0: std.sync.Mutex<Vec<ShardEngine>>,
+    b1: std.sync.Mutex<Vec<ShardEngine>>,
+    b2: std.sync.Mutex<Vec<ShardEngine>>,
+    b3: std.sync.Mutex<Vec<ShardEngine>>,
+    sid: ShardId,
+    prefix: [u8],
+    lo_opt: Option<Vec<u8>>,
+    lo_inc: bool,
+    hi_opt: Option<Vec<u8>>,
+    hi_inc: bool,
+    max_rows: u64
+) -> Vec<(Vec<u8>, Option<Vec<u8>>)>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    let slot = sid.raw % 4
+    if slot == 0 { live_index_pks_bucket(b0, sid, prefix, lo_opt, lo_inc, hi_opt, hi_inc, max_rows)? }
+    else if slot == 1 { live_index_pks_bucket(b1, sid, prefix, lo_opt, lo_inc, hi_opt, hi_inc, max_rows)? }
+    else if slot == 2 { live_index_pks_bucket(b2, sid, prefix, lo_opt, lo_inc, hi_opt, hi_inc, max_rows)? }
+    else { live_index_pks_bucket(b3, sid, prefix, lo_opt, lo_inc, hi_opt, hi_inc, max_rows)? }
+}
+
 priv fn live_index_scan_bucket(
     bucket: std.sync.Mutex<Vec<ShardEngine>>,
     sid: ShardId,

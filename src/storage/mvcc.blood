@@ -854,6 +854,145 @@ priv fn collect_index_rows_from_sorted(
     }
 }
 
+/// Collects `(primary_key, optional_local_row_bytes)` from a sorted source for global/multi-shard index scans.
+priv fn collect_index_pks_from_sorted(
+    entries: Vec<MvccEntry>,
+    latest: Map<Vec<u8>, MvccEntry>,
+    start_key: [u8],
+    end_key: [u8],
+    prefix: [u8],
+    seek_key: [u8],
+    lo_opt: Option<Vec<u8>>,
+    lo_inc: bool,
+    hi_opt: Option<Vec<u8>>,
+    hi_inc: bool,
+    max_rows: u64,
+    mut seen_keys: Map<Vec<u8>, bool>,
+    mut out: Vec<(Vec<u8>, Option<Vec<u8>>)>
+) {
+    let idx = if seek_key.len() > 0 { lower_bound_key(entries, seek_key) } else { 0u64 }
+    let i = idx
+    while i < entries.len() {
+        if max_rows > 0 && out.len() >= max_rows { break }
+        let e = entries[i]
+        i += 1
+        if prefix.len() > 0 && !std.bytes.starts_with(e.key.view_of(), prefix) {
+            break
+        }
+        if !key_in_bounds(e.key.view_of(), start_key, end_key) { continue }
+        if lo_opt.is_some() || hi_opt.is_some() {
+            let (ok, past_hi) = idx_key_passes_bounds(e.key.view_of(), prefix.len(), lo_opt, lo_inc, hi_opt, hi_inc)
+            if past_hi { break }
+            if !ok { continue }
+        }
+        let cur_opt = latest.get_view(e.key)
+        let .Some(cur) = cur_opt else { continue }
+        if cur.deleted || cur.lsn.raw != e.lsn.raw { continue }
+        if seen_keys.lookup(e.key.clone()).is_some() { continue }
+        seen_keys.insert(e.key.clone(), true)
+        let local_val: Option<Vec<u8>> = match latest.get_view(cur.val) {
+            .Some(row_e) => if !row_e.deleted { .Some(row_e.val.clone()) } else { .None }
+            .None => .None
+        }
+        out.push((cur.val.clone(), local_val))
+    }
+}
+
+/// Multi-shard-capable index scan returning `(primary_key, optional_local_row_val)` pairs in O(log N + K).
+pub fn ShardEngine.scan_index_pks_latest(
+    mut eng: ShardEngine,
+    prefix: [u8],
+    lo_opt: Option<Vec<u8>>,
+    lo_inc: bool,
+    hi_opt: Option<Vec<u8>>,
+    hi_inc: bool,
+    max_rows: u64
+) -> Vec<(Vec<u8>, Option<Vec<u8>>)>
+    needs { std.sys.Fs }
+    fails { DbError }
+{
+    if eng.memtable_dirty && eng.entries.len() > 1 {
+        eng.entries.sort_by { a, b => cmp_mvcc(a, b) }
+        eng.memtable_dirty = false
+    }
+    let seek_b = std.bytes.Bytes.with_capacity(prefix.len() + 32)
+    seek_b.push_bytes(prefix)
+    if lo_opt is .Some(lo) {
+        seek_b.push_bytes(lo.view_of())
+    }
+    let seek_key = std.bytes.Bytes.into_vec(move seek_b)
+
+    let seen_keys: Map<Vec<u8>, bool> = Map.new()
+    let out: Vec<(Vec<u8>, Option<Vec<u8>>)> = []
+
+    if eng.entries.len() > 0 {
+        collect_index_pks_from_sorted(
+            eng.entries,
+            eng.latest,
+            eng.start_key.view_of(),
+            eng.end_key.view_of(),
+            prefix,
+            seek_key.view_of(),
+            lo_opt,
+            lo_inc,
+            hi_opt,
+            hi_inc,
+            max_rows,
+            mut seen_keys,
+            mut out,
+        )
+    }
+
+    for i in 0..eng.sstables.len() {
+        if max_rows > 0 && out.len() >= max_rows { break }
+        let meta = eng.sstables[i]
+        if meta.entry_count == 0 { continue }
+        if prefix.len() > 0 {
+            if std.bytes.cmp(meta.max_key.view_of(), seek_key.view_of()) is .Less { continue }
+            if !std.bytes.starts_with(meta.min_key.view_of(), prefix)
+                && std.bytes.cmp(meta.min_key.view_of(), prefix) is .Greater
+            {
+                continue
+            }
+        }
+        if i < eng.sst_cache.len() {
+            collect_index_pks_from_sorted(
+                eng.sst_cache[i],
+                eng.latest,
+                eng.start_key.view_of(),
+                eng.end_key.view_of(),
+                prefix,
+                seek_key.view_of(),
+                lo_opt,
+                lo_inc,
+                hi_opt,
+                hi_inc,
+                max_rows,
+                mut seen_keys,
+                mut out,
+            )
+        } else {
+            let loaded = read_sstable(meta.path)?
+            collect_index_pks_from_sorted(
+                loaded,
+                eng.latest,
+                eng.start_key.view_of(),
+                eng.end_key.view_of(),
+                prefix,
+                seek_key.view_of(),
+                lo_opt,
+                lo_inc,
+                hi_opt,
+                hi_inc,
+                max_rows,
+                mut seen_keys,
+                mut out,
+            )
+        }
+    }
+    out
+}
+
 /// Fast latest-version secondary/composite index range scan with direct O(log N) seek,
 /// O(1) primary-row resolution, and early-stop `max_rows` pushdown (`0` = unlimited).
 pub fn ShardEngine.scan_index_rows_latest(
