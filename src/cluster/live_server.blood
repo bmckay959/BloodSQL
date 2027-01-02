@@ -31,7 +31,7 @@ priv fn gather_live_nodes_rows(
             seed_addr: m.seed_addr, data_dir: m.data_dir.clone(), catalog: m.catalog.clone(),
             schemas: m.schemas.clone(), sync_mode: m.sync_mode, next_tx_id: m.next_tx_id,
             raft: m.raft.clone(), rbac: m.rbac.clone(), metrics: m.metrics,
-            metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, pipes: m.pipes.clone(),
+            metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, bg_max_cpus: m.bg_max_cpus, bg_cpu_idle_max_pct: m.bg_cpu_idle_max_pct, pipes: m.pipes.clone(),
         }
         (m.node_id, m.catalog.clone(), m.data_dir.clone(), snap)
     }
@@ -474,6 +474,53 @@ priv fn exec_set_max_disk_pct(
     }
 }
 
+/// Updates cluster-wide background maintenance CPU caps (`bg_max_cpus` or `bg_cpu_idle_max_pct`).
+priv fn exec_set_bg_config(
+    meta_lock: std.sync.Mutex<LiveMeta>,
+    sql_clean: str,
+    local_only: bool
+) -> str
+    needs { std.sys.Net, PeerAuth }
+    fails { DbError }
+{
+    let low = std.text.ascii_lower_str(sql_clean.trim())
+    let is_cpus = low.starts_with("set bg_max_cpus")
+    let eq_pos = sql_clean.find("=") catch {
+        _ => fail .MalformedSql { msg: "usage: SET bg_max_cpus = <0..64> | SET bg_cpu_idle_max_pct = <1..100>" }
+    }
+    let val_s = sql_clean[eq_pos + 1..sql_clean.len()].trim()
+    let n = std.num.parse_u64(val_s) catch {
+        _ => fail .MalformedSql { msg: "invalid background config value: $val_s" }
+    }
+    if is_cpus && n > 64 {
+        fail .MalformedSql { msg: "bg_max_cpus must be 0..64 (0 disables background optimize/compact)" }
+    }
+    if !is_cpus && (n < 1 || n > 100) {
+        fail .MalformedSql { msg: "bg_cpu_idle_max_pct must be 1..100" }
+    }
+    let (self_id, cat) = meta_lock.with { mut m =>
+        if is_cpus {
+            m.bg_max_cpus = n
+        } else {
+            m.bg_cpu_idle_max_pct = n
+        }
+        (m.node_id, m.catalog.clone())
+    }
+    let key_s = if is_cpus { "bg_max_cpus" } else { "bg_cpu_idle_max_pct" }
+    if !local_only {
+        for ni in 0..cat.nodes.len() {
+            let nd = cat.nodes[ni]
+            if nd.id == self_id { continue }
+            let paddr_res = try std.sys.SocketAddr.parse(nd.addr)
+            if paddr_res is .Ok(paddr) {
+                let pr = try peer_exec_sql(paddr, "LOCAL SET $key_s = $n")
+                if pr is .Err(e) { let _ = e }
+            }
+        }
+    }
+    "SET $key_s = $n"
+}
+
 /// Executes Pipe DDL & control statements (`CREATE`, `RUN`, `PAUSE`, `RESUME`, `DROP PIPE`).
 priv fn exec_pipe_sql(
     meta_lock: std.sync.Mutex<LiveMeta>,
@@ -712,7 +759,7 @@ priv fn handle_live_peer_req(
                     sync_mode: m.sync_mode,
                     next_tx_id: m.next_tx_id,
                     raft: m.raft.clone(),
-                    rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, pipes: m.pipes.clone(),
+                    rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, bg_max_cpus: m.bg_max_cpus, bg_cpu_idle_max_pct: m.bg_cpu_idle_max_pct, pipes: m.pipes.clone(),
                 }
                 (rep, snap)
             }
@@ -1044,6 +1091,14 @@ priv fn handle_live_peer_req(
             }
             return (encode_sql_reply(rep), false)
         }
+        if starts_with_ci(sql_clean, "set bg_max_cpus") || starts_with_ci(sql_clean, "set bg_cpu_idle_max_pct") {
+            let sres = try exec_set_bg_config(meta_lock, sql_clean, local_only)
+            let rep = match sres {
+                .Ok(msg) => RemoteSqlReply { ok: true, message: msg, columns: [], rows: [] }
+                .Err(e) => RemoteSqlReply { ok: false, message: std.text.show(e), columns: [], rows: [] }
+            }
+            return (encode_sql_reply(rep), false)
+        }
         if starts_with_ci(sql_clean, "create pipe ")
             || starts_with_ci(sql_clean, "run pipe ")
             || starts_with_ci(sql_clean, "pause pipe ")
@@ -1096,6 +1151,7 @@ priv fn handle_live_peer_req(
                 .ColDeleted { count } => RemoteSqlReply { ok: true, message: "DELETE $count", columns: [], rows: [] }
                 .Flushed { table, parts, disk_bytes, raw_bytes } => RemoteSqlReply { ok: true, message: "FLUSH $table parts=$parts disk=$disk_bytes raw=$raw_bytes", columns: [], rows: [] }
                 .Compacted { table, live_rows, parts, disk_bytes } => RemoteSqlReply { ok: true, message: "COMPACT $table live=$live_rows parts=$parts disk=$disk_bytes", columns: [], rows: [] }
+                .Optimized { table, groups_merged, parts_in, parts_out, rows_rewritten } => RemoteSqlReply { ok: true, message: "OPTIMIZE $table groups=$groups_merged in=$parts_in out=$parts_out rows=$rows_rewritten", columns: [], rows: [] }
                 .Deduplicated { table, parts_cleaned, rows_deleted } => RemoteSqlReply { ok: true, message: "DEDUPLICATE $table parts=$parts_cleaned deleted=$rows_deleted", columns: [], rows: [] }
                 .PurgedSoftDeletes { table, rows_purged } => RemoteSqlReply { ok: true, message: "PURGE SOFT DELETES $table purged=$rows_purged", columns: [], rows: [] }
                 .Rows { columns, rows, .. } => RemoteSqlReply { ok: true, message: "SELECT ${rows.len()}", columns: columns, rows: rows }
@@ -1310,6 +1366,14 @@ priv fn live_pg_conn(
             }
             if lower.starts_with("set max_local_disk_pct") {
                 let sres = try exec_set_max_disk_pct(meta_lock, c0, c1, c2, c3, sql_clean, false)
+                match sres {
+                    .Ok(msg) => send_frame_and_ready(fd, pg_command_complete(msg).view_of())?
+                    .Err(e) => send_frame_and_ready(fd, pg_error_response(std.text.show(e)).view_of())?
+                }
+                continue
+            }
+            if lower.starts_with("set bg_max_cpus") || lower.starts_with("set bg_cpu_idle_max_pct") {
+                let sres = try exec_set_bg_config(meta_lock, sql_clean, false)
                 match sres {
                     .Ok(msg) => send_frame_and_ready(fd, pg_command_complete(msg).view_of())?
                     .Err(e) => send_frame_and_ready(fd, pg_error_response(std.text.show(e)).view_of())?
@@ -1598,6 +1662,7 @@ priv fn live_pg_conn(
                     .ColDeleted { count } => send_frame_and_ready_tx(fd, pg_command_complete("DELETE $count").view_of(), in_tx)?
                     .Flushed { table, parts, disk_bytes, raw_bytes } => send_frame_and_ready_tx(fd, pg_command_complete("FLUSH $table parts=$parts disk=$disk_bytes raw=$raw_bytes").view_of(), in_tx)?
                     .Compacted { table, live_rows, parts, disk_bytes } => send_frame_and_ready_tx(fd, pg_command_complete("COMPACT $table live=$live_rows parts=$parts disk=$disk_bytes").view_of(), in_tx)?
+                    .Optimized { table, groups_merged, parts_in, parts_out, rows_rewritten } => send_frame_and_ready_tx(fd, pg_command_complete("OPTIMIZE $table groups=$groups_merged in=$parts_in out=$parts_out rows=$rows_rewritten").view_of(), in_tx)?
                     .Deduplicated { table, parts_cleaned, rows_deleted } => send_frame_and_ready_tx(fd, pg_command_complete("DEDUPLICATE $table parts=$parts_cleaned deleted=$rows_deleted").view_of(), in_tx)?
                     .PurgedSoftDeletes { table, rows_purged } => send_frame_and_ready_tx(fd, pg_command_complete("PURGE SOFT DELETES $table purged=$rows_purged").view_of(), in_tx)?
                     .Rows { columns, rows, .. } => send_rows_and_ready_tx(fd, columns, rows, in_tx)?
@@ -1827,6 +1892,55 @@ priv fn live_wal_tailer(
         let sleep_res = try std.tasks.sleep(std.time.millis(100))
         if sleep_res is .Err(_) {
             return
+        }
+    }
+}
+
+/// Dedicated CPU-budgeted background maintenance loop (`COMPACT` + `OPTIMIZE`):
+///   - Runs on its own task so WAL tailing and Pipe polling NEVER stutter!
+///   - Strictly obeys `bg_max_cpus` (0 disables) and yields whenever process CPU % exceeds `bg_cpu_idle_max_pct`
+///     so background tasks NEVER starve user queries!
+priv fn live_bg_maintenance_loop(
+    stop: std.sync.Atomic<bool>,
+    meta_lock: std.sync.Mutex<LiveMeta>,
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>
+)
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, ObjectStore }
+{
+    let ticks: u64 = 0
+    while !stop.load(std.sync.Ordering.Acquire) {
+        let sleep_res = try std.tasks.sleep(std.time.millis(500))
+        if sleep_res is .Err(_) { return }
+        if stop.load(std.sync.Ordering.Acquire) { return }
+        ticks += 1
+        if ticks < 10 {
+            continue // every 5 seconds
+        }
+        ticks = 0
+        let (role, max_cpus, idle_max_pct) = meta_lock.with { m =>
+            (m.role, m.bg_max_cpus, m.bg_cpu_idle_max_pct)
+        }
+        if (role is .ReadOnly) || max_cpus == 0 {
+            continue
+        }
+        let cpu_now = sample_process_cpu_pct()
+        if cpu_now > idle_max_pct {
+            continue
+        }
+        let comp_n = col_stripes_bg_compact_tick(c0, c1, c2, c3, max_cpus)
+        if comp_n > 0 {
+            meta_lock.with { mut m => m.metrics.bg_compact_runs += comp_n }
+        }
+        if stop.load(std.sync.Ordering.Acquire) { return }
+        let cpu_after = sample_process_cpu_pct()
+        if cpu_after <= idle_max_pct {
+            let opt_st = col_stripes_bg_optimize_tick(c0, c1, c2, c3, max_cpus)
+            if opt_st.groups_merged > 0 {
+                meta_lock.with { mut m => m.metrics.bg_optimize_runs += opt_st.groups_merged }
+            }
         }
     }
 }
@@ -2162,6 +2276,14 @@ pub fn serve_live_node(
             defer {
                 stop_flag.store(true, std.sync.Ordering.Release)
                 std.tasks.Task.join_ok(move tail_task)
+            }
+
+            let maint_task = fork {
+                live_bg_maintenance_loop(stop_flag, meta, c0, c1, c2, c3)
+            }
+            defer {
+                stop_flag.store(true, std.sync.Ordering.Release)
+                std.tasks.Task.join_ok(move maint_task)
             }
 
             let raft_task = fork {

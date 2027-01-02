@@ -182,6 +182,7 @@ pub struct ColumnarConfig {
     pub dedup_mode: DedupMode,
     pub dedup_retention: DedupRetention,
     pub dedup_bloom: bool,
+    pub auto_optimize: bool,
 }
 
 pub fn ColumnarConfig.default() -> ColumnarConfig {
@@ -204,6 +205,7 @@ pub fn ColumnarConfig.default() -> ColumnarConfig {
         dedup_mode: DedupMode.Off,
         dedup_retention: DedupRetention.Hard,
         dedup_bloom: false,
+        auto_optimize: true,
     }
 }
 
@@ -254,7 +256,8 @@ pub fn ColumnarConfig.summary(cfg: ColumnarConfig) -> str {
         let dv = if cfg.dedup_version.is_empty() { "" } else { ",ver=${cfg.dedup_version}" }
         ",dedup=${cfg.dedup_key}($dm,$dr$dv)"
     }
-    "part_rows=${cfg.part_rows},compact=${cfg.auto_compact_dead_pct}%,codec=$codec_s,cache=$cache_s,hot=$hot_s,tier=$tier_s,cons=$cons_s$sort_s$evict_s$prom_s$dedup_s"
+    let opt_s = if !cfg.auto_optimize { ",auto_opt=off" } else { "" }
+    "part_rows=${cfg.part_rows},compact=${cfg.auto_compact_dead_pct}%,codec=$codec_s,cache=$cache_s,hot=$hot_s,tier=$tier_s,cons=$cons_s$sort_s$evict_s$prom_s$dedup_s$opt_s"
 }
 
 /// Applies key=value options from `WITH (...)` or `ALTER TABLE ... SET (...)` with strict validation.
@@ -421,6 +424,14 @@ pub fn apply_columnar_options(base: ColumnarConfig, opts: Vec<WhereFilter>) -> C
                 cfg.dedup_bloom = false
             } else {
                 fail .MalformedSql { msg: "invalid dedup_bloom value '$v_raw' (expected true/false)" }
+            }
+        } else if k == "auto_optimize" {
+            if v_low == "true" || v_low == "on" || v_low == "1" {
+                cfg.auto_optimize = true
+            } else if v_low == "false" || v_low == "off" || v_low == "0" {
+                cfg.auto_optimize = false
+            } else {
+                fail .MalformedSql { msg: "invalid auto_optimize value '$v_raw' (expected true/false)" }
             }
         } else {
             fail .MalformedSql { msg: "unknown columnar option '$k'" }

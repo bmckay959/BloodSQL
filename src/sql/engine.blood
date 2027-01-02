@@ -464,6 +464,22 @@ pub fn BloodSql.exec(mut db: BloodSql, sql: str, now_ms: u64) -> QueryResult
             }
             fail .TableNotFound { name: table }
         }
+        .OptimizeTable { table, fast, .. } => {
+            let want = std.text.ascii_lower_str(table)
+            for i in 0..db.col_tables.len() {
+                if std.text.ascii_lower_str(db.col_tables[i].name) == want {
+                    let st = db.col_tables[i].optimize(fast)?
+                    return QueryResult.Optimized {
+                        table: db.col_tables[i].name.clone(),
+                        groups_merged: st.groups_merged,
+                        parts_in: st.parts_in,
+                        parts_out: st.parts_out,
+                        rows_rewritten: st.rows_rewritten,
+                    }
+                }
+            }
+            fail .TableNotFound { name: table }
+        }
         .DeduplicateTable { table } => {
             let want = std.text.ascii_lower_str(table)
             for i in 0..db.col_tables.len() {

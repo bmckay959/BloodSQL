@@ -321,6 +321,12 @@ priv fn handle_peer_request(mut db: BloodSql, req: [u8], now_ms: u64) -> (Vec<u8
                     columns: [],
                     rows: [],
                 }
+                .Optimized { table, groups_merged, parts_in, parts_out, rows_rewritten } => RemoteSqlReply {
+                    ok: true,
+                    message: "OPTIMIZE $table groups=$groups_merged in=$parts_in out=$parts_out rows=$rows_rewritten",
+                    columns: [],
+                    rows: [],
+                }
                 .Rows { columns, rows, .. } => RemoteSqlReply {
                     ok: true,
                     message: "SELECT ${rows.len()}",

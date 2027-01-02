@@ -919,6 +919,25 @@ def test_pipes_separate_intake_bucket_and_preshard(tmp: str):
         assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM dedup_ev WITH SOFT_DELETES")[1] == [["4", "510"]]
         assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM dedup_ev")[1] == [["4", "510"]]
 
+        # Cluster-wide OPTIMIZE TABLE FAST & CPU-budgeted background maintenance config (`SET bg_max_cpus` / `SET bg_cpu_idle_max_pct`)!
+        _, _, bg1_tag, bg1_err = pg_query(c1, "SET bg_max_cpus = 2")
+        assert bg1_err is None and "bg_max_cpus = 2" in (bg1_tag or ""), (bg1_tag, bg1_err)
+        _, _, bg2_tag, bg2_err = pg_query(c1, "SET bg_cpu_idle_max_pct = 75")
+        assert bg2_err is None and "bg_cpu_idle_max_pct = 75" in (bg2_tag or ""), (bg2_tag, bg2_err)
+        cfg_map = {(r[0], r[1]): r[2] for r in pg_query(c1, "SHOW CONFIG")[1]}
+        assert cfg_map.get(("node", "bg_max_cpus")) == "2", cfg_map
+        assert cfg_map.get(("node", "bg_cpu_idle_max_pct")) == "75", cfg_map
+        assert pg_query(
+            c1,
+            "CREATE TABLE opt_ev (id BIGINT, tenant TEXT, ts BIGINT, amt BIGINT) ENGINE = COLUMNAR SHARD BY HASH(id) WITH (part_rows = 2, sort_by = 'tenant, ts')",
+        )[3] is None
+        assert pg_query(c1, "INSERT INTO opt_ev VALUES (1, 'acme', 100, 10), (2, 'wayne', 100, 20), (3, 'acme', 200, 30), (4, 'wayne', 200, 40), (5, 'acme', 300, 50), (6, 'wayne', 300, 60)")[3] is None
+        assert pg_query(c1, "FLUSH TABLE opt_ev")[3] is None
+        _, _, opt_tag, opt_err = pg_query(c1, "OPTIMIZE TABLE opt_ev FAST WORKERS 2")
+        assert opt_err is None and "OPTIMIZE opt_ev" in (opt_tag or ""), (opt_tag, opt_err)
+        assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM opt_ev")[1] == [["6", "210"]]
+        assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM opt_ev WHERE tenant = 'acme'")[1] == [["3", "90"]]
+
         # PAUSE / RESUME / DROP lifecycle
         assert pg_query(c1, "PAUSE PIPE ev_pipe")[3] is None
         tfs_p = {r[0]: r for r in pg_query(c1, "SHOW PIPES")[1]}

@@ -458,7 +458,7 @@ priv fn exec_sql_parallel(
     mut tx_seq: u64,
     sql_clean: str
 ) -> QueryResult
-    needs { std.sys.Fs, WalSink, ObjectStore }
+    needs { std.sys.Fs, std.tasks.Tasks, WalSink, ObjectStore }
     fails { DbError }
 {
     let stmt = parse_sql(sql_clean)?
@@ -779,6 +779,16 @@ priv fn exec_sql_parallel(
         .CompactTable { table } => {
             col_stripes_compact(c0, c1, c2, c3, table)?
         }
+        .OptimizeTable { table, fast, workers } => {
+            let st = col_stripes_optimize_table(c0, c1, c2, c3, table, fast, workers)?
+            QueryResult.Optimized {
+                table: table,
+                groups_merged: st.groups_merged,
+                parts_in: st.parts_in,
+                parts_out: st.parts_out,
+                rows_rewritten: st.rows_rewritten,
+            }
+        }
         .WarmTable { table, filters, pin } => {
             let (warmed, pinned) = col_stripes_warm_parts(c0, c1, c2, c3, table, filters, pin)?
             QueryResult.Warmed { table: table, warmed_parts: warmed, pinned_parts: pinned }
@@ -1088,7 +1098,7 @@ priv fn handle_pg_conn_parallel(
     s6: std.sync.Mutex<ShardEngine>,
     s7: std.sync.Mutex<ShardEngine>
 )
-    needs { std.sys.Net, std.sys.Fs, WalSink, ObjectStore }
+    needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, WalSink, ObjectStore }
     fails { DbError }
 {
     let rx = PgRxBuf.new()
@@ -1387,6 +1397,7 @@ priv fn handle_pg_conn_parallel(
                 .ColDeleted { count } => send_frame_and_ready_tx(fd, pg_command_complete("DELETE $count").view_of(), in_tx)?
                 .Flushed { table, parts, disk_bytes, raw_bytes } => send_frame_and_ready_tx(fd, pg_command_complete("FLUSH $table parts=$parts disk=$disk_bytes raw=$raw_bytes").view_of(), in_tx)?
                 .Compacted { table, live_rows, parts, disk_bytes } => send_frame_and_ready_tx(fd, pg_command_complete("COMPACT $table live=$live_rows parts=$parts disk=$disk_bytes").view_of(), in_tx)?
+                .Optimized { table, groups_merged, parts_in, parts_out, rows_rewritten } => send_frame_and_ready_tx(fd, pg_command_complete("OPTIMIZE $table groups=$groups_merged in=$parts_in out=$parts_out rows=$rows_rewritten").view_of(), in_tx)?
                 .Warmed { table, warmed_parts, pinned_parts } => send_frame_and_ready_tx(fd, pg_command_complete("WARM $table warmed=$warmed_parts pinned=$pinned_parts").view_of(), in_tx)?
                 .Unpinned { table, unpinned_parts } => send_frame_and_ready_tx(fd, pg_command_complete("UNPIN $table unpinned=$unpinned_parts").view_of(), in_tx)?
                 .Deduplicated { table, parts_cleaned, rows_deleted } => send_frame_and_ready_tx(fd, pg_command_complete("DEDUPLICATE $table parts=$parts_cleaned deleted=$rows_deleted").view_of(), in_tx)?
@@ -1426,7 +1437,7 @@ priv fn worker_loop_parallel(
     s6: std.sync.Mutex<ShardEngine>,
     s7: std.sync.Mutex<ShardEngine>
 )
-    needs { std.sys.Net, std.sys.Fs, WalSink, ObjectStore }
+    needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, WalSink, ObjectStore }
 {
     while true {
         let fd_res = try ch.recv()

@@ -533,6 +533,7 @@ pub fn pg_ext_push_query_result(mut ext: PgExtSession, qr: QueryResult, already_
         .ColDeleted { count } => pg_ext_push_cmd_complete(mut ext, "DELETE $count")
         .Flushed { table, parts, disk_bytes, raw_bytes } => pg_ext_push_cmd_complete(mut ext, "FLUSH $table parts=$parts disk=$disk_bytes raw=$raw_bytes")
         .Compacted { table, live_rows, parts, disk_bytes } => pg_ext_push_cmd_complete(mut ext, "COMPACT $table live=$live_rows parts=$parts disk=$disk_bytes")
+        .Optimized { table, groups_merged, parts_in, parts_out, rows_rewritten } => pg_ext_push_cmd_complete(mut ext, "OPTIMIZE $table groups=$groups_merged in=$parts_in out=$parts_out rows=$rows_rewritten")
         .Rows { columns, rows, .. } => pg_ext_push_rows(mut ext, columns, rows, already_described)
         .TxBegun => pg_ext_push_cmd_complete(mut ext, "BEGIN")
         .TxCommitted { .. } => pg_ext_push_cmd_complete(mut ext, "COMMIT")

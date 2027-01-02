@@ -171,6 +171,18 @@ priv fn run_server(args: Vec<str>)
         let v = max_disk_opt ?? 70u64
         if v > 100 { 100u64 } else { v }
     }
+    let bg_cpus_s = flag_value(args, "--bg-max-cpus") ?? "1"
+    let bg_cpus_opt: Option<u64> = try std.num.parse_u64(bg_cpus_s)
+    let bg_max_cpus = {
+        let v = bg_cpus_opt ?? 1u64
+        if v > 64 { 64u64 } else { v }
+    }
+    let bg_idle_s = flag_value(args, "--bg-cpu-idle-max-pct") ?? "60"
+    let bg_idle_opt: Option<u64> = try std.num.parse_u64(bg_idle_s)
+    let bg_cpu_idle_max_pct = {
+        let v = bg_idle_opt ?? 60u64
+        if v < 1 { 1u64 } else if v > 100 { 100u64 } else { v }
+    }
     let auth_user = flag_value(args, "--auth-user") ?? (env_opt("BLOODSQL_AUTH_USER") ?? "postgres")
     let auth_pw = flag_value(args, "--auth-password") ?? (env_opt("BLOODSQL_AUTH_PASSWORD") ?? "")
     let cluster_secret = PeerAuth.secret()
@@ -284,6 +296,8 @@ priv fn run_server(args: Vec<str>)
         m.metrics_port = metrics_port
         m.auto_split_bytes = auto_split_bytes
         m.max_local_disk_pct = max_local_disk_pct
+        m.bg_max_cpus = bg_max_cpus
+        m.bg_cpu_idle_max_pct = bg_cpu_idle_max_pct
     }
     let my_id = live_node.meta.with { m => m.node_id.raw }
     write_line("BloodSQL [node$my_id — $mode_label] listening:") catch {

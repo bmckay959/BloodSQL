@@ -108,7 +108,7 @@ priv fn exec_live_split_sql(
             sync_mode: m.sync_mode,
             next_tx_id: m.next_tx_id,
             raft: m.raft.clone(),
-            rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, pipes: m.pipes.clone(),
+            rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, bg_max_cpus: m.bg_max_cpus, bg_cpu_idle_max_pct: m.bg_cpu_idle_max_pct, pipes: m.pipes.clone(),
         }
     }
 
@@ -603,7 +603,7 @@ pub fn exec_sql_live(
                     sync_mode: m.sync_mode,
                     next_tx_id: m.next_tx_id,
                     raft: m.raft.clone(),
-                    rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, pipes: m.pipes.clone(),
+                    rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, bg_max_cpus: m.bg_max_cpus, bg_cpu_idle_max_pct: m.bg_cpu_idle_max_pct, pipes: m.pipes.clone(),
                 }
             }
             if engine is .Columnar {
@@ -689,7 +689,7 @@ pub fn exec_sql_live(
                     sync_mode: m.sync_mode,
                     next_tx_id: m.next_tx_id,
                     raft: m.raft.clone(),
-                    rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, pipes: m.pipes.clone(),
+                    rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, bg_max_cpus: m.bg_max_cpus, bg_cpu_idle_max_pct: m.bg_cpu_idle_max_pct, pipes: m.pipes.clone(),
                 }
                 (r, snap)
             }
@@ -725,7 +725,7 @@ pub fn exec_sql_live(
                     node_id: m.node_id, role: m.role, self_peer_addr: m.self_peer_addr.clone(),
                     seed_addr: m.seed_addr, data_dir: m.data_dir.clone(), catalog: m.catalog.clone(),
                     schemas: m.schemas.clone(), sync_mode: m.sync_mode, next_tx_id: m.next_tx_id,
-                    raft: m.raft.clone(), rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, pipes: m.pipes.clone(),
+                    raft: m.raft.clone(), rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, bg_max_cpus: m.bg_max_cpus, bg_cpu_idle_max_pct: m.bg_cpu_idle_max_pct, pipes: m.pipes.clone(),
                 }
                 (f, snap)
             }
@@ -802,7 +802,7 @@ pub fn exec_sql_live(
                     node_id: m.node_id, role: m.role, self_peer_addr: m.self_peer_addr.clone(),
                     seed_addr: m.seed_addr, data_dir: m.data_dir.clone(), catalog: m.catalog.clone(),
                     schemas: m.schemas.clone(), sync_mode: m.sync_mode, next_tx_id: m.next_tx_id,
-                    raft: m.raft.clone(), rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, pipes: m.pipes.clone(),
+                    raft: m.raft.clone(), rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, bg_max_cpus: m.bg_max_cpus, bg_cpu_idle_max_pct: m.bg_cpu_idle_max_pct, pipes: m.pipes.clone(),
                 }
                 (res, snap)
             }
@@ -848,7 +848,7 @@ pub fn exec_sql_live(
                     node_id: m.node_id, role: m.role, self_peer_addr: m.self_peer_addr.clone(),
                     seed_addr: m.seed_addr, data_dir: m.data_dir.clone(), catalog: m.catalog.clone(),
                     schemas: m.schemas.clone(), sync_mode: m.sync_mode, next_tx_id: m.next_tx_id,
-                    raft: m.raft.clone(), rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, pipes: m.pipes.clone(),
+                    raft: m.raft.clone(), rbac: m.rbac.clone(), metrics: m.metrics, metrics_port: m.metrics_port, auto_split_bytes: m.auto_split_bytes, max_local_disk_pct: m.max_local_disk_pct, bg_max_cpus: m.bg_max_cpus, bg_cpu_idle_max_pct: m.bg_cpu_idle_max_pct, pipes: m.pipes.clone(),
                 }
                 (r, snap)
             }
@@ -1067,6 +1067,51 @@ pub fn exec_sql_live(
                 col_stripes_compact(c0, c1, c2, c3, table)?
             } else {
                 QueryResult.Compacted { table: table, live_rows: 0, parts: 0, disk_bytes: 0 }
+            }
+        }
+        .OptimizeTable { table, fast, workers } => {
+            let (self_id, self_role, cat, bg_cpus) = meta_lock.with { m => (m.node_id, m.role, m.catalog.clone(), m.bg_max_cpus) }
+            let eff_w = if workers > 0 {
+                workers
+            } else if fast {
+                4u64
+            } else if bg_cpus > 0 {
+                bg_cpus
+            } else {
+                2u64
+            }
+            let tot_groups: u64 = 0
+            let tot_in: u64 = 0
+            let tot_out: u64 = 0
+            let tot_rows: u64 = 0
+            if !(self_role is .ReadOnly) || local_only {
+                let st = col_stripes_optimize_table(c0, c1, c2, c3, table, fast, eff_w)?
+                tot_groups += st.groups_merged
+                tot_in += st.parts_in
+                tot_out += st.parts_out
+                tot_rows += st.rows_rewritten
+            }
+            if !local_only {
+                for ni in 0..cat.nodes.len() {
+                    let n = cat.nodes[ni]
+                    if n.id == self_id || !(n.role is .PrimaryCapable) { continue }
+                    let paddr_res = try std.sys.SocketAddr.parse(n.addr)
+                    if paddr_res is .Ok(paddr) {
+                        let rep = peer_exec_sql(paddr, "LOCAL $sql_clean")?
+                        if !rep.ok { fail .MalformedSql { msg: rep.message } }
+                        tot_groups += parse_kv_u64_msg(rep.message, "groups")
+                        tot_in += parse_kv_u64_msg(rep.message, "in")
+                        tot_out += parse_kv_u64_msg(rep.message, "out")
+                        tot_rows += parse_kv_u64_msg(rep.message, "rows")
+                    }
+                }
+            }
+            QueryResult.Optimized {
+                table: table,
+                groups_merged: tot_groups,
+                parts_in: tot_in,
+                parts_out: tot_out,
+                rows_rewritten: tot_rows,
             }
         }
         .DeduplicateTable { table } => {

@@ -14,6 +14,8 @@ pub struct NodeMetrics {
     pub errors_total: u64,
     pub copy_rows_total: u64,
     pub auto_unpinned_parts: u64,
+    pub bg_optimize_runs: u64,
+    pub bg_compact_runs: u64,
 }
 
 pub fn NodeMetrics.zero() -> NodeMetrics {
@@ -24,6 +26,8 @@ pub fn NodeMetrics.zero() -> NodeMetrics {
         errors_total: 0,
         copy_rows_total: 0,
         auto_unpinned_parts: 0,
+        bg_optimize_runs: 0,
+        bg_compact_runs: 0,
     }
 }
 
@@ -86,6 +90,12 @@ pub fn format_prometheus_metrics(
         "# HELP bloodsql_auto_unpinned_parts_total Total pinned segments automatically unpinned under disk pressure",
         "# TYPE bloodsql_auto_unpinned_parts_total counter",
         "bloodsql_auto_unpinned_parts_total{node=\"node$nid\"} ${m.auto_unpinned_parts}",
+        "# HELP bloodsql_bg_optimize_runs_total Total background optimize merge groups completed",
+        "# TYPE bloodsql_bg_optimize_runs_total counter",
+        "bloodsql_bg_optimize_runs_total{node=\"node$nid\"} ${m.bg_optimize_runs}",
+        "# HELP bloodsql_bg_compact_runs_total Total background compact parts completed",
+        "# TYPE bloodsql_bg_compact_runs_total counter",
+        "bloodsql_bg_compact_runs_total{node=\"node$nid\"} ${m.bg_compact_runs}",
         "",
     ]
     std.text.join(lines, "\n")
@@ -105,6 +115,8 @@ pub fn metrics_status_rows(m: NodeMetrics, raft: RaftState, obj: ObjectStoreStat
         SqlRow { values: ["object_store_range_gets", "${obj.range_get_count}"] },
         SqlRow { values: ["object_store_cache_hits", "${obj.cache_hits}"] },
         SqlRow { values: ["auto_unpinned_parts", "${m.auto_unpinned_parts}"] },
+        SqlRow { values: ["bg_optimize_runs", "${m.bg_optimize_runs}"] },
+        SqlRow { values: ["bg_compact_runs", "${m.bg_compact_runs}"] },
     ]
 }
 
@@ -155,6 +167,27 @@ pub struct HostResources {
     pub disk_used_gb: str,
     pub disk_total_gb: str,
     pub disk_used_pct_num: u64,
+}
+
+/// Samples current BloodSQL process CPU percentage (integer %, e.g. `12` for `12.4%`, `180` for `180.2%`)
+/// for CPU-idle gating of background `OPTIMIZE` and `COMPACT` tasks.
+pub fn sample_process_cpu_pct() -> u64 needs { std.sys.Process } {
+    let pid = std.sys.Process.pid()
+    let ps_cmd = std.sys.Command {
+        program: "ps",
+        args: ["-o", "%cpu=", "-p", "$pid"],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 500000000,
+    }
+    if (try std.sys.Process.run_status(ps_cmd)) is .Ok(ps_out) {
+        let raw = ps_out.stdout.trim()
+        let whole_s = if (try raw.find(".")) is .Ok(dot) { raw[0..dot].trim() } else { raw }
+        let parsed: Option<u64> = try std.num.parse_u64(whole_s)
+        return parsed ?? 0
+    }
+    0
 }
 
 /// Samples live volume disk-used percentage (`0..100`) on the filesystem holding `data_dir` via `df -k`.
@@ -447,6 +480,8 @@ pub fn config_status_rows(m: LiveMeta, filter_table: Option<str>, obj_configured
         out.push(SqlRow { values: ["node", "synchronous_commit", sync_s] })
         out.push(SqlRow { values: ["node", "auto_split_bytes", "${m.auto_split_bytes}"] })
         out.push(SqlRow { values: ["node", "max_local_disk_pct", "${m.max_local_disk_pct}"] })
+        out.push(SqlRow { values: ["node", "bg_max_cpus", "${m.bg_max_cpus}"] })
+        out.push(SqlRow { values: ["node", "bg_cpu_idle_max_pct", "${m.bg_cpu_idle_max_pct}"] })
         out.push(SqlRow { values: ["node", "metrics_port", "${m.metrics_port}"] })
         out.push(SqlRow { values: ["node", "auth_required", if m.rbac.auth_required { "true" } else { "false" }] })
         out.push(SqlRow { values: ["node", "object_store", if obj_configured { "configured" } else { "disabled" }] })
@@ -492,6 +527,7 @@ pub fn config_status_rows(m: LiveMeta, filter_table: Option<str>, obj_configured
             out.push(SqlRow { values: [scope.clone(), "dedup_mode", dmode_s] })
             out.push(SqlRow { values: [scope.clone(), "dedup_retention", dret_s] })
             out.push(SqlRow { values: [scope.clone(), "dedup_bloom", if cfg.dedup_bloom { "true" } else { "false" }] })
+            out.push(SqlRow { values: [scope.clone(), "auto_optimize", if cfg.auto_optimize { "true" } else { "false" }] })
         }
     }
     out
@@ -719,7 +755,7 @@ test "P4.3 Observability (EXPLAIN, Prometheus /metrics), PITR Backup/Restore & L
             raft,
             1,
             2,
-            NodeMetrics { queries_total: 42, reads_total: 30, writes_total: 12, errors_total: 1, copy_rows_total: 1000, auto_unpinned_parts: 0 },
+            NodeMetrics { queries_total: 42, reads_total: 30, writes_total: 12, errors_total: 1, copy_rows_total: 1000, auto_unpinned_parts: 0, bg_optimize_runs: 0, bg_compact_runs: 0 },
             ObjectStore.stats(),
         )
         assert (try prom.find("bloodsql_queries_total{node=\"node1\"} 42")).is_ok()

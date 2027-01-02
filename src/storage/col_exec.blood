@@ -153,6 +153,16 @@ priv fn sort_buf_by_config(mut tbl: ColumnTable) fails { DbError } {
         return
     }
     let n = tbl.buf_rows
+    let already_sorted = for r in 1..n {
+        if !buf_row_le(tbl, sort_cols, r - 1, r) {
+            break false
+        }
+    } else {
+        true
+    }
+    if already_sorted {
+        return
+    }
     let order: Vec<u64> = Vec.with_capacity(n)
     let tmp: Vec<u64> = Vec.with_capacity(n)
     for i in 0..n {

@@ -96,6 +96,7 @@ test "columnar crash-restart recovery: col_manifest.bin + .del bitmaps + remote 
             dedup_mode: DedupMode.Off,
             dedup_retention: DedupRetention.Hard,
             dedup_bloom: false,
+            auto_optimize: true,
         }
         let cols: Vec<str> = ["id", "tenant", "kind", "amount"]
         let types: Vec<ColType> = [ColType.Int64, ColType.Text, ColType.Text, ColType.Int64]
@@ -724,5 +725,145 @@ test "Composite auto-dedup, Bloom suspect pruning, soft-delete audit retention, 
         let _ = db.exec("COMPACT TABLE hard_t", 1000)?
         let q_hard = db.exec("SELECT COUNT(*), SUM(amt) FROM hard_t WITH SOFT_DELETES", 1000)?
         assert q_hard is .Rows { rows, .. } && rows[0].values == ["2", "100"]
+    }
+}
+
+test "OPTIMIZE TABLE streaming k-way clustering collapses mixed Zone Maps to 0 Range GETs & preserves soft deletes" {
+    provide { std.sys.MemFs, WalSink.Direct, ObjectStore.Mem } {
+        let db = BloodSql.single_node("opt_test", "127.0.0.1:7466", 1000)?
+        // 1. Create a cold-only columnar table sorted by (tenant, ts) with part_rows = 4
+        let _ = db.exec(
+            "CREATE TABLE ev (id BIGINT, tenant TEXT, ts BIGINT, amt BIGINT) ENGINE = COLUMNAR SHARD BY tenant WITH (part_rows = 4, sort_by = 'tenant, ts', cold_tier = 'r2', cold_only = true)",
+            1000,
+        )?
+        // Insert 4 mixed batches (each batch contains all 4 tenants -> every part has Zone Map [acme..wayne]!)
+        let tenants = ["acme", "beta", "globex", "wayne"]
+        let id_seq: i64 = 1
+        for batch in 0..4u64 {
+            let rows: Vec<str> = []
+            for ti in 0..4u64 {
+                let ts = (batch * 100 + ti * 10).to_i64()
+                let amt = ((ti + 1) * 10 + batch).to_i64()
+                rows.push("($id_seq, '${tenants[ti]}', $ts, $amt)")
+                id_seq += 1
+            }
+            let _ = db.exec("INSERT INTO ev VALUES ${std.text.join(rows, ", ")}", 1000)?
+        }
+        assert db.col_tables[0].parts.len() == 4
+        // Before OPTIMIZE: every part spans [acme..wayne], so WHERE tenant = 'acme' MUST perform Range GETs!
+        let rg_pre = ObjectStore.stats().range_get_count
+        let q_pre = db.exec("SELECT COUNT(*), SUM(amt) FROM ev WHERE tenant = 'acme'", 1000)?
+        assert q_pre is .Rows { rows, .. } && rows[0].values == ["4", "46"]
+        assert ObjectStore.stats().range_get_count > rg_pre
+
+        // 2. Run OPTIMIZE TABLE ev FAST -> streaming k-way merge produces 4 pure single-tenant segments!
+        let opt_res = db.exec("OPTIMIZE TABLE ev FAST", 1000)?
+        assert opt_res is .Optimized { groups_merged, parts_in, parts_out, rows_rewritten, .. }
+            && groups_merged == 1 && parts_in == 4 && parts_out == 4 && rows_rewritten == 16
+        assert db.col_tables[0].parts.len() == 4
+        // Verify tight non-overlapping Zone Maps: every part now has distinct_count == 1 (single tenant!)
+        for pi in 0..4u64 {
+            let zt = db.col_tables[0].parts[pi].zones[1]
+            assert zt.distinct_count == 1 && zt.min_str == zt.max_str
+        }
+        // After OPTIMIZE: WHERE tenant = 'acme' answers in O(1) from Zone Maps with ZERO Range GETs!
+        let rg_post = ObjectStore.stats().range_get_count
+        let q_post = db.exec("SELECT COUNT(*), SUM(amt) FROM ev WHERE tenant = 'acme'", 1000)?
+        assert q_post is .Rows { rows, .. } && rows[0].values == ["4", "46"]
+        assert ObjectStore.stats().range_get_count == rg_post
+
+        // 3. Idempotency: re-running OPTIMIZE TABLE ev FAST finds 0 overlapping groups!
+        let opt_again = db.exec("OPTIMIZE TABLE ev FAST", 1000)?
+        assert opt_again is .Optimized { groups_merged, rows_rewritten, .. }
+            && groups_merged == 0 && rows_rewritten == 0
+
+        // 4. Soft-delete preservation: OPTIMIZE TABLE on dedup_retention = 'soft' preserves .del masks & totals!
+        let _ = db.exec(
+            "CREATE TABLE audit_ev (id BIGINT, tenant TEXT, ts BIGINT, amt BIGINT) ENGINE = COLUMNAR SHARD BY tenant WITH (part_rows = 2, sort_by = 'tenant, ts', dedup_key = 'tenant, id', dedup_version = 'ts', dedup_retention = 'soft')",
+            1000,
+        )?
+        let _ = db.exec("INSERT INTO audit_ev VALUES (1, 'acme', 100, 10), (1, 'wayne', 100, 20)", 1000)?
+        let _ = db.exec("INSERT INTO audit_ev VALUES (1, 'acme', 200, 50), (2, 'wayne', 200, 30)", 1000)?
+        let _ = db.exec("DEDUPLICATE TABLE audit_ev", 1000)?
+        let live_before = db.exec("SELECT COUNT(*), SUM(amt) FROM audit_ev", 1000)?
+        let hist_before = db.exec("SELECT COUNT(*), SUM(amt) FROM audit_ev WITH SOFT_DELETES", 1000)?
+        assert live_before is .Rows { rows, .. } && rows[0].values == ["3", "100"]
+        assert hist_before is .Rows { rows, .. } && rows[0].values == ["4", "110"]
+
+        let opt_soft = db.exec("OPTIMIZE TABLE audit_ev FAST", 1000)?
+        assert opt_soft is .Optimized { groups_merged, .. } && groups_merged >= 1
+        let live_after = db.exec("SELECT COUNT(*), SUM(amt) FROM audit_ev", 1000)?
+        let hist_after = db.exec("SELECT COUNT(*), SUM(amt) FROM audit_ev WITH SOFT_DELETES", 1000)?
+        assert live_after is .Rows { rows, .. } && rows[0].values == ["3", "100"]
+        assert hist_after is .Rows { rows, .. } && rows[0].values == ["4", "110"]
+    }
+}
+
+test "CPU-budgeted lock-free background COMPACT & OPTIMIZE ticks respect soft retention and workers cap" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ObjectStore.Mem } {
+        provide { std.sys.MemFs } {
+            let c0 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+            let c1 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+            let c2 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+            let c3 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+            defer {
+                let _ = std.sync.Mutex.into_inner(move c0)
+                let _ = std.sync.Mutex.into_inner(move c1)
+                let _ = std.sync.Mutex.into_inner(move c2)
+                let _ = std.sync.Mutex.into_inner(move c3)
+            }
+            let cfg_hard = ColumnarConfig.default()
+            cfg_hard.part_rows = 4
+            cfg_hard.sort_by = "tenant, ts"
+            let t_hard = ColumnTable.new("bg_hard", "bg_hard_dir", ["id", "tenant", "ts", "amt"], [ColType.Int64, ColType.Text, ColType.Int64, ColType.Int64], 1, cfg_hard)
+            col_stripes_insert_table(c0, c1, c2, c3, move t_hard)
+
+            let cfg_soft = ColumnarConfig.default()
+            cfg_soft.part_rows = 2
+            cfg_soft.sort_by = "tenant, ts"
+            cfg_soft.dedup_key = "tenant, id"
+            cfg_soft.dedup_version = "ts"
+            cfg_soft.dedup_mode = DedupMode.Auto
+            cfg_soft.dedup_retention = DedupRetention.Soft
+            let t_soft = ColumnTable.new("bg_soft", "bg_soft_dir", ["id", "tenant", "ts", "amt"], [ColType.Int64, ColType.Text, ColType.Int64, ColType.Int64], 1, cfg_soft)
+            col_stripes_insert_table(c0, c1, c2, c3, move t_soft)
+
+            // Populate 2 overlapping parts in bg_hard and delete 1 row so bg_compact has dirty work!
+            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bg_hard", [
+                ["1", "acme", "10", "100"], ["2", "wayne", "20", "200"],
+                ["3", "acme", "30", "300"], ["4", "wayne", "40", "400"],
+            ])?
+            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bg_hard", [
+                ["5", "acme", "15", "50"], ["6", "wayne", "25", "60"],
+                ["7", "acme", "35", "70"], ["8", "wayne", "45", "80"],
+            ])?
+            let del_n = col_stripes_delete_rows(c0, c1, c2, c3, "bg_hard", [PredFilter { col: "id", op: CmpOp.Eq, val: "2" }])?
+            assert del_n == 1
+
+            // Populate bg_soft with a soft-deleted duplicate
+            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bg_soft", [["1", "acme", "10", "10"], ["2", "wayne", "10", "20"]])?
+            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bg_soft", [["1", "acme", "20", "50"], ["3", "wayne", "20", "30"]])?
+            let _ = col_stripes_deduplicate_table(c0, c1, c2, c3, "bg_soft", true)?
+
+            // bg_max_cpus == 0 must do ZERO background work!
+            assert col_stripes_bg_compact_tick(c0, c1, c2, c3, 0) == 0
+            assert col_stripes_bg_optimize_tick(c0, c1, c2, c3, 0).groups_merged == 0
+
+            // bg_compact_tick(2) compacts bg_hard's dirty part while NEVER compacting bg_soft's soft deletes!
+            let comp_n = col_stripes_bg_compact_tick(c0, c1, c2, c3, 2)
+            assert comp_n == 1
+            let st_hard = col_stripes_table_stats(c0, c1, c2, c3, "bg_hard")
+            assert st_hard is .Some(sh) && sh.total_rows == 7 && sh.dead_rows == 0
+            let st_soft = col_stripes_table_stats(c0, c1, c2, c3, "bg_soft")
+            assert st_soft is .Some(ss) && ss.total_rows == 3 && ss.dead_rows == 1
+
+            // bg_optimize_tick(2) clusters overlapping parts on both bg_hard and bg_soft!
+            let opt_st = col_stripes_bg_optimize_tick(c0, c1, c2, c3, 2)
+            assert opt_st.groups_merged == 2
+            let st_hard2 = col_stripes_table_stats(c0, c1, c2, c3, "bg_hard")
+            assert st_hard2 is .Some(sh2) && sh2.total_rows == 7 && sh2.dead_rows == 0
+            let st_soft2 = col_stripes_table_stats(c0, c1, c2, c3, "bg_soft")
+            assert st_soft2 is .Some(ss2) && ss2.total_rows == 3 && ss2.dead_rows == 1
+        }
     }
 }
