@@ -587,6 +587,108 @@ pub fn rpc_tag_col_partial_agg() -> u8 { 14 }
 pub fn rpc_tag_col_sync() -> u8 { 15 }
 pub fn rpc_tag_sync_rbac() -> u8 { 25 }
 pub fn rpc_tag_sync_pipes() -> u8 { 26 }
+pub fn rpc_tag_snapshot_lsns() -> u8 { 27 }
+pub fn rpc_tag_tx_prepare_key() -> u8 { 28 }
+pub fn rpc_tag_tx_unprepare_key() -> u8 { 29 }
+
+pub struct TxPrepareKeyReq {
+    pub shard_id: ShardId,
+    pub tx_id: u64,
+    pub snap_lsn: Option<Lsn>,
+    pub key: Vec<u8>,
+}
+
+pub fn decode_tx_prepare_key_req(raw: [u8]) -> TxPrepareKeyReq fails { DbError } {
+    let r = std.bytes.Reader.new(raw)
+    let _ = r.skip(1)
+    let .Some(sid) = r.u64_be() else { fail .CorruptWal { at: 1 } }
+    let .Some(tid) = r.u64_be() else { fail .CorruptWal { at: 9 } }
+    let .Some(has_s) = r.u8() else { fail .CorruptWal { at: 17 } }
+    let .Some(slsn) = r.u64_be() else { fail .CorruptWal { at: 18 } }
+    let .Some(klen) = r.u32_be() else { fail .CorruptWal { at: 26 } }
+    let .Some(kb) = r.take(klen.to_u64()) else { fail .CorruptWal { at: 30 } }
+    TxPrepareKeyReq {
+        shard_id: ShardId { raw: sid },
+        tx_id: tid,
+        snap_lsn: if has_s != 0 { .Some(Lsn { raw: slsn }) } else { .None },
+        key: kb.to_vec(),
+    }
+}
+
+pub fn encode_snapshot_lsns_resp(pairs: Vec<(ShardId, Lsn)>) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4 + pairs.len() * 16)
+    b.push_u32_be(pairs.len().to_u32())
+    for i in 0..pairs.len() {
+        let (sid, lsn) = pairs[i]
+        b.push_u64_be(sid.raw)
+        b.push_u64_be(lsn.raw)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Client RPC: fetches `(ShardId, applied_lsn)` for all local shards hosted on a remote Primary.
+pub fn rpc_snapshot_lsns(target_addr: std.sys.SocketAddr) -> Vec<(ShardId, Lsn)>
+    needs { std.sys.Net, PeerAuth }
+    fails { DbError }
+{
+    let req: [u8; 1] = [rpc_tag_snapshot_lsns()]
+    let resp = cluster_rpc_call(target_addr, req)?
+    let r = std.bytes.Reader.new(resp.view_of())
+    let .Some(cnt) = r.u32_be() else { return [] }
+    let out: Vec<(ShardId, Lsn)> = []
+    for _i in 0..cnt.to_u64() {
+        let .Some(sid) = r.u64_be() else { break }
+        let .Some(lsn) = r.u64_be() else { break }
+        out.push((ShardId { raw: sid }, Lsn { raw: lsn }))
+    }
+    out
+}
+
+/// Client RPC: atomically checks MVCC FCW (`latest_lsn <= snap_lsn`) and acquires a 2PC prepare lock on a remote Primary.
+pub fn rpc_tx_prepare_key(
+    target_addr: std.sys.SocketAddr,
+    shard_id: ShardId,
+    tx_id: u64,
+    snap_lsn: Option<Lsn>,
+    key: [u8]
+) -> bool
+    needs { std.sys.Net, PeerAuth }
+    fails { DbError }
+{
+    let b = std.bytes.Bytes.with_capacity(30 + key.len())
+    b.push_byte(rpc_tag_tx_prepare_key())
+    b.push_u64_be(shard_id.raw)
+    b.push_u64_be(tx_id)
+    match snap_lsn {
+        .Some(sl) => { b.push_byte(1); b.push_u64_be(sl.raw) }
+        .None => { b.push_byte(0); b.push_u64_be(0) }
+    }
+    b.push_u32_be(key.len().to_u32())
+    b.push_bytes(key)
+    let resp = cluster_rpc_call(target_addr, b.view_of())?
+    resp.len() > 0 && resp[0] == 1
+}
+
+/// Client RPC: releases a 2PC Phase-1 prepare lock on a remote Primary (used on ABORT).
+pub fn rpc_tx_unprepare_key(
+    target_addr: std.sys.SocketAddr,
+    shard_id: ShardId,
+    tx_id: u64,
+    key: [u8]
+)
+    needs { std.sys.Net, PeerAuth }
+{
+    let b = std.bytes.Bytes.with_capacity(30 + key.len())
+    b.push_byte(rpc_tag_tx_unprepare_key())
+    b.push_u64_be(shard_id.raw)
+    b.push_u64_be(tx_id)
+    b.push_byte(0)
+    b.push_u64_be(0)
+    b.push_u32_be(key.len().to_u32())
+    b.push_bytes(key)
+    let r = try cluster_rpc_call(target_addr, b.view_of())
+    if r is .Err(e) { let _ = e }
+}
 
 /// Client RPC: pushes updated RBAC state (users, roles, grants) to a peer node immediately.
 pub fn rpc_sync_rbac(target_addr: std.sys.SocketAddr, rbac: RbacState)

@@ -45,6 +45,7 @@ pub struct ShardEngine {
     pub sstables: Vec<SstMeta>,          // Immutable on-disk SSTables (newest first)
     pub sst_cache: Vec<Vec<MvccEntry>>,  // In-memory decoded SSTable cache aligned with `sstables`
     pub latest: Map<Vec<u8>, MvccEntry>, // O(1) latest-version index for current-LSN point reads
+    pub prepared: Map<Vec<u8>, u64>,     // Active 2PC Phase-1 key write-locks (key -> tx_id) for atomic FCW
     pub wal: WalLog,
 }
 
@@ -170,6 +171,7 @@ pub fn ShardEngine.open(
         sstables: init_ssts,
         sst_cache: sst_cache,
         latest: latest,
+        prepared: Map.new(),
         wal: wal,
     }
     for i in 0..decoded.frames.len() {
@@ -231,6 +233,7 @@ pub fn ShardEngine.from_snapshot_with_ssts(
         sstables: sstables.clone(),
         sst_cache: sst_cache,
         latest: latest,
+        prepared: Map.new(),
         wal: wal,
     }
     if eng.sstables.len() > 0 {
@@ -454,6 +457,38 @@ pub fn ShardEngine.latest_lsn_for_key(eng: ShardEngine, key: [u8]) -> Option<Lsn
     match eng.latest.lookup(key.to_vec()) {
         .Some(e) => .Some(e.lsn)
         .None => .None
+    }
+}
+
+/// Atomic 2PC Phase-1 First-Committer-Wins check + key write-lock acquisition.
+/// Must be called while holding the shard's bucket mutex so concurrent commits cannot interleave!
+pub fn ShardEngine.try_prepare_key(mut eng: ShardEngine, key: [u8], snap_lsn: Option<Lsn>, tx_id: u64) -> bool {
+    let kvec = key.to_vec()
+    if eng.prepared.lookup(kvec.clone()) is .Some(owner) {
+        if owner != tx_id {
+            return false
+        }
+    }
+    if snap_lsn is .Some(sl) {
+        if eng.latest_lsn_for_key(key) is .Some(cur) {
+            if cur.raw > sl.raw {
+                return false
+            }
+        }
+    }
+    eng.prepared.insert(kvec, tx_id)
+    true
+}
+
+/// Releases a 2PC Phase-1 key write-lock (if held by `tx_id`, or unconditionally when `tx_id == 0`).
+pub fn ShardEngine.unprepare_key(mut eng: ShardEngine, key: [u8], tx_id: u64) {
+    let kvec = key.to_vec()
+    let should_rm = match eng.prepared.lookup(kvec.clone()) {
+        .Some(owner) => tx_id == 0 || owner == tx_id
+        .None => false
+    }
+    if should_rm {
+        let _ = eng.prepared.remove(kvec)
     }
 }
 

@@ -1124,15 +1124,39 @@ priv fn handle_live_peer_req(
     if tag == rpc_tag_apply_kv() {
         let dec = try decode_apply_kv_req(req)
         let .Ok(kv) = dec else { return ([0u8], false) }
-        let res = if kv.is_delete {
-            try live_shard_delete(b0, b1, b2, b3, kv.shard_id, kv.key)
-        } else {
-            try live_shard_put(b0, b1, b2, b3, kv.shard_id, kv.key, kv.val)
-        }
+        let res = try live_shard_commit_write(b0, b1, b2, b3, kv.shard_id, kv.key, kv.val, kv.is_delete, 0)
         return match res {
             .Ok(_) => ([1u8], false)
             .Err(_) => ([0u8], false)
         }
+    }
+
+    if tag == rpc_tag_snapshot_lsns() {
+        let (self_id, cat) = meta_lock.with { m => (m.node_id, m.catalog.clone()) }
+        let pairs: Vec<(ShardId, Lsn)> = []
+        for i in 0..cat.shards.len() {
+            if cat.shards[i].primary != self_id { continue }
+            let sid = cat.shards[i].id
+            if live_applied_lsn(b0, b1, b2, b3, sid) is .Some(lsn) {
+                pairs.push((sid, lsn))
+            }
+        }
+        return (encode_snapshot_lsns_resp(pairs), false)
+    }
+
+    if tag == rpc_tag_tx_prepare_key() {
+        let dec = try decode_tx_prepare_key_req(req)
+        let .Ok(pq) = dec else { return ([0u8], false) }
+        let ok = live_shard_try_prepare_key(b0, b1, b2, b3, pq.shard_id, pq.key.view_of(), pq.snap_lsn, pq.tx_id)
+        return (if ok { [1u8] } else { [0u8] }, false)
+    }
+
+    if tag == rpc_tag_tx_unprepare_key() {
+        let dec = try decode_tx_prepare_key_req(req)
+        if dec is .Ok(pq) {
+            live_shard_unprepare_key(b0, b1, b2, b3, pq.shard_id, pq.key.view_of(), pq.tx_id)
+        }
+        return ([1u8], false)
     }
 
     if tag == rpc_tag_col_partial_agg() {
