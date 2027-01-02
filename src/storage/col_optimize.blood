@@ -180,9 +180,10 @@ priv fn part_overlaps_group(
 }
 
 /// Selects up to `max_groups` disjoint merge groups of overlapping (or under-filled) parts,
-/// each bounded to at most `max_k` parts (`<= 8`) for strictly bounded RAM usage.
-pub fn select_optimize_groups(
+/// skipping any part IDs listed in `skip_ids` (e.g. already pinned by another active OPTIMIZE wave).
+pub fn select_optimize_groups_filtered(
     parts: Vec<ColumnPart>,
+    skip_ids: Vec<u64>,
     sort_cols: Vec<(u64, bool)>,
     col_types: Vec<ColType>,
     target_part_rows: u64,
@@ -228,6 +229,13 @@ pub fn select_optimize_groups(
     }
 
     let used: Vec<bool> = Vec.filled(n, false)
+    if skip_ids.len() > 0 {
+        for pi in 0..n {
+            if skip_ids.contains(parts[pi].id) {
+                used[pi] = true
+            }
+        }
+    }
     let groups: Vec<Vec<u64>> = []
     for oi in 0..n {
         if groups.len() >= max_groups {
@@ -256,6 +264,55 @@ pub fn select_optimize_groups(
         }
     }
     groups
+}
+
+/// Selects up to `max_groups` disjoint merge groups of overlapping (or under-filled) parts,
+/// each bounded to at most `max_k` parts for strictly bounded RAM usage.
+pub fn select_optimize_groups(
+    parts: Vec<ColumnPart>,
+    sort_cols: Vec<(u64, bool)>,
+    col_types: Vec<ColType>,
+    target_part_rows: u64,
+    max_k: u64,
+    max_groups: u64
+) -> Vec<Vec<u64>> {
+    select_optimize_groups_filtered(parts, [], sort_cols, col_types, target_part_rows, max_k, max_groups)
+}
+
+/// Counts how many `.bcol` segments currently participate in overlapping (or small under-filled) groups.
+pub fn count_overlapping_segments(tbl: ColumnTable) -> u64 {
+    if tbl.parts.len() < 2 {
+        return 0
+    }
+    let sort_cols = resolve_optimize_sort_cols(tbl.columns, tbl.shard_idx, tbl.config.sort_by)
+    let target_rows = if tbl.config.part_rows < 1 { 16384u64 } else { tbl.config.part_rows }
+    let groups = select_optimize_groups(tbl.parts, sort_cols, tbl.col_types, target_rows, 8, 10000)
+    let total: u64 = 0
+    for gi in 0..groups.len() {
+        total += groups[gi].len()
+    }
+    total
+}
+
+/// Evaluates & updates per-table Pipe backpressure hysteresis (`max_unoptimized_segments`):
+///   - Trips ON when `overlapping >= limit`.
+///   - Resumes OFF once `overlapping <= (limit * 3) / 4` (75% low-watermark) and `< limit`.
+pub fn ColumnTable.refresh_backpressure(mut tbl: ColumnTable) -> (bool, u64, u64) {
+    let lim = tbl.config.max_unoptimized_segments
+    let ov = count_overlapping_segments(tbl)
+    if lim == 0 {
+        tbl.backpressure_active = false
+        return (false, ov, 0)
+    }
+    if ov >= lim {
+        tbl.backpressure_active = true
+    } else if tbl.backpressure_active {
+        let low_wm = (lim * 3) / 4
+        if ov <= low_wm {
+            tbl.backpressure_active = false
+        }
+    }
+    (tbl.backpressure_active, ov, lim)
 }
 
 /// Compares row `ra` of part `pa` against row `rb` of part `pb` under `sort_cols`.
@@ -944,20 +1001,155 @@ priv fn run_optimize_wave_parallel(
     std.sync.Mutex.into_inner(move wave_results)
 }
 
+/// Unpins a list of part IDs from `cts[i].optimizing_parts` under a µs stripe lock (always called via `defer`).
+priv fn stripe_unpin_optimizing_parts(
+    bucket: std.sync.Mutex<Vec<ColumnTable>>,
+    want: str,
+    pinned_ids: Vec<u64>
+) {
+    if pinned_ids.len() == 0 {
+        return
+    }
+    bucket.with { mut cts =>
+        for i in 0..cts.len() {
+            if std.text.ascii_lower_str(cts[i].name) == want {
+                let kept: Vec<u64> = []
+                for pi in 0..cts[i].optimizing_parts.len() {
+                    let pid = cts[i].optimizing_parts[pi]
+                    if !pinned_ids.contains(pid) {
+                        kept.push(pid)
+                    }
+                }
+                cts[i].optimizing_parts = kept
+                break
+            }
+        }
+    }
+}
+
+/// Per-segment mutation lock wait:
+///   - `SELECT` and `INSERT`/`Pipe` NEVER call this (0 ms wait!).
+///   - Non-colliding `UPDATE`/`DELETE` (whose Zone Maps do not touch any pinned optimizing part) return in 0 ms!
+///   - Only mutations overlapping a currently-optimizing `k`-part group wait (up to `optimize_lock_wait_ms`)
+///     for that small ~500-800 ms merge group to swap cleanly — eliminating wasted `OPTIMIZE` CPU work!
+pub fn stripe_wait_for_optimizing_overlap(
+    bucket: std.sync.Mutex<Vec<ColumnTable>>,
+    want: str,
+    filters: Vec<PredFilter>
+)
+    needs { std.tasks.Tasks }
+{
+    let waited_ms: u64 = 0
+    while true {
+        let (collides, max_wait) = bucket.with { cts =>
+            for i in 0..cts.len() {
+                if std.text.ascii_lower_str(cts[i].name) == want {
+                    let lim = cts[i].config.optimize_lock_wait_ms
+                    if cts[i].optimizing_parts.len() == 0 || lim == 0 {
+                        break (false, 0u64)
+                    }
+                    let hit = for pi in 0..cts[i].parts.len() {
+                        let p = cts[i].parts[pi]
+                        if !cts[i].optimizing_parts.contains(p.id) {
+                            continue
+                        }
+                        let may_hit = if filters.len() == 0 {
+                            true
+                        } else {
+                            match try part_may_match_filters(cts[i], p, filters) {
+                                .Ok(v) => v
+                                .Err(_) => true
+                            }
+                        }
+                        if may_hit {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    break (hit, lim)
+                }
+            } else {
+                (false, 0u64)
+            }
+        }
+        if !collides || waited_ms >= max_wait {
+            return
+        }
+        let sr = try std.tasks.sleep(std.time.millis(20))
+        if sr is .Err(_) {
+            return
+        }
+        waited_ms += 20
+    }
+}
+
+priv fn stripe_check_bp(bucket: std.sync.Mutex<Vec<ColumnTable>>, want: str) -> (bool, u64, u64) {
+    bucket.with { mut cts =>
+        for i in 0..cts.len() {
+            if std.text.ascii_lower_str(cts[i].name) == want {
+                break cts[i].refresh_backpressure()
+            }
+        } else {
+            (false, 0, 0)
+        }
+    }
+}
+
+/// Checks & updates Pipe backpressure for `table`, returning `(is_throttled, overlapping_segs, limit)`.
+pub fn col_stripes_check_backpressure(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>,
+    table: str
+) -> (bool, u64, u64) {
+    let want = std.text.ascii_lower_str(table)
+    let slot = col_stripe_slot(table)
+    if slot == 0 { stripe_check_bp(c0, want) }
+    else if slot == 1 { stripe_check_bp(c1, want) }
+    else if slot == 2 { stripe_check_bp(c2, want) }
+    else { stripe_check_bp(c3, want) }
+}
+
+priv fn stripe_any_bp(bucket: std.sync.Mutex<Vec<ColumnTable>>) -> bool {
+    bucket.with { mut cts =>
+        for i in 0..cts.len() {
+            let (bp, _, _) = cts[i].refresh_backpressure()
+            if bp { break true }
+        } else {
+            false
+        }
+    }
+}
+
+/// Returns `true` when ANY columnar table on this node is currently under Pipe backpressure.
+pub fn col_stripes_has_backpressure(
+    c0: std.sync.Mutex<Vec<ColumnTable>>,
+    c1: std.sync.Mutex<Vec<ColumnTable>>,
+    c2: std.sync.Mutex<Vec<ColumnTable>>,
+    c3: std.sync.Mutex<Vec<ColumnTable>>
+) -> bool {
+    stripe_any_bp(c0) || stripe_any_bp(c1) || stripe_any_bp(c2) || stripe_any_bp(c3)
+}
+
 /// Executes ONE lock-free CAS pass of `OPTIMIZE` on a single columnar table inside `bucket`.
+/// Pins selected input `part_id`s in `optimizing_parts` (cleared via `defer`) so colliding `UPDATE`/`DELETE`s
+/// wait briefly instead of aborting `OPTIMIZE`, while `SELECT`s and `INSERT`/`Pipe`s run with 0 ms wait!
 priv fn stripe_optimize_one_pass(
     bucket: std.sync.Mutex<Vec<ColumnTable>>,
     want: str,
     table: str,
     flush_first: bool,
+    fast_mode: bool,
     max_groups: u64,
     max_workers: u64
 ) -> OptimizeStats
     needs { std.sys.Fs, ObjectStore, std.tasks.Tasks }
     fails { DbError }
 {
-    // Phase 1 (µs lock): optionally flush buffer / clean dedup, select overlapping groups, reserve part IDs
-    let prep_res: Result<Option<(ColumnTable, Vec<OptimizeGroupSpec>, Vec<(u64, bool)>)>, DbError> = bucket.with { mut cts =>
+    // Phase 1 (µs lock): optionally flush buffer / clean dedup, select overlapping groups, pin optimizing_parts, reserve IDs
+    let prep_res: Result<Option<(ColumnTable, Vec<OptimizeGroupSpec>, Vec<(u64, bool)>, Vec<u64>)>, DbError> = bucket.with { mut cts =>
         try {
             for i in 0..cts.len() {
                 if std.text.ascii_lower_str(cts[i].name) == want {
@@ -976,12 +1168,24 @@ priv fn stripe_optimize_one_pass(
                     }
                     let sort_cols = resolve_optimize_sort_cols(cts[i].columns, cts[i].shard_idx, cts[i].config.sort_by)
                     let target_rows = if cts[i].config.part_rows < 1 { 16384u64 } else { cts[i].config.part_rows }
-                    let groups = select_optimize_groups(cts[i].parts, sort_cols, cts[i].col_types, target_rows, 8, max_groups)
+                    let cfg_k = if cts[i].config.optimize_group_parts < 2 { 4u64 } else { cts[i].config.optimize_group_parts }
+                    let eff_k = if fast_mode && cfg_k < 8 { 8u64 } else { cfg_k }
+                    let groups = select_optimize_groups_filtered(
+                        cts[i].parts,
+                        cts[i].optimizing_parts,
+                        sort_cols,
+                        cts[i].col_types,
+                        target_rows,
+                        eff_k,
+                        max_groups,
+                    )
                     if groups.len() == 0 {
+                        let _ = cts[i].refresh_backpressure()
                         break .None
                     }
                     let keep_soft = cts[i].config.dedup_retention is .Soft
                     let specs: Vec<OptimizeGroupSpec> = []
+                    let all_pinned: Vec<u64> = []
                     for gi in 0..groups.len() {
                         let g = groups[gi]
                         let in_parts: Vec<ColumnPart> = []
@@ -992,6 +1196,8 @@ priv fn stripe_optimize_one_pass(
                         for j in 0..g.len() {
                             let p = cts[i].parts[g[j]]
                             in_ids.push(p.id)
+                            all_pinned.push(p.id)
+                            cts[i].optimizing_parts.push(p.id)
                             in_dels.push(p.deleted_count)
                             if p.pinned { any_pinned = true }
                             total_out_rows += if keep_soft { p.total_rows() } else { p.live_count }
@@ -1047,7 +1253,7 @@ priv fn stripe_optimize_one_pass(
                         cts[i].config.clone(),
                     )
                     meta_snap.remote_scope = cts[i].remote_scope.clone()
-                    break .Some((meta_snap, specs, sort_cols))
+                    break .Some((meta_snap, specs, sort_cols, all_pinned))
                 }
             } else {
                 if flush_first {
@@ -1058,9 +1264,10 @@ priv fn stripe_optimize_one_pass(
         }
     }
     let prep_opt = match prep_res { .Ok(v) => v, .Err(e) => fail e }
-    let .Some((meta_snap, specs, sort_cols)) = prep_opt else {
+    let .Some((meta_snap, specs, sort_cols, all_pinned)) = prep_opt else {
         return OptimizeStats.zero()
     }
+    defer { stripe_unpin_optimizing_parts(bucket, want, all_pinned) }
 
     // Phase 2 (100% OFF-MUTEX): parallel streaming k-way merge capped at `max_workers`!
     let outputs = run_optimize_wave_parallel(meta_snap, specs, sort_cols, max_workers)
@@ -1154,6 +1361,7 @@ priv fn stripe_optimize_one_pass(
                             }
                         }
                         save_col_manifest_dirty(cts[i], .Some(dirty_buckets))?
+                        let _ = cts[i].refresh_backpressure()
                         let (ready_dl, ready_dr) = cts[i].retire_obsolete_files(dl, dr)
                         break (st, ready_dl, ready_dr, ab)
                     }
@@ -1213,13 +1421,13 @@ pub fn col_stripes_optimize_table(
     for round in 0..max_rounds {
         let do_flush = round == 0
         let st = if slot == 0 {
-            stripe_optimize_one_pass(c0, want, table, do_flush, groups_per_round, eff_workers)?
+            stripe_optimize_one_pass(c0, want, table, do_flush, fast, groups_per_round, eff_workers)?
         } else if slot == 1 {
-            stripe_optimize_one_pass(c1, want, table, do_flush, groups_per_round, eff_workers)?
+            stripe_optimize_one_pass(c1, want, table, do_flush, fast, groups_per_round, eff_workers)?
         } else if slot == 2 {
-            stripe_optimize_one_pass(c2, want, table, do_flush, groups_per_round, eff_workers)?
+            stripe_optimize_one_pass(c2, want, table, do_flush, fast, groups_per_round, eff_workers)?
         } else {
-            stripe_optimize_one_pass(c3, want, table, do_flush, groups_per_round, eff_workers)?
+            stripe_optimize_one_pass(c3, want, table, do_flush, fast, groups_per_round, eff_workers)?
         }
         total.groups_merged += st.groups_merged
         total.parts_in += st.parts_in
@@ -1269,13 +1477,13 @@ pub fn col_stripes_bg_optimize_tick(
             let tname = names[ni]
             let want = std.text.ascii_lower_str(tname)
             let res = if bi == 0 {
-                try stripe_optimize_one_pass(c0, want, tname, false, budget, max_workers)
+                try stripe_optimize_one_pass(c0, want, tname, false, false, budget, max_workers)
             } else if bi == 1 {
-                try stripe_optimize_one_pass(c1, want, tname, false, budget, max_workers)
+                try stripe_optimize_one_pass(c1, want, tname, false, false, budget, max_workers)
             } else if bi == 2 {
-                try stripe_optimize_one_pass(c2, want, tname, false, budget, max_workers)
+                try stripe_optimize_one_pass(c2, want, tname, false, false, budget, max_workers)
             } else {
-                try stripe_optimize_one_pass(c3, want, tname, false, budget, max_workers)
+                try stripe_optimize_one_pass(c3, want, tname, false, false, budget, max_workers)
             }
             if res is .Ok(st) && st.groups_merged > 0 {
                 total.groups_merged += st.groups_merged

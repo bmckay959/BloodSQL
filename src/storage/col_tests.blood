@@ -97,6 +97,9 @@ test "columnar crash-restart recovery: col_manifest.bin + .del bitmaps + remote 
             dedup_retention: DedupRetention.Hard,
             dedup_bloom: false,
             auto_optimize: true,
+            max_unoptimized_segments: 256,
+            optimize_group_parts: 4,
+            optimize_lock_wait_ms: 10000,
         }
         let cols: Vec<str> = ["id", "tenant", "kind", "amount"]
         let types: Vec<ColType> = [ColType.Int64, ColType.Text, ColType.Text, ColType.Int64]
@@ -937,6 +940,105 @@ test "Generation-tagged deferred file GC keeps old .bcol alive for in-flight rea
             let r2_rows = r2_snap.select_rows([PredFilter { col: "tenant", op: CmpOp.Eq, val: "acme" }], .None)?
             assert r2_rows.len() == 4
             col_stripes_release_reader(c0, c1, c2, c3, "gc_ev", slot, r2_gen)
+        }
+    }
+}
+
+priv fn test_pin_acme_part(bucket: std.sync.Mutex<Vec<ColumnTable>>) -> u64 {
+    bucket.with { mut cts =>
+        for i in 0..cts.len() {
+            if cts[i].name == "bp_ev" {
+                let found = for pi in 0..cts[i].parts.len() {
+                    if cts[i].parts[pi].zones[1].max_str == "acme" {
+                        let pid = cts[i].parts[pi].id
+                        cts[i].optimizing_parts.push(pid)
+                        break pid
+                    }
+                } else { 0u64 }
+                break found
+            }
+        } else { 0u64 }
+    }
+}
+
+priv fn test_clear_opt_pins(bucket: std.sync.Mutex<Vec<ColumnTable>>) {
+    bucket.with { mut cts =>
+        for i in 0..cts.len() {
+            if cts[i].name == "bp_ev" { cts[i].optimizing_parts.clear() }
+        }
+    }
+}
+
+test "Per-segment mutation lock waits only on colliding parts and Pipe backpressure hysteresis trips & recovers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ObjectStore.Mem } {
+        provide { std.sys.MemFs } {
+            let c0 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+            let c1 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+            let c2 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+            let c3 = std.sync.Mutex.new<Vec<ColumnTable>>([])
+            defer {
+                let _ = std.sync.Mutex.into_inner(move c0)
+                let _ = std.sync.Mutex.into_inner(move c1)
+                let _ = std.sync.Mutex.into_inner(move c2)
+                let _ = std.sync.Mutex.into_inner(move c3)
+            }
+            let cfg = ColumnarConfig.default()
+            cfg.part_rows = 2
+            cfg.sort_by = "tenant, ts"
+            cfg.max_unoptimized_segments = 4
+            cfg.optimize_group_parts = 4
+            cfg.optimize_lock_wait_ms = 2000
+            let t = ColumnTable.new("bp_ev", "bp_ev_dir", ["id", "tenant", "ts", "amt"], [ColType.Int64, ColType.Text, ColType.Int64, ColType.Int64], 1, cfg)
+            col_stripes_insert_table(c0, c1, c2, c3, move t)
+
+            // 1. Backpressure hysteresis: 3 overlapping parts < limit(4) -> not throttled; 4th trips ON!
+            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bp_ev", [["1", "acme", "10", "10"], ["2", "wayne", "10", "20"]])?
+            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bp_ev", [["3", "acme", "20", "30"], ["4", "wayne", "20", "40"]])?
+            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bp_ev", [["5", "acme", "30", "50"], ["6", "wayne", "30", "60"]])?
+            let (bp3, ov3, lim3) = col_stripes_check_backpressure(c0, c1, c2, c3, "bp_ev")
+            assert !bp3 && ov3 == 3 && lim3 == 4
+            assert !col_stripes_has_backpressure(c0, c1, c2, c3)
+
+            let _ = col_stripes_insert_batch_and_flush(c0, c1, c2, c3, "bp_ev", [["7", "acme", "40", "70"], ["8", "wayne", "40", "80"]])?
+            let (bp4, ov4, _) = col_stripes_check_backpressure(c0, c1, c2, c3, "bp_ev")
+            assert bp4 && ov4 == 4
+            assert col_stripes_has_backpressure(c0, c1, c2, c3)
+
+            // 2. Background optimize drains backlog -> overlapping drops to 0 -> backpressure clears automatically!
+            let opt_st = col_stripes_bg_optimize_tick(c0, c1, c2, c3, 2)
+            assert opt_st.groups_merged == 1 && opt_st.parts_in == 4 && opt_st.parts_out == 4
+            let (bp_after, ov_after, _) = col_stripes_check_backpressure(c0, c1, c2, c3, "bp_ev")
+            assert !bp_after && ov_after == 0
+
+            // 3. Per-segment mutation lock: pin an `acme`-only part in `optimizing_parts`!
+            let slot = col_stripe_slot("bp_ev")
+            let acme_pid: u64 = if slot == 0 { test_pin_acme_part(c0) }
+                else if slot == 1 { test_pin_acme_part(c1) }
+                else if slot == 2 { test_pin_acme_part(c2) }
+                else { test_pin_acme_part(c3) }
+            assert acme_pid > 0
+
+            // Non-colliding DELETE on `wayne` bypasses the `acme` segment pin with 0 ms wait!
+            let del_w = col_stripes_delete_rows(c0, c1, c2, c3, "bp_ev", [PredFilter { col: "tenant", op: CmpOp.Eq, val: "wayne" }])?
+            assert del_w == 4
+
+            // Colliding DELETE on `acme` waits for the background task to unpin `acme_pid`, then succeeds cleanly!
+            let unpinned = std.sync.Atomic.new(false)
+            let del_a: u64 = scope {
+                let unpin_t = fork {
+                    let _ = try std.tasks.sleep(std.time.millis(60))
+                    if slot == 0 { test_clear_opt_pins(c0) }
+                    else if slot == 1 { test_clear_opt_pins(c1) }
+                    else if slot == 2 { test_clear_opt_pins(c2) }
+                    else { test_clear_opt_pins(c3) }
+                    unpinned.store(true, std.sync.Ordering.Release)
+                }
+                let res = try col_stripes_delete_rows(c0, c1, c2, c3, "bp_ev", [PredFilter { col: "tenant", op: CmpOp.Eq, val: "acme" }])
+                std.tasks.Task.join_ok(move unpin_t)
+                match res { .Ok(v) => v, .Err(e) => fail e }
+            }
+            assert unpinned.load(std.sync.Ordering.Acquire)
+            assert del_a == 4
         }
     }
 }

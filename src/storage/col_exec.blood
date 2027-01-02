@@ -1781,6 +1781,8 @@ priv fn slice_column_table_parts(tbl: ColumnTable, lo: u64, hi: u64, include_buf
         gc_gen: tbl.gc_gen,
         reader_gens: [],
         pending_gc: [],
+        optimizing_parts: [],
+        backpressure_active: false,
     }
 }
 

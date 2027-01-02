@@ -183,6 +183,9 @@ pub struct ColumnarConfig {
     pub dedup_retention: DedupRetention,
     pub dedup_bloom: bool,
     pub auto_optimize: bool,
+    pub max_unoptimized_segments: u64,
+    pub optimize_group_parts: u64,
+    pub optimize_lock_wait_ms: u64,
 }
 
 pub fn ColumnarConfig.default() -> ColumnarConfig {
@@ -206,6 +209,9 @@ pub fn ColumnarConfig.default() -> ColumnarConfig {
         dedup_retention: DedupRetention.Hard,
         dedup_bloom: false,
         auto_optimize: true,
+        max_unoptimized_segments: 256,
+        optimize_group_parts: 4,
+        optimize_lock_wait_ms: 10000,
     }
 }
 
@@ -256,7 +262,13 @@ pub fn ColumnarConfig.summary(cfg: ColumnarConfig) -> str {
         let dv = if cfg.dedup_version.is_empty() { "" } else { ",ver=${cfg.dedup_version}" }
         ",dedup=${cfg.dedup_key}($dm,$dr$dv)"
     }
-    let opt_s = if !cfg.auto_optimize { ",auto_opt=off" } else { "" }
+    let opt_s = if !cfg.auto_optimize {
+        ",auto_opt=off"
+    } else if cfg.max_unoptimized_segments > 0 {
+        ",opt_bp=${cfg.max_unoptimized_segments},opt_k=${cfg.optimize_group_parts}"
+    } else {
+        ",opt_bp=off,opt_k=${cfg.optimize_group_parts}"
+    }
     "part_rows=${cfg.part_rows},compact=${cfg.auto_compact_dead_pct}%,codec=$codec_s,cache=$cache_s,hot=$hot_s,tier=$tier_s,cons=$cons_s$sort_s$evict_s$prom_s$dedup_s$opt_s"
 }
 
@@ -433,6 +445,30 @@ pub fn apply_columnar_options(base: ColumnarConfig, opts: Vec<WhereFilter>) -> C
             } else {
                 fail .MalformedSql { msg: "invalid auto_optimize value '$v_raw' (expected true/false)" }
             }
+        } else if k == "max_unoptimized_segments" || k == "pipe_backpressure_segments" {
+            let n = std.num.parse_u64(v_raw) catch {
+                _ => fail .MalformedSql { msg: "invalid max_unoptimized_segments value '$v_raw'" }
+            }
+            if n > 100000 {
+                fail .MalformedSql { msg: "max_unoptimized_segments must be between 0 and 100000 (0 disables)" }
+            }
+            cfg.max_unoptimized_segments = n
+        } else if k == "optimize_group_parts" || k == "optimize_k" {
+            let n = std.num.parse_u64(v_raw) catch {
+                _ => fail .MalformedSql { msg: "invalid optimize_group_parts value '$v_raw'" }
+            }
+            if n < 2 || n > 16 {
+                fail .MalformedSql { msg: "optimize_group_parts must be between 2 and 16" }
+            }
+            cfg.optimize_group_parts = n
+        } else if k == "optimize_lock_wait_ms" {
+            let n = std.num.parse_u64(v_raw) catch {
+                _ => fail .MalformedSql { msg: "invalid optimize_lock_wait_ms value '$v_raw'" }
+            }
+            if n > 60000 {
+                fail .MalformedSql { msg: "optimize_lock_wait_ms must be between 0 and 60000" }
+            }
+            cfg.optimize_lock_wait_ms = n
         } else {
             fail .MalformedSql { msg: "unknown columnar option '$k'" }
         }
@@ -522,4 +558,6 @@ pub struct ColumnTable {
     pub gc_gen: u64,                  // monotonic file-retirement epoch (prevents unlinking files under live readers!)
     pub reader_gens: Vec<u64>,        // active lock-free read snapshot epochs currently in flight
     pub pending_gc: Vec<PendingGcEntry>, // deferred obsolete files awaiting min(reader_gens) > retire_gen
+    pub optimizing_parts: Vec<u64>,   // part IDs currently pinned by an active OPTIMIZE merge group (mutation lock)
+    pub backpressure_active: bool,    // hysteresis latch: true while Pipes pause for OPTIMIZE to clear backlog
 }

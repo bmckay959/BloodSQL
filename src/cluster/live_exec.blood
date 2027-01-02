@@ -76,7 +76,7 @@ priv fn exec_live_split_sql(
     b3: std.sync.Mutex<Vec<ShardEngine>>,
     sql_clean: str
 ) -> str
-    needs { std.sys.Fs, std.sys.Net, WalSink, ObjectStore, PeerAuth }
+    needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, WalSink, ObjectStore, PeerAuth }
     fails { DbError }
 {
     // Syntax: SPLIT TABLE users AT 'tenant_4' TO node2

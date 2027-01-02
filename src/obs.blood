@@ -528,6 +528,9 @@ pub fn config_status_rows(m: LiveMeta, filter_table: Option<str>, obj_configured
             out.push(SqlRow { values: [scope.clone(), "dedup_retention", dret_s] })
             out.push(SqlRow { values: [scope.clone(), "dedup_bloom", if cfg.dedup_bloom { "true" } else { "false" }] })
             out.push(SqlRow { values: [scope.clone(), "auto_optimize", if cfg.auto_optimize { "true" } else { "false" }] })
+            out.push(SqlRow { values: [scope.clone(), "max_unoptimized_segments", "${cfg.max_unoptimized_segments}"] })
+            out.push(SqlRow { values: [scope.clone(), "optimize_group_parts", "${cfg.optimize_group_parts}"] })
+            out.push(SqlRow { values: [scope.clone(), "optimize_lock_wait_ms", "${cfg.optimize_lock_wait_ms}"] })
         }
     }
     out

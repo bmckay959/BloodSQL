@@ -1916,16 +1916,27 @@ priv fn live_bg_maintenance_loop(
         if sleep_res is .Err(_) { return }
         if stop.load(std.sync.Ordering.Acquire) { return }
         ticks += 1
-        if ticks < 10 {
-            continue // every 5 seconds
+        let bp_now = (ticks % 2) == 0 && col_stripes_has_backpressure(c0, c1, c2, c3)
+        if !bp_now && ticks < 10 {
+            continue // every 5s normally, every 1s when Pipe backpressure is active!
         }
-        ticks = 0
+        if ticks >= 10 {
+            ticks = 0
+        }
         // Always drain any unpinned deferred GC files from completed snapshots (negligible overhead)
         let _ = col_stripes_gc_drain_tick(c0, c1, c2, c3)
         let (role, max_cpus, idle_max_pct) = meta_lock.with { m =>
             (m.role, m.bg_max_cpus, m.bg_cpu_idle_max_pct)
         }
         if (role is .ReadOnly) || max_cpus == 0 {
+            continue
+        }
+        if bp_now {
+            // Backpressure active: Pipes paused waiting for OPTIMIZE — bypass CPU-idle gate (still capped at bg_max_cpus!)
+            let opt_bp = col_stripes_bg_optimize_tick(c0, c1, c2, c3, max_cpus)
+            if opt_bp.groups_merged > 0 {
+                meta_lock.with { mut m => m.metrics.bg_optimize_runs += opt_bp.groups_merged }
+            }
             continue
         }
         let cpu_now = sample_process_cpu_pct()

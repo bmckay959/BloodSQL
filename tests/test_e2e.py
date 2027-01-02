@@ -937,6 +937,11 @@ def test_pipes_separate_intake_bucket_and_preshard(tmp: str):
         assert opt_err is None and "OPTIMIZE opt_ev" in (opt_tag or ""), (opt_tag, opt_err)
         assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM opt_ev")[1] == [["6", "210"]]
         assert pg_query(c1, "SELECT COUNT(*), SUM(amt) FROM opt_ev WHERE tenant = 'acme'")[1] == [["3", "90"]]
+        assert pg_query(c1, "ALTER TABLE opt_ev SET (max_unoptimized_segments = 64, optimize_group_parts = 6, optimize_lock_wait_ms = 5000, auto_optimize = true)")[3] is None
+        cfg_opt = {(r[0], r[1]): r[2] for r in pg_query(c1, "SHOW CONFIG FOR opt_ev")[1]}
+        assert cfg_opt.get(("table:opt_ev", "max_unoptimized_segments")) == "64", cfg_opt
+        assert cfg_opt.get(("table:opt_ev", "optimize_group_parts")) == "6", cfg_opt
+        assert cfg_opt.get(("table:opt_ev", "optimize_lock_wait_ms")) == "5000", cfg_opt
 
         # PAUSE / RESUME / DROP lifecycle
         assert pg_query(c1, "PAUSE PIPE ev_pipe")[3] is None

@@ -64,6 +64,7 @@ pub struct PipeStats {
     pub bytes_ingested: u64,
     pub ticks_since_poll: u64,
     pub last_error: str,
+    pub throttled: bool,
 }
 
 pub fn PipeStats.zero() -> PipeStats {
@@ -75,6 +76,7 @@ pub fn PipeStats.zero() -> PipeStats {
         bytes_ingested: 0,
         ticks_since_poll: 0,
         last_error: "",
+        throttled: false,
     }
 }
 
@@ -733,6 +735,18 @@ pub fn run_pipe_local(
         return (0, 0)
     }
 
+    if schema.engine is .Columnar {
+        let (is_bp, _, _) = col_stripes_check_backpressure(c0, c1, c2, c3, schema.name)
+        meta_lock.with { mut m =>
+            let st = m.pipes.stats.lookup(spec.name) ?? PipeStats.zero()
+            st.throttled = is_bp
+            m.pipes.stats.insert(spec.name.clone(), st)
+        }
+        if is_bp {
+            return (0, 0)
+        }
+    }
+
     let prefixes = pipe_owned_prefixes(spec, self_id, cat)
     let files_done: u64 = 0
     let rows_done: u64 = 0
@@ -761,6 +775,17 @@ pub fn run_pipe_local(
                     } else { true }
                 }
                 if is_now_paused { return (files_done, rows_done) }
+            }
+            if schema.engine is .Columnar {
+                let (is_bp, _, _) = col_stripes_check_backpressure(c0, c1, c2, c3, schema.name)
+                if is_bp {
+                    meta_lock.with { mut m =>
+                        let st = m.pipes.stats.lookup(spec.name) ?? PipeStats.zero()
+                        st.throttled = true
+                        m.pipes.stats.insert(spec.name.clone(), st)
+                    }
+                    return (files_done, rows_done)
+                }
             }
             let (obj_key, etag) = objs[oi]
             if (spec.shard_mode is .Auto) && !auto_node_owns_key(obj_key, self_id, cat) {
@@ -1016,7 +1041,13 @@ pub fn local_pipes_rows(tf: PipeState) -> Vec<SqlRow> {
     for i in 0..tf.specs.len() {
         let sp = tf.specs[i]
         let st = tf.stats.lookup(sp.name) ?? PipeStats.zero()
-        let status = if sp.paused { "paused" } else { "active" }
+        let status = if sp.paused {
+            "paused"
+        } else if st.throttled {
+            "throttled (optimizing)"
+        } else {
+            "active"
+        }
         let pfx = if sp.prefix.is_empty() { "/" } else { sp.prefix.clone() }
         let err_s = if st.last_error.is_empty() { "—" } else { st.last_error.clone() }
         out.push(SqlRow {
@@ -1064,6 +1095,9 @@ pub fn merge_pipe_rows(all_rows: Vec<SqlRow>) -> Vec<SqlRow> {
                 let bytes = tf_parse_u64(cur[12]) + tf_parse_u64(r.values[12])
                 let err_s = if cur[13] != "—" { cur[13].clone() } else { r.values[13].clone() }
                 let rerouted = tf_parse_u64(cur[15]) + tf_parse_u64(r.values[15])
+                if cur[6] != "paused" && r.values[6] == "throttled (optimizing)" {
+                    out[slot].values[6] = "throttled (optimizing)"
+                }
                 out[slot].values[9] = "$fok"
                 out[slot].values[10] = "$ferr"
                 out[slot].values[11] = "$rows"

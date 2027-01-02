@@ -436,6 +436,8 @@ pub fn ColumnTable.new(
         gc_gen: 1,
         reader_gens: [],
         pending_gc: [],
+        optimizing_parts: [],
+        backpressure_active: false,
     }
 }
 
@@ -1177,6 +1179,8 @@ pub fn ColumnTable.published_snapshot(tbl: ColumnTable) -> ColumnTable {
         gc_gen: tbl.gc_gen,
         reader_gens: [],
         pending_gc: [],
+        optimizing_parts: [],
+        backpressure_active: false,
     }
 }
 
