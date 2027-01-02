@@ -1,0 +1,28 @@
+namespace bloodsql.codec
+
+priv fn float_key(x: f64) -> str {
+    let out = std.bytes.Bytes.new()
+    push_float_key(x, mut out)
+    key_string(move out)
+}
+
+test "float keys normalize zeros and NaNs" {
+    assert float_key(std.f64.from_bits(0x8000_0000_0000_0000)) == float_key(0.0)
+    assert float_key(std.f64.from_bits(0xfff8_0000_0000_0001)) == float_key(std.f64.NAN)
+    assert parse_float_key(float_key(std.f64.NAN))?.is_nan()
+}
+
+test "random float keys keep order" {
+    let rng = std.rand.seeded(11)
+    for _i in 0..500u64 {
+        let a = std.f64.from_bits(rng.next())
+        let b = std.f64.from_bits(rng.next())
+        assert bloodsql.value.cmp_float(parse_float_key(float_key(a))?, a) is .Equal
+        assert std.bytes.cmp(float_key(a), float_key(b)) == bloodsql.value.cmp_float(a, b)
+    }
+}
+
+test "malformed float keys fail" {
+    let cases: Vec<str> = ["", "00", "7fffffffffffffff", "fff8000000000000", "0000000000000000", "zzzzzzzzzzzzzzzz"]
+    for c in cases { assert bad_key(try parse_float_key(c)) }
+}

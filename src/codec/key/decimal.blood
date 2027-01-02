@@ -1,0 +1,62 @@
+namespace bloodsql.codec
+
+// A decimal is normalized to `0.d1d2...dk * 10^e` with no trailing zeros, so equal values
+// share one key. `e` lies in -27..=29 and is written as two digits of `e + 40`.
+//   negative  ->  'n', 99 - (e + 40), each digit as 9 - d, then ':'
+//   zero      ->  'o'
+//   positive  ->  'p', e + 40, the digits
+// The ':' terminator sorts after every digit, so -1.5 precedes -1.
+
+priv const DECIMAL_BIAS: i64 = 40
+
+priv fn push_two_digits(x: i64, negative: bool, mut out: std.bytes.Bytes) {
+    let v = if negative { 99 - x } else { x }
+    out.push_byte((48 + v / 10).to_u8())
+    out.push_byte((48 + v % 10).to_u8())
+}
+
+priv fn push_decimal_key(x: decimal.Decimal, mut out: std.bytes.Bytes) {
+    if x.is_zero() {
+        out.push_byte('o')
+        return
+    }
+    let norm = x.normalize()
+    let scale = norm.scale().to_i64()
+    let mantissa = decimal.Decimal.from_parts(norm.mantissa_lo(), norm.mantissa_hi(), false, 0) ?? decimal.Decimal.ZERO
+    let text = mantissa.to_str()
+    let digits: [u8] = text
+    let negative = norm.is_negative()
+    out.push_byte(if negative { 'n' } else { 'p' })
+    push_two_digits(digits.len().to_i64() - scale + DECIMAL_BIAS, negative, mut out)
+    let end = digits.len()
+    while digits[end - 1] == '0' { end -= 1 }
+    for d in digits[0..end] { out.push_byte(if negative { 105 - d } else { d }) }
+    if negative { out.push_byte(':') }
+}
+
+priv fn parse_decimal_key(s: [u8]) -> decimal.Decimal fails { Error } {
+    if s.len() == 1 && s[0] == 'o' { return decimal.Decimal.ZERO }
+    if s.len() < 4 || (s[0] != 'n' && s[0] != 'p') { fail invalid_key("malformed decimal") }
+    let negative = s[0] == 'n'
+    let end = if negative { s.len() - 1 } else { s.len() }
+    if negative && s[end] != ':' { fail invalid_key("unterminated decimal") }
+    let biased = (parse_digit(s[1])? * 10 + parse_digit(s[2])?).to_i64()
+    let exponent = (if negative { 99 - biased } else { biased }) - DECIMAL_BIAS
+    let n = (end - 3).to_i64()
+    if n < 1 || n > 29 || exponent < -27 || exponent > 29 { fail invalid_key("decimal out of range") }
+    let text = std.bytes.Bytes.with_capacity(40)
+    if negative { text.push_byte('-') }
+    text.push_str("0.")
+    for i in 3..end {
+        let d = parse_digit(s[i])?
+        text.push_byte((48 + (if negative { 9 - d } else { d })).to_u8())
+    }
+    text.push_byte('e')
+    text.push_i64(exponent)
+    let x: Option<decimal.Decimal> = try decimal.Decimal.parse_exact(text)
+    let .Some(value) = x else { fail invalid_key("decimal out of range") }
+    let again = std.bytes.Bytes.with_capacity(s.len())
+    push_decimal_key(value, mut again)
+    if !std.bytes.eq(again, s) { fail invalid_key("non-canonical decimal") }
+    value
+}

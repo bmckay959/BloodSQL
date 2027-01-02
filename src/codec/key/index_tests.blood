@@ -1,0 +1,34 @@
+namespace bloodsql.codec
+
+test "index keys round trip" {
+    let values = sample_values()
+    let types: Vec<bloodsql.value.SqlType> = [v.inferred_type() ?? bloodsql.value.SqlType.Text for v in values]
+    assert decode_index_key(index_key(values), types)? == values
+    assert index_key([]) == ""
+    assert decode_index_key("", [])?.is_empty()
+}
+
+test "leading columns form a prefix and order holds" {
+    let prefix = index_key([.Text("a")])
+    assert index_key([.Text("a"), .Int(3)]).starts_with(prefix)
+    assert !index_key([.Text("ab"), .Int(3)]).starts_with(prefix)
+    assert before(index_key([.Text("a"), .Null]), index_key([.Text("a!"), .Bool(false)]))
+    assert before(index_key([.Int(9), .Int(100)]), index_key([.Int(10), .Int(-100)]))
+}
+
+test "index entries carry table and index names" {
+    let k = index_entry_key("users", "by_age", [.Int(30), .Int(1)])
+    assert text_of(k) == "i/users/by_age/Bb30/Ba1/"
+    assert text_of(index_table_prefix("users")) == "i/users/"
+    assert index_bucket_len(k) == .Some(20u64)
+    assert index_bucket_len(index_entry_key("users", "by_age", [])).is_none()
+    assert index_bucket_len(row_key("users", .Int(1), .Int(2), false)).is_none()
+}
+
+test "mismatched index keys fail" {
+    let one: Vec<bloodsql.value.SqlType> = [.Int(.I64)]
+    assert bad_key(try decode_index_key("Ba1", one))
+    assert bad_key(try decode_index_key("Ba1/Ba2/", one))
+    assert bad_key(try decode_index_key("", one))
+    assert bad_key(try decode_index_key("/", one))
+}

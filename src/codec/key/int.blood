@@ -1,0 +1,57 @@
+namespace bloodsql.codec
+
+// Integers keep their decimal digits behind a class byte that orders by sign and length:
+//   x >= 0  ->  'a' + (digits - 1), then the digits          (42 -> "b42")
+//   x < 0   ->  'S' - (digits - 1), then each digit of |x| as 9 - d
+
+priv fn digit_count(x: u64) -> u64 {
+    let n: u64 = 1
+    let rest = x / 10
+    while rest > 0 {
+        n += 1
+        rest = rest / 10
+    }
+    n
+}
+
+priv fn push_int_key(x: i64, mut out: std.bytes.Bytes) {
+    let mag = x.unsigned_abs()
+    let n = digit_count(mag)
+    if x >= 0 {
+        out.push_byte((96 + n).to_u8())
+        out.push_u64(mag)
+        return
+    }
+    out.push_byte((84 - n).to_u8())
+    let at = out.len()
+    out.resize(at + n, '9')
+    let rest = mag
+    for i in 0..n {
+        out.set(at + n - 1 - i, (57 - rest % 10).to_u8())
+        rest = rest / 10
+    }
+}
+
+priv fn parse_digit(c: u8) -> u64 fails { Error } {
+    if c < '0' || c > '9' { fail invalid_key("invalid digit") }
+    (c - '0').to_u64()
+}
+
+priv fn parse_int_key(s: [u8]) -> i64 fails { Error } {
+    if s.len() < 2 { fail invalid_key("truncated integer") }
+    let class = s[0].to_u64()
+    let negative = class >= 65 && class <= 83
+    if !negative && (class < 97 || class > 115) { fail invalid_key("invalid integer class") }
+    let n = if negative { 84 - class } else { class - 96 }
+    if s.len() != n + 1 { fail invalid_key("bad integer length") }
+    let mag: u64 = 0
+    for i in 1..s.len() {
+        let d = parse_digit(s[i])?
+        mag = mag * 10 + (if negative { 9 - d } else { d })
+    }
+    if (negative && mag == 0) || digit_count(mag) != n { fail invalid_key("non-canonical integer") }
+    if mag > 0x8000_0000_0000_0000 || (!negative && mag == 0x8000_0000_0000_0000) {
+        fail invalid_key("integer out of range")
+    }
+    if negative { mag.wrapping_neg().to_i64() } else { mag.to_i64() }
+}

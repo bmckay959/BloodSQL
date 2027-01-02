@@ -1,0 +1,98 @@
+namespace bloodsql.codec
+
+// Primitive fields shared by the binary codecs. Counts, lengths, and integers are canonical
+// LEB128 varints (zigzag for signed values); fixed-width fields are little-endian.
+
+priv fn write_varint(x: u64, mut out: std.bytes.Bytes) {
+    let rest = x
+    while rest >= 0x80 {
+        out.push_byte(((rest & 0x7f) | 0x80).to_u8())
+        rest = rest >> 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+priv fn write_signed(x: i64, mut out: std.bytes.Bytes) {
+    write_varint((x.to_u64() << 1) ^ (x >> 63).to_u64(), mut out)
+}
+
+priv fn write_bool(b: bool, mut out: std.bytes.Bytes) {
+    out.push_byte(if b { 1 } else { 0 })
+}
+
+priv fn write_blob(b: [u8], mut out: std.bytes.Bytes) {
+    write_varint(b.len(), mut out)
+    out.push_bytes(b)
+}
+
+priv fn read_u8(mut r: std.bytes.Reader) -> u8 fails { Error } {
+    let .Some(b) = r.u8() else { fail .Truncated { at: r.pos() } }
+    b
+}
+
+priv fn read_u64(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let .Some(x) = r.u64_le() else { fail .Truncated { at: r.pos() } }
+    x
+}
+
+priv fn read_u64_be(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let .Some(x) = r.u64_be() else { fail .Truncated { at: r.pos() } }
+    x
+}
+
+priv fn read_bool(mut r: std.bytes.Reader) -> bool fails { Error } {
+    let at = r.pos()
+    match read_u8(mut r)? {
+        0 => false,
+        1 => true,
+        b => fail corrupt(at, "invalid boolean byte $b"),
+    }
+}
+
+priv fn read_varint(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let at = r.pos()
+    let x: u64 = 0
+    let shift: u64 = 0
+    while true {
+        let b = read_u8(mut r)?
+        if shift == 63 && b > 1 { fail corrupt(at, "varint exceeds 64 bits") }
+        x = x | ((b & 0x7f).to_u64() << shift)
+        if b < 0x80 {
+            if b == 0 && shift > 0 { fail corrupt(at, "overlong varint") }
+            return x
+        }
+        shift += 7
+    }
+    x
+}
+
+priv fn read_signed(mut r: std.bytes.Reader) -> i64 fails { Error } {
+    let z = read_varint(mut r)?
+    (z >> 1).to_i64() ^ -((z & 1).to_i64())
+}
+
+/// Reads an element count. Each element takes at least `min_size` bytes, so a count the
+/// remaining input cannot hold fails before anything is allocated.
+priv fn read_count(min_size: u64, mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let n = read_varint(mut r)?
+    if n > r.remaining() / min_size { fail .Truncated { at: r.pos() } }
+    n
+}
+
+priv fn read_blob(mut r: std.bytes.Reader) -> Vec<u8> fails { Error } {
+    let n = read_varint(mut r)?
+    let .Some(b) = r.take(n) else { fail .Truncated { at: r.pos() } }
+    b.to_vec()
+}
+
+priv fn read_text(mut r: std.bytes.Reader) -> str fails { Error } {
+    let n = read_varint(mut r)?
+    let at = r.pos()
+    let .Some(b) = r.take(n) else { fail .Truncated { at } }
+    std.text.from_utf8_slice(b) catch { std.Malformed { .. } => fail corrupt(at, "invalid UTF-8") }
+}
+
+priv fn read_kind(id: u8, at: u64) -> bloodsql.value.Kind fails { Error } {
+    let .Some(k) = bloodsql.value.Kind.from_id(id) else { fail corrupt(at, "unknown type id $id") }
+    k
+}

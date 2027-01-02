@@ -1,0 +1,19 @@
+namespace bloodsql.codec
+
+priv fn name_key(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    push_name(name, mut out)
+    key_string(move out)
+}
+
+test "names escape only what breaks the layout" {
+    assert name_key("orders_2026-q1.v2") == "orders_2026-q1.v2"
+    assert name_key("a/b%") == "a%2fb%25"
+    let names: Vec<str> = ["", "users", "a/b", "100%", "two words", "tâble"]
+    for n in names { assert parse_name(name_key(n))? == n }
+}
+
+test "malformed names fail" {
+    let cases: Vec<str> = ["%", "%2", "%41", "%ff", "a b"]
+    for c in cases { assert bad_key(try parse_name(c)) }
+}

@@ -1,0 +1,76 @@
+namespace bloodsql.codec
+
+/// Where a table's key space divides. Keys at or after the point go to the right.
+@derive(Eq, Show)
+pub enum SplitPoint {
+    /// A value of the shard column, for range sharding.
+    At(bloodsql.value.Value),
+    /// A hash bucket, for hash sharding. Rows in the bucket go to the right.
+    Bucket(u16),
+}
+
+/// The shard token this point divides at.
+pub fn SplitPoint.token(p: SplitPoint) -> str {
+    match p {
+        .At(v) => key_component(v),
+        .Bucket(b) => {
+            let out = ""
+            std.text.push_hex_u64(mut out, b.to_u64(), 4)
+            out
+        },
+    }
+}
+
+/// `t/<table>/<token>/`, the boundary key for the catalog.
+pub fn SplitPoint.key(p: SplitPoint, table: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(table.len() + 32)
+    push_table_prefix(table, mut out)
+    out.push_str(p.token())
+    out.push_byte(KEY_SEP)
+    out.into_vec()
+}
+
+/// Reads one unquoted split point. Range-sharded tables parse it as the shard column's type.
+/// Hash-sharded tables take a bucket written as four hex digits, such as `8000`.
+pub fn parse_split_point(
+    text: str,
+    ty: bloodsql.value.SqlType,
+    hashed: bool,
+    sem: bloodsql.value.Semantics = bloodsql.value.Semantics {},
+) -> SplitPoint fails { Error } {
+    if hashed {
+        let hex = std.text.ascii_lower_str(text.trim())
+        if hex.len() != 4 || !std.enc.is_lower_hex(hex) {
+            fail invalid_split("'${excerpt(text)}' is not a hash bucket; use four hex digits from 0000 to ffff")
+        }
+        return .Bucket(parse_hex(hex)?.to_u16())
+    }
+    .At(bloodsql.value.Value.parse(text, ty, sem) catch { e => fail .Value(e) })
+}
+
+/// Reads unquoted split points and returns them in key order. Duplicates are an error.
+pub fn parse_split_points(
+    texts: [str],
+    ty: bloodsql.value.SqlType,
+    hashed: bool,
+    sem: bloodsql.value.Semantics = bloodsql.value.Semantics {},
+) -> Vec<SplitPoint> fails { Error } {
+    let points: Vec<SplitPoint> = Vec.with_capacity(texts.len())
+    for t in texts { points.push(parse_split_point(t, ty, hashed, sem)?) }
+    sort_split_points(move points)?
+}
+
+priv fn sort_split_points(move points: Vec<SplitPoint>) -> Vec<SplitPoint> fails { Error } {
+    let keyed: Vec<(str, SplitPoint)> = Vec.with_capacity(points.len())
+    for p in move points {
+        let token = p.token()
+        keyed.push((token, p))
+    }
+    keyed.sort_by { (a: (str, SplitPoint), b: (str, SplitPoint)) -> Ordering => std.bytes.cmp(a.0, b.0) }
+    for i in 1..std.num.max(keyed.len(), 1) {
+        if keyed[i].0 == keyed[i - 1].0 { fail invalid_split("duplicate split point ${keyed[i].1}") }
+    }
+    let sorted: Vec<SplitPoint> = Vec.with_capacity(keyed.len())
+    for pair in move keyed { sorted.push(pair.1) }
+    sorted
+}

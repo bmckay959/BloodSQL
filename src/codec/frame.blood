@@ -1,0 +1,50 @@
+namespace bloodsql.codec
+
+// Every standalone payload starts with a marker byte naming its kind and a version byte.
+// The old formats all began with a small byte (a big-endian count, a flag, or a type code),
+// so markers sit above 0x7f and a first byte below 0x80 identifies old data.
+
+/// The version written by every binary codec in this module.
+pub const FORMAT_VERSION: u8 = 1
+
+@derive(Copy, Eq)
+priv enum Payload { Value, Row, Rows, Type, Columns, Result }
+
+priv fn payload_marker(p: Payload) -> u8 {
+    match p {
+        .Value => 0xc1,
+        .Row => 0xc2,
+        .Rows => 0xc3,
+        .Type => 0xc4,
+        .Columns => 0xc5,
+        .Result => 0xc6,
+    }
+}
+
+priv fn payload_name(p: Payload) -> str {
+    match p {
+        .Value => "value",
+        .Row => "row",
+        .Rows => "row batch",
+        .Type => "type",
+        .Columns => "schema",
+        .Result => "result set",
+    }
+}
+
+priv fn write_header(p: Payload, mut out: std.bytes.Bytes) {
+    out.push_byte(payload_marker(p))
+    out.push_byte(FORMAT_VERSION)
+}
+
+priv fn read_header(p: Payload, mut r: std.bytes.Reader) fails { Error } {
+    let marker = read_u8(mut r)?
+    if marker < 0x80 { fail .LegacyFormat { what: payload_name(p) } }
+    if marker != payload_marker(p) { fail .WrongPayload { what: payload_name(p), found: marker } }
+    let version = read_u8(mut r)?
+    if version != FORMAT_VERSION { fail .UnsupportedVersion { what: payload_name(p), version } }
+}
+
+priv fn expect_end(r: std.bytes.Reader) fails { Error } {
+    if !r.is_empty() { fail .TrailingBytes { at: r.pos() } }
+}

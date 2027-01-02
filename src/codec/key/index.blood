@@ -1,0 +1,75 @@
+namespace bloodsql.codec
+
+// Secondary index entries are `i/<table>/<index>/<c0>/<c1>/...`. Every component ends in '/',
+// so the key for the leading columns is a prefix of each full key that starts with them.
+
+/// Each value's component followed by '/'.
+pub fn index_key(values: [bloodsql.value.Value]) -> str {
+    let out = std.bytes.Bytes.with_capacity(values.len() * 20)
+    push_index_key(values, mut out)
+    key_string(move out)
+}
+
+/// Decodes `index_key` output, one component per type.
+pub fn decode_index_key(s: str, types: [bloodsql.value.SqlType]) -> Vec<bloodsql.value.Value> fails { Error } {
+    let b: [u8] = s
+    let values: Vec<bloodsql.value.Value> = Vec.with_capacity(types.len())
+    let start: u64 = 0
+    for i in 0..b.len() {
+        if b[i] != KEY_SEP { continue }
+        if values.len() == types.len() { fail invalid_key("index key has more than ${types.len()} components") }
+        let v = parse_key_component(b[start..i])?
+        values.push(fit_key_value(move v, types[values.len()])?)
+        start = i + 1
+    }
+    if start != b.len() { fail invalid_key("unterminated index key") }
+    if values.len() != types.len() {
+        fail invalid_key("index key has ${values.len()} components, expected ${types.len()}")
+    }
+    values
+}
+
+/// `i/<table>/<index>/` followed by `index_key(values)`. With no values or only the leading
+/// columns, this is a scan prefix.
+pub fn index_entry_key(table: str, index: str, values: [bloodsql.value.Value]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(table.len() + index.len() + 4 + values.len() * 20)
+    push_index_table_prefix(table, mut out)
+    push_name(index, mut out)
+    out.push_byte(KEY_SEP)
+    push_index_key(values, mut out)
+    out.into_vec()
+}
+
+/// `i/<table>/`, the prefix of every index entry in the table.
+pub fn index_table_prefix(table: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(table.len() + 3)
+    push_index_table_prefix(table, mut out)
+    out.into_vec()
+}
+
+/// The length of `i/<table>/<index>/<c0>/`, which groups entries sharing a leading value.
+/// `.None` when `key` is not an index entry with at least one component.
+pub fn index_bucket_len(key: [u8]) -> Option<u64> {
+    if key.len() < 2 || key[0] != 'i' || key[1] != KEY_SEP { return .None }
+    let seen: u64 = 0
+    for i in 2..key.len() {
+        if key[i] == KEY_SEP {
+            seen += 1
+            if seen == 3 { return .Some(i + 1) }
+        }
+    }
+    .None
+}
+
+priv fn push_index_key(values: [bloodsql.value.Value], mut out: std.bytes.Bytes) {
+    for v in values {
+        push_key_component(v, mut out)
+        out.push_byte(KEY_SEP)
+    }
+}
+
+priv fn push_index_table_prefix(table: str, mut out: std.bytes.Bytes) {
+    out.push_str("i/")
+    push_name(table, mut out)
+    out.push_byte(KEY_SEP)
+}

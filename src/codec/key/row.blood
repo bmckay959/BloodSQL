@@ -1,0 +1,79 @@
+namespace bloodsql.codec
+
+// Row keys keep the layout `t/<table>/<shard>/<pk>`, so rows sharing a shard value sit together.
+
+/// `t/<table>/<shard>/<pk>`
+pub fn row_key(table: str, shard: bloodsql.value.Value, pk: bloodsql.value.Value, hashed: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(table.len() + 56)
+    push_shard_prefix(table, shard, hashed, mut out)
+    push_key_component(pk, mut out)
+    out.into_vec()
+}
+
+/// `t/<table>/<shard>/`, the prefix of every row with this shard value.
+pub fn shard_prefix(table: str, shard: bloodsql.value.Value, hashed: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(table.len() + 32)
+    push_shard_prefix(table, shard, hashed, mut out)
+    out.into_vec()
+}
+
+/// `t/<table>/`, the prefix of every row in the table.
+pub fn table_prefix(table: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(table.len() + 3)
+    push_table_prefix(table, mut out)
+    out.into_vec()
+}
+
+/// The undecoded segments of a row key.
+@derive(Eq, Show)
+pub struct RowKeyParts {
+    pub table: str,
+    /// Pass to `decode_shard_token`.
+    pub shard: str,
+    /// Pass to `decode_key_component`.
+    pub pk: str,
+}
+
+pub fn split_row_key(key: [u8]) -> RowKeyParts fails { Error } {
+    let parts = key_segments(key, 't')?
+    if parts.len() != 3 { fail invalid_key("row key needs 3 segments, found ${parts.len()}") }
+    let table = parse_name(parts[0])?
+    let shard = key_segment_text(parts[1])?
+    let pk = key_segment_text(parts[2])?
+    RowKeyParts { table, shard, pk }
+}
+
+priv fn key_segment_text(s: [u8]) -> str fails { Error } {
+    if s.len() == 0 { fail invalid_key("empty row key segment") }
+    for c in s {
+        if c < LOW_ESCAPE || c > HIGH_ESCAPE { fail invalid_key("unexpected byte $c") }
+    }
+    std.text.from_utf8_lossy(s)
+}
+
+priv fn push_table_prefix(table: str, mut out: std.bytes.Bytes) {
+    out.push_str("t/")
+    push_name(table, mut out)
+    out.push_byte(KEY_SEP)
+}
+
+priv fn push_shard_prefix(table: str, shard: bloodsql.value.Value, hashed: bool, mut out: std.bytes.Bytes) {
+    push_table_prefix(table, mut out)
+    push_shard_token(shard, hashed, mut out)
+    out.push_byte(KEY_SEP)
+}
+
+/// The '/'-separated segments after the leading `<space>/`.
+priv fn key_segments(key: [u8], space: u8) -> Vec<Vec<u8>> fails { Error } {
+    if key.len() < 2 || key[0] != space || key[1] != KEY_SEP { fail invalid_key("wrong key space") }
+    let parts: Vec<Vec<u8>> = []
+    let start: u64 = 2
+    for i in 2..key.len() {
+        if key[i] == KEY_SEP {
+            parts.push(key[start..i].to_vec())
+            start = i + 1
+        }
+    }
+    parts.push(key[start..].to_vec())
+    parts
+}

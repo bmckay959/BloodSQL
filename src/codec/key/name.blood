@@ -1,0 +1,39 @@
+namespace bloodsql.codec
+
+// Table and index names stay verbatim except for '/', '%', and bytes outside printable
+// ASCII, which are written as '%' and two hex digits.
+
+priv fn name_needs_escape(c: u8) -> bool { c == KEY_SEP || c == '%' || c <= ' ' || c >= 0x7f }
+
+priv fn push_name(name: str, mut out: std.bytes.Bytes) {
+    let b: [u8] = name
+    for c in b {
+        if name_needs_escape(c) {
+            out.push_byte('%')
+            push_hex(c.to_u64(), 2, mut out)
+        } else {
+            out.push_byte(c)
+        }
+    }
+}
+
+priv fn parse_name(s: [u8]) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == '%' {
+            if i + 3 > s.len() { fail invalid_key("truncated escape in name") }
+            let b = parse_hex(s[i + 1..i + 3])?.to_u8()
+            if !name_needs_escape(b) { fail invalid_key("non-canonical escape in name") }
+            out.push_byte(b)
+            i += 3
+        } else if name_needs_escape(c) {
+            fail invalid_key("unexpected byte $c in name")
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.into_str() catch { std.Malformed { .. } => fail invalid_key("invalid UTF-8 in name") }
+}

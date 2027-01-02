@@ -1,0 +1,28 @@
+namespace bloodsql.codec
+
+test "row keys keep the t/table/shard/pk layout" {
+    let k = row_key("users", .Text("acme"), .Int(42), false)
+    assert text_of(k) == "t/users/Eacme/Bb42"
+    assert text_of(shard_prefix("users", .Text("acme"), false)) == "t/users/Eacme/"
+    assert text_of(table_prefix("users")) == "t/users/"
+}
+
+test "row keys sort by shard then primary key" {
+    let values = sample_values()
+    for i in 1..values.len() {
+        assert before(row_key("t", values[i - 1], .Null, false), row_key("t", values[i], .Bool(false), false))
+        assert before(row_key("t", .Int(1), values[i - 1], false), row_key("t", .Int(1), values[i], false))
+    }
+}
+
+test "row keys split back into segments" {
+    let shard: bloodsql.value.Value = .Text("a/b c")
+    for hashed in [false, true] {
+        let parts = split_row_key(row_key("my/table", shard, .Int(-5), hashed))?
+        assert parts.table == "my/table"
+        assert decode_shard_token(parts.shard, .Text, hashed)? == shard
+        assert decode_key_component(parts.pk, .Int(.I64))? == .Int(-5)
+    }
+    let cases: Vec<str> = ["", "i/a/b/c", "t/a/b", "t/a/b/c/d", "t/a//c", "t/a/b/", "t/a/b-/c"]
+    for c in cases { assert bad_key(try split_row_key(c)) }
+}

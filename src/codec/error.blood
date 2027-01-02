@@ -1,0 +1,52 @@
+namespace bloodsql.codec
+
+/// Every failure the codecs raise.
+@derive(Eq)
+pub enum Error {
+    /// Bytes that predate versioned encodings. Old data is refused and never migrated.
+    LegacyFormat { what: str },
+    /// A version of this format that this build cannot read.
+    UnsupportedVersion { what: str, version: u8 },
+    /// A versioned payload of another kind, such as a row where a result set was expected.
+    WrongPayload { what: str, found: u8 },
+    /// The input ended inside a field.
+    Truncated { at: u64 },
+    /// A field holds bytes no encoder writes.
+    Corrupt { at: u64, message: str },
+    /// Bytes remain after a complete payload.
+    TrailingBytes { at: u64 },
+    /// Text that is not a canonical key.
+    InvalidKey { message: str },
+    /// Split points that cannot divide a table.
+    InvalidSplit { message: str },
+    /// A value or type the value core rejected.
+    Value(bloodsql.value.Error),
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .LegacyFormat { what } => s.push("$what data is in an old, unversioned format that this version of BloodSQL cannot read; recreate the data"),
+            .UnsupportedVersion { what, version } => s.push("unsupported $what format version $version (expected $FORMAT_VERSION)"),
+            .WrongPayload { what, found } => s.push("expected $what data, found format marker $found"),
+            .Truncated { at } => s.push("truncated data at byte $at"),
+            .Corrupt { at, message } => s.push("corrupt data at byte $at: $message"),
+            .TrailingBytes { at } => s.push("unexpected trailing data at byte $at"),
+            .InvalidKey { message } => s.push("invalid key: $message"),
+            .InvalidSplit { message } => s.push("invalid split: $message"),
+            .Value(inner) => s.push("$inner"),
+        }
+    }
+}
+
+priv fn corrupt(at: u64, move message: str) -> Error { .Corrupt { at, message } }
+
+priv fn invalid_key(move message: str) -> Error { .InvalidKey { message } }
+
+priv fn invalid_split(move message: str) -> Error { .InvalidSplit { message } }
+
+/// At most 64 bytes of `text`, for error messages.
+priv fn excerpt(text: str) -> str {
+    if text.len() <= 64 { return text.clone() }
+    "${text[0..text.floor_char_boundary(64)]}..."
+}

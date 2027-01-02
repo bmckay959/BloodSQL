@@ -1,0 +1,28 @@
+namespace bloodsql.codec
+
+// Floats are 16 hex digits of their IEEE bits, transformed so unsigned order matches numeric
+// order. `-0.0` is written as `0.0` and every NaN as all ones, after `+inf`.
+
+priv const FLOAT_SIGN: u64 = 0x8000_0000_0000_0000
+
+priv fn push_float_key(x: f64, mut out: std.bytes.Bytes) {
+    let bits = if x == 0.0 { 0u64 } else { x.to_bits() }
+    let ordered = if x.is_nan() {
+        std.u64.MAX
+    } else if (bits & FLOAT_SIGN) != 0 {
+        bits ^ std.u64.MAX
+    } else {
+        bits | FLOAT_SIGN
+    }
+    push_hex(ordered, 16, mut out)
+}
+
+priv fn parse_float_key(s: [u8]) -> f64 fails { Error } {
+    if s.len() != 16 { fail invalid_key("bad float length") }
+    let ordered = parse_hex(s)?
+    if ordered == std.u64.MAX { return std.f64.NAN }
+    let bits = if (ordered & FLOAT_SIGN) != 0 { ordered ^ FLOAT_SIGN } else { ordered ^ std.u64.MAX }
+    let x = std.f64.from_bits(bits)
+    if x.is_nan() || bits == FLOAT_SIGN { fail invalid_key("non-canonical float") }
+    x
+}

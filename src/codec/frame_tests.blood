@@ -1,0 +1,25 @@
+namespace bloodsql.codec
+
+priv fn header_error(p: Payload, raw: [u8]) -> Option<Error> {
+    let r = std.bytes.Reader.new(raw)
+    (try read_header(p, mut r)).err()
+}
+
+test "headers round trip and reject other payloads" {
+    let all: Vec<Payload> = [.Value, .Row, .Rows, .Type, .Columns, .Result]
+    for p in all {
+        let out = std.bytes.Bytes.new()
+        write_header(p, mut out)
+        assert header_error(p, out).is_none()
+        for q in all {
+            if p != q { assert header_error(q, out) is .Some(.WrongPayload { .. }) }
+        }
+    }
+}
+
+test "headers refuse old formats and unknown versions" {
+    assert header_error(.Row, [0, 0, 0, 1]) == .Some(Error.LegacyFormat { what: "row" })
+    assert header_error(.Row, [0xc2, 2]) == .Some(Error.UnsupportedVersion { what: "row", version: 2 })
+    assert header_error(.Row, []) == .Some(Error.Truncated { at: 0 })
+    assert header_error(.Row, [0xc2]) == .Some(Error.Truncated { at: 1 })
+}
